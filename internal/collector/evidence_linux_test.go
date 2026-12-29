@@ -51,22 +51,7 @@ func TestEvidenceArchiveFilesAndSourceGaps(t *testing.T) {
 	if err := a.tar.Close(); err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{}
-	r := tar.NewReader(&b)
-	for {
-		h, err := r.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := io.ReadAll(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files[h.Name] = string(raw)
-	}
+	files := readEvidenceTar(t, &b)
 	for _, p := range []string{journal, rotated} {
 		if files["evidence"+p] != "original binary" {
 			t.Fatalf("missing %s", p)
@@ -93,6 +78,27 @@ func TestEvidenceArchiveFilesAndSourceGaps(t *testing.T) {
 	}
 }
 
+func readEvidenceTar(t *testing.T, archive io.Reader) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	r := tar.NewReader(archive)
+	for {
+		h, err := r.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[h.Name] = string(raw)
+	}
+	return files
+}
+
 func TestEvidenceArchiveEmptyJournal(t *testing.T) {
 	tr := NewSourceTracker()
 	root := t.TempDir()
@@ -105,18 +111,75 @@ func TestEvidenceArchiveEmptyJournal(t *testing.T) {
 		t.Fatal(got)
 	}
 }
-func TestMiddlewareEvidenceTargetsSkipOversizedAndMissingFiles(t *testing.T) {
+func TestEvidenceManifestExplainsSkippedMiddlewareLogs(t *testing.T) {
 	dir := t.TempDir()
-	config := middlewareFixture(t, dir, "nginx.conf", "access_log request.log; error_log errors.log;")
+	config := middlewareFixture(t, dir, "nginx.conf", "access_log request.log; error_log errors.log; error_log missing; error_log subdir;")
 	access := middlewareFixture(t, dir, "request.log", "access log")
 	errorLog := middlewareFixture(t, dir, "errors.log", "")
+	missing := filepath.Join(dir, "missing")
+	subdir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subdir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Truncate(errorLog, evidenceMaxLogSize+1); err != nil {
 		t.Fatal(err)
 	}
-	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: config}}, SourceScope{})
-	d.errorLogs = append(d.errorLogs, filepath.Join(dir, "missing"))
-	if got, want := middlewareEvidenceTargets(d), []evidenceTarget{{path: config}, {path: access, maxBytes: evidenceMaxLogSize}}; !slices.Equal(got, want) {
-		t.Errorf("targets = %v; want %v", got, want)
+	tr := NewSourceTracker()
+	var archive bytes.Buffer
+	a := evidenceArchive{tar: tar.NewWriter(&archive), scope: tr.Scope("证据留存", "证据包")}
+	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: config}}, a.scope)
+	now := time.Now()
+	var oldest string
+	for i := 0; i <= evidenceMaxPerLogKind; i++ {
+		log := middlewareFixture(t, dir, fmt.Sprintf("catalina.%02d.log", i), "tomcat log")
+		mod := now.Add(time.Duration(i) * time.Hour)
+		if err := os.Chtimes(log, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			oldest = log
+		}
+		d.tomcatLogs = append(d.tomcatLogs, log)
+	}
+	if err := a.collectTargets(middlewareEvidenceTargets(d)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finish(tr.List()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.tar.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files := readEvidenceTar(t, &archive)
+	if files["evidence"+access] != "access log" {
+		t.Fatal("eligible access log was not archived")
+	}
+	var statuses []SourceStatus
+	if err := json.Unmarshal([]byte(files["evidence/SOURCES.json"]), &statuses); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct {
+		path   string
+		state  SourceState
+		reason string
+	}{
+		{missing, SourceNotFound, "无法访问中间件日志"},
+		{subdir, SourceNoPermission, "不是普通文件"},
+		{errorLog, SourceHitLimit, "超过单文件字节上限"},
+		{oldest, SourceHitLimit, "超过归档数量上限"},
+	} {
+		if _, ok := files["evidence"+want.path]; ok {
+			t.Errorf("skipped path archived: %s", want.path)
+		}
+		var found bool
+		for _, got := range statuses {
+			if got.Source == want.path && got.Status == want.state && strings.Contains(got.Detail, want.reason) {
+				found = strings.Contains(files["evidence/MANIFEST.txt"], fmt.Sprintf("%s  %q  %q", got.Status, got.Source, got.Detail))
+			}
+		}
+		if !found {
+			t.Errorf("missing status and reason for %s in the archive manifests", want.path)
+		}
 	}
 }
 
@@ -181,11 +244,11 @@ func TestMiddlewareEvidencePrefersNewestEligibleLogs(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := middlewareEvidenceTargets(middlewareDiscovery{tomcatLogs: append(paths, oversized)})
-	if len(got) != evidenceMaxPerLogKind {
-		t.Fatalf("got %d logs, want %d", len(got), evidenceMaxPerLogKind)
+	if len(got) != len(paths)+1 {
+		t.Fatalf("got %d targets (including skipped), want %d", len(got), len(paths)+1)
 	}
-	for i, target := range got {
-		if want := paths[len(paths)-1-i]; target.path != want {
+	for i, target := range got[:evidenceMaxPerLogKind] {
+		if want := paths[len(paths)-1-i]; target.path != want || target.skip != "" {
 			t.Errorf("log %d = %q, want %q", i, target.path, want)
 		}
 	}

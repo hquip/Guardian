@@ -29,10 +29,8 @@ const (
 type evidenceTarget struct {
 	path     string
 	maxBytes int64
-}
-
-func (t evidenceTarget) accepts(fi os.FileInfo) bool {
-	return fi.Mode().IsRegular() && (t.maxBytes == 0 || fi.Size() <= t.maxBytes)
+	skip     SourceState
+	reason   string
 }
 
 // evidenceTargets 证据采集的关键文件（日志、账号、SSH、持久化配置、shell 历史）。
@@ -113,14 +111,16 @@ func middlewareEvidenceTargets(d middlewareDiscovery) []evidenceTarget {
 			}
 		}
 	}
-	var logs []evidenceTarget
+	var logs, skipped []evidenceTarget
 	for _, paths := range [][]string{d.accessLogs, d.errorLogs, d.tomcatLogs} {
-		logs = append(logs, recentMiddlewareEvidenceLogs(paths)...)
+		selected, omitted := recentMiddlewareEvidenceLogs(paths)
+		logs = append(logs, selected...)
+		skipped = append(skipped, omitted...)
 	}
-	return mergeEvidenceTargets(selectedConfigs, logs)
+	return mergeEvidenceTargets(selectedConfigs, append(logs, skipped...))
 }
 
-func recentMiddlewareEvidenceLogs(paths []string) []evidenceTarget {
+func recentMiddlewareEvidenceLogs(paths []string) (selected, omitted []evidenceTarget) {
 	type entry struct {
 		target evidenceTarget
 		mod    time.Time
@@ -128,16 +128,35 @@ func recentMiddlewareEvidenceLogs(paths []string) []evidenceTarget {
 	var eligible []entry
 	for _, p := range dedupPaths(paths) {
 		t := evidenceTarget{path: p, maxBytes: evidenceMaxLogSize}
-		if fi, err := os.Stat(p); err == nil && t.accepts(fi) {
+		fi, err := os.Stat(p)
+		switch {
+		case err != nil:
+			state, ok := ClassifyFileErr(err)
+			if !ok {
+				state = SourceHitLimit
+			}
+			t.skip, t.reason = state, "无法访问中间件日志；未归档: "+err.Error()
+		case !fi.Mode().IsRegular():
+			t.skip, t.reason = SourceNoPermission, "中间件日志不是普通文件；未归档"
+		case fi.Size() > t.maxBytes:
+			t.skip, t.reason = SourceHitLimit, fmt.Sprintf("中间件日志超过单文件字节上限: %d；未归档", t.maxBytes)
+		default:
 			eligible = append(eligible, entry{t, fi.ModTime()})
+		}
+		if t.skip != "" {
+			omitted = append(omitted, t)
 		}
 	}
 	sort.SliceStable(eligible, func(i, j int) bool { return eligible[i].mod.After(eligible[j].mod) })
-	var out []evidenceTarget
-	for _, e := range eligible[:min(len(eligible), evidenceMaxPerLogKind)] {
-		out = append(out, e.target)
+	for i, e := range eligible {
+		if i < evidenceMaxPerLogKind {
+			selected = append(selected, e.target)
+		} else {
+			e.target.skip, e.target.reason = SourceHitLimit, fmt.Sprintf("中间件同类日志超过归档数量上限: %d；未归档", evidenceMaxPerLogKind)
+			omitted = append(omitted, e.target)
+		}
 	}
-	return out
+	return selected, omitted
 }
 
 func evidenceReadDir(path string, scope SourceScope) []os.DirEntry {
@@ -231,6 +250,23 @@ func (a *evidenceArchive) file(path string, limit int64) (int64, error) {
 	}
 	a.scope.Read(path, len(data), "字节")
 	return int64(len(data)), nil
+}
+
+func (a *evidenceArchive) collectTargets(targets []evidenceTarget) error {
+	for _, src := range targets {
+		if src.skip != "" {
+			a.scope.Record(src.path, src.skip, 0, src.reason)
+			continue
+		}
+		limit := int64(evidenceMaxFile)
+		if src.maxBytes > 0 {
+			limit = min(limit, src.maxBytes)
+		}
+		if _, err := a.file(src.path, limit); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *evidenceArchive) journals(root string, budget *int64, count *int) error {
@@ -358,14 +394,8 @@ func CollectEvidence(outPath string) (string, error) {
 		}
 	}
 
-	for _, src := range mergeEvidenceTargets(auditLogPaths(auditDir, scope), evidenceTargets(scope)) {
-		limit := int64(evidenceMaxFile)
-		if src.maxBytes > 0 {
-			limit = min(limit, src.maxBytes)
-		}
-		if _, err := a.file(src.path, limit); err != nil {
-			return "", err
-		}
+	if err := a.collectTargets(mergeEvidenceTargets(auditLogPaths(auditDir, scope), evidenceTargets(scope))); err != nil {
+		return "", err
 	}
 	count := a.count
 	if err := a.finish(tracker.List()); err != nil {
