@@ -416,6 +416,33 @@ func TestDBSourceLimitsAndEmpty(t *testing.T) {
 	}
 }
 
+func TestDBSQLServerUntrustedCert(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture client is a POSIX shell script")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	path := dbFixture(t, filepath.Join(dir, "sqlcmd"), `#!/bin/sh
+case " $* " in
+*" -C "*) exit 99 ;;
+esac
+printf 'Sqlcmd: SSL Provider: certificate verify failed:self-signed certificate %s\n' '`+dbFixtureSecret+`' >&2
+exit 1
+`)
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	items, statuses := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlRuntime)
+	if len(items) != 0 || len(statuses) != 5 {
+		t.Fatalf("unexpected collection result after TLS failure: %+v; %+v", items, statuses)
+	}
+	for _, s := range statuses {
+		if s.Status != SourceNoPermission || !strings.Contains(s.Detail, "TLS 证书验证失败") {
+			t.Fatalf("expected specific certificate failure status: %+v", s)
+		}
+	}
+}
+
 func TestDBRuntimeCLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture clients use POSIX shell scripts")

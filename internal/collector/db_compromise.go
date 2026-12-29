@@ -388,6 +388,8 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 		return "", false
 	case optionalFlag != "" && strings.Contains(failure, "unrecognized option") && strings.Contains(failure, optionalFlag):
 		return d.cli(source, names, fallback, dropEnv)
+	case names[0] == "sqlcmd" && (sqlcmdCertError(failure) || sqlcmdCertError(firstLine)):
+		d.src.NoPermission(source, "SQL Server TLS 证书验证失败；请配置客户端信任的服务器证书")
 	case strings.Contains(failure, "connection refused"),
 		strings.Contains(failure, "actively refused"),
 		strings.Contains(failure, "can't connect to local"),
@@ -401,6 +403,12 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 		return output, true
 	}
 	return "", false
+}
+
+func sqlcmdCertError(message string) bool {
+	return strings.Contains(message, "certificate verify failed") ||
+		strings.Contains(message, "certificate chain was issued by an authority that is not trusted") ||
+		strings.Contains(message, "certificate signed by unknown authority")
 }
 
 func dbClientError(line string) bool {
