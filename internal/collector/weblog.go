@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path"
@@ -117,13 +118,34 @@ var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "[A-Z]+ ([^"]*?) 
 // webHit 一行访问日志解析出的关键字段（跨格式统一）。
 type webHit struct{ ip, tm, path, status, ua, host, upstream, upstreamAddr string }
 
+func normalizeWebHost(value string) string {
+	value = strings.TrimSpace(value)
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		value = host
+	}
+	value = strings.ToLower(strings.TrimSuffix(value, "."))
+	if value == "-" || strings.ContainsAny(value, " /\\\t\r\n") {
+		return ""
+	}
+	return value
+}
+
 // parseCLF 解析 Apache/Nginx/Tomcat 的 Common/Combined 格式。
 func parseCLF(line string) (webHit, bool) {
 	m := reAccess.FindStringSubmatch(line)
+	host := ""
 	if m == nil {
-		return webHit{}, false
+		prefix, rest, ok := strings.Cut(line, " ")
+		if !ok {
+			return webHit{}, false
+		}
+		m = reAccess.FindStringSubmatch(rest)
+		if m == nil || net.ParseIP(m[1]) == nil {
+			return webHit{}, false
+		}
+		host = normalizeWebHost(prefix)
 	}
-	return webHit{ip: m[1], tm: m[2], path: m[3], status: m[4], ua: m[5]}, true
+	return webHit{ip: m[1], tm: m[2], path: m[3], status: m[4], ua: m[5], host: host}, true
 }
 
 // parseJSONLine 解析 JSON 格式访问日志（现代 nginx log_format / K8s ingress / Caddy 等），
@@ -175,7 +197,12 @@ func parseJSONLine(line string) (webHit, bool) {
 	if ip == "" && path == "" {
 		return webHit{}, false
 	}
-	host := get("host", "http_host", "cs-host")
+	var host string
+	for _, key := range []string{"host", "http_host", "cs-host", "server_name", "vhost"} {
+		if host = normalizeWebHost(get(key)); host != "" {
+			break
+		}
+	}
 	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua, host: host,
 		upstream: get("upstream"), upstreamAddr: get("upstream_addr")}, true
 }
@@ -220,7 +247,11 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	if ip == "" && path == "" {
 		return webHit{}, false
 	}
-	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: at("cs-host")}, true
+	host := normalizeWebHost(at("cs-host"))
+	if host == "" {
+		host = normalizeWebHost(at("s-sitename"))
+	}
+	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host}, true
 }
 
 // parseWebLine 依次尝试 IIS W3C(需表头) / CLF·Combined / JSON 三种格式。
@@ -285,10 +316,10 @@ func CollectWebAccessLog(days int) []WebLogItem {
 			roots = append(roots, middlewareRoot{directory: p})
 		}
 	}
-	return collectWebAccessLog(days, dedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots)
+	return collectWebAccessLog(days, dedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots, d.accessLogHosts)
 }
 
-func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope SourceScope, bindings map[string][]middlewareRoot) []WebLogItem {
+func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope SourceScope, bindings map[string][]middlewareRoot, hosts map[string]map[string][]middlewareRoot) []WebLogItem {
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
 	days = effectiveDays(days, 0)
@@ -300,7 +331,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	roots = existingMiddlewareRoots(roots)
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
-	type route struct{ log, uri string }
+	type route struct{ log, host, uri string }
 	type request struct {
 		ip string
 		route
@@ -308,14 +339,22 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	requests := map[request]string{}
 	hits := map[route]int{}
 	fileRoots := map[string][]middlewareRoot{}
+	hostRoots := map[string]map[string][]middlewareRoot{}
 	uriLimit := false
 
 	for _, fp := range files {
-		bound, ok := bindings[webLogPathKey(fp)]
+		key := webLogPathKey(fp)
+		bound, ok := bindings[key]
 		if ok && len(bound) > 0 {
 			fileRoots[fp] = existingMiddlewareRoots(bound)
 		} else {
 			fileRoots[fp] = roots
+		}
+		if len(hosts[key]) != 0 {
+			hostRoots[fp] = make(map[string][]middlewareRoot)
+			for host, bound := range hosts[key] {
+				hostRoots[fp][host] = existingMiddlewareRoots(bound)
+			}
 		}
 		rc, err := openWebLog(fp)
 		if err != nil {
@@ -372,9 +411,9 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.ua = ua
 			}
 			a.paths[path] = true
-			if status == "200" && len(fileRoots[fp]) > 0 {
+			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
 				if uri := webDiskURI(path); uri != "" {
-					k := request{ip, route{fp, uri}}
+					k := request{ip, route{fp, h.host, uri}}
 					if _, seen := requests[k]; seen || len(requests) < webURIMaxClients {
 						requests[k] = tm
 						if hits[k.route] < 3 {
@@ -420,7 +459,11 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	}
 	missing := map[route]bool{}
 	for key, n := range hits {
-		if n >= 3 && missingWebURI(key.uri, fileRoots[key.log]) {
+		bound, ok := hostRoots[key.log][key.host]
+		if !ok {
+			bound = fileRoots[key.log]
+		}
+		if n >= 3 && missingWebURI(key.uri, bound) {
 			missing[key] = true
 		}
 	}
@@ -428,7 +471,8 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	for req, tm := range requests {
 		picked := samples[req.ip]
 		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
-			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri && req.log < picked.log))) {
+			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri &&
+				(req.log < picked.log || req.log == picked.log && req.host < picked.host)))) {
 			samples[req.ip] = req.route
 			a := aggs[req.ip]
 			a.suspPath, a.lastTime, source[req.ip] = req.uri, tm, req.log

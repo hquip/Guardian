@@ -1,7 +1,9 @@
 package collector
 
 import (
+	"archive/zip"
 	"encoding/xml"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,56 +61,114 @@ func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) 
 }
 
 func (r *middlewareReader) readTomcatWebXML(web middlewareConfig, app bool) {
-	r.readConfig(web.path, func(data []byte) error {
-		var config struct {
-			XMLName xml.Name `xml:"web-app"`
-			Filters []struct {
-				Name  string `xml:"filter-name"`
-				Class string `xml:"filter-class"`
-			} `xml:"filter"`
-			Mappings []struct {
-				Name     string   `xml:"filter-name"`
-				Patterns []string `xml:"url-pattern"`
-			} `xml:"filter-mapping"`
-			Servlets []struct {
-				Name  string `xml:"servlet-name"`
-				Class string `xml:"servlet-class"`
-			} `xml:"servlet"`
-			Listeners []string `xml:"listener>listener-class"`
+	r.readConfig(web.path, func(data []byte) error { return r.parseTomcatWebXML(web, data, app) })
+}
+
+func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
+	const descriptor = "WEB-INF/web.xml"
+	web := middlewareConfig{c.kind, path + "!/" + descriptor, c.base}
+	key := webLogPathKey(path) + "!/" + descriptor
+	if r.seen[key] {
+		return
+	}
+	if len(r.seen) >= middlewareMaxConfigs {
+		r.scope.HitLimit(partMiddlewareAudit, len(r.seen), "配置文件扫描达到上限")
+		return
+	}
+	r.seen[key] = true
+	info, err := os.Stat(path)
+	if err != nil {
+		r.scope.RecordFileErr(web.path, err, "无法读取 Tomcat WAR")
+		return
+	}
+	if !info.Mode().IsRegular() {
+		r.scope.HitLimit(web.path, 0, "WAR 不是常规文件")
+		return
+	}
+	war, err := zip.OpenReader(path)
+	if err != nil {
+		if err == zip.ErrFormat {
+			r.scope.HitLimit(web.path, 0, "WAR 格式无效")
+		} else {
+			r.scope.RecordFileErr(web.path, err, "无法打开 Tomcat WAR")
 		}
-		if err := xml.Unmarshal(data, &config); err != nil {
-			return err
+		return
+	}
+	defer war.Close()
+	for _, entry := range war.File {
+		if entry.Name != descriptor {
+			continue
 		}
-		wildcard := map[string]bool{}
-		for _, m := range config.Mappings {
-			for _, p := range m.Patterns {
-				if strings.TrimSpace(p) == "/*" {
-					wildcard[strings.TrimSpace(m.Name)] = true
-				}
+		if !entry.Mode().IsRegular() || entry.UncompressedSize64 > middlewareConfigSize {
+			r.scope.HitLimit(web.path, 0, "WAR 内的配置不是常规文件或过大")
+			return
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			r.scope.HitLimit(web.path, 0, "无法打开 WAR 内的配置")
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, middlewareConfigSize+1))
+		rc.Close()
+		if err != nil || len(data) > middlewareConfigSize || r.parseTomcatWebXML(web, data, true) != nil {
+			r.scope.HitLimit(web.path, 0, "WAR 内的配置未完整读取或解析")
+			return
+		}
+		r.scope.Read(web.path, 1, "WAR 内的中间件配置已解析")
+		return
+	}
+	r.scope.NotFound(web.path, "WAR 不含应用部署描述符")
+}
+
+func (r *middlewareReader) parseTomcatWebXML(web middlewareConfig, data []byte, app bool) error {
+	var config struct {
+		XMLName xml.Name `xml:"web-app"`
+		Filters []struct {
+			Name  string `xml:"filter-name"`
+			Class string `xml:"filter-class"`
+		} `xml:"filter"`
+		Mappings []struct {
+			Name     string   `xml:"filter-name"`
+			Patterns []string `xml:"url-pattern"`
+		} `xml:"filter-mapping"`
+		Servlets []struct {
+			Name  string `xml:"servlet-name"`
+			Class string `xml:"servlet-class"`
+		} `xml:"servlet"`
+		Listeners []string `xml:"listener>listener-class"`
+	}
+	if err := xml.Unmarshal(data, &config); err != nil {
+		return err
+	}
+	wildcard := map[string]bool{}
+	for _, m := range config.Mappings {
+		for _, p := range m.Patterns {
+			if strings.TrimSpace(p) == "/*" {
+				wildcard[strings.TrimSpace(m.Name)] = true
 			}
 		}
-		add := func(name, class string, extra bool) {
-			class = strings.TrimSpace(class)
-			if class != "" && (!app || extra || suspiciousMiddlewareName(class)) {
-				if app {
-					name = "WEB-INF " + name
-				}
-				r.directive(web, name, class)
+	}
+	add := func(name, class string, extra bool) {
+		class = strings.TrimSpace(class)
+		if class != "" && (!app || extra || suspiciousMiddlewareName(class)) {
+			if app {
+				name = "WEB-INF " + name
 			}
+			r.directive(web, name, class)
 		}
-		for _, f := range config.Filters {
-			add("filter-class", f.Class, wildcard[strings.TrimSpace(f.Name)] && !strings.Contains(strings.TrimSpace(f.Class), "."))
-		}
-		for _, s := range config.Servlets {
-			class := strings.TrimSpace(s.Class)
-			add("servlet-class", class, class != "org.apache.jasper.servlet.JspServlet" &&
-				(strings.EqualFold(strings.TrimSpace(s.Name), "jsp") || strings.HasSuffix(class, ".JspServlet")))
-		}
-		for _, l := range config.Listeners {
-			add("listener-class", l, false)
-		}
-		return nil
-	})
+	}
+	for _, f := range config.Filters {
+		add("filter-class", f.Class, wildcard[strings.TrimSpace(f.Name)] && !strings.Contains(strings.TrimSpace(f.Class), "."))
+	}
+	for _, s := range config.Servlets {
+		class := strings.TrimSpace(s.Class)
+		add("servlet-class", class, class != "org.apache.jasper.servlet.JspServlet" &&
+			(strings.EqualFold(strings.TrimSpace(s.Name), "jsp") || strings.HasSuffix(class, ".JspServlet")))
+	}
+	for _, l := range config.Listeners {
+		add("listener-class", l, false)
+	}
+	return nil
 }
 
 func suspiciousMiddlewareName(name string) bool {

@@ -1,13 +1,79 @@
 package collector
 
 import (
+	"archive/zip"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestMiddlewareAuditTomcatPackedDescriptors(t *testing.T) {
+	dir := t.TempDir()
+	cfg := middlewareFixture(t, dir, "conf/server.xml", `<Server><Service><Engine><Host appBase="apps" unpackWARs="false">
+		<Context path="/external" docBase="../external.war"/><Context path="/alias" docBase="flagged.war"/>
+		</Host></Engine></Service></Server>`)
+	member := "WEB-INF/web.xml"
+	create := func(path, name, contents string) string {
+		t.Helper()
+		p := middlewareFixture(t, dir, path, "")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := zip.NewWriter(f)
+		entry, err := w.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := entry.Write([]byte(contents)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p + "!/" + member
+	}
+	suspicious := `<web-app><filter><filter-class>example.fixture.FixtureShellFilter</filter-class></filter></web-app>`
+	flagged := create("apps/flagged.war", member, suspicious)
+	external := create("external.war", member, suspicious)
+	control := create("apps/control.war", member, "<web-app/>")
+	absent := create("apps/absent.war", "index.html", "")
+	invalid := middlewareFixture(t, dir, "apps/invalid.war", "not a zip") + "!/" + member
+	malformed := create("apps/malformed.war", member, "<web-app>")
+	large := create("apps/large.war", member, strings.Repeat(" ", middlewareConfigSize+1))
+	tracker := NewSourceTracker()
+	d := discoverMiddleware([]middlewareConfig{{kind: "tomcat", path: cfg}}, tracker.Scope(DimPersistence, partMiddlewareAudit))
+	want := map[string]bool{flagged: true, external: true}
+	for _, it := range auditMiddleware(d) {
+		if !want[it.Location] || it.Name != "tomcat WEB-INF filter-class" {
+			t.Errorf("unexpected packed finding: %+v", it)
+		}
+		delete(want, it.Location)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing packed findings: %v", want)
+	}
+	statuses := map[string]SourceState{flagged: SourceRead, external: SourceRead, control: SourceRead,
+		absent: SourceNotFound, invalid: SourceHitLimit, malformed: SourceHitLimit, large: SourceHitLimit}
+	for _, s := range tracker.List() {
+		if expected, ok := statuses[s.Source]; ok {
+			if expected != s.Status {
+				t.Errorf("unexpected source status: %+v", s)
+			}
+			delete(statuses, s.Source)
+		}
+	}
+	if len(statuses) != 0 {
+		t.Errorf("missing source statuses: %v", statuses)
+	}
+}
 
 func TestMiddlewareAuditIISHandlersRestrictionsAndTraceLogs(t *testing.T) {
 	dir := t.TempDir()
