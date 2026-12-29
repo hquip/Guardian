@@ -158,10 +158,23 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 			continue
 		}
 		if score, n, reasons := risk.result(); n > 0 {
-			out = append(out, PersistenceItem{Category: cat, Name: row.Name, Command: value, Location: row.Location, User: row.User, RiskLevel: score, RiskScore: n, RiskReasons: reasons})
+			out = append(out, PersistenceItem{Category: cat, Name: winPersistItemName(row), Command: value, Location: row.Location, User: row.User, RiskLevel: score, RiskScore: n, RiskReasons: reasons})
 		}
 	}
 	return out
+}
+
+func winPersistItemName(row winPersistRecord) string {
+	switch row.Kind {
+	case "run", "startup", "autorun", "shell", "userinit", "screensaver", "logon-script":
+		if row.User != "" {
+			prefix := row.User + `\`
+			if len(row.Name) < len(prefix) || !strings.EqualFold(row.Name[:len(prefix)], prefix) {
+				return prefix + row.Name
+			}
+		}
+	}
+	return row.Name
 }
 
 func scoreWinUserPersistence(row winPersistRecord) (string, riskAccumulator) {

@@ -69,6 +69,34 @@ func TestScoreWinPersistRecords(t *testing.T) {
 	}
 }
 
+func TestWinPersistAutostartIdentity(t *testing.T) {
+	rows := []winPersistRecord{
+		{Kind: "run", Name: "Updater", Value: "updater.exe", User: "S-1-5-21-10"},
+		{Kind: "run", Name: "Updater", Value: "updater.exe", User: "S-1-5-21-11"},
+		{Kind: "startup", Name: `alice\Updater.lnk`, Value: "updater.lnk", User: "Alice"},
+		{Kind: "autorun", Name: "AutoRun", Value: "updater.exe"},
+		{Kind: "shell", Name: "Shell", Value: "alternate.exe", User: "Alice"},
+	}
+	out := scoreWinPersistRecords(rows, nil, false)
+	want := []string{`S-1-5-21-10\Updater`, `S-1-5-21-11\Updater`, `alice\Updater.lnk`, "AutoRun", `Alice\Shell`}
+	if len(out) != len(want) {
+		t.Fatalf("got %#v", out)
+	}
+	for i, name := range want {
+		if out[i].Name != name {
+			t.Errorf("item %d: got %q, want %q", i, out[i].Name, name)
+		}
+	}
+	prev := ScanResult{Persistence: out[:1]}
+	cur := ScanResult{Persistence: out[:2]}
+	if added := Diff(prev, cur).NewPersist; len(added) != 1 || added[0].Name != want[1] {
+		t.Errorf("diff missed the other account: %#v", added)
+	}
+	if got := BaselineFingerprints(&cur); len(got) != 2 {
+		t.Errorf("fingerprints collapsed distinct accounts: %#v", got)
+	}
+}
+
 func TestScoreWinPersistSAM(t *testing.T) {
 	rows := []winPersistRecord{
 		{Kind: "sam-name", Name: "ALICE"},
