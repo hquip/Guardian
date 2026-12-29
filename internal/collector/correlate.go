@@ -234,6 +234,10 @@ func collectWindowsCorrelations(r *ScanResult, add func(int, string, string, str
 	}
 accountLoop:
 	for _, change := range accountChanges {
+		if change.EventID == 4732 && !corrEventHas(change.Category, "特权组") &&
+			change.RiskScore < psRiskHighMin && change.RiskLevel != RiskHigh {
+			continue
+		}
 		for _, failure := range failures {
 			if possible, timed := corrEventDelay(failure, change, 2*time.Hour); possible {
 				score := 45
