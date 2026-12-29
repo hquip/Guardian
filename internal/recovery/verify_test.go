@@ -60,6 +60,32 @@ func TestVerifyBaselineRejectsIncompleteSources(t *testing.T) {
 	}
 }
 
+func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
+	limit := collector.SourceStatus{
+		Dimension: collector.DimExecArtifacts,
+		Source:    "journalctl (sudo/cron)",
+		Status:    collector.SourceHitLimit,
+	}
+	scan := collector.ScanResult{Sources: []collector.SourceStatus{limit}}
+	got := VerifyBaseline(nil, scan)
+	if !got.Passed || len(got.IncompleteSources) != 1 || got.IncompleteSources[0] != limit ||
+		!strings.Contains(got.Summary, "1 个执行痕迹采集源触发上限，不影响复核") {
+		t.Fatalf("execution-history limit should be reported without blocking verification: %+v", got)
+	}
+
+	for _, source := range []collector.SourceStatus{
+		{Dimension: collector.DimAccounts, Source: "/etc/shadow", Status: collector.SourceNoPermission},
+		{Dimension: collector.DimExecArtifacts, Source: "/proc/1/exe", Status: collector.SourceNoPermission},
+		{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep},
+		{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceHitLimit},
+	} {
+		scan.Sources = []collector.SourceStatus{limit, source}
+		if got := VerifyBaseline(nil, scan); got.Passed || len(got.IncompleteSources) != 2 {
+			t.Errorf("source %+v must still block verification: %+v", source, got)
+		}
+	}
+}
+
 func TestLoadBaseline(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "clean.txt")
 	if _, err := LoadBaseline(path); err == nil {
