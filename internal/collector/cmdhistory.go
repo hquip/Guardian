@@ -149,6 +149,10 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 	hit(histPrivEsc, 40, "提权/后门")
 	hit(histLateral, 30, "内网横向/扫描")
 	hit(histObfuscate, 25, "编码混淆")
+	if metadata := cloudMetadataIndicator(l, true); metadata != "" {
+		sc += 65
+		rs = append(rs, "访问云元数据端点（T1552.005）: "+metadata)
+	}
 	if strings.Contains(l, "|bash") || strings.Contains(l, "| bash") ||
 		strings.Contains(l, "|sh") || strings.Contains(l, "| sh") {
 		sc += 30
@@ -159,6 +163,15 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 
 // CollectCmdHistory 解析全用户命令历史，上报命中可疑模式的命令（按风险分降序）。
 func CollectCmdHistory() []CmdHistoryItem {
+	return collectCmdHistory(cmdHistoryPaths())
+}
+
+// HiddenCommandContains reports a match without exposing the redacted command.
+func (c CmdHistoryItem) HiddenCommandContains(indicator string) bool {
+	return c.matchHiddenCommand != nil && indicator != "" && c.matchHiddenCommand(strings.ToLower(indicator))
+}
+
+func collectCmdHistory(paths []string) []CmdHistoryItem {
 	src := SourceFor(DimCmdHistory, "命令历史")
 	var out []CmdHistoryItem
 	seen := map[string]bool{}
@@ -166,7 +179,7 @@ func CollectCmdHistory() []CmdHistoryItem {
 	hitItemLimit := false
 
 collect:
-	for _, fp := range cmdHistoryPaths() {
+	for _, fp := range paths {
 		f, err := os.Open(fp)
 		if err != nil {
 			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
@@ -218,15 +231,22 @@ collect:
 				continue
 			}
 			seen[key] = true
+			command := redactCloudMetadataCommand(line)
+			var matchHidden func(string) bool
+			if command != line {
+				hidden := strings.ToLower(line)
+				matchHidden = func(indicator string) bool { return strings.Contains(hidden, indicator) }
+			}
 			out = append(out, CmdHistoryItem{
-				User:        user,
-				Shell:       shell,
-				Command:     line,
-				Source:      fp,
-				Time:        ts,
-				RiskLevel:   levelFromScore(score),
-				RiskScore:   score,
-				RiskReasons: reasons,
+				User:               user,
+				Shell:              shell,
+				Command:            command,
+				matchHiddenCommand: matchHidden,
+				Source:             fp,
+				Time:               ts,
+				RiskLevel:          levelFromScore(score),
+				RiskScore:          score,
+				RiskReasons:        reasons,
 			})
 			if len(out) >= cmdHistMaxItems {
 				hitItemLimit = true

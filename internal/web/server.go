@@ -54,10 +54,19 @@ type Server struct {
 	// 那次一结束，startScan 的循环立刻转下一轮，而下一轮开头的 resetAbort() 会把中断
 	// 状态抹掉——用户看到的是扫描停了半秒又从头开始，再点一次同样无效。
 	abortReq bool
+
+	cloudAuditPath string
 }
 
 // NewServer 创建一个 Web 服务实例。
 func NewServer() *Server { return &Server{} }
+
+// SetCloudAuditPath 指定离线云审计日志导入路径。
+func (s *Server) SetCloudAuditPath(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cloudAuditPath = path
+}
 
 // SetAuthToken 开启 Web 访问 token 校验。空 token 表示不启用校验。
 func (s *Server) SetAuthToken(token string) {
@@ -392,10 +401,11 @@ func (s *Server) startScan() {
 			set := s.iocSet
 			allow := s.allowSet
 			days := s.scanDays
+			cloudAudit := s.cloudAuditPath
 			s.rescanPending = false
 			s.mu.Unlock()
 
-			res := collector.ScanAllWith(collector.ScanOptions{TimelineDays: days})
+			res := collector.ScanAllWith(collector.ScanOptions{TimelineDays: days, CloudAuditPath: cloudAudit})
 			if !set.Empty() {
 				ioc.Annotate(&res, set)
 			}
@@ -447,6 +457,7 @@ func (s *Server) startTimelineRescan(days int) {
 	base := s.last
 	set := s.iocSet
 	allow := s.allowSet
+	cloudAudit := s.cloudAuditPath
 	s.mu.Unlock()
 
 	go func() {
@@ -468,7 +479,7 @@ func (s *Server) startTimelineRescan(days int) {
 		s.mu.Unlock()
 
 		res := base // 浅拷贝：仅替换按天数采集的那三个维度与派生字段，其余维度复用
-		opt := collector.ScanOptions{TimelineDays: days}
+		opt := collector.ScanOptions{TimelineDays: days, CloudAuditPath: cloudAudit}
 		fresh := collector.RescanTimelineDims(opt)
 		// 仅对新采集的这几维做 IOC/白名单标注（避免重复标注已注解的其它维度）
 		if !set.Empty() || !allow.Empty() {
@@ -529,10 +540,11 @@ func (s *Server) ensureResult() collector.ScanResult {
 	set := s.iocSet
 	allow := s.allowSet
 	days := s.scanDays
+	cloudAudit := s.cloudAuditPath
 	s.scanning = true // 否则这段同步扫描期间 /api/status 会一直谎报空闲
 	s.mu.Unlock()
 
-	res := collector.ScanAllWith(collector.ScanOptions{TimelineDays: days})
+	res := collector.ScanAllWith(collector.ScanOptions{TimelineDays: days, CloudAuditPath: cloudAudit})
 	if !set.Empty() {
 		ioc.Annotate(&res, set)
 	}

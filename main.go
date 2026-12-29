@@ -60,6 +60,7 @@ func main() {
 	noOpen := flag.Bool("no-open", false, "启动 Web 端时不自动打开浏览器")
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
+	cloudAudit := flag.String("cloud-audit", "", "离线导入云控制面审计日志（.json/.jsonl/.json.gz 文件或目录）")
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
@@ -126,6 +127,12 @@ func main() {
 		}
 	}
 
+	scan := func() collector.ScanResult {
+		opt := parseSkip(*skip)
+		opt.CloudAuditPath = *cloudAudit
+		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, opt)
+	}
+
 	// 取证动作 / 数据 / 终端模式（一次性，不启动服务）。
 	switch {
 	case *watchSec > 0:
@@ -139,10 +146,10 @@ func main() {
 		}
 		return
 	case *tableDim != "":
-		printTable(os.Stdout, scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), *tableDim)
+		printTable(os.Stdout, scan(), *tableDim)
 		return
 	case *baseSave != "":
-		res := scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip)
+		res := scan()
 		fp := collector.BaselineFingerprints(&res)
 		if err := os.WriteFile(*baseSave, []byte(strings.Join(fp, "\n")), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, "保存基线失败:", err)
@@ -156,7 +163,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "读取基线失败:", err)
 			os.Exit(1)
 		}
-		res := scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip)
+		res := scan()
 		added, removed := collector.DiffBaseline(strings.Split(strings.TrimSpace(string(data)), "\n"), collector.BaselineFingerprints(&res))
 		fmt.Printf("== 基线 drift 对比：新增 %d / 消失 %d ==\n", len(added), len(removed))
 		fmt.Println("[新增 — 重点核实是否入侵后改动]")
@@ -192,13 +199,13 @@ func main() {
 		fmt.Println("证据包已生成:", msg)
 		return
 	case *tlCSV != "":
-		exportTimelineCSV(scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), *tlCSV)
+		exportTimelineCSV(scan(), *tlCSV)
 		return
 	case *recoverOut != "":
-		writeRecoveryReport(scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), *recoverOut)
+		writeRecoveryReport(scan(), *recoverOut)
 		return
 	case *recoverDir != "":
-		writeRecoveryArtifacts(scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), recovery.Options{
+		writeRecoveryArtifacts(scan(), recovery.Options{
 			Provider:      *recoverProvider,
 			BackupSource:  *backupSource,
 			RestoreTarget: *restoreTarget,
@@ -208,7 +215,7 @@ func main() {
 		})
 		return
 	case *recoverExec != "":
-		executeRecoveryStage(scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), recovery.Options{
+		executeRecoveryStage(scan(), recovery.Options{
 			Stage:         *recoverExec,
 			Provider:      *recoverProvider,
 			BackupSource:  *backupSource,
@@ -218,7 +225,7 @@ func main() {
 		}, *recoverConfirm)
 		return
 	case *aiOut != "":
-		writeAIReport(scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), ai.Config{
+		writeAIReport(scan(), ai.Config{
 			Endpoint:         *aiEndpoint,
 			BaseURL:          *aiBaseURL,
 			APIKey:           firstNonEmpty(*aiKey, os.Getenv("GUARDIAN_AI_KEY"), os.Getenv("OPENAI_API_KEY")),
@@ -227,10 +234,10 @@ func main() {
 		}, *aiOut, *aiFormat)
 		return
 	case *hardenOut != "":
-		writeHardenScript(scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip), *hardenOut)
+		writeHardenScript(scan(), *hardenOut)
 		return
 	case *asJSON || *out != "":
-		res := scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip)
+		res := scan()
 		data, _ := json.MarshalIndent(res, "", "  ")
 		if *out != "" {
 			if err := os.WriteFile(*out, data, 0o600); err != nil {
@@ -244,13 +251,13 @@ func main() {
 		fmt.Println()
 		return
 	case *cli:
-		printSummary(os.Stdout, scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip))
+		printSummary(os.Stdout, scan())
 		return
 	}
 
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
-	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, !*noOpen)
+	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *cloudAudit, !*noOpen)
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。
@@ -318,11 +325,11 @@ func installAbortOnInterrupt() func() {
 }
 
 // scanWithIOC 执行一次扫描（按 skip 跳过维度），用合并后的 IOC 命中标注，并应用白名单降级。
-func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile, skip string) collector.ScanResult {
+func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt collector.ScanOptions) collector.ScanResult {
 	restore := installAbortOnInterrupt()
 	defer restore()
 
-	res := collector.ScanAllWith(parseSkip(skip))
+	res := collector.ScanAllWith(opt)
 	set := loadIOCSet(iocFile, feedURL, tfKey, tfMalware)
 	if !set.Empty() {
 		n := ioc.Annotate(&res, set)
@@ -372,8 +379,9 @@ func parseSkip(skip string) collector.ScanOptions {
 }
 
 // runServe 启动纯 Go Web 端（阻塞），可预置 IOC / 白名单并自动打开浏览器。
-func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, open bool) {
+func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile, cloudAudit string, open bool) {
 	srv := web.NewServer()
+	srv.SetCloudAuditPath(cloudAudit)
 	if set := loadIOCSet(iocFile, feedURL, tfKey, tfMalware); !set.Empty() {
 		srv.SetIOC(set)
 	}

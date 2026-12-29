@@ -111,7 +111,7 @@ const (
 var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "[A-Z]+ ([^"]*?) [^"]*" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?`)
 
 // webHit 一行访问日志解析出的关键字段（跨格式统一）。
-type webHit struct{ ip, tm, path, status, ua string }
+type webHit struct{ ip, tm, path, status, ua, host, upstream, upstreamAddr string }
 
 // parseCLF 解析 Apache/Nginx/Tomcat 的 Common/Combined 格式。
 func parseCLF(line string) (webHit, bool) {
@@ -171,7 +171,9 @@ func parseJSONLine(line string) (webHit, bool) {
 	if ip == "" && path == "" {
 		return webHit{}, false
 	}
-	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua}, true
+	host := get("host", "http_host", "cs-host")
+	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua, host: host,
+		upstream: get("upstream"), upstreamAddr: get("upstream_addr")}, true
 }
 
 // parseW3CFields 解析 IIS W3C 日志的「#Fields:」指令，建立 列名→位置 映射（列名小写）。
@@ -214,7 +216,7 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	if ip == "" && path == "" {
 		return webHit{}, false
 	}
-	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua}, true
+	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: at("cs-host")}, true
 }
 
 // parseWebLine 依次尝试 IIS W3C(需表头) / CLF·Combined / JSON 三种格式。
@@ -265,11 +267,16 @@ type webLogAgg struct {
 	suspPath  string
 	suspKinds map[string]bool
 	sensitive bool
+	metadata  string
 }
 
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
 // 对 Webshell·敏感路径的访问 / SQL 注入·路径穿越特征，作为可疑来源上报。
 func CollectWebAccessLog(days int) []WebLogItem {
+	return collectWebAccessLogs(weblogPaths(), days)
+}
+
+func collectWebAccessLogs(files []string, days int) []WebLogItem {
 	src := SourceFor(DimWebLog, partAccessLog)
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
@@ -278,7 +285,6 @@ func CollectWebAccessLog(days int) []WebLogItem {
 	if days > 0 { // 仅「近N天」时按时间截断；days<=0 解析全部
 		cutoff = time.Now().AddDate(0, 0, -days)
 	}
-	files := weblogPaths()
 	if len(files) > weblogMaxFiles {
 		src.HitLimit("Web 访问日志文件列表", weblogMaxFiles,
 			"候选日志文件共 "+itoa(len(files))+" 个，仅解析前 "+itoa(weblogMaxFiles)+" 个")
@@ -333,7 +339,17 @@ func CollectWebAccessLog(days int) []WebLogItem {
 			}
 			a.hits++
 			a.lastTime = tm
-			if ua != "" {
+			var metadata string
+			for _, target := range []string{path, h.host, h.upstreamAddr, h.upstream} {
+				if metadata = cloudMetadataIndicator(target, false); metadata != "" {
+					break
+				}
+			}
+			if metadata != "" {
+				a.metadata = metadata
+				a.suspPath = metadata
+			}
+			if ua != "" && metadata == "" {
 				a.ua = ua
 			}
 			a.paths[path] = true
@@ -341,7 +357,7 @@ func CollectWebAccessLog(days int) []WebLogItem {
 				a.bad4xx++
 			}
 			lp := strings.ToLower(path)
-			if _, ok := matchAny(strings.ToLower(ua), scannerUA); ok {
+			if _, ok := matchAny(strings.ToLower(ua), scannerUA); ok && metadata == "" {
 				a.scanner = true
 			}
 			if hit, ok := matchAny(lp, suspiciousReqSigs); ok {
@@ -383,6 +399,9 @@ func CollectWebAccessLog(days int) []WebLogItem {
 		}
 		if a.sensitive {
 			r.add(25, "探测敏感路径(后台/.env/.git/phpmyadmin 等)")
+		}
+		if a.metadata != "" {
+			r.add(70, "请求涉及云元数据端点（T1552.005）: "+a.metadata)
 		}
 		switch {
 		case a.bad4xx >= 50:

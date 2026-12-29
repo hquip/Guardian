@@ -145,14 +145,15 @@ type TimelineEvent struct {
 // CmdHistoryItem 命令历史里命中可疑模式的一条记录（全用户 bash/zsh/PowerShell 历史）：
 // 下载执行、反弹 shell、提权后门、清除痕迹、内网横向、编码混淆等。
 type CmdHistoryItem struct {
-	User        string    `json:"user"`
-	Shell       string    `json:"shell"`
-	Command     string    `json:"command"`
-	Source      string    `json:"source"`
-	Time        string    `json:"time"` // 命令执行时间（bash HISTTIMEFORMAT 的 #epoch 行 / zsh 扩展历史），无则空
-	RiskLevel   RiskLevel `json:"riskLevel"`
-	RiskScore   int       `json:"riskScore"`
-	RiskReasons []string  `json:"riskReasons"`
+	User               string    `json:"user"`
+	Shell              string    `json:"shell"`
+	Command            string    `json:"command"`
+	Source             string    `json:"source"`
+	Time               string    `json:"time"` // 命令执行时间（bash HISTTIMEFORMAT 的 #epoch 行 / zsh 扩展历史），无则空
+	RiskLevel          RiskLevel `json:"riskLevel"`
+	RiskScore          int       `json:"riskScore"`
+	RiskReasons        []string  `json:"riskReasons"`
+	matchHiddenCommand func(string) bool
 }
 
 // IntegrityItem 系统命令完整性校验异常：关键命令(ps/ls/netstat/ss/find…)的内容/大小

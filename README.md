@@ -89,6 +89,7 @@ guardian -serve -no-open      # 服务器上不弹浏览器
 guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快速排查）
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
+guardian -json -cloud-audit ./cloud-logs  # 离线导入 CloudTrail / ActionTrail / CloudAudit / CTS 文件或目录（.json/.jsonl/.json.gz）
 guardian -recover recovery.html # 生成 AI 快速恢复与溯源报告（恢复优先级、根因候选、验证清单）
 guardian -recover-dir ./recovery-kit   # 生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量运行表
 guardian -recover-provider restic -backup-source sftp:repo -restore-target /mnt/recovery -recover-dir ./kit
