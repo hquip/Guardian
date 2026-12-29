@@ -79,6 +79,37 @@ func TestAuditMissingAndCorrupt(t *testing.T) {
 	}
 }
 
+func TestAuditExecArtifactsRedactsCloudMetadataArguments(t *testing.T) {
+	const cmd = "curl http://169.254.169.254/latest/meta-data/ fixture-token"
+	for _, record := range []struct{ kind, fields string }{
+		{"EXECVE", `argc=1 a0="` + cmd + `"`},
+		{"USER_CMD", fmt.Sprintf("cmd=%x", cmd)},
+		{"EXECVE", "argc=1 a0=6563686f"},
+	} {
+		t.Run(record.kind+"/"+record.fields[:4], func(t *testing.T) {
+			event := &auditEvent{}
+			event.addRecord(record.kind, record.fields)
+			scope := NewSourceTracker().Scope(DimExecArtifacts, "执行痕迹")
+			items := auditExecArtifacts([]*auditEvent{event}, scope)
+			if len(items) != 1 {
+				t.Fatalf("got %d artifacts, want one", len(items))
+			}
+			for _, value := range []string{items[0].Name, items[0].Detail} {
+				if strings.Contains(value, "fixture-token") || strings.Contains(value, "666978747572652d746f6b656e") {
+					t.Fatal("unredacted audit command")
+				}
+				want := "169.254.169.254"
+				if strings.HasSuffix(record.fields, "6563686f") {
+					want = "echo"
+				}
+				if !strings.Contains(value, want) {
+					t.Errorf("missing %q in %q", want, value)
+				}
+			}
+		})
+	}
+}
+
 func TestAuditFileByteLimitKeepsNewestCompleteLines(t *testing.T) {
 	for _, tt := range []struct {
 		name, contents string

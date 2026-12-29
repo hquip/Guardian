@@ -63,10 +63,10 @@ func auditExecArtifacts(events []*auditEvent, scope SourceScope) []ExecArtifactI
 		}
 		name := decodeAuditValue(event.metadata["exe"])
 		if name == "" {
-			name = event.command()
+			name = redactCloudMetadataCommand(event.command())
 		}
 		if name == "" {
-			name = decodeAuditValue(event.user["cmd"])
+			name = redactCloudMetadataCommand(decodeAuditValue(event.user["cmd"]))
 		}
 		var risk riskAccumulator
 		if hit, ok := matchAny(strings.ToLower(event.command()+" "+decodeAuditValue(event.user["cmd"])), suspiciousCmd); ok {

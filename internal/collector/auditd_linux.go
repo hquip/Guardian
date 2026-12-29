@@ -336,7 +336,7 @@ func (e *auditEvent) command() string {
 func (e *auditEvent) detail() string {
 	parts := []string{e.id}
 	if command := e.command(); command != "" {
-		parts = append(parts, "cmd="+command)
+		parts = append(parts, "cmd="+redactCloudMetadataCommand(command))
 	}
 	for _, pair := range []struct {
 		fields map[string]string
@@ -347,6 +347,12 @@ func (e *auditEvent) detail() string {
 	} {
 		for _, key := range pair.keys {
 			if v := pair.fields[key]; v != "" {
+				if key == "cmd" {
+					decoded := decodeAuditValue(v)
+					if redacted := redactCloudMetadataCommand(decoded); redacted != decoded {
+						v = redacted
+					}
+				}
 				parts = append(parts, key+"="+v)
 			}
 		}
