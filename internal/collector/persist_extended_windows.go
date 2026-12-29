@@ -351,7 +351,7 @@ $results=@(
         }
         $hive.Rows
     }
-    $offline=@($dirs.Rows | Where-Object { $_.User -match '^S-1-5-21-(\d+-){3}\d+$' -and -not $loadedSIDs.ContainsKey($_.User) })
+    $offline=@($dirs.Rows | Where-Object { $_.User -match '^S-1-(?:5-21|12-1)-(\d+-){3}\d+$' -and -not $loadedSIDs.ContainsKey($_.User) })
     if($offline.Count -eq 0 -and $dirs.State -eq 'read' -and $loaded.State -eq 'read'){
         [pscustomobject]@{Source='未加载用户注册表';State='absent';Detail='没有未加载的用户配置文件';Rows=@()}
     }
