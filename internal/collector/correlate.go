@@ -171,7 +171,8 @@ func collectWindowsCorrelations(r *ScanResult, add func(int, string, string, str
 			continue
 		}
 		switch {
-		case e.EventID == 4625 || corrEventHas(e.Category, "爆破", "登录失败"):
+		case e.EventID == 4625 && e.RiskScore >= 40 ||
+			e.EventID != 4625 && corrEventHas(e.Category, "爆破") && e.RiskScore >= psRiskMediumMin:
 			failures = append(failures, e)
 		case e.EventID == 4624 || corrEventHas(e.Category, "登录成功"):
 			successes = append(successes, e)

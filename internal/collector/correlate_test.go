@@ -77,3 +77,16 @@ func TestCollectCorrelationsWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectCorrelationsWindowsSingleFailedLogon(t *testing.T) {
+	r := ScanResult{Host: HostInfo{OS: "windows"}, EventLogs: []EventLogItem{
+		{Channel: "Security", EventID: 4625, Time: "2026-01-01 09:00:00", Category: "爆破来源 IP",
+			Detail: "来源IP=203.0.113.4；来源 203.0.113.4 共 1 次登录失败", RiskScore: 30, RiskLevel: RiskMedium},
+		{Channel: "Security", EventID: 4624, Time: "2026-01-01 09:02:00",
+			Detail: "登录账号=user；来源IP=203.0.113.4；success"},
+		{Channel: "Security", EventID: 4720, Time: "2026-01-01 09:05:00"},
+	}}
+	if got := CollectCorrelations(&r); len(got) != 0 {
+		t.Fatalf("one failed login must not be treated as brute force: %+v", got)
+	}
+}

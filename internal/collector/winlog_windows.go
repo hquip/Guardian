@@ -100,7 +100,7 @@ func CollectEventLogs(days int) []EventLogItem {
 			Channel:  "Security",
 			EventID:  4625,
 			Category: "登录失败 / 爆破",
-			Detail:   winLogonDetail(wlData(fails[0], "TargetUserName"), wlData(fails[0], "IpAddress"), cleanWinMsg(fails[0].Msg)),
+			Detail:   cleanWinMsg(fails[0].Msg),
 		}
 		item.RiskLevel, item.RiskScore, item.RiskReasons = r.result()
 		out = append(out, item)
