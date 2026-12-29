@@ -23,9 +23,7 @@ func CollectExecArtifacts() []ExecArtifactItem {
 		out = append(out, tempExecArtifacts(dir, scope)...)
 	}
 	out = append(out, procExecArtifacts("/proc", dirs, scope)...)
-	data := collectLinuxCommand(scope, "journalctl (sudo/cron)", 2<<20, "journalctl",
-		"--no-pager", "-n", "501", "-o", "short-iso", "_COMM=sudo", "+", "SYSLOG_IDENTIFIER=CRON", "+", "SYSLOG_IDENTIFIER=CROND")
-	out = append(out, journalExecArtifacts(data, scope)...)
+	out = append(out, collectJournalExecArtifacts(scope)...)
 	for _, path := range []string{"/var/account/pacct", "/var/log/account/pacct", "/var/log/pacct"} {
 		if _, err := os.Stat(path); err != nil {
 			collectionFileError(scope, path, err)
@@ -163,13 +161,19 @@ func procExecArtifacts(proc string, dirs []string, scope SourceScope) []ExecArti
 	return out
 }
 
-func journalExecArtifacts(data []byte, scope SourceScope) []ExecArtifactItem {
+func collectJournalExecArtifacts(scope SourceScope) []ExecArtifactItem {
+	const limit = 500
+	data, status := readLinuxCommand(2<<20, "journalctl",
+		"--no-pager", "-n", strconv.Itoa(limit+1), "-o", "short-iso", "_COMM=sudo", "+", "SYSLOG_IDENTIFIER=CRON", "+", "SYSLOG_IDENTIFIER=CROND")
 	var out []ExecArtifactItem
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) > 500 {
-		scope.HitLimit("journalctl (sudo/cron)", 500, "日志条数上限")
-		lines = lines[len(lines)-500:]
+	if len(lines) > limit {
+		if status.Status == SourceRead {
+			status = SourceStatus{Status: SourceHitLimit, Count: limit, Detail: "日志条数上限"}
+		}
+		lines = lines[len(lines)-limit:]
 	}
+	scope.Record("journalctl (sudo/cron)", status.Status, status.Count, status.Detail)
 	for _, line := range lines {
 		_, cmd, found := strings.Cut(line, "COMMAND=")
 		if !found {
@@ -185,14 +189,18 @@ func journalExecArtifacts(data []byte, scope SourceScope) []ExecArtifactItem {
 }
 
 func collectLinuxCommand(scope SourceScope, source string, limit int64, name string, args ...string) []byte {
+	data, status := readLinuxCommand(limit, name, args...)
+	scope.Record(source, status.Status, status.Count, status.Detail)
+	return data
+}
+
+func readLinuxCommand(limit int64, name string, args ...string) ([]byte, SourceStatus) {
 	binary, err := exec.LookPath(name)
 	if err != nil {
 		if os.IsPermission(err) || err == exec.ErrDot {
-			scope.NoPermission(source, err.Error())
-		} else {
-			scope.MissingDep(source, err.Error())
+			return nil, SourceStatus{Status: SourceNoPermission, Detail: err.Error()}
 		}
-		return nil
+		return nil, SourceStatus{Status: SourceMissingDep, Detail: err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -208,21 +216,24 @@ func collectLinuxCommand(scope SourceScope, source string, limit int64, name str
 	lower := strings.ToLower(detail)
 	switch {
 	case stdout.limited:
-		scope.HitLimit(source, len(data), fmt.Sprintf("命令输出超过 %d 字节", limit))
+		return data, SourceStatus{Status: SourceHitLimit, Count: len(data), Detail: fmt.Sprintf("命令输出超过 %d 字节", limit)}
 	case ctx.Err() != nil:
-		scope.HitLimit(source, len(data), "命令超时")
+		return data, SourceStatus{Status: SourceHitLimit, Count: len(data), Detail: "命令超时"}
 	case strings.Contains(lower, "permission denied") || strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "insufficient permissions") || strings.Contains(lower, "not seeing messages") || strings.Contains(lower, "you are currently not seeing"):
-		scope.Record(source, SourceNoPermission, len(data), detail)
+		return data, SourceStatus{Status: SourceNoPermission, Count: len(data), Detail: detail}
 	case strings.Contains(lower, "no journal files were found") || strings.Contains(lower, "no such file or directory"):
-		scope.NotFound(source, detail)
+		return data, SourceStatus{Status: SourceNotFound, Detail: detail}
 	case err != nil:
-		if !scope.RecordFileErr(source, err, detail) {
-			scope.HitLimit(source, len(data), fmt.Sprintf("命令未完整读取: %v %s", err, detail))
+		if state, ok := ClassifyFileErr(err); ok {
+			if detail == "" {
+				detail = err.Error()
+			}
+			return data, SourceStatus{Status: state, Detail: detail}
 		}
+		return data, SourceStatus{Status: SourceHitLimit, Count: len(data), Detail: fmt.Sprintf("命令未完整读取: %v %s", err, detail)}
 	default:
-		scope.Read(source, len(data), "字节")
+		return data, SourceStatus{Status: SourceRead, Count: len(data), Detail: "字节"}
 	}
-	return data
 }
 
 type boundedCommandOutput struct {

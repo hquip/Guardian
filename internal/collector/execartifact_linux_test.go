@@ -62,3 +62,36 @@ func TestProcessAccountingCommandColumn(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectJournalExecArtifactsSourceStatus(t *testing.T) {
+	const entry = "2026-01-01T00:00:00+00:00 sudo: COMMAND=/bin/true\n"
+	for _, tt := range []struct {
+		name, script string
+		state        SourceState
+		count, items int
+	}{
+		{"read", "printf '%s' '" + entry + "'", SourceRead, len(entry), 1},
+		{"empty", "exit 0", SourceRead, 0, 0},
+		{"line limit", "printf '%s' '" + strings.Repeat(entry, 501) + "'", SourceHitLimit, 500, 500},
+		{"partial permission", "printf '%s' '" + strings.Repeat(entry, 501) + "'; echo 'permission denied' >&2; exit 1", SourceNoPermission, 501 * len(entry), 500},
+		{"missing command", "", SourceMissingDep, 0, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+			if tt.script != "" {
+				if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte("#!/bin/sh\n"+tt.script+"\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tr := NewSourceTracker()
+			if got := collectJournalExecArtifacts(tr.Scope(DimExecArtifacts, "执行痕迹")); len(got) != tt.items {
+				t.Fatalf("got %d artifacts, want %d", len(got), tt.items)
+			}
+			got := tr.List()
+			if len(got) != 1 || got[0].Source != "journalctl (sudo/cron)" || got[0].Status != tt.state || got[0].Count != tt.count {
+				t.Fatalf("got %+v, want one journal source with status %s, count %d", got, tt.state, tt.count)
+			}
+		})
+	}
+}
