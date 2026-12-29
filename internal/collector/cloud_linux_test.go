@@ -3,7 +3,6 @@
 package collector
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -76,7 +75,8 @@ func TestCollectCloudContainerEnvironment(t *testing.T) {
 	bin := filepath.Join(dir, "docker")
 	script := `#!/bin/sh
 case "$1:$6" in
-ps:) printf '%s\n' 111111111111 222222222222 333333333333;;
+ps:) [ "$2:$3" = "-aq:--no-trunc" ] || exit 1
+	printf '%s\n' 111111111111 222222222222 333333333333;;
 inspect:111111111111) printf '%s' '[{"Name":"/worker","Config":{"Env":["AWS_SESSION_TOKEN=SyntheticNeverReported"]}}]';;
 inspect:222222222222) printf '%s' '[{"Name":"/regular","Config":{"Env":[]}}]';;
 inspect:333333333333) printf '%s' 'invalid';;
@@ -87,7 +87,7 @@ esac
 	}
 	st := NewSourceTracker()
 	WithSourceTracker(st, func() {
-		got := scanCloudContainerRuntime(context.Background(), SourceFor(DimPersistence, partCloudEnv), "docker", bin, 10)
+		got := scanCloudContainerEndpoints(SourceFor(DimPersistence, partCloudEnv), "docker", bin, []string{""}, 10)
 		if len(got) != 1 || got[0].Name != "worker" || got[0].Command != "AWS_SESSION_TOKEN" {
 			t.Fatalf("unexpected container findings: %+v", got)
 		}
@@ -105,5 +105,48 @@ esac
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing statuses: %v", want)
+	}
+}
+
+func TestCloudContainerMultipleCRIEndpoints(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "crictl")
+	script := `#!/bin/sh
+endpoint=default
+if [ "$1" = "--runtime-endpoint" ]; then
+	endpoint=$2
+	shift 2
+fi
+case "$endpoint:$1:$2:$3" in
+default:ps:-a:-q) printf '%s\n' 111111111111;;
+unix:///first.sock:ps:-a:-q) printf '%s\n' 111111111111 222222222222;;
+unix:///second.sock:ps:-a:-q) printf '%s\n' 222222222222 333333333333;;
+default:inspect:111111111111:|unix:///first.sock:inspect:222222222222:|unix:///second.sock:inspect:333333333333:)
+	printf '%s' '{"status":{"metadata":{"name":"worker"}},"info":{"runtimeSpec":{"process":{"env":["AWS_SESSION_TOKEN=SyntheticNeverReported"]}}}}';;
+*) exit 1;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st := NewSourceTracker()
+	WithSourceTracker(st, func() {
+		got := scanCloudContainerEndpoints(SourceFor(DimPersistence, partCloudEnv), "crictl", bin,
+			[]string{"", "unix:///first.sock", "unix:///second.sock"}, 10)
+		if len(got) != 3 {
+			t.Fatalf("got %d distinct CRI findings; want 3", len(got))
+		}
+		for _, item := range got {
+			if item.Name != "worker" || item.Command != "AWS_SESSION_TOKEN" {
+				t.Fatal("unexpected CRI finding")
+			}
+		}
+	})
+	for _, status := range st.List() {
+		if status.Status != SourceRead || status.Count != 1 {
+			t.Fatalf("unexpected CRI status: %+v", status)
+		}
+	}
+	if len(st.List()) != 6 {
+		t.Fatal("missing endpoint or container source status")
 	}
 }
