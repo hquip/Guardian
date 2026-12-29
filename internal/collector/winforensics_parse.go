@@ -426,10 +426,11 @@ func parseJumpList(filename, appName, modTime string, data []byte) ([]ExecArtifa
 	if appName != "" {
 		label = appName + " (" + filename + ")"
 	}
+	executionApp := appName == "cmd" || strings.Contains(appName, "powershell") || strings.Contains(appName, "mstsc")
 	add := func(b []byte) {
 		if info, ok := ParseLNK(b); ok && (info.Target != "" || info.Arguments != "") {
 			it := lnkInfoItem("JumpList", label, modTime, info)
-			if (appName == "cmd" || strings.Contains(appName, "powershell") || strings.Contains(appName, "mstsc")) && it.RiskLevel == RiskInfo {
+			if executionApp && it.RiskLevel == RiskInfo {
 				winArtifactRisk(&it, RiskLow, "远程/执行类应用的 JumpList 活动记录")
 			}
 			out = append(out, it)
@@ -449,7 +450,15 @@ func parseJumpList(filename, appName, modTime string, data []byte) ([]ExecArtifa
 			data = data[i+len(lnkSignature):]
 		}
 	}
-	return out, valid || len(out) != 0
+	parsed := valid || len(out) != 0
+	if len(out) == 0 && appName != "" {
+		it := winArtifact("JumpList", appName, "JumpList: "+label+"（未提取到快捷方式目标）", modTime)
+		if executionApp {
+			winArtifactRisk(&it, RiskLow, "远程/执行类应用的 JumpList 活动记录")
+		}
+		out = append(out, it)
+	}
+	return out, parsed
 }
 
 const cfbEnd = uint32(0xfffffffe)

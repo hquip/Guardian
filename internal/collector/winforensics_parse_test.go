@@ -231,6 +231,28 @@ func TestJumpList(t *testing.T) {
 	}
 }
 
+func TestJumpListAppIDFallback(t *testing.T) {
+	const filename = "example.customDestinations-ms"
+	empty := winLE.AppendUint32(nil, 0xbabffbab)
+	for _, app := range []string{"mstsc(RDP)", "powershell", "cmd", "notepad"} {
+		wantRisk := RiskLow
+		if app == "notepad" {
+			wantRisk = RiskInfo
+		}
+		items := ParseJumpList(filename, app, "mtime", empty)
+		if len(items) != 1 || items[0].Name != app || items[0].Time != "mtime" ||
+			items[0].RiskLevel != wantRisk || !strings.Contains(items[0].Detail, filename) {
+			t.Fatalf("%s fallback: %+v", app, items)
+		}
+	}
+	if items := ParseJumpList(filename, "", "mtime", empty); len(items) != 0 {
+		t.Fatalf("unexpected fallback for an unknown application: %+v", items)
+	}
+	if items, parsed := parseJumpList(filename, "cmd", "mtime", []byte("invalid")); parsed || len(items) != 1 {
+		t.Fatalf("malformed list should still report app evidence without marking it parsed: %+v parsed=%v", items, parsed)
+	}
+}
+
 func TestZoneIdentifier(t *testing.T) {
 	data := "\ufeff[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://test.invalid/app.zip?x=1\r\nReferrerUrl=https://test.invalid/\r\n"
 	it, ok := ParseZoneIdentifier(`C:\Files\app.zip`, data, "mtime")
