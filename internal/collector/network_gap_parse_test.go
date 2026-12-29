@@ -52,6 +52,9 @@ func TestFirewallSnapshots(t *testing.T) {
 		{"-A A -p tcp --dport 22 -j ACCEPT", "", false},
 		{"-A A -m comment --comment \"-j REDIRECT\" -j DROP", "", false},
 		{"tcp dport 22 redirect to :2222", "REDIRECT", true},
+		{"tcp dport 22 log redirect to :2222", "REDIRECT", true},
+		{"log prefix \"redirect to :2222\" dnat to 192.0.2.3", "DNAT", true},
+		{"log prefix \"dnat to 192.0.2.3\" accept", "", true},
 		{"oifname \"eth0\" masquerade", "MASQUERADE", true},
 		{"counter packets 0 bytes 0 accept", "ACCEPT", true},
 		{"ip daddr 192.0.2.3 accept", "", true},
@@ -63,6 +66,20 @@ func TestFirewallSnapshots(t *testing.T) {
 		if (tc.want == "" && got != "") || !strings.Contains(got, tc.want) {
 			t.Errorf("rule %q: %q, want %q", tc.rule, got, tc.want)
 		}
+	}
+}
+
+func TestProcNetIPv6SourceSpecificDefault(t *testing.T) {
+	route := "00000000000000000000000000000000 00 20010db8000100000000000000000001 40 fe800000000000000000000000000001 00000020 00000000 00000000 00000003 eth0"
+	routes := parseProcNetIPv6Route(route + "\n" + strings.Replace(route, " 40 ", " 00 ", 1) + "\n" + strings.Replace(route, " 40 ", " 81 ", 1))
+	if len(routes) != 2 || routes[0].source.String() != "2001:db8:1::/64" || routes[1].source.IsValid() {
+		t.Fatalf("routes: %+v", routes)
+	}
+	if got := routeNetItem(routes[0]); !strings.Contains(got.Detail, "from 2001:db8:1::/64") || strings.Contains(got.Detail, "默认路由") {
+		t.Fatalf("source-specific route: %+v", got)
+	}
+	if got := routeNetItem(routes[1]); !strings.Contains(got.Detail, "默认路由") {
+		t.Fatalf("global default: %+v", got)
 	}
 }
 

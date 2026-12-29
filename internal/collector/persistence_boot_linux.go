@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,12 +17,6 @@ type systemdRoot struct {
 
 func collectSystemd() []PersistenceItem {
 	src := SourceFor(DimPersistence, "systemd")
-	roots := []systemdRoot{
-		{path: "/etc/systemd/system"}, {path: "/run/systemd/system"},
-		{path: "/usr/local/lib/systemd/system", vendor: true}, {path: "/usr/lib/systemd/system", vendor: true}, {path: "/lib/systemd/system", vendor: true},
-		{path: "/etc/systemd/user", user: "user"}, {path: "/usr/local/lib/systemd/user", user: "user", vendor: true},
-		{path: "/usr/lib/systemd/user", user: "user", vendor: true}, {path: "/lib/systemd/user", user: "user", vendor: true},
-	}
 	homes := homeDirs()
 	for _, line := range readLines("/etc/passwd") {
 		fields := strings.Split(line, ":")
@@ -29,9 +24,7 @@ func collectSystemd() []PersistenceItem {
 			homes = append(homes, fields[5])
 		}
 	}
-	for _, home := range homes {
-		roots = append(roots, systemdRoot{path: filepath.Join(home, ".config/systemd/user"), user: filepath.Base(home)})
-	}
+	roots := systemdRoots(homes)
 	if entries, err := os.ReadDir("/run/user"); err == nil {
 		for _, e := range entries {
 			if e.IsDir() {
@@ -43,6 +36,23 @@ func collectSystemd() []PersistenceItem {
 		src.RecordFileErr("/run/user", err, "")
 	}
 	return scanSystemdRoots(roots, src)
+}
+
+func systemdRoots(homes []string) []systemdRoot {
+	roots := []systemdRoot{
+		{path: "/etc/systemd/system"}, {path: "/run/systemd/system"},
+		{path: "/usr/local/lib/systemd/system", vendor: true}, {path: "/usr/lib/systemd/system", vendor: true}, {path: "/lib/systemd/system", vendor: true},
+		{path: "/etc/systemd/user", user: "user"}, {path: "/run/systemd/user", user: "user"},
+		{path: "/usr/local/lib/systemd/user", user: "user", vendor: true},
+		{path: "/usr/lib/systemd/user", user: "user", vendor: true}, {path: "/lib/systemd/user", user: "user", vendor: true},
+	}
+	for _, home := range homes {
+		user := filepath.Base(home)
+		for _, dir := range []string{".config/systemd/user", ".local/share/systemd/user"} {
+			roots = append(roots, systemdRoot{path: filepath.Join(home, dir), user: user})
+		}
+	}
+	return roots
 }
 
 func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
@@ -65,7 +75,7 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 		limited, denied := false, false
 		_ = filepath.WalkDir(path, func(p string, entry fs.DirEntry, err error) error {
 			if err != nil {
-				denied = denied || !os.IsNotExist(err)
+				denied = denied || errors.Is(err, os.ErrPermission)
 				return nil
 			}
 			visited++
@@ -87,10 +97,10 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			if !strings.HasSuffix(name, ".service") && !strings.HasSuffix(name, ".timer") {
 				return nil
 			}
-			body, state, _ := readLinuxSnapshot(p, bootFileLimit)
-			limited = limited || state == SourceHitLimit
-			denied = denied || state == SourceNoPermission
-			if state != SourceRead && state != SourceHitLimit {
+			body, hitLimit, err := readLinuxSnapshotFile(p, bootFileLimit)
+			limited = limited || hitLimit
+			denied = denied || errors.Is(err, os.ErrPermission)
+			if err != nil {
 				return nil
 			}
 			count++
@@ -150,7 +160,7 @@ func systemdFindings(name, path, user, body string, vendor, dropIn, recent, writ
 		if !dropIn {
 			category = "systemd timer"
 		}
-		item := makeItem(category, systemdTimerSummary(name, timer))
+		item := makeItem(category, systemdTimerSummary(name, timer, dropIn))
 		if !vendor || recent || item.RiskScore > 0 {
 			out = append(out, item)
 		}
@@ -190,8 +200,7 @@ func scanSysV(dirs []string, src SourceScope) []PersistenceItem {
 			count++
 			info, _ := os.Stat(path)
 			target, _ := filepath.EvalSymlinks(path)
-			item := bootFinding("SysV", e.Name(), body, path, "")
-			item.Command = target
+			item := newPersist("SysV", e.Name(), target, path, sysVScriptRisk(body))
 			if inTempDir(target) || (info != nil && info.Mode().Perm()&0022 != 0) {
 				item = bump(item, 40, "SysV 脚本目标位于临时目录或允许组/其他用户写入")
 			}

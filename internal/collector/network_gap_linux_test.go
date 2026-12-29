@@ -3,10 +3,23 @@ package collector
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestARPAlertsSurviveSnapshotCap(t *testing.T) {
+	var arp []arpEntry
+	for i := 0; i < 55; i++ {
+		arp = append(arp, arpEntry{IP: "192.0.2." + strconv.Itoa(i+1)})
+	}
+	arp = append(arp, arpEntry{IP: "206.238.220.215"})
+	capped := arpNetItems(arp)[:50]
+	if capped[0].Value != arp[55].IP || capped[0].RiskLevel != RiskHigh || capped[1].Value != arp[0].IP {
+		t.Fatalf("first two items: %+v", capped[:2])
+	}
+}
 
 func TestCollectProcFDs(t *testing.T) {
 	root := t.TempDir()

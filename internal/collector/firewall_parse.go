@@ -180,7 +180,7 @@ func firewallRuleRisk(rule string, nft bool) riskAccumulator {
 	if nft {
 		for i := 0; i < len(tokens); i++ {
 			switch tokens[i] {
-			case "jump", "goto", "comment", "log":
+			case "jump", "goto", "comment", "prefix":
 				i++
 			case "dnat", "redirect", "masquerade", "notrack":
 				targets = append(targets, tokens[i])

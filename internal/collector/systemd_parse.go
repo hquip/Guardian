@@ -1,6 +1,9 @@
 package collector
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 type systemdSetting struct {
 	key, value string
@@ -46,18 +49,30 @@ func parseSystemdSettings(text string) (service, timer []systemdSetting) {
 	return service, timer
 }
 
-func systemdTimerSummary(name string, timer []systemdSetting) string {
-	unit := strings.TrimSuffix(name, ".timer") + ".service"
-	var schedule []string
+func systemdTimerSummary(name string, timer []systemdSetting, dropIn bool) string {
+	unit := ""
+	var schedule []systemdSetting
 	for _, s := range timer {
 		if s.key == "Unit" {
 			unit = s.value
-			if unit == "" {
-				unit = strings.TrimSuffix(name, ".timer") + ".service"
-			}
-		} else {
-			schedule = append(schedule, s.key+"="+s.value)
+			continue
+		}
+		if s.value == "" {
+			schedule = slices.DeleteFunc(schedule, func(prev systemdSetting) bool { return prev.key == s.key })
+		}
+		schedule = append(schedule, s)
+	}
+	var parts []string
+	for _, setting := range schedule {
+		if dropIn || setting.value != "" {
+			parts = append(parts, setting.key+"="+setting.value)
 		}
 	}
-	return strings.Join(append(schedule, "Unit="+unit), "; ")
+	if unit == "" {
+		if dropIn {
+			return strings.Join(append(parts, "Unit 未在此片段指定"), "; ")
+		}
+		unit = strings.TrimSuffix(name, ".timer") + ".service"
+	}
+	return strings.Join(append(parts, "Unit="+unit), "; ")
 }

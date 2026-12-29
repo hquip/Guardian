@@ -76,7 +76,7 @@ func runLinuxSnapshotCommand(timeout time.Duration, name string, args ...string)
 }
 
 func readLinuxSnapshot(path string, limit int64) (string, SourceState, string) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	body, limited, err := readLinuxSnapshotFile(path, limit)
 	if err != nil {
 		state, ok := ClassifyFileErr(err)
 		if !ok {
@@ -84,21 +84,32 @@ func readLinuxSnapshot(path string, limit int64) (string, SourceState, string) {
 		}
 		return "", state, err.Error()
 	}
+	if limited {
+		return body, SourceHitLimit, "文件超过读取上限"
+	}
+	return body, SourceRead, ""
+}
+
+func readLinuxSnapshotFile(path string, limit int64) (string, bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", false, err
+	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return "", SourceNoPermission, err.Error()
+		return "", false, err
 	}
 	if !info.Mode().IsRegular() {
-		return "", SourceNoPermission, "不是常规文件"
+		return "", false, errors.New("不是常规文件")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return "", SourceNoPermission, err.Error()
+		return "", false, err
 	}
 	if int64(len(data)) > limit {
 		end := bytes.LastIndexByte(data[:limit], '\n') + 1
-		return string(data[:end]), SourceHitLimit, "文件超过读取上限"
+		return string(data[:end]), true, nil
 	}
-	return string(data), SourceRead, ""
+	return string(data), false, nil
 }

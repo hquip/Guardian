@@ -33,12 +33,18 @@ func TestScanSystemdRoots(t *testing.T) {
 		}
 	}
 	missing := filepath.Join(root, "missing")
+	if err := os.Symlink(filepath.Join(root, "missing.service"), filepath.Join(vendor, "broken.service")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", filepath.Join(vendor, "masked.service")); err != nil {
+		t.Fatal(err)
+	}
 	tracker := NewSourceTracker()
 	items := scanSystemdRoots([]systemdRoot{{path: vendor, vendor: true}, {path: user, user: "demo"}, {path: missing}}, tracker.Scope(DimPersistence, "systemd"))
 	if len(items) != 4 {
 		t.Fatalf("findings: %+v", items)
 	}
-	if got := tracker.List(); len(got) != 3 || got[0].Status != SourceRead || got[2].Status != SourceNotFound {
+	if got := tracker.List(); len(got) != 3 || got[0].Status != SourceRead || got[0].Count != 2 || got[2].Status != SourceNotFound {
 		t.Fatalf("statuses: %+v", got)
 	}
 }
@@ -57,7 +63,8 @@ func TestScanSysV(t *testing.T) {
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimPersistence, "SysV")
 	items := scanSysV([]string{dir, filepath.Join(root, "absent")}, src)
-	if len(items) != 1 || items[0].Name != "S90demo" || items[0].RiskScore == 0 || !strings.HasSuffix(items[0].Command, "/S90demo") {
+	if len(items) != 1 || items[0].Name != "S90demo" || !strings.Contains(strings.Join(items[0].RiskReasons, " "), "从临时目录启动") ||
+		!strings.HasSuffix(items[0].Command, "/S90demo") {
 		t.Fatalf("findings: %+v", items)
 	}
 	if got := tracker.List(); len(got) != 2 || got[0].Count != 1 || got[1].Status != SourceNotFound {
@@ -77,5 +84,30 @@ func TestEffectiveSSHFindings(t *testing.T) {
 	}
 	if got := effectiveSSHFindings(nil, static); len(got) != 0 {
 		t.Fatalf("empty input: %+v", got)
+	}
+}
+
+func TestEffectiveSSHMarksMatchingFileSetting(t *testing.T) {
+	static := []PersistenceItem{
+		{Command: "PermitRootLogin=YES", RiskScore: 45, RiskReasons: []string{"existing"}},
+		{Command: "PermitRootLogin prohibit-password", RiskScore: 15},
+	}
+	got := effectiveSSHFindings(parseSSHDEffectiveConfig("permitrootlogin yes\npermitrootlogin yes"), static)
+	if len(got) != 0 || len(static[0].RiskReasons) != 2 || !strings.Contains(static[0].RiskReasons[1], "sshd -T") ||
+		static[0].RiskScore != 45 || len(static[1].RiskReasons) != 0 {
+		t.Fatalf("static=%+v, effective=%+v", static, got)
+	}
+}
+
+func TestSystemdUserRoots(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "analyst")
+	got := make(map[string]systemdRoot)
+	for _, root := range systemdRoots([]string{home}) {
+		got[root.path] = root
+	}
+	for path, user := range map[string]string{"/run/systemd/user": "user", filepath.Join(home, ".local/share/systemd/user"): "analyst"} {
+		if root := got[path]; root.user != user || root.vendor {
+			t.Errorf("%s: %+v", path, root)
+		}
 	}
 }

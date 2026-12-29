@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -52,20 +53,7 @@ func CollectNetRecon() []NetReconItem {
 	body, state, detail = readLinuxSnapshot(arpPath, 512*1024)
 	arp := parseProcNetARP(body)
 	src.Record(arpPath, state, len(arp), detail)
-	for _, a := range arp {
-		detail := a.MAC + " @ " + a.Device
-		if a.MAC == "" {
-			detail = "未完成解析(仅发出过 ARP 请求，对方未应答) @ " + a.Device
-		}
-		it := NetReconItem{Kind: "ARP", Value: a.IP, Detail: detail, RiskLevel: RiskInfo}
-		if silverFoxIPs[a.IP] {
-			it.RiskLevel = RiskHigh
-			it.RiskReasons = []string{"⚠ ARP 邻居含已知银狐 C2 IP: " + a.IP}
-		}
-		items = append(items, it)
-	}
-	addSection("ARP", items, arpLimit)
-	items = nil
+	addSection("ARP", arpNetItems(arp), arpLimit)
 
 	// 3. 监听端口，并把套接字 inode 反查到进程。
 	var socks []listenEntry
@@ -131,6 +119,26 @@ func CollectNetRecon() []NetReconItem {
 	addSection("Firewall", firewallNetItems(collectFirewallSnapshots(runLinuxSnapshotCommand, src)), firewallLimit)
 	out = append(out, files...)
 	return out
+}
+
+func arpNetItems(arp []arpEntry) []NetReconItem {
+	var items []NetReconItem
+	for _, a := range arp {
+		detail := a.MAC + " @ " + a.Device
+		if a.MAC == "" {
+			detail = "未完成解析(仅发出过 ARP 请求，对方未应答) @ " + a.Device
+		}
+		it := NetReconItem{Kind: "ARP", Value: a.IP, Detail: detail, RiskLevel: RiskInfo}
+		if silverFoxIPs[a.IP] {
+			it.RiskLevel = RiskHigh
+			it.RiskReasons = []string{"⚠ ARP 邻居含已知银狐 C2 IP: " + a.IP}
+		}
+		items = append(items, it)
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].RiskLevel != RiskInfo && items[j].RiskLevel == RiskInfo
+	})
+	return items
 }
 
 // socketOwner 持有某个套接字的进程。

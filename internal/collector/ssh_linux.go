@@ -72,18 +72,27 @@ func effectiveSSHFindings(settings []sshEffectiveSetting, static []PersistenceIt
 		}
 		return settingKey{key, value}
 	}
-	seen := make(map[settingKey]bool)
-	for _, item := range static {
+	matches := make(map[settingKey][]int)
+	for i, item := range static {
 		key, value := sshKV(item.Command)
-		seen[identity(key, value)] = true
+		id := identity(key, value)
+		matches[id] = append(matches[id], i)
 	}
 	var out []PersistenceItem
+	seen := make(map[settingKey]bool)
 	for _, setting := range settings {
 		id := identity(setting.key, setting.value)
-		if !seen[id] {
-			out = append(out, newPersist("SSH配置审计", setting.key, setting.key+" "+setting.value, "sshd -T", sshConfigRisk(setting.key, setting.value)))
-			seen[id] = true
+		if seen[id] {
+			continue
 		}
+		seen[id] = true
+		if indexes := matches[id]; len(indexes) > 0 {
+			for _, i := range indexes {
+				static[i].RiskReasons = append(static[i].RiskReasons, "sshd -T 确认该值为默认连接上下文的生效配置")
+			}
+			continue
+		}
+		out = append(out, newPersist("SSH配置审计", setting.key, setting.key+" "+setting.value, "sshd -T", sshConfigRisk(setting.key, setting.value)))
 	}
 	return out
 }

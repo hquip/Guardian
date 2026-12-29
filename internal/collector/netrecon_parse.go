@@ -12,6 +12,7 @@ import (
 
 type routeEntry struct {
 	destination netip.Prefix
+	source      netip.Prefix
 	gateway     netip.Addr
 	device      string
 	metric      uint64
@@ -37,7 +38,7 @@ func parseProcNetRoute(body string) []routeEntry {
 		if bits != 32 {
 			continue
 		}
-		out = append(out, routeEntry{netip.PrefixFrom(dst, prefix).Masked(), gateway, f[0], metric, flags})
+		out = append(out, routeEntry{destination: netip.PrefixFrom(dst, prefix).Masked(), gateway: gateway, device: f[0], metric: metric, flags: flags})
 	}
 	return out
 }
@@ -62,12 +63,21 @@ func parseProcNetIPv6Route(body string) []routeEntry {
 		dst, dstOK := routeIPv6(f[0])
 		gateway, gwOK := routeIPv6(f[4])
 		prefix, prefixErr := strconv.ParseUint(f[1], 16, 8)
+		srcPrefix, srcPrefixErr := strconv.ParseUint(f[3], 16, 8)
 		metric, metricErr := strconv.ParseUint(f[5], 16, 32)
 		flags, flagsErr := strconv.ParseUint(f[8], 16, 32)
-		if !dstOK || !gwOK || prefixErr != nil || prefix > 128 || metricErr != nil || flagsErr != nil {
+		if !dstOK || !gwOK || prefixErr != nil || prefix > 128 || srcPrefixErr != nil || srcPrefix > 128 || metricErr != nil || flagsErr != nil {
 			continue
 		}
-		out = append(out, routeEntry{netip.PrefixFrom(dst, int(prefix)).Masked(), gateway, f[9], metric, flags})
+		route := routeEntry{destination: netip.PrefixFrom(dst, int(prefix)).Masked(), gateway: gateway, device: f[9], metric: metric, flags: flags}
+		if srcPrefix > 0 {
+			src, ok := routeIPv6(f[2])
+			if !ok {
+				continue
+			}
+			route.source = netip.PrefixFrom(src, int(srcPrefix)).Masked()
+		}
+		out = append(out, route)
 	}
 	return out
 }
@@ -87,7 +97,9 @@ func routeNetItem(route routeEntry) NetReconItem {
 		gateway = route.gateway.String()
 	}
 	detail := "via " + gateway + " dev " + route.device + " metric " + strconv.FormatUint(route.metric, 10) + " flags 0x" + strconv.FormatUint(route.flags, 16)
-	if route.destination.Bits() == 0 && route.flags&0x201 == 1 {
+	if route.source.IsValid() {
+		detail = "from " + route.source.String() + " " + detail
+	} else if route.destination.Bits() == 0 && route.flags&0x201 == 1 {
 		detail += "（默认路由）"
 	}
 	it := NetReconItem{Kind: "Route", Value: route.destination.String(), Detail: detail, RiskLevel: RiskInfo}
