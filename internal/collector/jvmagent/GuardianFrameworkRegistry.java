@@ -3,6 +3,7 @@ import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -27,6 +28,7 @@ final class GuardianFrameworkRegistry {
     private static final int MAX_FINDINGS = 256;
     private static final String MVC = "org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping";
     private static final String FLUX = "org.springframework.web.reactive.result.method.annotation.RequestMappingHandlerMapping";
+    private static final String FACTORY_BEAN = "org.springframework.beans.factory.FactoryBean";
     private static final String[] THREAD_LINKS = {"this$0", "val$runnable", "runnable", "task", "_job", "_server",
             "_handler", "_context", "_managed", "context", "servletContext", "request", "connection",
             "endpoint", "handler", "proto", "adapter", "connector", "service", "engine"};
@@ -224,10 +226,11 @@ final class GuardianFrameworkRegistry {
         if (context == null || !visit(context)) return;
         Object factory = field(context, "beanFactory");
         Object singletons = field(factory, "singletonObjects");
+        Object factoryProducts = field(factory, "factoryBeanObjectCache");
         for (Map.Entry<?, ?> bean : entries(singletons)) {
             Object value = bean.getValue();
-            if (is(value, MVC)) springMapping(value, false, singletons);
-            if (is(value, FLUX)) springMapping(value, true, singletons);
+            if (is(value, MVC)) springMapping(value, false, singletons, factoryProducts);
+            if (is(value, FLUX)) springMapping(value, true, singletons, factoryProducts);
             if (is(value, "org.springframework.web.server.WebFilter")) {
                 finding(value, "Spring WebFlux WebFilter 注册表", "", text(bean.getKey()), Collections.<String>emptyList());
             }
@@ -247,18 +250,17 @@ final class GuardianFrameworkRegistry {
         jetty(field(web, "server"));
     }
 
-    private void springMapping(Object mapping, boolean flux, Object singletons) {
+    private void springMapping(Object mapping, boolean flux, Object singletons, Object factoryProducts) {
         if (!visit(mapping)) return;
         String label = flux ? "Spring WebFlux 路由注册表" : "Spring MVC 路由注册表";
         Object registry = field(mapping, "mappingRegistry");
         Object backing = first(field(registry, "registry"), field(registry, "mappingLookup"));
         for (Map.Entry<?, ?> entry : entries(backing)) {
             Object method = first(field(entry.getValue(), "handlerMethod"), entry.getValue());
-            Object bean = field(method, "bean");
-            Object type = first(bean instanceof String ? mapGet(singletons, (String) bean) : bean, call(method, "getBeanType"));
+            Object controller = springController(method, singletons, factoryProducts);
             Object info = entry.getKey();
             Object patterns = first(call(info, "getPatternValues"), call(call(info, "getPatternsCondition"), "getPatterns"));
-            finding(type, label, "", "", strings(patterns));
+            finding(controller, label, "", "", strings(patterns));
         }
         if (!flux) {
             for (Object interceptor : elements(field(mapping, "adaptedInterceptors"))) {
@@ -266,6 +268,41 @@ final class GuardianFrameworkRegistry {
                 List<String> paths = strings(first(call(interceptor, "getIncludePathPatterns"), call(interceptor, "getPathPatterns")));
                 finding(first(wrapped, interceptor), "Spring MVC Interceptor 注册表", "", "", paths);
             }
+        }
+    }
+
+    private static Object springController(Object method, Object singletons, Object factoryProducts) {
+        Object bean = field(method, "bean");
+        if (bean instanceof String) {
+            String name = (String) bean;
+            bean = mapGet(singletons, name);
+            if (is(bean, FACTORY_BEAN)) bean = mapGet(factoryProducts, name);
+        }
+        Object beanType = call(method, "getBeanType");
+        if (bean == null) return beanType;
+        if (!Proxy.isProxyClass(bean.getClass())) return bean;
+        try {
+            Object handler = Proxy.getInvocationHandler(bean);
+            if (diskBacked(handler.getClass())) {
+                Object source = field(field(handler, "advised"), "targetSource");
+                Object target = field(source, "target");
+                Object type = target == null ? first(field(source, "targetClass"), beanType) : target.getClass();
+                if (type instanceof Class<?> && !((Class<?>) type).isInterface() && diskBacked((Class<?>) type)) {
+                    return type;
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return bean;
+    }
+
+    private static boolean diskBacked(Class<?> type) {
+        try {
+            URL loc = codeSource(type);
+            return loc != null && ("file".equals(loc.getProtocol()) || "jar".equals(loc.getProtocol()))
+                    && origin(loc) == null;
+        } catch (Exception | LinkageError ignored) {
+            return false;
         }
     }
 
@@ -480,15 +517,21 @@ final class GuardianFrameworkRegistry {
 
     static String origin(Class<?> type) {
         try {
-            ProtectionDomain domain = type.getProtectionDomain();
-            CodeSource source = domain == null ? null : domain.getCodeSource();
-            URL loc = source == null ? null : source.getLocation();
-            if (loc == null) return "已注册组件无 CodeSource";
-            if ("file".equals(loc.getProtocol())) {
-                if (!new File(loc.toURI()).exists()) return "已注册组件的 CodeSource 路径不存在";
-            }
+            return origin(codeSource(type));
         } catch (Exception | LinkageError ignored) {
+            return null;
         }
+    }
+
+    private static URL codeSource(Class<?> type) {
+        ProtectionDomain domain = type.getProtectionDomain();
+        CodeSource source = domain == null ? null : domain.getCodeSource();
+        return source == null ? null : source.getLocation();
+    }
+
+    private static String origin(URL loc) throws java.net.URISyntaxException {
+        if (loc == null) return "已注册组件无 CodeSource";
+        if ("file".equals(loc.getProtocol()) && !new File(loc.toURI()).exists()) return "已注册组件的 CodeSource 路径不存在";
         return null;
     }
 

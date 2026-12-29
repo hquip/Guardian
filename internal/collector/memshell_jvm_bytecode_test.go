@@ -62,4 +62,14 @@ func TestJVMBytecodeParser(t *testing.T) {
 			t.Fatalf("scan proxy fixtures: %v\n%s", err, out)
 		}
 	})
+	t.Run("SpringControllerOrigin", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianFrameworkRegistry.java", "jvmagent/testdata/SpringControllerOriginTest.java",
+			"jvmagent/testdata/HandlerMethod.java", "jvmagent/testdata/FactoryBean.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile Spring controller fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "SpringControllerOriginTest").CombinedOutput(); err != nil {
+			t.Fatalf("check Spring controller origins: %v\n%s", err, out)
+		}
+	})
 }
