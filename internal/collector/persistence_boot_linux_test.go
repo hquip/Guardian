@@ -126,3 +126,51 @@ func TestSystemdUserRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestScanSystemdRootsReportsRepeatedHomeSourcesOnce(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "analyst")
+	alias := filepath.Join(base, "alias")
+	unitDir := filepath.Join(home, ".config/systemd/user")
+	if err := os.MkdirAll(unitDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unitDir, "example.service"), []byte("[Service]\nExecStart=/usr/bin/true"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	roots := systemdRoots([]string{home, home, home + "/.", alias, alias})
+	roots = append(roots, systemdRoot{path: unitDir + "/."})
+	tracker := NewSourceTracker()
+	items := scanSystemdRoots(roots, tracker.Scope(DimPersistence, "systemd"))
+	aliasDir := filepath.Join(alias, ".config/systemd/user")
+	want := map[string]SourceState{
+		unitDir:  SourceRead,
+		aliasDir: SourceRead,
+		filepath.Join(home, ".local/share/systemd/user"):  SourceNotFound,
+		filepath.Join(alias, ".local/share/systemd/user"): SourceNotFound,
+	}
+	for _, status := range tracker.List() {
+		if !strings.HasPrefix(status.Source, base+"/") {
+			continue
+		}
+		if expected, ok := want[status.Source]; !ok || expected != status.Status {
+			t.Fatalf("duplicate or unexpected status: %+v", status)
+		}
+		delete(want, status.Source)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing statuses: %v", want)
+	}
+	matches := 0
+	for _, item := range items {
+		if item.Location == filepath.Join(unitDir, "example.service") {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("got %d findings for the same unit, want 1", matches)
+	}
+}

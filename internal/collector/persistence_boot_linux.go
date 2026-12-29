@@ -57,20 +57,24 @@ func systemdRoots(homes []string) []systemdRoot {
 
 func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 	var out []PersistenceItem
-	seen := map[string]bool{}
+	seenSources := map[string]bool{}
+	walked := map[string]bool{}
 	for _, root := range roots {
+		root.path = filepath.Clean(root.path)
+		if seenSources[root.path] {
+			continue
+		}
+		seenSources[root.path] = true
 		path, err := filepath.EvalSymlinks(root.path)
 		if err != nil {
 			src.RecordFileErr(root.path, err, "")
 			continue
 		}
-		if seen[path] {
-			if root.path != path {
-				src.Read(root.path, 0, "与 "+path+" 指向同一目录")
-			}
+		if walked[path] {
+			src.Read(root.path, 0, "已通过同一实际目录采集")
 			continue
 		}
-		seen[path] = true
+		walked[path] = true
 		count, visited := 0, 0
 		limited, denied := false, false
 		_ = filepath.WalkDir(path, func(p string, entry fs.DirEntry, err error) error {
