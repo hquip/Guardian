@@ -161,10 +161,13 @@ func (b kubeBinding) risk(dangerousRoles map[kubeRoleRef]map[string]bool) (r ris
 	if !high {
 		return r, nil
 	}
+	broadGroup := false
 	for _, s := range b.Subjects {
-		if s.Name == "" || strings.HasPrefix(s.Name, "system:") {
+		broad := s.Kind == "Group" && anyKubeValue([]string{s.Name}, "system:authenticated", "system:unauthenticated", "system:serviceaccounts")
+		if s.Name == "" || strings.HasPrefix(s.Name, "system:") && !broad {
 			continue
 		}
+		broadGroup = broadGroup || broad
 		name := s.Name
 		if s.Kind == "ServiceAccount" {
 			ns := s.Namespace
@@ -180,12 +183,16 @@ func (b kubeBinding) risk(dangerousRoles map[kubeRoleRef]map[string]bool) (r ris
 		}
 	}
 	if len(subjects) > 0 {
+		who := "非系统主体"
+		if broadGroup {
+			who = "涵盖广泛的 Kubernetes 主体"
+		}
 		if admin && b.Kind == "ClusterRoleBinding" {
-			r.add(75, "非系统主体绑定 cluster-admin（集群范围）")
+			r.add(75, who+"绑定 cluster-admin（集群范围）")
 		} else if admin {
-			r.add(65, "非系统主体绑定 cluster-admin（命名空间范围）")
+			r.add(65, who+"绑定 cluster-admin（命名空间范围）")
 		} else {
-			r.add(60, "非系统主体绑定高危 RBAC 角色: "+b.RoleRef.Name)
+			r.add(60, who+"绑定高危 RBAC 角色: "+b.RoleRef.Name)
 		}
 	}
 	return r, subjects

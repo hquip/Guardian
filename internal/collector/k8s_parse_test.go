@@ -119,6 +119,19 @@ func TestKubeRBACSignals(t *testing.T) {
 	}
 }
 
+func TestKubeRBACBroadSystemGroups(t *testing.T) {
+	for _, name := range []string{"system:authenticated", "system:unauthenticated", "system:serviceaccounts"} {
+		binding := kubeBinding{Kind: "ClusterRoleBinding", RoleRef: kubeRoleRef{"ClusterRole", "cluster-admin"}, Subjects: []kubeSubject{{Kind: "Group", Name: name}}}
+		if r, subjects := binding.risk(nil); r.score != 75 || len(subjects) != 1 || subjects[0] != "Group:"+name {
+			t.Errorf("%s: risk=%+v subjects=%v", name, r, subjects)
+		}
+		binding.RoleRef.Name = "view"
+		if r, subjects := binding.risk(nil); r.score != 0 || len(subjects) != 0 {
+			t.Errorf("non-dangerous role for %s: risk=%+v subjects=%v", name, r, subjects)
+		}
+	}
+}
+
 func TestKubeWebhookSignals(t *testing.T) {
 	var c kubeWebhookConfig
 	data := `{"webhooks":[
