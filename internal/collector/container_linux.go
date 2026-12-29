@@ -72,26 +72,22 @@ func runtimeFinding(name, summary, location string, w runtimeWorkload) []Persist
 func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Second)
 	defer cancel()
-	var localHost []string
 	foundSocket := false
 	for _, socket := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
 		if item, ok := s.socket(socket); ok {
 			out = append(out, *item)
 			foundSocket = true
-			localHost = []string{"--host=unix://" + socket}
 			break
 		}
 	}
-	if localHost == nil {
-		localHost = []string{"--host=unix:///var/run/docker.sock"}
-	}
+	configuredEndpoint := os.Getenv("DOCKER_HOST") != "" || os.Getenv("DOCKER_CONTEXT") != ""
 	_, dockerLookupErr := exec.LookPath("docker")
 	docker := func(source string, args []string, parse func([]byte, bool) (int, bool, error)) {
-		if !foundSocket && errors.Is(dockerLookupErr, exec.ErrNotFound) {
+		if !foundSocket && !configuredEndpoint && errors.Is(dockerLookupErr, exec.ErrNotFound) {
 			s.src.NotFound(source, "未发现 docker.sock 且未安装 docker 命令")
 			return
 		}
-		s.command(ctx, source, "docker", append(append([]string(nil), localHost...), args...), parse)
+		s.command(ctx, source, "docker", args, parse)
 	}
 	known := make(map[string]bool)
 	privileged := make(map[string]bool)

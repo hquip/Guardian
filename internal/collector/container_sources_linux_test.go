@@ -26,6 +26,8 @@ func runtimeTestScope(t *testing.T) (runtimeSources, *SourceTracker) {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("PATH", filepath.Join(root, "bin"))
+	t.Setenv("DOCKER_CONTEXT", "")
+	t.Setenv("DOCKER_HOST", "")
 	tr := NewSourceTracker()
 	var s runtimeSources
 	WithSourceTracker(tr, func() {
@@ -75,9 +77,9 @@ func TestContainerRuntimeSourceStatuses(t *testing.T) {
 func TestCollectDockerRuntimeArtifacts(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	runtimeTestFile(t, s.root, "bin/docker", `#!/bin/sh
-case "$2" in
+case "$1" in
   ps)
-    [ "$3" = "-a" ] && [ "$4" = "-q" ] || exit 1
+    [ "$2" = "-a" ] && [ "$3" = "-q" ] || exit 1
     printf '%s\n' c1
     ;;
   inspect)
@@ -112,6 +114,44 @@ func TestCollectDockerOfflineWithoutCLI(t *testing.T) {
 	checkRuntimeStatus(t, tr, "docker ps -a -q", SourceNotFound)
 	checkRuntimeStatus(t, tr, "docker events (24h)", SourceNotFound)
 	checkRuntimeStatus(t, tr, config, SourceRead)
+}
+
+func TestCollectDockerUsesConfiguredEndpoint(t *testing.T) {
+	for _, env := range []string{"DOCKER_CONTEXT", "DOCKER_HOST"} {
+		t.Run(env, func(t *testing.T) {
+			s, tr := runtimeTestScope(t)
+			var endpoint string
+			if env == "DOCKER_CONTEXT" {
+				endpoint = "rootless"
+			} else {
+				endpoint = "unix:///run/user/1000/docker.sock"
+			}
+			t.Setenv(env, endpoint)
+			systemSocket := s.path("/var/run/docker.sock")
+			if err := os.MkdirAll(filepath.Dir(systemSocket), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			l, err := net.Listen("unix", systemSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			runtimeTestFile(t, s.root, "bin/docker", `#!/bin/sh
+[ "$`+env+`" = "`+endpoint+`" ] || exit 1
+case "$1" in
+  ps) printf '%s\n' rootless-id ;;
+  inspect) printf '%s\n' '[{"Id":"rootless-id","Name":"/rootless-container","HostConfig":{"Privileged":true}}]' ;;
+  events) ;;
+  *) exit 1 ;;
+esac
+`, 0o755)
+			out := s.collectDocker()
+			if len(out) != 2 || out[1].Name != "rootless-container" {
+				t.Fatalf("findings=%+v", out)
+			}
+			checkRuntimeStatus(t, tr, "docker ps -a -q", SourceRead)
+		})
+	}
 }
 
 func TestCollectCRIRuntimeArtifacts(t *testing.T) {
