@@ -211,6 +211,52 @@ func TestADGPOFindings(t *testing.T) {
 	verify(map[string]RiskLevel{"Domain-linked": RiskHigh, "DC-linked": RiskMedium})
 }
 
+func TestADGPOSiteLinks(t *testing.T) {
+	const domain = "DC=child,DC=example,DC=test"
+	const site = `CN=Sales\, East,CN=Sites,CN=Configuration,DC=example,DC=test`
+	const suffix = ",CN=Policies,CN=System," + domain
+	const writable = "CN={11111111-1111-1111-1111-111111111111}" + suffix
+	const missing = "CN={22222222-2222-2222-2222-222222222222}" + suffix
+	for _, tc := range []struct {
+		name, scope, flag, inventory string
+		writeRisk                    RiskLevel
+		orphan                       bool
+	}{
+		{"enabled", site, "0", "read", RiskHigh, true},
+		{"disabled", site, "1", "read", RiskMedium, true},
+		{"incomplete inventory", site, "0", "limited", RiskHigh, false},
+		{"site descendant", "CN=NTDS Site Settings," + site, "0", "read", RiskMedium, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := adTestFindings(t, adSnapshot{
+				DomainDN: domain,
+				Sources:  []adSource{{Key: "gpos", State: tc.inventory}},
+				GPOs: []adGPO{{
+					Name: "Writable site policy", DN: writable,
+					ACL: []adACE{{SID: "S-1-5-11", Rights: 0x40000, Allow: true}},
+				}},
+				GPLinks: []adGPLink{{DN: tc.scope, Links: "[LDAP://" + writable + ";" + tc.flag + "][LDAP://" + missing + ";0]"}},
+			})
+			want := 1
+			if tc.orphan {
+				want++
+			}
+			if len(items) != want {
+				t.Fatalf("findings = %+v; want %d", items, want)
+			}
+			writer := items[want-1]
+			if writer.Name != "Writable site policy" || writer.RiskLevel != tc.writeRisk ||
+				(strings.Contains(writer.RiskReasons[0], tc.scope) != (tc.writeRisk == RiskHigh)) {
+				t.Errorf("unexpected writable policy finding: %+v", writer)
+			}
+			if tc.orphan && (items[0].Name != "悬空 GPO 链接" || items[0].Location != tc.scope ||
+				!strings.Contains(items[0].RiskReasons[0], missing)) {
+				t.Errorf("unexpected dangling link finding: %+v", items[0])
+			}
+		})
+	}
+}
+
 func TestADCSWritePermissionsAndIISAuthentication(t *testing.T) {
 	writer := adACE{SID: adTestDomain + "-513", Rights: 0x20, Allow: true}
 	allow := adTestPtr(true)

@@ -348,6 +348,7 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 }
 
 var adLinkPattern = regexp.MustCompile(`(?i)\[LDAP://(CN=\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\},CN=Policies,CN=System,[^;\]]+);([0-9]+)\]`)
+var adSiteScopePattern = regexp.MustCompile(`(?i)^CN=(?:\\.|[^,\\])+,CN=Sites,CN=Configuration,DC=`)
 
 func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []PersistenceItem {
 	var items []PersistenceItem
@@ -363,6 +364,7 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 	criticalLinks := make(map[string][]string)
 	for _, link := range snap.GPLinks {
 		scope := strings.ToLower(link.DN)
+		critical := scope == domain || scope == "ou=domain controllers,"+domain || adSiteScopePattern.MatchString(link.DN)
 		for _, match := range adLinkPattern.FindAllStringSubmatch(link.Links, -1) {
 			target := strings.ToLower(match[1])
 			if domain == "" || !strings.HasSuffix(target, localSuffix) {
@@ -372,7 +374,7 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 				add("悬空 GPO 链接", link.DN, "", 35, "链接目标在本域已读取的 GPO 清单中不存在："+match[1])
 			}
 			flags, err := strconv.ParseUint(match[2], 10, 32)
-			if err == nil && flags&1 == 0 && (scope == domain || scope == "ou=domain controllers,"+domain) {
+			if err == nil && flags&1 == 0 && critical {
 				criticalLinks[target] = append(criticalLinks[target], link.DN)
 			}
 		}
@@ -394,7 +396,7 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 		}
 		age := now.Sub(time.Unix(gpo.ChangedUnix, 0))
 		if len(critical) != 0 && gpo.ChangedUnix > 0 && age >= 0 && age <= 30*24*time.Hour {
-			add(gpo.Name, gpo.DN, "", 35, "链接到域根或域控制器 OU 的 GPO 目录对象在最近 30 天内修改；核对变更记录")
+			add(gpo.Name, gpo.DN, "", 35, "链接到域根、域控制器 OU 或站点的 GPO 目录对象在最近 30 天内修改；核对变更记录")
 		}
 	}
 	return items

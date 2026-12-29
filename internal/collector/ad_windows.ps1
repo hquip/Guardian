@@ -335,20 +335,40 @@ if ($snapshot.DC) {
                 } catch { Catch-Source $source $_ }
             }
         }
-        Scan-Source 'gpLinks' {
-            param($source)
-            $filter = '(&(gPLink=*)(|(objectClass=domainDNS)(objectClass=organizationalUnit)))'
-            Query-AD $domain $filter @('distinguishedName','gPLink') $source | ForEach-Object {
-                $snapshot.GPLinks.Add(@{DN = [string]$_['distinguishedname'][0]; Links = [string](First-Value $_ 'gplink')})
-                $source.Count++
-            }
-        }
     } else {
-        foreach ($key in @('directory', 'groups', 'krbtgt', 'holder', 'domainACL', 'trusts', 'gpos', 'gpLinks')) {
+        foreach ($key in @('directory', 'groups', 'krbtgt', 'holder', 'domainACL', 'trusts', 'gpos')) {
             Scan-Source $key {
                 param($source)
                 if ($rootError) { Catch-Source $source $rootError }
                 if ($source.State -notin ('denied', 'limited')) { $source.State = 'unavailable'; $source.Detail = 'Default naming context not available' }
+            }
+        }
+    }
+
+    Scan-Source 'gpLinks' {
+        param($source)
+        $queries = @(
+            @{Base = $domain; Filter = '(&(gPLink=*)(|(objectClass=domainDNS)(objectClass=organizationalUnit)))'; Scope = 'Subtree'; Partition = 'Domain'}
+            @{Base = $(if ($config) { "CN=Sites,$config" }); Filter = '(&(objectClass=site)(gPLink=*))'; Scope = 'OneLevel'; Partition = 'Configuration'}
+        )
+        foreach ($query in $queries) {
+            if (-not $query.Base) {
+                if ($rootError) { Catch-Source $source $rootError }
+                if ($source.State -in ('read', 'absent')) {
+                    $source.State = 'unavailable'; $source.Detail = "$($query.Partition) naming context not available"
+                }
+                continue
+            }
+            try {
+                Query-AD $query.Base $query.Filter @('distinguishedName','gPLink') $source $limit $query.Scope | ForEach-Object {
+                    $snapshot.GPLinks.Add(@{DN = [string]$_['distinguishedname'][0]; Links = [string](First-Value $_ 'gplink')})
+                    $source.Count++
+                }
+            } catch {
+                Catch-Source $source $_
+                if ($source.State -eq 'absent') {
+                    $source.State = 'unavailable'; $source.Detail = "$($query.Partition) GPO link search base not found"
+                }
             }
         }
     }
