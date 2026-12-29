@@ -176,9 +176,11 @@ $results=@(
         }
     }
     $loaded
+    $hives=@{}
     foreach($owner in $loaded.Rows){
         $sid=$owner.Name
         $base=$owner.Value
+        $hives[$sid]=$base
         foreach($entry in @(
             @{Key='Software\Microsoft\Windows\CurrentVersion\Run';Kind='run'}
             @{Key='Software\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run'}
@@ -234,6 +236,23 @@ $results=@(
     foreach($owner in $dirs.Rows){
         $dir=Join-Path $owner.Value 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
         ReadSource $dir { FolderRead $dir 'startup' $owner.User }
+        if(-not $hives.ContainsKey($owner.User)){ continue }
+        $key='Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+        $redirect=ReadSource ('HKU\'+$owner.User+'\'+$key+' [Startup]') {
+            $k=Get-Item -LiteralPath ($hives[$owner.User]+'\'+$key)
+            $value=[string]$k.GetValue('Startup',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if(-not [string]::IsNullOrWhiteSpace($value)){
+                $path=$value -ireplace '%USERPROFILE%', ($owner.Value.Replace('$','$$'))
+                if(-not [IO.Path]::IsPathRooted($path)){ throw 'Startup redirect is not an absolute path' }
+                RegRow 'startup-setting' 'Startup' ([IO.Path]::GetFullPath($path)) $k.Name $owner.User
+            }
+        }
+        $redirect
+        foreach($setting in $redirect.Rows){
+            $path=$setting.Value
+            if($path.TrimEnd('\','/') -eq [IO.Path]::GetFullPath($dir).TrimEnd('\','/')){ continue }
+            ReadSource $path { FolderRead $path 'startup' $owner.User }
+        }
     }
 )
 $json=ConvertTo-Json -InputObject $results -Depth 6 -Compress
