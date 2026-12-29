@@ -15,10 +15,12 @@ func TestCollectKubernetesSources(t *testing.T) {
 	runtimeTestFile(t, s.root, "/etc/kubernetes/manifests/ignored.backup", "kind: Pod\nspec: {hostPID: true}\n", 0o644)
 	runtimeTestFile(t, s.root, "bin/kubectl", `#!/bin/sh
 case "$2" in
-  daemonset,cronjob) printf '%s\n' '{"items":[{"kind":"DaemonSet","metadata":{"namespace":"prod","name":"agent"},"spec":{"template":{"spec":{"hostPID":true}}}}]}' ;;
-  roles,clusterroles) printf '%s\n' '{"items":[{"kind":"ClusterRole","metadata":{"name":"secrets"},"rules":[{"verbs":["get"],"resources":["secrets"]}]}]}' ;;
-  clusterrolebindings,rolebindings) printf '%s\n' '{"items":[{"kind":"ClusterRoleBinding","metadata":{"name":"grant"},"roleRef":{"kind":"ClusterRole","name":"secrets"},"subjects":[{"kind":"User","name":"auditor"}]}]}' ;;
-  mutatingwebhookconfigurations,validatingwebhookconfigurations) printf '%s\n' '{"items":[{"kind":"ValidatingWebhookConfiguration","metadata":{"name":"external"},"webhooks":[{"name":"test","clientConfig":{"url":"https://webhook.example/credentials?token=redact"}}]}]}' ;;
+  daemonset) printf '%s\n' '{"items":[{"metadata":{"namespace":"prod","name":"agent"},"spec":{"template":{"spec":{"hostPID":true}}}}]}' ;;
+  clusterroles) printf '%s\n' '{"items":[{"metadata":{"name":"secrets"},"rules":[{"verbs":["get"],"resources":["secrets"]}]}]}' ;;
+  clusterrolebindings) printf '%s\n' '{"items":[{"metadata":{"name":"grant"},"roleRef":{"kind":"ClusterRole","name":"secrets"},"subjects":[{"kind":"User","name":"auditor"}]}]}' ;;
+  validatingwebhookconfigurations) printf '%s\n' '{"items":[{"metadata":{"name":"external"},"webhooks":[{"name":"test","clientConfig":{"url":"https://webhook.example/credentials?token=redact"}}]}]}' ;;
+  cronjob|roles|rolebindings|mutatingwebhookconfigurations) printf '%s\n' 'Error from server (Forbidden)' >&2; exit 1 ;;
+  *) exit 2 ;;
 esac
 `, 0o755)
 	static := s.collectStaticPods()
@@ -31,7 +33,12 @@ esac
 	}
 	checkRuntimeStatus(t, tr, "/etc/kubernetes/manifests/empty.yaml", SourceRead)
 	checkRuntimeStatus(t, tr, "/etc/kubernetes/manifests/invalid.yml", SourceRead)
-	checkRuntimeStatus(t, tr, "kubectl get roles,clusterroles -A", SourceRead)
+	for _, source := range []string{"daemonset -A", "clusterroles", "clusterrolebindings", "validatingwebhookconfigurations"} {
+		checkRuntimeStatus(t, tr, "kubectl get "+source, SourceRead)
+	}
+	for _, source := range []string{"cronjob -A", "roles -A", "rolebindings -A", "mutatingwebhookconfigurations"} {
+		checkRuntimeStatus(t, tr, "kubectl get "+source, SourceNoPermission)
+	}
 }
 
 func TestCollectKubernetesAuditFile(t *testing.T) {

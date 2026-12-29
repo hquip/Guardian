@@ -67,52 +67,66 @@ func kubeListParser[T any](visit func(T) error) func([]byte, bool) (int, bool, e
 }
 
 func (s runtimeSources) collectKubernetesAPI() (out []PersistenceItem) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 56*time.Second)
 	defer cancel()
-	kubectl := func(resource string, allNamespaces bool, parse func([]byte, bool) (int, bool, error)) {
-		args := []string{"get", resource, "-o", "json", "--request-timeout=4s"}
-		source := "kubectl get " + resource
-		if allNamespaces {
+	type kubeResource struct {
+		resource, kind string
+		allNamespaces  bool
+	}
+	kubectl := func(r kubeResource, parse func([]byte, bool) (int, bool, error)) {
+		args := []string{"get", r.resource, "-o", "json", "--request-timeout=4s"}
+		source := "kubectl get " + r.resource
+		if r.allNamespaces {
 			args = append(args, "-A")
 			source += " -A"
 		}
 		s.command(ctx, source, "kubectl", args, parse)
 	}
-	kubectl("daemonset,cronjob", true, kubeListParser(func(o kubeObject) error {
-		pod, err := o.podSpec()
-		if err != nil {
-			return err
-		}
-		r := pod.risk()
-		if len(r.reasons) > 0 {
-			out = append(out, newPersist(kubernetesCategory, o.Kind+" "+o.Metadata.name(), "", "kubectl get daemonset,cronjob", r))
-		}
-		return nil
-	}))
-	roles := map[kubeRoleRef]map[string]bool{}
-	kubectl("roles,clusterroles", true, kubeListParser(func(r kubeRole) error {
-		if r.dangerous() {
-			ref := kubeRoleRef{Kind: r.Kind, Name: r.Metadata.Name}
-			if roles[ref] == nil {
-				roles[ref] = map[string]bool{}
+	for _, resource := range []kubeResource{{"daemonset", "DaemonSet", true}, {"cronjob", "CronJob", true}} {
+		kubectl(resource, kubeListParser(func(o kubeObject) error {
+			o.Kind = resource.kind
+			pod, err := o.podSpec()
+			if err != nil {
+				return err
 			}
-			roles[ref][r.Metadata.Namespace] = true
-		}
-		return nil
-	}))
-	kubectl("clusterrolebindings,rolebindings", true, kubeListParser(func(b kubeBinding) error {
-		r, subjects := b.risk(roles)
-		if len(subjects) > 0 {
-			out = append(out, newPersist(kubernetesCategory, b.Kind+" "+b.Metadata.name(), strings.Join(subjects, ", "), "kubectl get clusterrolebindings,rolebindings", r))
-		}
-		return nil
-	}))
-	kubectl("mutatingwebhookconfigurations,validatingwebhookconfigurations", false, kubeListParser(func(c kubeWebhookConfig) error {
-		for _, f := range c.findings() {
-			out = append(out, newPersist(kubernetesCategory, c.Kind+" "+c.Metadata.name()+"/"+f.name, f.target, "kubectl get admission webhooks", f.risk))
-		}
-		return nil
-	}))
+			r := pod.risk()
+			if len(r.reasons) > 0 {
+				out = append(out, newPersist(kubernetesCategory, o.Kind+" "+o.Metadata.name(), "", "kubectl get "+resource.resource, r))
+			}
+			return nil
+		}))
+	}
+	roles := map[kubeRoleRef]map[string]bool{}
+	for _, resource := range []kubeResource{{"roles", "Role", true}, {"clusterroles", "ClusterRole", false}} {
+		kubectl(resource, kubeListParser(func(r kubeRole) error {
+			if r.dangerous() {
+				ref := kubeRoleRef{Kind: resource.kind, Name: r.Metadata.Name}
+				if roles[ref] == nil {
+					roles[ref] = map[string]bool{}
+				}
+				roles[ref][r.Metadata.Namespace] = true
+			}
+			return nil
+		}))
+	}
+	for _, resource := range []kubeResource{{"clusterrolebindings", "ClusterRoleBinding", false}, {"rolebindings", "RoleBinding", true}} {
+		kubectl(resource, kubeListParser(func(b kubeBinding) error {
+			b.Kind = resource.kind
+			r, subjects := b.risk(roles)
+			if len(subjects) > 0 {
+				out = append(out, newPersist(kubernetesCategory, b.Kind+" "+b.Metadata.name(), strings.Join(subjects, ", "), "kubectl get "+resource.resource, r))
+			}
+			return nil
+		}))
+	}
+	for _, resource := range []kubeResource{{"mutatingwebhookconfigurations", "MutatingWebhookConfiguration", false}, {"validatingwebhookconfigurations", "ValidatingWebhookConfiguration", false}} {
+		kubectl(resource, kubeListParser(func(c kubeWebhookConfig) error {
+			for _, f := range c.findings() {
+				out = append(out, newPersist(kubernetesCategory, resource.kind+" "+c.Metadata.name()+"/"+f.name, f.target, "kubectl get "+resource.resource, f.risk))
+			}
+			return nil
+		}))
+	}
 	return out
 }
 
