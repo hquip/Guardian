@@ -12,6 +12,7 @@
 package action
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -192,10 +193,11 @@ func criticalFileReason(path string) string {
 // banRuleName Windows 防火墙里 Guardian 封禁规则的统一命名，解封时按名删除。
 func banRuleName(ip string) string { return "Guardian-Block-" + ip }
 
-// BanIP 用系统防火墙封禁指定 IP（Windows: netsh；Linux: iptables）。可重复执行不会堆叠规则。
+// BanIP 用系统防火墙封禁指定 IP（Windows: netsh；Linux: iptables/ip6tables）。可重复执行不会堆叠规则。
 func BanIP(ip string) error {
 	ip = strings.TrimSpace(ip)
-	if net.ParseIP(ip) == nil {
+	addr := net.ParseIP(ip)
+	if addr == nil {
 		return fmt.Errorf("非法 IP: %s", ip)
 	}
 	switch runtime.GOOS {
@@ -209,17 +211,19 @@ func BanIP(ip string) error {
 		}
 		return run("netsh", "advfirewall", "firewall", "add", "rule", "name="+name, "dir=out", "action=block", "remoteip="+ip)
 	default:
-		if err := ensureDropRule("INPUT", "-s", ip); err != nil {
+		tables := iptablesForIP(addr)
+		if err := ensureDropRule(tables, "INPUT", "-s", addr.String()); err != nil {
 			return err
 		}
-		return ensureDropRule("OUTPUT", "-d", ip)
+		return ensureDropRule(tables, "OUTPUT", "-d", addr.String())
 	}
 }
 
 // UnbanIP 解除对指定 IP 的防火墙封禁，是 BanIP 的逆操作（误封跳板机/内网网段时用来回滚）。
 func UnbanIP(ip string) error {
 	ip = strings.TrimSpace(ip)
-	if net.ParseIP(ip) == nil {
+	addr := net.ParseIP(ip)
+	if addr == nil {
 		return fmt.Errorf("非法 IP: %s", ip)
 	}
 	switch runtime.GOOS {
@@ -227,7 +231,8 @@ func UnbanIP(ip string) error {
 		// delete rule 会一并删掉同名的入站与出站规则。
 		return run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+banRuleName(ip))
 	default:
-		removed := dropRuleAll("INPUT", "-s", ip) + dropRuleAll("OUTPUT", "-d", ip)
+		tables := iptablesForIP(addr)
+		removed := dropRuleAll(tables, "INPUT", "-s", addr.String()) + dropRuleAll(tables, "OUTPUT", "-d", addr.String())
 		if removed == 0 {
 			return fmt.Errorf("未找到 %s 的封禁规则（可能已解封，或由其它方式封禁）", ip)
 		}
@@ -235,20 +240,27 @@ func UnbanIP(ip string) error {
 	}
 }
 
+func iptablesForIP(ip net.IP) string {
+	if runtime.GOOS == "linux" && ip.To4() == nil {
+		return "ip6tables"
+	}
+	return "iptables"
+}
+
 // ensureDropRule 幂等地追加一条 iptables DROP 规则：已存在则跳过，避免重复封禁堆叠。
-func ensureDropRule(chain, flag, ip string) error {
-	if exec.Command("iptables", "-C", chain, flag, ip, "-j", "DROP").Run() == nil {
+func ensureDropRule(tables, chain, flag, ip string) error {
+	if exec.Command(tables, "-C", chain, flag, ip, "-j", "DROP").Run() == nil {
 		return nil
 	}
-	return run("iptables", "-A", chain, flag, ip, "-j", "DROP")
+	return run(tables, "-A", chain, flag, ip, "-j", "DROP")
 }
 
 // dropRuleAll 反复删除同一条 iptables 规则直到不再存在，返回删除条数。
 // 循环是为了清掉历史版本重复封禁留下的多条相同规则。
-func dropRuleAll(chain, flag, ip string) int {
+func dropRuleAll(tables, chain, flag, ip string) int {
 	n := 0
 	for i := 0; i < 64; i++ {
-		if exec.Command("iptables", "-D", chain, flag, ip, "-j", "DROP").Run() != nil {
+		if exec.Command(tables, "-D", chain, flag, ip, "-j", "DROP").Run() != nil {
 			break
 		}
 		n++
@@ -352,16 +364,14 @@ func IsolateHost() error {
 		}
 		return run("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound")
 	}
-	return run("sh", "-c", strings.Join([]string{
-		"set -e",
-		"iptables -N " + isolateChain + " 2>/dev/null || true",
-		"iptables -F " + isolateChain,
-		"iptables -A " + isolateChain + " -i lo -j ACCEPT",
-		"iptables -A " + isolateChain + " -o lo -j ACCEPT",
-		"iptables -A " + isolateChain + " -j DROP",
-		"iptables -C INPUT -j " + isolateChain + " 2>/dev/null || iptables -I INPUT 1 -j " + isolateChain,
-		"iptables -C OUTPUT -j " + isolateChain + " 2>/dev/null || iptables -I OUTPUT 1 -j " + isolateChain,
-	}, "\n"))
+	return runIsolationRules(`set -e
+"$1" -N "$2" 2>/dev/null || true
+"$1" -F "$2"
+"$1" -A "$2" -i lo -j ACCEPT
+"$1" -A "$2" -o lo -j ACCEPT
+"$1" -A "$2" -j DROP
+"$1" -C INPUT -j "$2" 2>/dev/null || "$1" -I INPUT 1 -j "$2"
+"$1" -C OUTPUT -j "$2" 2>/dev/null || "$1" -I OUTPUT 1 -j "$2"`)
 }
 
 // UnisolateHost 解除主机隔离，回到隔离前的防火墙状态。
@@ -382,12 +392,35 @@ func UnisolateHost() error {
 		return nil
 	}
 	// while 循环是为了清掉历史版本重复隔离可能留下的多条跳转规则。
-	return run("sh", "-c", strings.Join([]string{
-		"while iptables -D INPUT -j " + isolateChain + " 2>/dev/null; do :; done",
-		"while iptables -D OUTPUT -j " + isolateChain + " 2>/dev/null; do :; done",
-		"iptables -F " + isolateChain + " 2>/dev/null || true",
-		"iptables -X " + isolateChain + " 2>/dev/null || true",
-	}, "\n"))
+	return runIsolationRules(`while "$1" -D INPUT -j "$2" 2>/dev/null; do :; done
+while "$1" -D OUTPUT -j "$2" 2>/dev/null; do :; done
+"$1" -F "$2" 2>/dev/null || true
+"$1" -X "$2" 2>/dev/null || true`)
+}
+
+func runIsolationRules(script string) error {
+	v4Err := run("sh", "-c", script, "guardian-isolate", "iptables", isolateChain)
+	if runtime.GOOS != "linux" {
+		return v4Err
+	}
+	ip6tables, err := exec.LookPath("ip6tables")
+	if errors.Is(err, exec.ErrNotFound) {
+		return v4Err
+	}
+	if err != nil {
+		return errors.Join(v4Err, err)
+	}
+	probe := exec.Command(ip6tables, "-S")
+	probe.Env = append(os.Environ(), "LC_ALL=C")
+	if output, err := probe.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(output))
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "address family not supported") || strings.Contains(low, "protocol not supported") {
+			return v4Err
+		}
+		return errors.Join(v4Err, fmt.Errorf("ip6tables -S: %w: %s", err, msg))
+	}
+	return errors.Join(v4Err, run("sh", "-c", script, "guardian-isolate", ip6tables, isolateChain))
 }
 
 func run(name string, args ...string) error {

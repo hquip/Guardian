@@ -7,6 +7,17 @@ import (
 	"time"
 )
 
+func TestRescanTimelineDimsDoesNotRunSkippedCollectors(t *testing.T) {
+	called, _ := rescanStubs(t, 0)
+	got := RescanTimelineDims(ScanOptions{SkipFileTimeline: true, SkipEventLogs: true, SkipWebLog: true})
+	if len(*called) != 0 {
+		t.Errorf("ran skipped collectors: %v", *called)
+	}
+	if len(got.FileTimeline)+len(got.EventLogs)+len(got.WebLogs)+len(got.Timeouts) != 0 {
+		t.Errorf("skipped collectors returned results: %+v", got)
+	}
+}
+
 // TestRescanDimsAreKnownToCoverage 快速路径清理的维度名必须是覆盖清单认识的。
 //
 // 这三个名字现在同时出现在三处：rescanDims、rescan.go 里的 runPart、coverageDims。

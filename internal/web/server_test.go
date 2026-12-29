@@ -1,17 +1,106 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"guardian/internal/action"
 	"guardian/internal/collector"
 	"guardian/internal/ioc"
 )
+
+func TestAIReportRequiresPOSTAndRejectsCrossSite(t *testing.T) {
+	h := NewServer().Handler()
+	for _, format := range []string{"ai", "ai-html", "ai-json"} {
+		t.Run(format, func(t *testing.T) {
+			path := "/report?format=" + format
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+			if rr.Code != http.StatusMethodNotAllowed || rr.Header().Get("Allow") != http.MethodPost {
+				t.Fatalf("GET: status = %d, Allow = %q", rr.Code, rr.Header().Get("Allow"))
+			}
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			rr = httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("cross-site POST: status = %d, want 403", rr.Code)
+			}
+		})
+	}
+}
+
+func TestAIReportIgnoresQueryEndpointOverrides(t *testing.T) {
+	var calls atomic.Int32
+	configured := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer test-key" || r.URL.Path != "/configured" {
+			t.Error("request did not use the configured endpoint and credentials")
+		}
+		var body struct{ Model string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "requested-model" {
+			t.Errorf("AI model = %q, decode error = %v", body.Model, err)
+		}
+		_, _ = w.Write([]byte(`{"output_text":"test"}`))
+	}))
+	defer configured.Close()
+	var overrideCalls atomic.Int32
+	override := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		overrideCalls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer override.Close()
+	t.Setenv("GUARDIAN_AI_ENDPOINT", configured.URL+"/configured")
+	t.Setenv("GUARDIAN_AI_KEY", "test-key")
+	s := NewServer()
+	s.hasLast = true
+	h := s.Handler()
+	for _, param := range []string{"aiBaseURL", "aiEndpoint"} {
+		t.Run(param, func(t *testing.T) {
+			q := url.Values{"format": {"ai-json"}, "aiModel": {"requested-model"}, param: {override.URL}}
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/report?"+q.Encode(), nil))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("POST: status = %d, want 200", rr.Code)
+			}
+		})
+	}
+	if calls.Load() != 2 || overrideCalls.Load() != 0 {
+		t.Errorf("configured calls = %d, override calls = %d; want 2 and 0", calls.Load(), overrideCalls.Load())
+	}
+}
+
+func TestDashboardAIReportFormPreservesOptionsAndAuth(t *testing.T) {
+	s := NewServer()
+	s.SetAuthToken("test-token")
+	s.hasLast = true
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?token=test-token&aiModel=model%2Bv2&aiEndpoint=ignored", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("dashboard status = %d", rr.Code)
+	}
+	for _, want := range []string{
+		`<form method="post" action="/report?aiModel=model%2Bv2&amp;format=ai"`,
+		`formaction="/report?aiModel=model%2Bv2&amp;format=ai-json"`,
+	} {
+		if !strings.Contains(rr.Body.String(), want) {
+			t.Errorf("AI form missing %s", want)
+		}
+	}
+	if strings.Contains(rr.Body.String(), "aiEndpoint=") || strings.Contains(rr.Body.String(), "test-token") {
+		t.Error("dashboard unexpectedly forwarded an endpoint override or embedded the token")
+	}
+	cookies := rr.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != "guardian_token" || cookies[0].Value != "test-token" {
+		t.Fatal("dashboard did not set the auth cookie for subsequent form submissions")
+	}
+}
 
 func TestAuthMiddlewareRequiresToken(t *testing.T) {
 	s := NewServer()

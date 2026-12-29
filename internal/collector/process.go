@@ -157,19 +157,19 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, pid int32, name, exe string) {
+		go func(idx int, pid int32, name string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			h, d := scanMemShell(pid)
 			var att []string
 			if isJVMProc(name) {
-				att = jvmAttachScan(pid, exe) // 仅 -jvm-attach 开启时真正执行
+				att = jvmAttachScan(pid) // 仅 -jvm-attach 开启时真正执行
 			}
 			if isDotNetProc(name) {
 				att = append(att, clrScan(pid)...) // 仅 -clr-scan 开启时真正执行
 			}
 			results[idx] = scanRes{hits: h, attach: att, dyn: d, scanned: true}
-		}(i, procs[i].PID, procs[i].Name, procs[i].Exe)
+		}(i, procs[i].PID, procs[i].Name)
 	}
 	wg.Wait()
 

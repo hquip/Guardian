@@ -4,14 +4,12 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -39,43 +37,61 @@ func isJVMProc(name string) bool {
 	return false
 }
 
-var (
-	jarOnce       sync.Once
-	jarPathCached string
-)
+func prepareJVMScanFiles() (jar, output string, err error) {
+	dir, err := os.MkdirTemp("", "guardian-jvm-*")
+	if err != nil {
+		return "", "", err
+	}
+	jar, err = createMemShellTempFile(dir, "agent-*.jar", jvmAgentJar)
+	if err == nil {
+		output, err = createMemShellTempFile(dir, "result-*.json", nil)
+	}
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	return jar, output, nil
+}
 
-func extractAgentJar() string {
-	jarOnce.Do(func() {
-		p := filepath.Join(os.TempDir(), "guardian-msagent.jar")
-		if os.WriteFile(p, jvmAgentJar, 0o644) == nil {
-			jarPathCached = p
-		}
-	})
-	return jarPathCached
+func createMemShellTempFile(dir, pattern string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return f.Name(), nil
 }
 
 // jvmAttachScan 用 Attach API 把 agent 注入目标 JVM，枚举「无磁盘 class 来源」的 Filter/Servlet
-// (= 运行时动态注入的内存马，与是否加密无关)。仅在 -jvm-attach 开启且能定位 java+tools.jar 时执行；
+// (= 运行时动态注入的内存马，与是否加密无关)。仅在 -jvm-attach 开启且能定位 JDK 时执行；
 // 任何失败都静默返回 nil（不影响主扫描）。
-func jvmAttachScan(pid int32, javaExe string) []string {
+func jvmAttachScan(pid int32) []string {
 	if !jvmAttachOn.Load() || len(jvmAgentJar) == 0 {
 		return nil
 	}
-	java, tools := locateJavaTools(javaExe)
-	if java == "" || tools == "" {
+	java, tools := locateJavaTools()
+	if java == "" {
 		return nil
 	}
-	jarPath := extractAgentJar()
-	if jarPath == "" {
+	jarPath, outPath, err := prepareJVMScanFiles()
+	if err != nil {
 		return nil
 	}
-	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("guardian-ms-%d.json", pid))
-	_ = os.Remove(outPath)
-	defer os.Remove(outPath)
+	defer os.RemoveAll(filepath.Dir(jarPath))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cp := jarPath + string(os.PathListSeparator) + tools
+	cp := jarPath
+	if tools != "" {
+		cp += string(os.PathListSeparator) + tools
+	}
 	cmd := exec.CommandContext(ctx, java, "-cp", cp, "GuardianMemShellAgent", strconv.Itoa(int(pid)), outPath)
 	_ = cmd.Run() // 结果以 outPath 文件为准
 
@@ -98,24 +114,40 @@ func jvmAttachScan(pid int32, javaExe string) []string {
 	return out
 }
 
-// locateJavaTools 定位可用的 java 与 tools.jar（JDK 才有 tools.jar）。优先用目标进程自带的 java
-// (版本兼容性最好)，再退到 JAVA_HOME、PATH。
-func locateJavaTools(javaExe string) (java, tools string) {
-	var bins []string
-	if javaExe != "" {
-		bins = append(bins, filepath.Dir(javaExe))
+// locateJavaTools 只从 Guardian 的 JAVA_HOME 和 PATH 定位 JDK。
+func locateJavaTools() (java, tools string) {
+	if home := os.Getenv("JAVA_HOME"); filepath.IsAbs(home) {
+		if java, tools := javaToolsAt(filepath.Join(home, "bin", javaName()), home); java != "" {
+			return java, tools
+		}
 	}
-	if jh := os.Getenv("JAVA_HOME"); jh != "" {
-		bins = append(bins, filepath.Join(jh, "bin"))
+	if p, err := exec.LookPath(javaName()); err == nil && filepath.IsAbs(p) {
+		if java, tools := javaToolsAt(p, filepath.Dir(filepath.Dir(p))); java != "" {
+			return java, tools
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return javaToolsAt(resolved, filepath.Dir(filepath.Dir(resolved)))
+		}
 	}
-	if p, err := exec.LookPath(javaName()); err == nil {
-		bins = append(bins, filepath.Dir(p))
+	return "", ""
+}
+
+func javaToolsAt(java, home string) (string, string) {
+	if st, err := os.Stat(java); err != nil || !trustedJavaFile(st) {
+		return "", ""
 	}
-	for _, bin := range bins {
-		j := filepath.Join(bin, javaName())
-		t := filepath.Join(filepath.Dir(bin), "lib", "tools.jar")
-		if fileExists(j) && fileExists(t) {
-			return j, t
+	tools := filepath.Join(home, "lib", "tools.jar")
+	if st, err := os.Stat(tools); err == nil {
+		if trustedJavaFile(st) {
+			return java, tools
+		}
+		return "", ""
+	} else if !os.IsNotExist(err) {
+		return "", ""
+	}
+	for _, marker := range []string{filepath.Join("lib", "modules"), filepath.Join("jmods", "jdk.attach.jmod")} {
+		if st, err := os.Stat(filepath.Join(home, marker)); err == nil && trustedJavaFile(st) {
+			return java, ""
 		}
 	}
 	return "", ""

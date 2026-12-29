@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -37,36 +36,41 @@ func isDotNetProc(name string) bool {
 	return false
 }
 
-var (
-	clrOnce sync.Once
-	clrDir  string
-)
-
-func extractClrHelper() string {
-	clrOnce.Do(func() {
-		dir := filepath.Join(os.TempDir(), "guardian-clrscan")
-		if os.MkdirAll(dir, 0o755) != nil {
-			return
-		}
-		entries, err := clrPublishFS.ReadDir("clragent/publish")
+func prepareCLRScanFiles() (helper, output string, err error) {
+	dir, err := os.MkdirTemp("", "guardian-clr-*")
+	if err != nil {
+		return "", "", err
+	}
+	defer func() {
 		if err != nil {
-			return
+			_ = os.RemoveAll(dir)
 		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			data, err := clrPublishFS.ReadFile("clragent/publish/" + e.Name())
-			if err != nil {
-				continue
-			}
-			_ = os.WriteFile(filepath.Join(dir, e.Name()), data, 0o644)
+	}()
+	entries, err := clrPublishFS.ReadDir("clragent/publish")
+	if err != nil {
+		return "", "", err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
 		}
-		if fileExists(filepath.Join(dir, "clrscan.dll")) {
-			clrDir = dir
+		data, err := clrPublishFS.ReadFile("clragent/publish/" + e.Name())
+		if err != nil {
+			return "", "", err
 		}
-	})
-	return clrDir
+		if err := os.WriteFile(filepath.Join(dir, e.Name()), data, 0o600); err != nil {
+			return "", "", err
+		}
+	}
+	helper = filepath.Join(dir, "clrscan.dll")
+	if _, err := os.Stat(helper); err != nil {
+		return "", "", err
+	}
+	output, err = createMemShellTempFile(dir, "result-*.json", nil)
+	if err != nil {
+		return "", "", err
+	}
+	return helper, output, nil
 }
 
 // clrScan 用 ClrMD helper 读取目标 .NET 进程 CLR，枚举「内存加载的程序集」(无磁盘 + 非 Emit =
@@ -79,17 +83,15 @@ func clrScan(pid int32) []string {
 	if dotnet == "" {
 		return nil
 	}
-	dir := extractClrHelper()
-	if dir == "" {
+	helper, out, err := prepareCLRScanFiles()
+	if err != nil {
 		return nil
 	}
-	out := filepath.Join(os.TempDir(), "guardian-clr-"+strconv.Itoa(int(pid))+".json")
-	_ = os.Remove(out)
-	defer os.Remove(out)
+	defer os.RemoveAll(filepath.Dir(helper))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, dotnet, filepath.Join(dir, "clrscan.dll"), strconv.Itoa(int(pid)), out)
+	cmd := exec.CommandContext(ctx, dotnet, helper, strconv.Itoa(int(pid)), out)
 	_ = cmd.Run()
 
 	data, err := os.ReadFile(out)

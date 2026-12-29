@@ -73,20 +73,29 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 
 	src := rescanSrc
 
-	setProgress("扫描文件时间线…")
-	ft := runPart(tr, dimFileTimeline, partFileWalk, slowPartMult,
-		func() []FileTimelineItem { return src.fileTimeline(days) })
+	var ft []FileTimelineItem
+	if !opt.SkipFileTimeline {
+		setProgress("扫描文件时间线…")
+		ft = runPart(tr, dimFileTimeline, partFileWalk, slowPartMult,
+			func() []FileTimelineItem { return src.fileTimeline(days) })
+	}
 
-	setProgress("采集日志审计…")
-	el := runPart(tr, dimLogAudit, partSysLog, slowPartMult,
-		func() []EventLogItem { return src.eventLogs(days) })
-	el = append(el, runPart(tr, dimLogAudit, partWebSrvLog, slowPartMult,
-		func() []EventLogItem { return src.webSrvLogs(days) })...)
-	el = append(el, runPart(tr, dimLogAudit, partBrowserHist, 1, src.browserHist)...)
+	var el []EventLogItem
+	if !opt.SkipEventLogs {
+		setProgress("采集日志审计…")
+		el = runPart(tr, dimLogAudit, partSysLog, slowPartMult,
+			func() []EventLogItem { return src.eventLogs(days) })
+		el = append(el, runPart(tr, dimLogAudit, partWebSrvLog, slowPartMult,
+			func() []EventLogItem { return src.webSrvLogs(days) })...)
+		el = append(el, runPart(tr, dimLogAudit, partBrowserHist, 1, src.browserHist)...)
+	}
 
-	setProgress("分析 Web 访问日志…")
-	wl := runPart(tr, dimWebLog, partAccessLog, slowPartMult,
-		func() []WebLogItem { return src.webAccessLog(days) })
+	var wl []WebLogItem
+	if !opt.SkipWebLog {
+		setProgress("分析 Web 访问日志…")
+		wl = runPart(tr, dimWebLog, partAccessLog, slowPartMult,
+			func() []WebLogItem { return src.webAccessLog(days) })
+	}
 
 	setProgress("汇总研判…")
 	// 家族与银狐标注只加在刚采到的这三份上。整份结果重标一遍是不行的：其余维度沿用的是
