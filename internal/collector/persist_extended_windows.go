@@ -4,6 +4,8 @@ package collector
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -24,8 +26,13 @@ func CollectPersistExtendedWin() []PersistenceItem {
 		`HKLM\SOFTWARE\Microsoft\Command Processor`, `HKLM\SOFTWARE\Wow6432Node\Microsoft\Command Processor`,
 		`HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Extensions`, `HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes`,
 		`HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Extensions`, `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Processes`}
-	body := fmt.Sprintf("$services='%s'\n$tasks='%s'\n$samRecords='%s'\n$samNames='%s'\n$localUsers='%s'\n$hku='%s'\n$profiles='%s'\n",
-		winPersistServices, winPersistTaskCache, winPersistSAMRecords, winPersistSAMNames, winPersistLocalUsers, winPersistHKU, winPersistProfiles) + winPersistScript
+	scratch, err := os.MkdirTemp("", "guardian-user-hives-")
+	if err == nil {
+		defer os.RemoveAll(scratch)
+	}
+	body := fmt.Sprintf("$services='%s'\n$tasks='%s'\n$samRecords='%s'\n$samNames='%s'\n$localUsers='%s'\n$hku='%s'\n$profiles='%s'\n$hiveScratch='%s'\n",
+		winPersistServices, winPersistTaskCache, winPersistSAMRecords, winPersistSAMNames, winPersistLocalUsers, winPersistHKU, winPersistProfiles,
+		strings.ReplaceAll(scratch, "'", "''")) + winPersistScript
 	var rows, local []winPersistRecord
 	localRead := false
 	for _, result := range readWinExtSources[winPersistRecord](scope, names, body, 80*time.Second) {
@@ -59,10 +66,13 @@ function RegRow($kind,$name,$value,$loc,$user){
 }
 function Values($key,$kind,$user,$only){
     $k=Get-Item -LiteralPath $key
+    try { RegistryValues $k $kind $user $only $k.Name } finally { $k.Dispose() }
+}
+function RegistryValues($k,$kind,$user,$only,$location){
     foreach($n in $k.GetValueNames()){
         if($only -and $n -ne $only){ continue }
         $v=$k.GetValue($n,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        RegRow $kind $n ($v -join '; ') $k.Name $user
+        RegRow $kind $n ($v -join '; ') $location $user
     }
 }
 function RootRow($cert,$loc,$user,$public){
@@ -88,6 +98,96 @@ function FolderRead($dir,$kind,$owner){
         if($f.Name -ne 'desktop.ini'){ RegRow $kind $f.Name $f.FullName $dir $owner }
     }
 }
+function OpenUserKey($root,$key){
+    $k=$root.OpenSubKey($key)
+    if($null -eq $k){ throw [System.Management.Automation.ItemNotFoundException]::new($key) }
+    return $k
+}
+function ReadUserHive($root,$sid,$profilePath){
+    foreach($entry in @(
+        @{Key='Software\Microsoft\Windows\CurrentVersion\Run';Kind='run';CollectedInHKCU=$true}
+        @{Key='Software\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run';CollectedInHKCU=$true}
+        @{Key='Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run';Kind='run'}
+        @{Key='Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run'}
+        @{Key='Software\Microsoft\Windows NT\CurrentVersion\Winlogon';Kind='shell';Name='Shell'}
+        @{Key='Software\Microsoft\Windows NT\CurrentVersion\Winlogon';Kind='userinit';Name='Userinit'}
+        @{Key='Control Panel\Desktop';Kind='screensaver';Name='SCRNSAVE.EXE'}
+        @{Key='Environment';Kind='logon-script';Name='UserInitMprLogonScript'}
+        @{Key='Software\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
+        @{Key='Software\Wow6432Node\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
+    )){
+        if($sid -eq $currentSID -and $entry.CollectedInHKCU){ continue }
+        $label='HKU\'+$sid+'\'+$entry.Key
+        if($entry.Name){ $label+=' ['+$entry.Name+']' }
+        ReadSource $label {
+            $k=OpenUserKey $root $entry.Key
+            try { RegistryValues $k $entry.Kind $sid $entry.Name $label } finally { $k.Dispose() }
+        }
+    }
+    $key='Software\Microsoft\SystemCertificates\Root\Certificates'
+    $loc='HKU\'+$sid+'\'+$key
+    ReadSource $loc {
+        $k=OpenUserKey $root $key
+        try {
+            foreach($thumb in $k.GetSubKeyNames()){
+                $r=OpenUserKey $k $thumb
+                try { $blob=$r.GetValue('Blob') } finally { $r.Dispose() }
+                $cert=$null
+                if($blob -is [byte[]]){ try { $cert=DecodeRoot $blob } catch {} }
+                if($cert -and $cert.Handle -ne [IntPtr]::Zero){
+                    try { RootRow $cert $loc $sid $false } finally { $cert.Reset() }
+                } else {
+                    [pscustomobject]@{Kind='root';Name=$thumb;Location=$loc;User=$sid;Thumbprint=$thumb;KnownRoot=$known.ContainsKey($thumb)}
+                }
+            }
+        } finally { $k.Dispose() }
+    }
+    $key='Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
+    $loc='HKU\'+$sid+'\'+$key
+    $redirect=ReadSource ($loc+' [Startup]') {
+        $k=OpenUserKey $root $key
+        try {
+            $value=[string]$k.GetValue('Startup',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        } finally { $k.Dispose() }
+        if([string]::IsNullOrWhiteSpace($value)){ return }
+        if($profilePath){ $value=$value -ireplace '%USERPROFILE%', ($profilePath.Replace('$','$$')) }
+        $path=$value.Trim()
+        if($path -match '^[\\/]{2}'){
+            RegRow 'userstartup' 'User Shell Folders\Startup' $path $loc $sid
+            return
+        }
+        if(-not [IO.Path]::IsPathRooted($path)){ throw 'Startup redirect is not an absolute path' }
+        RegRow 'startup-setting' 'Startup' ([IO.Path]::GetFullPath($path)) $loc $sid
+    }
+    $redirect
+    foreach($setting in $redirect.Rows){
+        if($setting.Kind -ne 'startup-setting'){ continue }
+        $path=$setting.Value
+        if($profilePath){
+            $default=[IO.Path]::Combine($profilePath,$startupSuffix)
+            if($path.TrimEnd('\','/') -eq [IO.Path]::GetFullPath($default).TrimEnd('\','/')){ continue }
+        }
+        ReadSource $path { FolderRead $path 'startup' $sid }
+    }
+}
+function OpenOfflineHive($file){
+    if(-not ('GuardianOfflineHive' -as [type])){
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class GuardianOfflineHive {
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegLoadAppKeyW")]
+    public static extern int Open(string path, out SafeRegistryHandle key, int access, int options, int reserved);
+}
+'@
+    }
+    $handle=$null
+    $code=[GuardianOfflineHive]::Open($file,[ref]$handle,0x20019,1,0)
+    if($code -ne 0){ throw [ComponentModel.Win32Exception]::new($code) }
+    try { return [Microsoft.Win32.RegistryKey]::FromHandle($handle) }
+    catch { $handle.Dispose(); throw }
+}
+$startupSuffix='AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
 $known=@{}
 $results=@(
     ReadSource $services {
@@ -186,43 +286,6 @@ $results=@(
         }
     }
     $loaded
-    $hives=@{}
-    foreach($owner in $loaded.Rows){
-        $sid=$owner.Name
-        $base=$owner.Value
-        $hives[$sid]=$base
-        foreach($entry in @(
-            @{Key='Software\Microsoft\Windows\CurrentVersion\Run';Kind='run';CollectedInHKCU=$true}
-            @{Key='Software\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run';CollectedInHKCU=$true}
-            @{Key='Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run';Kind='run'}
-            @{Key='Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run'}
-            @{Key='Software\Microsoft\Windows NT\CurrentVersion\Winlogon';Kind='shell';Name='Shell'}
-            @{Key='Software\Microsoft\Windows NT\CurrentVersion\Winlogon';Kind='userinit';Name='Userinit'}
-            @{Key='Control Panel\Desktop';Kind='screensaver';Name='SCRNSAVE.EXE'}
-            @{Key='Environment';Kind='logon-script';Name='UserInitMprLogonScript'}
-            @{Key='Software\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
-            @{Key='Software\Wow6432Node\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
-        )){
-            if($sid -eq $currentSID -and $entry.CollectedInHKCU){ continue }
-            $label='HKU\'+$sid+'\'+$entry.Key
-            if($entry.Name){ $label+=' ['+$entry.Name+']' }
-            ReadSource $label { Values ($base+'\'+$entry.Key) $entry.Kind $sid $entry.Name }
-        }
-        $key='Software\Microsoft\SystemCertificates\Root\Certificates'
-        $loc='HKU\'+$sid+'\'+$key
-        ReadSource $loc {
-            foreach($r in Get-ChildItem -LiteralPath ($base+'\'+$key)){
-                $blob=$r.GetValue('Blob')
-                $cert=$null
-                if($blob -is [byte[]]){ try { $cert=DecodeRoot $blob } catch {} }
-                if($cert -and $cert.Handle -ne [IntPtr]::Zero){
-                    try { RootRow $cert $loc $sid $false } finally { $cert.Reset() }
-                } else {
-                    [pscustomobject]@{Kind='root';Name=$r.PSChildName;Location=$loc;User=$sid;Thumbprint=$r.PSChildName;KnownRoot=$known.ContainsKey($r.PSChildName)}
-                }
-            }
-        }
-    }
     $dirs=ReadSource $profiles {
         $paths=@{}
         $profileList='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
@@ -244,31 +307,57 @@ $results=@(
         if($issue){ throw $issue }
     }
     $dirs
+    $profilePaths=@{}
+    $loadedSIDs=@{}
     foreach($owner in $dirs.Rows){
-        $dir=Join-Path $owner.Value 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
-        if($owner.User -ne $currentSID){ ReadSource $dir { FolderRead $dir 'startup' $owner.User } }
-        if(-not $hives.ContainsKey($owner.User)){ continue }
-        $key='Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
-        $redirect=ReadSource ('HKU\'+$owner.User+'\'+$key+' [Startup]') {
-            $k=Get-Item -LiteralPath ($hives[$owner.User]+'\'+$key)
-            $value=[string]$k.GetValue('Startup',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            if(-not [string]::IsNullOrWhiteSpace($value)){
-                $path=($value -ireplace '%USERPROFILE%', ($owner.Value.Replace('$','$$'))).Trim()
-                if($path -match '^[\\/]{2}'){
-                    RegRow 'userstartup' 'User Shell Folders\Startup' $path $k.Name $owner.User
-                    return
-                }
-                if(-not [IO.Path]::IsPathRooted($path)){ throw 'Startup redirect is not an absolute path' }
-                RegRow 'startup-setting' 'Startup' ([IO.Path]::GetFullPath($path)) $k.Name $owner.User
+        $profilePaths[$owner.User]=$owner.Value
+        $dir=[IO.Path]::Combine($owner.Value,$startupSuffix)
+        if($owner.User -ne $currentSID -and $dir -notmatch '^[\\/]{2}'){
+            ReadSource $dir { FolderRead $dir 'startup' $owner.User }
+        }
+    }
+    foreach($owner in $loaded.Rows){
+        $sid=$owner.Name
+        $loadedSIDs[$sid]=$true
+        $hive=ReadSource ('HKU\'+$sid) {
+            $root=OpenUserKey ([Microsoft.Win32.Registry]::Users) $sid
+            try { ReadUserHive $root $sid $profilePaths[$sid] } finally { $root.Dispose() }
+        }
+        if($hive.State -ne 'read'){
+            [pscustomobject]@{Source=$hive.Source;State=$hive.State;Detail=$hive.Detail;Rows=@()}
+        }
+        $hive.Rows
+    }
+    $offline=@($dirs.Rows | Where-Object { $_.User -match '^S-1-5-21-(\d+-){3}\d+$' -and -not $loadedSIDs.ContainsKey($_.User) })
+    if($offline.Count -eq 0 -and $dirs.State -eq 'read' -and $loaded.State -eq 'read'){
+        [pscustomobject]@{Source='未加载用户注册表';State='absent';Detail='没有未加载的用户配置文件';Rows=@()}
+    }
+    foreach($owner in $offline){
+        $sid=$owner.User
+        $file=[IO.Path]::Combine($owner.Value,'NTUSER.DAT')
+        $hive=ReadSource ("$sid NTUSER.DAT") {
+            if($file -match '^[\\/]{2}' -or -not [IO.Path]::IsPathRooted($file)){
+                throw 'Remote or relative user hive not opened'
             }
+            $item=Get-Item -LiteralPath $file -Force
+            if($item.PSIsContainer){ throw 'NTUSER.DAT is not a file' }
+            if(-not $hiveScratch){ throw 'Cannot create private hive working directory' }
+            $scratch=[IO.Path]::Combine($hiveScratch,('guardian-hive-'+[Guid]::NewGuid()))
+            [void][IO.Directory]::CreateDirectory($scratch)
+            try {
+                $copy=[IO.Path]::Combine($scratch,'NTUSER.DAT')
+                [IO.File]::Copy($file,$copy)
+                foreach($suffix in @('.LOG1','.LOG2')){
+                    try { [IO.File]::Copy(($file+$suffix),($copy+$suffix)) }
+                    catch [IO.FileNotFoundException] {}
+                }
+                $root=OpenOfflineHive $copy
+                try { ReadUserHive $root $sid $owner.Value } finally { $root.Dispose() }
+            } finally { [IO.Directory]::Delete($scratch,$true) }
         }
-        $redirect
-        foreach($setting in $redirect.Rows){
-            if($setting.Kind -ne 'startup-setting'){ continue }
-            $path=$setting.Value
-            if($path.TrimEnd('\','/') -eq [IO.Path]::GetFullPath($dir).TrimEnd('\','/')){ continue }
-            ReadSource $path { FolderRead $path 'startup' $owner.User }
-        }
+        $count=0
+        foreach($source in $hive.Rows){ $count+=$source.Rows.Count; $source }
+        [pscustomobject]@{Source=$hive.Source;State=$hive.State;Detail=$hive.Detail;Rows=@();Count=$count}
     }
 )
 $json=ConvertTo-Json -InputObject $results -Depth 6 -Compress
