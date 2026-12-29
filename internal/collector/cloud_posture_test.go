@@ -96,6 +96,39 @@ func TestCloudPostureHuaweiMultiport(t *testing.T) {
 	}
 }
 
+func TestCloudPostureBucketExplicitDeny(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, resource, condition string
+		want                              int
+	}{
+		{"outside organization", "s3:*", "arn:aws:s3:::example/*",
+			`{"StringNotEquals":{"aws:PrincipalOrgID":"o-example"}}`, 0},
+		{"outside VPC", "s3:GetObject", "*",
+			`{"StringNotEqualsIfExists":{"aws:SourceVpce":"vpce-example"}}`, 0},
+		{"outside allowed CIDR", "*", "*",
+			`{"NotIpAddress":{"aws:SourceIp":["192.0.2.0/24"]}}`, 0},
+		{"different action", "s3:DeleteObject", "*",
+			`{"StringNotEquals":{"aws:PrincipalOrgID":"o-example"}}`, 1},
+		{"different resource", "*", "arn:aws:s3:::example/limited/*",
+			`{"StringNotEquals":{"aws:PrincipalOrgID":"o-example"}}`, 1},
+		{"deny only the named organization", "*", "*",
+			`{"StringEquals":{"aws:PrincipalOrgID":"o-example"}}`, 1},
+		{"deny only outside org and outside VPC", "*", "*",
+			`{"StringNotEquals":{"aws:PrincipalOrgID":"o-example","aws:SourceVpc":"vpc-example"}}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, status := importPostureTest(t, `{"Statement":[
+				{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::example/*"},
+				{"Effect":"Deny","Principal":{"AWS":"*"},"Action":"`+tc.action+`","Resource":"`+tc.resource+
+				`","Condition":`+tc.condition+`}
+			]}`)
+			if len(items) != tc.want || status.Status != SourceRead {
+				t.Fatalf("got %d findings and status %s; want %d findings and SourceRead", len(items), status.Status, tc.want)
+			}
+		})
+	}
+}
+
 func TestCloudPostureIngressPriority(t *testing.T) {
 	for _, tc := range []struct {
 		name, snapshot string

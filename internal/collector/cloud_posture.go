@@ -275,6 +275,13 @@ func cloudPosturePorts(rule cloudAuditObject) [][2]int {
 	return spans
 }
 
+type cloudBucketStatement struct {
+	Effect           string
+	Principal        any
+	Condition        any
+	Action, Resource json.RawMessage
+}
+
 func (r *cloudAuditResult) readPostureBucket(o cloudAuditObject) {
 	id := o.text("BucketName", "Bucket", "Name")
 	block := o.object("PublicAccessBlockConfiguration")
@@ -286,23 +293,18 @@ func (r *cloudAuditResult) readPostureBucket(o cloudAuditObject) {
 	if policy == nil {
 		policy = o
 	}
-	type bucketStatement struct {
-		Effect    string
-		Principal any
-		Condition any
-	}
-	var statements []bucketStatement
+	var statements []cloudBucketStatement
 	raw := policy.field("Statement")
 	if json.Unmarshal(raw, &statements) != nil {
-		var one bucketStatement
+		var one cloudBucketStatement
 		if json.Unmarshal(raw, &one) == nil {
-			statements = []bucketStatement{one}
+			statements = []cloudBucketStatement{one}
 		}
 	}
 	var publicPolicy bool
 	for _, stmt := range statements {
 		if strings.EqualFold(stmt.Effect, "Allow") && !cloudAuditRestrictedPrincipal(stmt.Condition) &&
-			cloudAuditPublic(stmt.Principal, "storage", true, 0) {
+			cloudAuditPublic(stmt.Principal, "storage", true, 0) && !cloudBucketDenyCovers(stmt, statements) {
 			publicPolicy = true
 			break
 		}
@@ -319,6 +321,96 @@ func (r *cloudAuditResult) readPostureBucket(o cloudAuditObject) {
 			break
 		}
 	}
+}
+
+func cloudBucketDenyCovers(allow cloudBucketStatement, statements []cloudBucketStatement) bool {
+	for _, deny := range statements {
+		if !strings.EqualFold(deny.Effect, "Deny") {
+			continue
+		}
+		principal := deny.Principal
+		if principals, ok := principal.(map[string]any); ok {
+			principal = principals["AWS"]
+		}
+		wildcard := principal == "*"
+		if values, ok := principal.([]any); ok {
+			for _, value := range values {
+				wildcard = wildcard || value == "*"
+			}
+		}
+		if !wildcard || !cloudBucketExternalDeny(deny.Condition) {
+			continue
+		}
+		if cloudBucketScopeCovers(deny.Action, allow.Action, true) &&
+			cloudBucketScopeCovers(deny.Resource, allow.Resource, false) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloudBucketExternalDeny(condition any) bool {
+	if condition == nil {
+		return true
+	}
+	conditions, ok := condition.(map[string]any)
+	if !ok || len(conditions) != 1 {
+		return false
+	}
+	for operator, value := range conditions {
+		fields, ok := value.(map[string]any)
+		if !ok || len(fields) != 1 {
+			return false
+		}
+		operator = strings.TrimSuffix(strings.ToLower(operator), "ifexists")
+		for key, raw := range fields {
+			switch strings.ToLower(key) {
+			case "aws:principalorgid", "aws:principalaccount", "aws:principalarn", "aws:sourceaccount", "aws:sourcearn", "aws:sourcevpc", "aws:sourcevpce":
+				switch operator {
+				case "stringnotequals", "stringnotlike", "arnnotequals", "arnnotlike":
+					return cloudAuditFixedCondition(raw, false)
+				}
+			case "aws:sourceip":
+				return operator == "notipaddress" && cloudAuditFixedCondition(raw, true)
+			}
+		}
+	}
+	return false
+}
+
+func cloudBucketScopeCovers(denied, allowed json.RawMessage, fold bool) bool {
+	values := func(raw json.RawMessage) []string {
+		var list []string
+		if json.Unmarshal(raw, &list) == nil {
+			return list
+		}
+		var single string
+		if json.Unmarshal(raw, &single) == nil {
+			return []string{single}
+		}
+		return nil
+	}
+	allows, denies := values(allowed), values(denied)
+	for _, a := range allows {
+		if fold {
+			a = strings.ToLower(a)
+		}
+		matched := false
+		for _, d := range denies {
+			if fold {
+				d = strings.ToLower(d)
+			}
+			if d == a || d == "*" || strings.HasSuffix(d, "*") &&
+				!strings.ContainsAny(strings.TrimSuffix(d, "*"), "*?") && strings.HasPrefix(a, strings.TrimSuffix(d, "*")) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return len(allows) > 0
 }
 
 func cloudPostureACL(o cloudAuditObject) bool {
