@@ -115,6 +115,33 @@ func TestCloudAuditProviderExports(t *testing.T) {
 	}
 }
 
+func TestCloudAuditEmptyWrapperDoesNotShadowRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name, events string
+		want         int
+	}{
+		{"empty", `[]`, 1},
+		{"nonempty without findings", `[{"eventName":"ListBuckets"}]`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := putCloudAuditTestFile(t, t.TempDir(), "cloudtrail.json",
+				`{"Events":`+tc.events+`,"Records":[{"eventName":"CreateUser"}]}`)
+			st := NewSourceTracker()
+			var items []EventLogItem
+			WithSourceTracker(st, func() { items = CollectCloudAudit(path, 0) })
+			if len(items) != tc.want {
+				t.Fatalf("got %d findings, want %d", len(items), tc.want)
+			}
+			if tc.want > 0 && (items[0].Category != "CreateUser" || items[0].Channel != "AWS CloudTrail") {
+				t.Fatalf("unexpected finding: %+v", items[0])
+			}
+			if statuses := st.List(); len(statuses) != 1 || statuses[0].Status != SourceRead || statuses[0].Count != tc.want {
+				t.Fatalf("unexpected import status: %+v", statuses)
+			}
+		})
+	}
+}
+
 func TestCloudAuditFailedCallsDistinguishedFromCompletedChanges(t *testing.T) {
 	path := putCloudAuditTestFile(t, t.TempDir(), "cloudtrail.json", `{"Records":[
 		{"eventName":"StopLogging"},

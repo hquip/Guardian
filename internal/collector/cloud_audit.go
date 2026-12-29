@@ -231,7 +231,7 @@ func (r *cloudAuditResult) readValue(dec *json.Decoder, provider string, depth i
 
 func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth int) error {
 	record := make(cloudAuditObject)
-	var wrapped bool
+	var validWrapper, populatedWrapper bool
 	for !r.clipped && !ScanAborted() && dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -255,9 +255,11 @@ func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth 
 			record[key] = field
 			continue
 		}
-		if !wrapped {
+		if !populatedWrapper {
+			recordsBefore := r.records
 			if err := r.readValue(dec, nestedProvider, depth+1, true); err == nil {
-				wrapped = true
+				validWrapper = true
+				populatedWrapper = r.records > recordsBefore
 			} else if err != errCloudAuditFormat {
 				return err
 			}
@@ -274,7 +276,7 @@ func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth 
 	if _, err := dec.Token(); err != nil {
 		return err
 	}
-	if wrapped {
+	if validWrapper {
 		return nil
 	}
 	return r.parseRecord(record, provider)
