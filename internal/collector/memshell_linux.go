@@ -43,6 +43,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 	)
 	var scanned int64
 	var lastErr error
+	regionCapped := 0
 	sc := bufio.NewScanner(maps)
 	for sc.Scan() && scanned < maxScan {
 		fields := strings.Fields(sc.Text())
@@ -62,6 +63,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 		size := end - start
 		if size > maxRegion {
 			size = maxRegion
+			regionCapped++
 		}
 		for off := uint64(0); off < size && scanned < maxScan; {
 			toRead := uint64(len(buf))
@@ -88,6 +90,13 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 			status: SourceHitLimit,
 			bytes:  scanned,
 			detail: fmt.Sprintf("已扫描 %dMB，达到单进程内存扫描上限（可用 -mem-limit 调大）", maxScan/(1024*1024)),
+		}
+	}
+	if regionCapped > 0 {
+		return memScanDiag{
+			status: SourceHitLimit,
+			bytes:  scanned,
+			detail: fmt.Sprintf("有 %d 个内存区超过单区 128MB 上限，尾部未扫描", regionCapped),
 		}
 	}
 	if scanned == 0 && lastErr != nil {

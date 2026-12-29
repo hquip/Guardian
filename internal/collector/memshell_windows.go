@@ -40,6 +40,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 	var mbi memoryBasicInformation
 	var addr uintptr
 	var scanned int64
+	regionCapped := 0
 	for i := 0; i < 200000 && scanned < maxScan; i++ {
 		ret, _, _ := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
 		if ret == 0 || mbi.RegionSize == 0 {
@@ -52,6 +53,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 			region := mbi.RegionSize
 			if region > maxRegion {
 				region = maxRegion
+				regionCapped++
 			}
 			for off := uintptr(0); off < region && scanned < maxScan; {
 				toRead := uintptr(len(buf))
@@ -80,6 +82,13 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 			status: SourceHitLimit,
 			bytes:  scanned,
 			detail: fmt.Sprintf("已扫描 %dMB，达到单进程内存扫描上限（可用 -mem-limit 调大）", maxScan/(1024*1024)),
+		}
+	}
+	if regionCapped > 0 {
+		return memScanDiag{
+			status: SourceHitLimit,
+			bytes:  scanned,
+			detail: fmt.Sprintf("有 %d 个内存区超过单区 128MB 上限，尾部未扫描", regionCapped),
 		}
 	}
 	return memScanDiag{status: SourceRead, bytes: scanned}
