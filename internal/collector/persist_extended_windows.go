@@ -53,6 +53,7 @@ func CollectPersistExtendedWin() []PersistenceItem {
 const winPersistScript = `
 $sy=$env:SystemRoot
 $sam='HKLM:\SAM\SAM\Domains\Account\Users'
+$currentSID=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 function RegRow($kind,$name,$value,$loc,$user){
     [pscustomobject]@{Kind=$kind;Name=$name;Value=[string]$value;Location=$loc;User=$user;SystemRoot=$sy}
 }
@@ -193,6 +194,7 @@ $results=@(
             @{Key='Software\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
             @{Key='Software\Wow6432Node\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
         )){
+            if($sid -eq $currentSID -and $entry.Kind -eq 'run'){ continue }
             $label='HKU\'+$sid+'\'+$entry.Key
             if($entry.Name){ $label+=' ['+$entry.Name+']' }
             ReadSource $label { Values ($base+'\'+$entry.Key) $entry.Kind $sid $entry.Name }
@@ -235,7 +237,7 @@ $results=@(
     $dirs
     foreach($owner in $dirs.Rows){
         $dir=Join-Path $owner.Value 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
-        ReadSource $dir { FolderRead $dir 'startup' $owner.User }
+        if($owner.User -ne $currentSID){ ReadSource $dir { FolderRead $dir 'startup' $owner.User } }
         if(-not $hives.ContainsKey($owner.User)){ continue }
         $key='Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
         $redirect=ReadSource ('HKU\'+$owner.User+'\'+$key+' [Startup]') {
