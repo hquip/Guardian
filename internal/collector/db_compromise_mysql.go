@@ -39,6 +39,7 @@ func collectMySQLCompromise(src SourceScope) []PersistenceItem {
 func (d *dbCheck) mysqlFiles(configs, plugins, logs []string) {
 	var settings []map[string]string
 	datadir := "/var/lib/mysql"
+	basedir := ""
 	if runtime.GOOS == "windows" {
 		datadir = ""
 	}
@@ -51,6 +52,9 @@ func (d *dbCheck) mysqlFiles(configs, plugins, logs []string) {
 		settings = append(settings, cfg)
 		if cfg["datadir"] != "" {
 			datadir = cfg["datadir"]
+		}
+		if cfg["basedir"] != "" {
+			basedir = cfg["basedir"]
 		}
 		if value, found := cfg["secure_file_priv"]; found && value == "" {
 			d.finding(path, "secure_file_priv 为空", "未通过 secure_file_priv 限制服务端文件读写目录", 50)
@@ -65,7 +69,14 @@ func (d *dbCheck) mysqlFiles(configs, plugins, logs []string) {
 			dir = datadir
 		}
 		if value := cfg["plugin_dir"]; value != "" {
-			plugins = append(plugins, dbLogPath(dir, value))
+			pluginBase := cfg["basedir"]
+			if pluginBase == "" {
+				pluginBase = basedir
+			}
+			if pluginBase == "" {
+				pluginBase = dir
+			}
+			plugins = append(plugins, dbLogPath(pluginBase, value))
 		}
 		for _, key := range []string{"general_log_file", "slow_query_log_file", "log_error"} {
 			if !strings.EqualFold(cfg[key], "stderr") {

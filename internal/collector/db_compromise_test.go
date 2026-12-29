@@ -109,6 +109,32 @@ func TestDBMySQL(t *testing.T) {
 	}
 }
 
+func TestDBMySQLRelativePluginDir(t *testing.T) {
+	for _, withBase := range []bool{true, false} {
+		dir := t.TempDir()
+		base := t.TempDir()
+		cfg := "[mysqld]\ndatadir=" + dir + "\nplugin_dir=lib\n"
+		pluginDir := filepath.Join(dir, "lib")
+		if withBase {
+			cfg += "basedir=" + base + "\n"
+			pluginDir = filepath.Join(base, "lib")
+		}
+		if err := os.Mkdir(pluginDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		library := dbFixture(t, filepath.Join(pluginDir, "fixture_udf.so"), "")
+		config := dbFixture(t, filepath.Join(dir, "my.cnf"), cfg)
+		items, statuses := dbCheckFixture(t, "MySQL", func(d *dbCheck) {
+			d.mysqlFiles([]string{config}, nil, nil)
+		})
+		dbAssertState(t, statuses, pluginDir, SourceRead)
+		dbAssertFindings(t, items, "可疑 UDF 库")
+		if len(items) != 1 || items[0].Location != library {
+			t.Fatalf("basedir configured: %t; unexpected plugin findings: %+v", withBase, items)
+		}
+	}
+}
+
 func TestDBRedis(t *testing.T) {
 	dir := t.TempDir()
 	risky := dbFixture(t, filepath.Join(dir, "redis.conf"), `bind 127.0.0.1 ::
