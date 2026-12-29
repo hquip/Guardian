@@ -26,9 +26,10 @@ const auditDir = "/var/log/audit"
 const auditMaxEvents = 40000
 
 var (
-	auditID    = regexp.MustCompile(`audit\(([0-9]+)(?:\.([0-9]{1,9}))?:([0-9]+)\)`)
-	auditField = regexp.MustCompile(`([\w\[\]]+)=("[^"]*"|[^\s]+)`)
-	auditArg   = regexp.MustCompile(`^a([0-9]+)(?:\[([0-9]+)\])?$`)
+	auditID        = regexp.MustCompile(`audit\(([0-9]+)(?:\.([0-9]{1,9}))?:([0-9]+)\)`)
+	auditField     = regexp.MustCompile(`([\w\[\]]+)=("[^"]*"|[^\s]+)`)
+	auditArg       = regexp.MustCompile(`^a([0-9]+)(?:\[([0-9]+)\])?$`)
+	auditAddUserOp = regexp.MustCompile(`(?:^|[\s'])op=(?:"(?:add-user|adding user)"|(?:add-user|adding user))(?:\s+\w+=|'?\s*$)`)
 )
 
 type auditEvent struct {
@@ -40,6 +41,7 @@ type auditEvent struct {
 	paths                map[int]string
 	cwd, title, userType string
 	exec                 bool
+	addsUser             bool
 }
 
 func (e *auditEvent) newerThan(other *auditEvent) bool {
@@ -131,7 +133,7 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 			}
 			recordType, _, _ := strings.Cut(strings.TrimPrefix(line, "type="), " ")
 			switch recordType {
-			case "SYSCALL", "EXECVE", "CWD", "PATH", "PROCTITLE", "USER_AUTH", "USER_LOGIN", "USER_CMD":
+			case "SYSCALL", "EXECVE", "CWD", "PATH", "PROCTITLE", "USER_AUTH", "USER_LOGIN", "USER_CMD", "ADD_USER":
 			default:
 				return true
 			}
@@ -359,6 +361,9 @@ func (e *auditEvent) addRecord(kind, line string) {
 		e.paths[i] = decodeAuditValue(fields["name"])
 	case "PROCTITLE":
 		e.title = decodeAuditValue(fields["proctitle"])
+	case "ADD_USER":
+		e.user, e.userType = fields, kind
+		e.addsUser = auditAddUserOp.MatchString(line)
 	default:
 		e.user, e.userType = fields, kind
 	}
@@ -447,6 +452,10 @@ func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 				r.add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
 				cat = "可疑 execve"
 			}
+		}
+		if e.userType == "ADD_USER" && e.addsUser && e.user["res"] == "success" {
+			r.add(40, "auditd 记录到新建用户")
+			cat = "新建用户"
 		}
 		if cat == "" && (e.user["res"] == "failed" || e.user["res"] == "failure") &&
 			(e.userType == "USER_AUTH" || e.userType == "USER_LOGIN") {

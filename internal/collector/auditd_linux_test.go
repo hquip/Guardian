@@ -252,3 +252,48 @@ func TestCompressedAuditRotations(t *testing.T) {
 		})
 	}
 }
+
+func TestAuditAccountCreationAttribution(t *testing.T) {
+	dir := t.TempDir()
+	data := `type=ADD_USER msg=audit(1700000000.125:44): pid=42 uid=0 auid=1000 msg='op=add-user acct="operator" exe="/usr/sbin/useradd" addr=203.0.113.9 res=success'` + "\n" +
+		`type=ADD_USER msg=audit(1700000001.125:45): pid=43 uid=0 auid=1000 msg='op=add-user acct="other" exe="/usr/sbin/useradd" addr=203.0.113.9 res=failed'` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := auditLogFindings(readAuditEvents(dir, time.Time{}, SourceScope{}), SourceScope{})
+	if len(got) != 1 || got[0].Category != "新建用户" {
+		t.Fatalf("unexpected findings: %+v", got)
+	}
+	creator := accountCreator(got[0].Detail)
+	if creator.auid != "1000" || creator.ip.String() != "203.0.113.9" || creator.actor != "" {
+		t.Fatalf("incorrect audit attribution: %+v", creator)
+	}
+}
+
+func TestAuditAddUserOperations(t *testing.T) {
+	for _, tt := range []struct {
+		op   string
+		want bool
+	}{
+		{"add-user", true},
+		{"adding user", true},
+		{`"adding user"`, true},
+		{"add-user-to-group", false},
+		{"adding user to group", false},
+		{"adding user to shadow group", false},
+		{"", false},
+	} {
+		t.Run(tt.op, func(t *testing.T) {
+			e := &auditEvent{at: time.Unix(1700000000, 0)}
+			line := `type=ADD_USER msg=audit(1700000000.0:44): pid=42 msg='`
+			if tt.op != "" {
+				line += "op=" + tt.op + " "
+			}
+			e.addRecord("ADD_USER", line+`acct="operator" res=success'`)
+			got := auditLogFindings([]*auditEvent{e}, SourceScope{})
+			if (len(got) == 1 && got[0].Category == "新建用户") != tt.want {
+				t.Fatalf("unexpected findings: %+v", got)
+			}
+		})
+	}
+}
