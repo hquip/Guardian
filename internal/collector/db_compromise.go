@@ -395,6 +395,9 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 	switch {
 	case stdout.hit || stderr.hit:
 		d.src.HitLimit(source, stdout.buf.Len(), "数据库客户端达到输出字节上限")
+		if names[0] == "journalctl" {
+			return output, false
+		}
 		return "", false
 	case optionalFlag != "" && strings.Contains(failure, "unrecognized option") && strings.Contains(failure, optionalFlag):
 		return d.cli(source, names, fallback, dropEnv)

@@ -46,15 +46,14 @@ func (d *dbCheck) mysqlJournal() {
 	const source = "journalctl: mysql / mysqld / mariadb"
 	output, ok := d.cli(source, []string{"journalctl"},
 		[]string{"--system", "-u", "mysql.service", "-u", "mysqld.service", "-u", "mariadb.service", "--no-pager", "-n", "500", "-o", "cat"}, nil)
-	if !ok {
-		return
-	}
 	content := strings.TrimRight(output, "\r\n")
-	lines := 0
-	if content != "" {
-		lines = strings.Count(content, "\n") + 1
+	if ok {
+		lines := 0
+		if content != "" {
+			lines = strings.Count(content, "\n") + 1
+		}
+		d.src.Read(source, lines, "最近最多 500 条系统服务日志")
 	}
-	d.src.Read(source, lines, "最近最多 500 条系统服务日志")
 	d.matchDBLog(source, content, mysqlLogSignals, mysqlAuthFailure)
 }
 
@@ -231,7 +230,7 @@ func (d *dbCheck) mysqlRuntime() {
 		d.countFinding(source, q.source, q.reason, q.score, output)
 	}
 	const userSource = "mysql CLI: mysql.user"
-	const remote = " WHERE LOWER(Host) NOT IN ('localhost','::1','') AND Host NOT REGEXP '^127([.][0-9]{1,3}){3}$'"
+	const remote = " WHERE LOWER(Host) NOT IN ('localhost','::1') AND Host NOT REGEXP '^127([.][0-9]{1,3}){3}$'"
 	const users = "SELECT HEX(CONCAT(User, '@', Host)), Super_priv, File_priv, Grant_priv FROM mysql.user " +
 		remote + " AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')"
 	if lockFilter, ok := d.mysqlAccountLockFilter(query); ok {
@@ -372,6 +371,7 @@ func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, boo
 	const sql = "SELECT CASE " +
 		"WHEN EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='account_locked') THEN 'column' " +
 		"WHEN VERSION() LIKE '%MariaDB%' AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='global_priv') THEN 'mariadb' " +
+		"WHEN EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='is_role') THEN 'roles_only' " +
 		"ELSE 'unavailable' END"
 	output, ok := query(source, sql)
 	if !ok {
@@ -383,8 +383,11 @@ func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, boo
 		return " AND account_locked <> 'Y'", true
 	case "mariadb":
 		d.src.Read(source, 1, "")
-		return " AND NOT EXISTS (SELECT 1 FROM mysql.global_priv g WHERE g.User = mysql.user.User AND g.Host = mysql.user.Host " +
+		return " AND is_role <> 'Y' AND NOT EXISTS (SELECT 1 FROM mysql.global_priv g WHERE g.User = mysql.user.User AND g.Host = mysql.user.Host " +
 			"AND JSON_UNQUOTE(JSON_EXTRACT(g.Priv, '$.account_locked')) = 'true')", true
+	case "roles_only":
+		d.src.Read(source, 1, "当前版本未提供账号锁定字段")
+		return " AND is_role <> 'Y'", true
 	case "unavailable":
 		d.src.Read(source, 0, "当前版本未提供账号锁定字段")
 		return "", true
