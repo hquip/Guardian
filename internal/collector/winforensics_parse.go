@@ -746,17 +746,17 @@ func usnItem(name, reason, stamp string, mask uint32) (ExecArtifactItem, bool) {
 const (
 	winUSNReadBudget = 8 << 20
 	winUSNReadBuffer = 128 << 10
+	winUSNRecentSpan = (winUSNReadBudget - winUSNReadBuffer) / 2
 )
 
 func recentUSNStart(first, next uint64) uint64 {
-	if next <= first || next-first <= winUSNReadBudget {
+	if next <= first || next-first <= winUSNRecentSpan {
 		return first
 	}
-	// NTFS journal records do not span 4 KiB blocks. Leave room for the
-	// continuation USNs returned at the start of each read buffer.
+	// Journal offsets are not output byte counts: v3 can expand on-disk
+	// records (128-bit file IDs), and each read adds a continuation USN.
 	const block = 4096
-	start := next - (winUSNReadBudget - winUSNReadBuffer)
-	return (start + block - 1) &^ (block - 1)
+	return (next - winUSNRecentSpan + block - 1) &^ (block - 1)
 }
 
 func parseUSNRecords(data []byte) (items []ExecArtifactItem, count int, valid bool) {

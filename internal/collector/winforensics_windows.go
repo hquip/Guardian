@@ -327,7 +327,8 @@ func collectUSNJournal() []ExecArtifactItem {
 	// FSCTL_READ_USN_JOURNAL uses METHOD_NEITHER and validates buffer alignment.
 	buf := makeWinUSNReadBuffer()
 	deadline := time.Now().Add(15 * time.Second)
-	for current, bytesRead := start, 0; current < end; {
+	current := start
+	for bytesRead := 0; current < end; {
 		if bytesRead >= winUSNReadBudget || time.Now().After(deadline) {
 			limit = "达到 USN 日志的读取时间/字节上限"
 			break
@@ -335,8 +336,14 @@ func collectUSNJournal() []ExecArtifactItem {
 		in.start = current
 		if err := windows.DeviceIoControl(handle, readUSN, (*byte)(unsafe.Pointer(&in)), inputSize, &buf[0], uint32(len(buf)), &n, nil); err != nil {
 			if current == start && start != first && errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-				start, current = first, first
-				continue
+				// An aligned offset may still be rejected; retry at the tail,
+				// not at the oldest records where the byte budget can run out.
+				const block = 4096
+				tail := (end - 1) &^ uint64(block-1)
+				if tail > start {
+					start, current = tail, tail
+					continue
+				}
 			}
 			recordWinArtifactError(src, path, err)
 			return out
@@ -356,9 +363,9 @@ func collectUSNJournal() []ExecArtifactItem {
 		}
 	}
 	if limit != "" {
-		src.HitLimit(path, count, limit)
+		src.HitLimit(path, count, fmt.Sprintf("%s；未到达查询时的日志末尾（%#x / %#x）", limit, current, end))
 	} else if start > first {
-		src.HitLimit(path, count, "达到 USN 日志的读取字节上限，仅采集最近的记录")
+		src.HitLimit(path, count, fmt.Sprintf("仅采集最近的记录；已到达查询时的日志末尾（%#x）", end))
 	} else {
 		src.Read(path, count, "NTFS USN v2/v3 记录")
 	}

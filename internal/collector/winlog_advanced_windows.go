@@ -189,7 +189,7 @@ func wlDetectExplicitCred(evts []rawWinEvent, host string) []EventLogItem {
 	return out
 }
 
-// ── 4672：敏感权限分配（按账户聚合，SeDebugPrivilege 升高危）──
+// ── 4672：敏感权限分配（按账户聚合）──
 func wlDetectSensitivePriv(evts []rawWinEvent) []EventLogItem {
 	type agg struct {
 		ev    rawWinEvent
@@ -221,7 +221,7 @@ func wlDetectSensitivePriv(evts []rawWinEvent) []EventLogItem {
 		acct := wlData(a.ev, "SubjectUserName")
 		score, note := 35, ""
 		if a.debug {
-			score, note = 60, " [含 SeDebugPrivilege，常见于凭据转储/进程注入]"
+			score, note = 45, " [令牌含 SeDebugPrivilege，不代表已使用该权限]"
 		}
 		out = append(out, wlItem(a.ev, "敏感权限分配", score,
 			fmt.Sprintf("敏感权限分配：%s 共 %d 次%s（4672）", acct, a.n, note)))
@@ -495,6 +495,10 @@ func wlAdminGroupSID(sid string) bool {
 	return false
 }
 
+func wlLocalSystem(e rawWinEvent) bool {
+	return strings.EqualFold(wlData(e, "SubjectUserSid"), "S-1-5-18")
+}
+
 // ── 4732：账户加入本地组（特权组用 SID 判定 → 提权信号）──
 func wlDetectAdminGroupAdd(evts []rawWinEvent) []EventLogItem {
 	var out []EventLogItem
@@ -512,6 +516,9 @@ func wlDetectAdminGroupAdd(evts []rawWinEvent) []EventLogItem {
 		score, tail := 35, ""
 		if admin {
 			score, tail = 70, " — 特权组提权(T1098)"
+			if wlLocalSystem(e) {
+				score, tail = 45, " — 本地 SYSTEM 修改特权组，需核实是否为部署或维护"
+			}
 		}
 		gname := grp
 		if gname == "" {

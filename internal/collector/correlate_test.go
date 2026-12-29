@@ -53,7 +53,7 @@ func TestCollectCorrelationsWindows(t *testing.T) {
 			Persistence: []PersistenceItem{{Category: winPipeCategory, Name: "msagent_example", RiskLevel: RiskHigh}},
 			NetRecon:    []NetReconItem{{Kind: "SMB", Value: "203.0.113.9", RiskLevel: RiskMedium}}}, RiskMedium},
 		{"Windows 落地执行与持久化/反取证关联", ScanResult{
-			ExecArtifacts: []ExecArtifactItem{{Source: "$MFT", Name: "example.exe", RiskLevel: RiskLow}},
+			ExecArtifacts: []ExecArtifactItem{{Source: "$MFT", Name: "example.exe", Detail: `C:\Temp\example.exe；NTFS timestamps`, RiskLevel: RiskLow}},
 			Processes:     []ProcessInfo{{Name: "example.exe", Exe: `C:\Temp\example.exe`, RiskLevel: RiskMedium}}}, RiskHigh},
 	}
 	for _, rule := range rules {
@@ -112,16 +112,27 @@ func TestCollectCorrelationsWindowsSpacedExecutableName(t *testing.T) {
 	}{
 		{"process path", ScanResult{Processes: []ProcessInfo{{Exe: path, RiskLevel: RiskMedium}}}, RiskHigh},
 		{"persistence command", ScanResult{Persistence: []PersistenceItem{{Command: `"` + path + `" --run`, RiskLevel: RiskMedium}}}, RiskHigh},
+		{"different path", ScanResult{Processes: []ProcessInfo{{Exe: `C:\Downloads\my tool.exe`, RiskLevel: RiskMedium}}}, RiskMedium},
 		{"partial name", ScanResult{Processes: []ProcessInfo{{Exe: path + ".bak", RiskLevel: RiskMedium}}}, RiskMedium},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.result.Host.OS = "windows"
-			tc.result.ExecArtifacts = []ExecArtifactItem{{Source: "$MFT", Name: `C:\Downloads\My Tool.exe`, RiskLevel: RiskLow}}
+			tc.result.ExecArtifacts = []ExecArtifactItem{{Source: "$MFT", Name: path, RiskLevel: RiskLow}}
 			if got := CollectCorrelations(&tc.result); len(got) != 1 || got[0].RiskLevel != tc.want ||
 				got[0].Category != "Windows 落地执行与持久化/反取证关联" {
 				t.Fatalf("want %s execution correlation, got %+v", tc.want, got)
 			}
 		})
+	}
+}
+
+func TestWindowsExecutionBasenameOnly(t *testing.T) {
+	r := ScanResult{Host: HostInfo{OS: "windows"},
+		ExecArtifacts: []ExecArtifactItem{{Source: "USN日志", Name: "setup.exe", Detail: "NTFS USN: Reason=0x00001000", RiskLevel: RiskLow}},
+		Persistence:   []PersistenceItem{{Command: `"C:\Program Files\Product\setup.exe" --configure`, RiskLevel: RiskMedium}},
+	}
+	if got := CollectCorrelations(&r); len(got) != 1 || got[0].RiskLevel != RiskMedium {
+		t.Fatalf("basename alone is not sufficient for High: %+v", got)
 	}
 }
 

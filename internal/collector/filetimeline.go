@@ -398,7 +398,7 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	// 解包和构建产物也会叠加弱信号；时间线保留证据与可信排序，但高危须有更明确的指标。
 	clearTimestampAnomaly := epochLike(times.Mod) || times.Mod.After(now.Add(timestompClockSkew)) ||
 		(plausible(times.Mod) && plausible(times.Change) && times.Mod.Sub(times.Change) > timestompInverseGap)
-	if runtime.GOOS == "linux" && item.RiskLevel == RiskHigh && !disguise && !webScript && !minerHit && !clearTimestampAnomaly {
+	if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && item.RiskLevel == RiskHigh && !disguise && !webScript && !minerHit && !clearTimestampAnomaly {
 		item.evidenceScore = item.RiskScore
 		item.RiskScore = psRiskHighMin - 1
 		item.RiskLevel = levelFromScore(item.RiskScore)

@@ -803,10 +803,16 @@ func corrWindowsExecution(artifacts []ExecArtifactItem, suspicious []string, add
 		if candidate == "" {
 			candidate, context = detail, suspicious[0]
 		}
-		name := strings.ToLower(winBase(a.Name))
+		path := winEvidencePath(a.Name)
+		if !corrWindowsDrivePath(path) {
+			path, _, _ = strings.Cut(winEvidencePath(a.Detail), "；")
+		}
+		if !corrWindowsDrivePath(path) {
+			continue
+		}
 		for _, s := range suspicious {
-			if corrWindowsBasenameIn(strings.ToLower(s), name) {
-				add(75, category, detail+"；"+corrSample(s), "可疑取证工件与持久化或进程使用同名文件；需核实路径及时间")
+			if corrWindowsPathIn(winEvidencePath(s), path) {
+				add(75, category, detail+"；"+corrSample(s), "可疑取证工件与持久化或进程使用相同绝对路径；需核实时间")
 				return
 			}
 		}
@@ -816,15 +822,19 @@ func corrWindowsExecution(artifacts []ExecArtifactItem, suspicious []string, add
 	}
 }
 
-func corrWindowsBasenameIn(context, name string) bool {
-	const delimiters = " \"'\\/:;=\t"
-	for start := 0; name != "" && start < len(context); {
-		offset := strings.Index(context[start:], name)
+func corrWindowsDrivePath(path string) bool {
+	return len(path) > 3 && path[0] >= 'a' && path[0] <= 'z' && path[1:3] == `:\`
+}
+
+func corrWindowsPathIn(context, path string) bool {
+	const delimiters = " \"';=\t"
+	for start := 0; path != "" && start < len(context); {
+		offset := strings.Index(context[start:], path)
 		if offset < 0 {
 			break
 		}
 		i := start + offset
-		end := i + len(name)
+		end := i + len(path)
 		if (i == 0 || strings.IndexByte(delimiters, context[i-1]) >= 0) &&
 			(end == len(context) || strings.IndexByte(delimiters, context[end]) >= 0) {
 			return true

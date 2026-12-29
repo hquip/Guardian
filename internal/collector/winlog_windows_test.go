@@ -46,6 +46,32 @@ func TestCollectEventLogsNoFindings(t *testing.T) {
 	}
 }
 
+func TestWindowsAccountAuditContext(t *testing.T) {
+	empty := func() []EventLogItem { return nil }
+	for _, tc := range []struct {
+		name string
+		id   int
+		data map[string]string
+		want RiskLevel
+	}{
+		{"system creates account", 4720, map[string]string{"SubjectUserSid": "S-1-5-18"}, RiskMedium},
+		{"operator creates account", 4720, map[string]string{"SubjectUserSid": "S-1-5-21-1-2-3-1000"}, RiskHigh},
+		{"system provisioning administrators", 4732, map[string]string{"SubjectUserSid": "S-1-5-18", "TargetSid": "S-1-5-32-544"}, RiskMedium},
+		{"operator escalates to administrators", 4732, map[string]string{"TargetSid": "S-1-5-32-544"}, RiskHigh},
+		{"ordinary security group", 4728, map[string]string{"TargetSid": "S-1-5-21-1-2-3-513"}, RiskMedium},
+		{"domain administrators", 4728, map[string]string{"TargetSid": "S-1-5-21-1-2-3-512"}, RiskHigh},
+		{"ordinary token with debug privilege", 4672, map[string]string{"SubjectUserName": "operator", "PrivilegeList": "SeDebugPrivilege"}, RiskMedium},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectEventLogs([]rawWinEvent{{ID: tc.id, Channel: "Security", Data: tc.data}}, empty, empty, empty,
+				func(int) (EventLogItem, bool) { return EventLogItem{}, false })
+			if len(got) != 1 || got[0].RiskLevel != tc.want {
+				t.Fatalf("want one %s event, got %+v", tc.want, got)
+			}
+		})
+	}
+}
+
 func TestCollectEventLogsCorrelatesBurstBeforeSuccessfulLogin(t *testing.T) {
 	data := map[string]string{"TargetUserName": "user", "IpAddress": "192.0.2.10", "LogonType": "3"}
 	raw := make([]rawWinEvent, 0, 7)

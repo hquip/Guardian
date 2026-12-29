@@ -76,7 +76,19 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 				Detail:   cleanWinMsg(e.Msg),
 			}
 			var r riskAccumulator
-			r.add(meta.score, meta.reason)
+			score, reason := meta.score, meta.reason
+			switch id {
+			case 4720:
+				if wlLocalSystem(e) {
+					score, reason = 35, "本地 SYSTEM 创建了用户账户（4720），需核实是否为部署或维护"
+				}
+			case 4728, 4756:
+				if !wlAdminGroupSID(wlData(e, "TargetSid")) && !wlAdminGroupRE.MatchString(wlData(e, "TargetUserName")) {
+					score, reason = 35, "用户加入安全组，未发现已知特权组标识"
+					item.Category = "加入安全组"
+				}
+			}
+			r.add(score, reason)
 			item.RiskLevel, item.RiskScore, item.RiskReasons = r.result()
 			out = append(out, item)
 		}
@@ -296,7 +308,9 @@ function _query($filter,$max){
     } finally { $c.Count += [Math]::Min($n,$max) }
 }
 function _q($log,$ids,$max){ _query @{LogName=$log; Id=$ids} $max }
-` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{ _emit $_ @{} }
+` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{
+    if($_.Id -in @(4720,4728,4756)){ _emit $_ (_nd $_) } else { _emit $_ @{} }
+}
 _q 'Security' @(4732) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4738,4742) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4648) 400 | %{ _emit $_ (_nd $_) }

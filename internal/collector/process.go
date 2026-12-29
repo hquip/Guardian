@@ -113,7 +113,7 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 	// 只保留少量、定向命中的高危信号。
 	anomalous := 0
 	for _, r := range results {
-		if r.score > 0 {
+		if r.score >= psRiskHighMin {
 			anomalous++
 		}
 	}
@@ -125,7 +125,10 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 			continue
 		}
 		p := &procs[i]
-		if systemic {
+		if r.score < psRiskHighMin {
+			p.RiskScore = max(p.RiskScore, r.score)
+			p.RiskReasons = append(p.RiskReasons, r.reasons...)
+		} else if systemic {
 			// 环境性广泛注入：降为「关注」并注明原因，不逐条升高危。
 			p.RiskScore += 10
 			p.RiskReasons = append(p.RiskReasons, r.reasons...)
