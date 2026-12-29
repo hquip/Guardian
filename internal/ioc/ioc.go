@@ -306,6 +306,12 @@ func ApplyWhitelist(res *collector.ScanResult, wl Set) int {
 			clear(&a.RiskLevel, &a.RiskScore, &a.RiskReasons)
 		}
 	}
+	for i := range res.EventLogs {
+		e := &res.EventLogs[i]
+		if matchHiddenCommand(wl, e.HiddenCommandContains) {
+			clear(&e.RiskLevel, &e.RiskScore, &e.RiskReasons)
+		}
+	}
 	for i := range res.FileTimeline {
 		f := &res.FileTimeline[i]
 		if hashHit(f.SHA256) || matchText(wl, f.Path) != "" {

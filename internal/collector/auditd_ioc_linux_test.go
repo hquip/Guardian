@@ -89,6 +89,15 @@ func TestRedactedAuditCommandMatchesIOCWithoutDisclosure(t *testing.T) {
 			check("AI report JSON", body, err)
 			body, err = ai.HTML(rep)
 			check("AI report HTML", body, err)
+
+			if got := ioc.ApplyWhitelist(&scan, ioc.Parse("absent-fixture.example")); got != 0 || scan.EventLogs[0].RiskLevel != collector.RiskHigh {
+				t.Fatalf("unrelated whitelist changed a finding: %d hits", got)
+			}
+			if got := ioc.ApplyWhitelist(&scan, ioc.Parse(indicator)); got != 1 || scan.EventLogs[0].RiskLevel != collector.RiskInfo || scan.EventLogs[0].RiskScore != 0 {
+				t.Fatalf("expected the whitelisted audit IOC to be downgraded, got %d hits", got)
+			}
+			body, err = json.Marshal(scan)
+			check("whitelisted scan JSON", body, err)
 		})
 	}
 }
