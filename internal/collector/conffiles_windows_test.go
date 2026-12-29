@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPerDrivePatterns(t *testing.T) {
@@ -237,12 +238,13 @@ func TestCollectWebServerLogsEndToEnd(t *testing.T) {
 		}
 	}
 	// 三个位置分别对应清单里三条不同形态的模式：固定目录、带版本号目录、按日期切分。
+	now := time.Now().Add(-time.Hour).Format("2006-01-02 15:04:05")
 	mk(`nginx\logs\error.log`,
-		"2026/08/27 10:00:01 [error] PHP Warning: eval() in /www/x.php\n")
+		now+" [error] PHP Warning: eval() in /www/x.php\n")
 	mk(`Program Files\Apache Software Foundation\Tomcat 9.0\logs\catalina.2026-08-27.log`,
-		"2026-08-27 10:00:02 ERROR 哥斯拉 payload decrypt failed\n")
+		now+" ERROR 哥斯拉 payload decrypt failed\n")
 	mk(`phpstudy_pro\Extensions\Nginx1.15.11\logs\error_8080.log`,
-		"2026/08/27 10:00:03 [error] shell_exec() has been disabled\n")
+		now+" [error] shell_exec() has been disabled\n")
 
 	saved := winWebDrives
 	winWebDrives = []string{root}

@@ -77,14 +77,11 @@ var winAbsErrLogPatterns = []string{
 // Web 访问日志（IIS W3C / nginx combined）由跨平台 weblog.go 负责，这里补的是
 // 错误日志与中间件日志——Webshell 报错、反序列化异常栈、内存马注入痕迹在那里才看得到。
 func CollectWebServerLogs(days int) []EventLogItem {
-	var out []EventLogItem
-	out = append(out, scanLogSignatures(webErrorLogSpec(
+	scope := SourceFor(DimLogAudit, partWebSrvLog)
+	return collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{}),
 		expandLogGlobs(dedupPaths(winAbsErrLogPatterns, perDrivePatterns(winErrLogPatterns))),
-	))...)
-	out = append(out, scanLogSignatures(middlewareLogSpec(
 		expandLogGlobs(perDrivePatterns(winMiddlewareLogPatterns)),
-	))...)
-	return out
+		scope)
 }
 
 // perDrivePatterns 给每条相对模式补上盘符前缀，展开成逐盘的完整模式。

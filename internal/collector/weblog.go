@@ -5,9 +5,12 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"io"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -104,6 +107,7 @@ const (
 	weblogMaxLinesPerFile = 400000 // 单文件解析行数上限，防超大日志拖慢
 	weblogMaxFiles        = 60     // 解析文件数上限
 	weblogMaxItems        = 200    // 上报条数上限
+	webURIMaxClients      = 50000
 )
 
 // reAccess 解析 Apache/Nginx/Tomcat/Lighttpd 的 combined/common 日志：
@@ -270,6 +274,18 @@ type webLogAgg struct {
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
 // 对 Webshell·敏感路径的访问 / SQL 注入·路径穿越特征，作为可疑来源上报。
 func CollectWebAccessLog(days int) []WebLogItem {
+	scope := SourceFor(DimWebLog, partAccessLog)
+	d := discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{})
+	roots := d.roots
+	for _, p := range webRoots {
+		if filepath.IsAbs(p) {
+			roots = append(roots, middlewareRoot{directory: p})
+		}
+	}
+	return collectWebAccessLog(days, dedupPaths(d.accessLogs, weblogPaths()), roots, scope)
+}
+
+func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope SourceScope) []WebLogItem {
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
 	days = effectiveDays(days, 0)
@@ -277,16 +293,20 @@ func CollectWebAccessLog(days int) []WebLogItem {
 	if days > 0 { // 仅「近N天」时按时间截断；days<=0 解析全部
 		cutoff = time.Now().AddDate(0, 0, -days)
 	}
-	files := weblogPaths()
-	if len(files) > weblogMaxFiles {
-		files = files[:weblogMaxFiles]
-	}
+	files = selectWebLogFiles(files, weblogMaxFiles, time.Time{}, scope, partAccessLog)
+	roots = existingMiddlewareRoots(roots)
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
+	type request struct{ ip, uri string }
+	type sighting struct{ log, time string }
+	requests := map[request]sighting{}
+	hits := map[string]int{}
+	uriLimit := false
 
 	for _, fp := range files {
 		rc, err := openWebLog(fp)
 		if err != nil {
+			recordWebLogError(scope, fp, 0, err)
 			continue
 		}
 		sc := bufio.NewScanner(rc)
@@ -327,6 +347,19 @@ func CollectWebAccessLog(days int) []WebLogItem {
 				a.ua = ua
 			}
 			a.paths[path] = true
+			if status == "200" && len(roots) > 0 {
+				if uri := webDiskURI(path); uri != "" {
+					k := request{ip, uri}
+					if _, seen := requests[k]; seen || len(requests) < webURIMaxClients {
+						requests[k] = sighting{fp, tm}
+						if hits[uri] < 3 {
+							hits[uri]++
+						}
+					} else {
+						uriLimit = true
+					}
+				}
+			}
 			if len(status) == 3 && status[0] == '4' {
 				a.bad4xx++
 			}
@@ -347,12 +380,42 @@ func CollectWebAccessLog(days int) []WebLogItem {
 				}
 			}
 		}
+		switch {
+		case lines > weblogMaxLinesPerFile:
+			scope.HitLimit(fp, weblogMaxLinesPerFile, "访问日志行数达到上限")
+		case sc.Err() != nil:
+			recordWebLogError(scope, fp, lines, sc.Err())
+		default:
+			scope.Read(fp, lines, "访问日志已读取")
+		}
 		rc.Close()
+	}
+	if uriLimit {
+		scope.HitLimit("日志-磁盘交叉比对", len(requests), "来源与 URI 组合数达到上限")
+	}
+	missing := map[string]bool{}
+	for uri, n := range hits {
+		if n >= 3 && missingWebURI(uri, roots) {
+			missing[uri] = true
+		}
+	}
+	samples := map[string]string{}
+	for req, seen := range requests {
+		picked := samples[req.ip]
+		if missing[req.uri] && (picked == "" || webDiskRisk(req.uri) > webDiskRisk(picked) ||
+			(webDiskRisk(req.uri) == webDiskRisk(picked) && req.uri < picked)) {
+			samples[req.ip] = req.uri
+			a := aggs[req.ip]
+			a.suspPath, a.lastTime, source[req.ip] = req.uri, seen.time, seen.log
+		}
 	}
 
 	var out []WebLogItem
 	for ip, a := range aggs {
 		var r riskAccumulator
+		if uri := samples[ip]; uri != "" {
+			r.add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
+		}
 		if a.scanner {
 			r.add(60, "扫描/攻击工具 UA: "+a.ua)
 		}
@@ -395,13 +458,77 @@ func CollectWebAccessLog(days int) []WebLogItem {
 		out = append(out, item)
 	}
 
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].RiskScore > out[j-1].RiskScore; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RiskScore != out[j].RiskScore {
+			return out[i].RiskScore > out[j].RiskScore
 		}
-	}
+		return out[i].ClientIP < out[j].ClientIP
+	})
 	if len(out) > weblogMaxItems {
+		scope.HitLimit(partAccessLog, weblogMaxItems, "风险条目达到上报上限")
 		out = out[:weblogMaxItems]
 	}
 	return out
+}
+
+func webDiskURI(raw string) string {
+	if !strings.HasPrefix(raw, "/") || len(raw) > 8192 {
+		return ""
+	}
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || strings.ContainsAny(u.Path, "\\:\x00\r\n") || path.Clean(u.Path) != u.Path {
+		return ""
+	}
+	switch strings.ToLower(u.Path) {
+	case "/", "/health", "/healthz", "/ready", "/readyz", "/livez", "/status", "/metrics", "/favicon.ico", "/robots.txt":
+		return ""
+	}
+	return u.Path
+}
+
+func webDiskRisk(uri string) int {
+	switch strings.ToLower(path.Ext(uri)) {
+	case ".jsp", ".jspx", ".php", ".asp", ".aspx", ".ashx", ".asmx", ".do", ".action", ".phtml":
+		return 60
+	}
+	return 35
+}
+
+func existingMiddlewareRoots(roots []middlewareRoot) []middlewareRoot {
+	var out []middlewareRoot
+	seen := map[[2]string]bool{}
+	for _, root := range roots {
+		key := [2]string{pathKey(root.directory), root.mount}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		fi, err := os.Stat(root.directory)
+		if err == nil && fi.IsDir() {
+			out = append(out, root)
+		} else if err != nil && !os.IsNotExist(err) {
+			// 不可验证的目录不能当作「磁盘无对应文件」。
+			out = append(out, root)
+		}
+	}
+	return out
+}
+
+func missingWebURI(uri string, roots []middlewareRoot) bool {
+	applicable := false
+	for _, root := range roots {
+		rel := uri
+		if root.mount != "" {
+			if uri != root.mount && !strings.HasPrefix(uri, root.mount+"/") {
+				continue
+			}
+			rel = strings.TrimPrefix(uri, root.mount)
+		}
+		applicable = true
+		p := filepath.Join(root.directory, filepath.FromSlash(strings.TrimPrefix(rel, "/")))
+		if _, err := os.Stat(p); err == nil || !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return applicable
 }

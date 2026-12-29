@@ -8,12 +8,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"guardian/internal/buildinfo"
+)
+
+const (
+	evidenceMaxFileSize   = 50 << 20
+	evidenceMaxPerLogKind = 12
 )
 
 // evidenceTargets 证据采集的关键文件（日志、账号、SSH、持久化配置、shell 历史）。
@@ -38,7 +44,54 @@ func evidenceTargets() []string {
 		t = append(t, filepath.Join(home, ".bash_history"), filepath.Join(home, ".zsh_history"),
 			filepath.Join(home, ".ssh", "authorized_keys"), filepath.Join(home, ".ssh", "known_hosts"))
 	}
-	return t
+	return dedupPaths(t, middlewareEvidenceTargets(discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{})))
+}
+
+func middlewareEvidenceTargets(d middlewareDiscovery) []string {
+	var out []string
+	var keyConfigs, otherConfigs []string
+	for _, p := range d.configs {
+		switch filepath.Base(p) {
+		case "nginx.conf", "apache2.conf", "httpd.conf", "server.xml", "tomcat-users.xml", "web.xml", "logging.properties",
+			"applicationHost.config", "php.ini", "php-fpm.conf":
+			keyConfigs = append(keyConfigs, p)
+		default:
+			otherConfigs = append(otherConfigs, p)
+		}
+	}
+	for _, paths := range [][]string{dedupPaths(keyConfigs, otherConfigs), d.accessLogs, d.errorLogs, d.tomcatLogs} {
+		added := 0
+		for _, p := range paths {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= evidenceMaxFileSize {
+				out = append(out, p)
+				added++
+				if added == evidenceMaxPerLogKind {
+					break
+				}
+			}
+		}
+	}
+	return dedupPaths(out)
+}
+
+func readEvidenceFile(path string, target os.FileInfo) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > evidenceMaxFileSize || os.SameFile(fi, target) {
+		return nil, nil, fmt.Errorf("跳过非常规、超限或输出文件")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, evidenceMaxFileSize+1))
+	if err == nil && len(data) > evidenceMaxFileSize {
+		err = fmt.Errorf("证据文件超过大小限制")
+	}
+	return data, fi, err
 }
 
 // CollectEvidence 把关键取证文件打包为 tar.gz 并生成 SHA256 清单(MANIFEST.txt)，
@@ -47,11 +100,18 @@ func CollectEvidence(outPath string) (string, error) {
 	if outPath == "" {
 		outPath = "guardian-evidence-" + time.Now().Format("20060102-150405") + ".tar.gz"
 	}
-	f, err := os.Create(outPath)
+	f, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return "", err
+	}
+	target, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
 	gz := gzip.NewWriter(f)
 	defer gz.Close()
 	tw := tar.NewWriter(gz)
@@ -74,10 +134,10 @@ func CollectEvidence(outPath string) (string, error) {
 		}
 		seen[p] = true
 		fi, err := os.Stat(p)
-		if err != nil || fi.IsDir() {
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() > evidenceMaxFileSize {
 			continue
 		}
-		data, err := os.ReadFile(p)
+		data, fi, err := readEvidenceFile(p, target)
 		if err != nil {
 			continue
 		}

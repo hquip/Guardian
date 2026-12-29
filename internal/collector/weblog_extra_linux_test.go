@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLinuxLogPatternsAreAbsolute(t *testing.T) {
@@ -78,12 +79,13 @@ func TestCollectWebServerLogsLinuxEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	now := time.Now().Add(-time.Hour).Format("2006/01/02 15:04:05")
 	mk("nginx/error.log",
-		"2026/08/27 10:00:01 [error] PHP Warning: eval() in /www/x.php\n")
+		now+" [error] PHP Warning: eval() in /www/x.php\n")
 	mk("nginx/error_8080.log", // vhost 自定义命名
-		"2026/08/27 10:00:02 [error] shell_exec() has been disabled\n")
+		now+" [error] shell_exec() has been disabled\n")
 	mk("tomcat9/catalina.2026-08-27.log", // 按日期切分，不是 catalina.out
-		"2026-08-27 10:00:03 ERROR 哥斯拉 payload decrypt failed\n")
+		now+" ERROR 哥斯拉 payload decrypt failed\n")
 	mk("nginx/access.log", // 不该被 error 类清单捞到
 		"eval( 这行在 access 日志里，不属于本维度\n")
 
