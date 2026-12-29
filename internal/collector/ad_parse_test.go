@@ -113,6 +113,10 @@ func TestADTriageFindings(t *testing.T) {
 				{Name: "explicitly denied", DN: dn, NameFlags: 1, ACL: []adACE{
 					{SID: "S-1-1-0", Rights: 0x100, ObjectType: enroll}, ace(0x100, enroll),
 				}},
+				{Name: "authenticated users denied", DN: dn, NameFlags: 1, ACL: []adACE{
+					{SID: "S-1-5-11", Rights: 0x100, ObjectType: enroll},
+					{SID: "S-1-1-0", Rights: 0x100, ObjectType: enroll, Allow: true},
+				}},
 			},
 			CAs: []adCA{{Name: "SAN enabled", EditFlags: 0x40000}, {Name: "SAN disabled", EditFlags: 1}},
 			Services: []adEnrollmentService{{Name: "CA", DN: dn, Endpoints: []string{

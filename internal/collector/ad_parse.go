@@ -341,7 +341,7 @@ func adClientAuth(eku []string) bool {
 func adLowPrivilegeEnroll(acl []adACE, domain, forest string) bool {
 	everyone, authenticated := "S-1-1-0", "S-1-5-11"
 	domainUsers := []string{domain, forest}
-	tokens := [][]string{{everyone}, {everyone, authenticated}}
+	tokens := [][]string{{everyone, authenticated}}
 	for _, sid := range domainUsers {
 		if sid != "" {
 			tokens = append(tokens, []string{everyone, authenticated, sid + "-513"})
