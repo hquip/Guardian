@@ -443,6 +443,23 @@ exit 1
 	}
 }
 
+func TestMySQLRuntimeRequiresClientOnlyWhenAvailableOrServerDetected(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	server := filepath.Join(dir, "data")
+	check := func(d *dbCheck) { d.mysqlRuntimeIfAvailable([]string{server}) }
+	_, states := dbCheckFixture(t, "MySQL", check)
+	if len(states) != 1 {
+		t.Fatalf("expected one source for absent MySQL, got %+v", states)
+	}
+	dbAssertState(t, states, "mysql CLI", SourceNotFound)
+	if err := os.Mkdir(server, 0700); err != nil {
+		t.Fatal(err)
+	}
+	_, states = dbCheckFixture(t, "MySQL", check)
+	dbAssertState(t, states, "mysql CLI: mysql.func", SourceMissingDep)
+}
+
 func TestDBRuntimeCLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture clients use POSIX shell scripts")

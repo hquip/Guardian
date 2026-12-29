@@ -1,8 +1,10 @@
 package collector
 
 import (
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -22,6 +24,8 @@ var mysqlLogSignals = []dbSignal{
 
 var mysqlAuthFailure = regexp.MustCompile(`(?im)^.*\baccess denied for user\b`)
 
+var mysqlClients = []string{"mysql", "mariadb"}
+
 func collectMySQLCompromise(src SourceScope) []PersistenceItem {
 	d := dbCheck{src: src, engine: "MySQL/MariaDB"}
 	d.mysqlFiles(
@@ -32,8 +36,28 @@ func collectMySQLCompromise(src SourceScope) []PersistenceItem {
 		dbPaths([]string{"/var/log/mysql/error.log", "/var/log/mysql/mysql.log", "/var/log/mysql/mysql-slow.log", "/var/log/mariadb/mariadb.log", "/var/lib/mysql/*.err", "/var/lib/mysql/*-slow.log", "/var/lib/mysql/*.log"},
 			[]string{"ProgramData/MySQL/*/Data/*.err", "ProgramData/MySQL/*/Data/*.log", "ProgramFiles/MariaDB*/data/*.err", "ProgramFiles/MariaDB*/data/*.log"}),
 	)
-	d.mysqlRuntime()
+	d.mysqlRuntimeIfAvailable(dbPaths(
+		[]string{"/run/mysqld/mysqld.sock", "/tmp/mysql.sock", "/var/lib/mysql"},
+		[]string{"ProgramData/MySQL", "ProgramFiles/MariaDB*/data"},
+	))
 	return d.items
+}
+
+func (d *dbCheck) mysqlRuntimeIfAvailable(serverPaths []string) {
+	for _, name := range mysqlClients {
+		if _, err := exec.LookPath(name); !errors.Is(err, exec.ErrNotFound) {
+			d.mysqlRuntime()
+			return
+		}
+	}
+	for _, path := range serverPaths {
+		matches, err := filepath.Glob(path)
+		if err == nil && len(matches) > 0 {
+			d.mysqlRuntime()
+			return
+		}
+	}
+	d.src.NotFound("mysql CLI", "未发现本地 MySQL/MariaDB 服务")
 }
 
 func (d *dbCheck) mysqlFiles(configs, plugins, logs []string) {
@@ -176,7 +200,6 @@ func (d *dbCheck) mysqlRuntime() {
 	} else {
 		args = append(args, "--protocol=SOCKET", "--host=localhost")
 	}
-	names := []string{"mysql", "mariadb"}
 	drop := []string{"MYSQL_", "MARIADB_"}
 	queries := []struct {
 		source, query, reason string
@@ -189,7 +212,7 @@ func (d *dbCheck) mysqlRuntime() {
 	}
 	for _, q := range queries {
 		source := "mysql CLI: " + q.source
-		output, ok := d.cli(source, names, append(args, "--execute="+q.query), drop)
+		output, ok := d.cli(source, mysqlClients, append(args, "--execute="+q.query), drop)
 		if !ok {
 			continue
 		}
