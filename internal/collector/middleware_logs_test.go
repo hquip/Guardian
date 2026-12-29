@@ -98,6 +98,25 @@ func TestCollectWebServerLogsFiltersFileAndLineDates(t *testing.T) {
 	}
 }
 
+func TestCollectWebServerLogsFiltersIISFailedRequestTraceDates(t *testing.T) {
+	recent := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	event := func(timestamp, marker string) string {
+		return fmt.Sprintf("<Event>\n<System><TimeCreated SystemTime=\"%s\"/></System>\n<EventData><Data>eval(%s)</Data></EventData>\n</Event>\n", timestamp, marker)
+	}
+	trace := middlewareFixture(t, t.TempDir(), "fr000001.xml",
+		"<failedRequest>\n"+event("invalid", "invalid trace")+
+			event(recent.Format("2006-01-02T15:04:05.000000000Z"), "recent trace")+
+			event(recent.AddDate(0, 0, -2).Format(time.RFC3339Nano), "old trace")+"</failedRequest>\n")
+	d := middlewareDiscovery{errorLogs: []string{trace}}
+	got := collectWebServerLogs(1, d, nil, nil, SourceScope{})
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "recent trace") || got[0].Time != recent.Format(time.RFC3339) {
+		t.Fatalf("expected only the recent IIS trace event with its timestamp: %+v", got)
+	}
+	if all := collectWebServerLogs(0, d, nil, nil, SourceScope{}); len(all) != 3 {
+		t.Fatalf("without a cutoff expected all 3 IIS trace events: %+v", all)
+	}
+}
+
 func TestWebAccessLogCorrelatesSharedLogByHost(t *testing.T) {
 	for _, tc := range []struct {
 		kind, name, config string

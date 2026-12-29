@@ -230,9 +230,18 @@ func recordWebLogError(scope SourceScope, path string, count int, err error) {
 
 var serverLogTimePrefix = regexp.MustCompile(`^\[?(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)?|\d{1,2}-[A-Za-z]{3}-\d{4} \d\d:\d\d:\d\d(?:[.,]\d+)?(?: UTC)?|\d{1,2}/[A-Za-z]{3}/\d{4}:\d\d:\d\d:\d\d(?: [+-]\d{4})?|[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d\d:\d\d:\d\d(?:[.,]\d+)? \d{4}|[A-Za-z]{3} \d{1,2}, \d{4} \d{1,2}:\d\d:\d\d [AP]M)`)
 
+var serverLogSystemTime = regexp.MustCompile(`[\t ]SystemTime[\t ]*=[\t ]*"([^"]+)"`)
+
 func webServerLogTime(line string) time.Time {
 	m := serverLogTimePrefix.FindStringSubmatch(line)
 	if m == nil {
+		if strings.HasPrefix(line, "<") {
+			if attr := serverLogSystemTime.FindStringSubmatch(line); attr != nil {
+				if t, err := time.Parse(time.RFC3339Nano, attr[1]); err == nil {
+					return t
+				}
+			}
+		}
 		return time.Time{}
 	}
 	for _, layout := range []string{
