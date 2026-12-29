@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -16,7 +17,7 @@ import (
 	"time"
 )
 
-// jvmAgentJar 内置的 JVM 内存马检测 agent（编译自 jvmagent/GuardianMemShellAgent.java）。
+// jvmAgentJar 内置的 JVM 内存马检测 agent（编译自 jvmagent/）。
 // agent 在目标 JVM 内检查框架组件的来源与关键类的字节码。
 //
 //go:embed jvmagent/agent.jar
@@ -152,19 +153,25 @@ func jvmAttachScan(src SourceScope, pid int32) (hits []string, note string) {
 	if retransform {
 		args = append(args, "--retransform")
 	}
-	if err := exec.CommandContext(ctx, java, args...).Run(); err != nil {
+	cmd := exec.CommandContext(ctx, java, args...)
+	var stderr memHelperStderr
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			src.HitLimit(source, 0, detail("Attach 超过 30 秒"))
 		} else {
-			src.NoPermission(source, detail("Attach 未完成（检查进程身份、DisableAttachMechanism 及 JVM 兼容性）: "+err.Error()))
+			state, reason := jvmAttachFailure(err, string(stderr.text))
+			src.Record(source, state, 0, detail(reason))
 		}
 		return nil, note
 	}
 
 	f, err := os.Open(outPath)
 	if err != nil {
-		if msg := detail("无法打开 Attach 结果: " + err.Error()); !src.RecordFileErr(source, err, msg) {
-			src.NoPermission(source, msg)
+		if errors.Is(err, os.ErrNotExist) {
+			src.NoPermission(source, detail("JVM Attach 未产出结果文件"))
+		} else {
+			src.NoPermission(source, detail("无法打开 Attach 结果: "+err.Error()))
 		}
 		return nil, note
 	}
@@ -179,8 +186,8 @@ func jvmAttachScan(src SourceScope, pid int32) (hits []string, note string) {
 		src.HitLimit(source, 0, detail("Attach 结果超过 4 MiB"))
 		return nil, note
 	}
-	if len(data) == 0 {
-		src.NotFound(source, detail("JVM attach 未产出结果"))
+	if len(strings.TrimSpace(string(data))) == 0 {
+		src.NoPermission(source, detail("JVM Attach 结果文件为空"))
 		return nil, note
 	}
 	var arr []struct {
@@ -189,19 +196,45 @@ func jvmAttachScan(src SourceScope, pid int32) (hits []string, note string) {
 		Loader string `json:"loader"`
 		Detail string `json:"detail"`
 	}
-	if json.Unmarshal(data, &arr) != nil || arr == nil {
-		src.NoPermission(source, detail("Attach 结果无效"))
+	if err := json.Unmarshal(data, &arr); err != nil {
+		src.NoPermission(source, detail("Attach 结果 JSON 解析失败: "+err.Error()))
 		return nil, note
 	}
-	src.Read(source, len(arr), note)
+	if arr == nil {
+		src.NoPermission(source, detail("Attach 结果 JSON 不是结果数组"))
+		return nil, note
+	}
 	for _, e := range arr {
+		if e.Class == "" || e.Kind == "" {
+			src.NoPermission(source, detail("Attach 结果条目缺少类名或类型"))
+			return nil, note
+		}
 		detail := e.Detail
 		if detail == "" {
 			detail = "无磁盘 class 来源"
 		}
 		hits = append(hits, e.Kind+": "+e.Class+"（"+detail+"）")
 	}
+	src.Read(source, len(arr), note)
 	return hits, note
+}
+
+func jvmAttachFailure(err error, diagnostic string) (SourceState, string) {
+	diagnostic = strings.ToLower(diagnostic)
+	for _, reason := range []string{"permission denied", "operation not permitted", "access is denied", "disableattachmechanism", "attachnotsupportedexception", "agentloadexception", "agentinitializationexception"} {
+		if strings.Contains(diagnostic, reason) {
+			return SourceNoPermission, fmt.Sprintf("JVM Attach 未完成（%s）: %v", reason, err)
+		}
+	}
+	for _, reason := range []string{"module jdk.attach not found", "noclassdeffounderror: com/sun/tools/attach", "unsupportedclassversionerror"} {
+		if strings.Contains(diagnostic, reason) {
+			return SourceMissingDep, fmt.Sprintf("JVM Attach JDK 依赖不可用（%s）: %v", reason, err)
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return SourceMissingDep, "JVM Attach Java 工具不存在: " + err.Error()
+	}
+	return SourceNoPermission, "JVM Attach 未完成（检查进程身份、DisableAttachMechanism 及 JVM 兼容性）: " + err.Error()
 }
 
 // locateJavaTools 只从 Guardian 的 JAVA_HOME 和 PATH 定位 JDK。

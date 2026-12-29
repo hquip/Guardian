@@ -1,8 +1,6 @@
 import com.sun.tools.attach.VirtualMachine;
 
 import java.io.File;
-import java.io.ByteArrayInputStream;
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.annotation.Annotation;
@@ -17,6 +15,7 @@ import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -38,10 +37,6 @@ public class GuardianMemShellAgent {
         "javax.servlet.http.HttpServlet", "jakarta.servlet.http.HttpServlet",
         "org.apache.catalina.core.ApplicationFilterChain", "org.springframework.web.servlet.DispatcherServlet",
         "org.eclipse.jetty.server.handler.HandlerWrapper"
-    ));
-    private static final Set<String> APIS = new LinkedHashSet<String>(Arrays.asList(
-        "java/lang/Runtime", "java/lang/ProcessBuilder", "javax/script/ScriptEngine",
-        "defineClass", "javax/naming/InitialContext", "java/net/URLClassLoader"
     ));
     private static final int MAX_RETRANSFORMS = 128;
     private static final String RETRANSFORM_PREFIX = "retransform=1|";
@@ -83,24 +78,53 @@ public class GuardianMemShellAgent {
                 }
                 try {
                     remaining--;
-                    Set<String> live = liveAPIs(inst, c);
-                    if (!live.isEmpty()) {
-                        Set<String> disk = diskAPIs(c, location(c));
-                        if (disk != null) {
-                            live.removeAll(disk);
-                        }
-                        if (!live.isEmpty()) {
-                            add(sb, c, "关键类字节码", (disk == null ? "无基线，运行时常量池引用: "
-                                    : "相对磁盘新增的常量池引用: ") + live);
-                        }
+                    GuardianClassFile live = liveClassFile(inst, c);
+                    if (live == null) {
+                        continue;
+                    }
+                    GuardianClassFile disk = diskClassFile(c, location(c));
+                    Set<String> changed = live.changedBodies(disk);
+                    if (!changed.isEmpty()) {
+                        add(sb, c, "关键方法字节码", "相对磁盘方法体发生变化: " + changed);
+                    }
+                    if (disk != null) {
+                        live.calls.removeAll(disk.calls);
+                    }
+                    if (!live.calls.isEmpty()) {
+                        add(sb, c, "关键类字节码", (disk == null ? "无基线，运行时危险调用: "
+                                : "相对磁盘新增的危险调用: ") + live.calls);
                     }
                 } catch (Exception | LinkageError ignored) {
                 }
             }
         }
+        Map<Class<?>, Map<String, Set<String>>> registrations = GuardianFrameworkRegistry.scan(loaded, retransform);
+        for (Map.Entry<Class<?>, Map<String, Set<String>>> entry : registrations.entrySet()) {
+            Class<?> c = entry.getKey();
+            String bytecode = "";
+            if (retransform && !CORE.contains(c.getName()) && remaining > 0) {
+                remaining--;
+                try {
+                    GuardianClassFile live = liveClassFile(inst, c);
+                    if (live != null) {
+                        GuardianClassFile disk = diskClassFile(c, location(c));
+                        if (disk != null) live.calls.removeAll(disk.calls);
+                        if (!live.calls.isEmpty()) bytecode = "；运行时危险调用: " + live.calls;
+                    }
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (bytecode.isEmpty() && GuardianFrameworkRegistry.origin(c) == null) {
+                continue;
+            }
+            for (Map.Entry<String, Set<String>> finding : entry.getValue().entrySet()) {
+                String detail = String.join("；", finding.getValue()) + bytecode;
+                add(sb, c, finding.getKey(), detail.startsWith("；") ? detail.substring(1) : detail);
+            }
+        }
         for (Class<?> c : loaded) {
             try {
-                if (c.isArray() || c.isPrimitive() || location(c) != null) {
+                if (c.isArray() || c.isPrimitive() || location(c) != null || registrations.containsKey(c)) {
                     continue;
                 }
                 boolean framework = false;
@@ -118,9 +142,9 @@ public class GuardianMemShellAgent {
                 if (retransform && !CORE.contains(c.getName()) && remaining > 0) {
                     remaining--;
                     try {
-                        Set<String> refs = liveAPIs(inst, c);
-                        if (!refs.isEmpty()) {
-                            detail += "；运行时常量池引用: " + refs;
+                        GuardianClassFile live = liveClassFile(inst, c);
+                        if (live != null && !live.calls.isEmpty()) {
+                            detail += "；运行时危险调用: " + live.calls;
                         }
                     } catch (Exception | LinkageError ignored) {
                     }
@@ -138,14 +162,14 @@ public class GuardianMemShellAgent {
         return cs == null ? null : cs.getLocation();
     }
 
-    private static Set<String> liveAPIs(Instrumentation inst, Class<?> c) throws Exception {
+    private static GuardianClassFile liveClassFile(Instrumentation inst, Class<?> c) throws Exception {
         final byte[][] captured = {null};
         if (inst.isRetransformClassesSupported() && inst.isModifiableClass(c)) {
             ClassFileTransformer observer = new ClassFileTransformer() {
                 @Override
                 public byte[] transform(ClassLoader loader, String name, Class<?> redefining,
                                         ProtectionDomain pd, byte[] bytes) {
-                    if (redefining == c && bytes.length <= 4 * 1024 * 1024) {
+                    if (redefining == c && bytes.length <= GuardianClassFile.MAX_BYTES) {
                         captured[0] = bytes.clone();
                     }
                     return null;
@@ -158,11 +182,10 @@ public class GuardianMemShellAgent {
                 inst.removeTransformer(observer);
             }
         }
-        return captured[0] == null ? new LinkedHashSet<String>()
-                : constantPoolAPIs(new ByteArrayInputStream(captured[0]));
+        return captured[0] == null ? null : GuardianClassFile.read(captured[0]);
     }
 
-    private static Set<String> diskAPIs(Class<?> c, URL loc) {
+    private static GuardianClassFile diskClassFile(Class<?> c, URL loc) {
         if (loc == null || !"file".equals(loc.getProtocol())) {
             return null;
         }
@@ -171,11 +194,11 @@ public class GuardianMemShellAgent {
             File source = new File(loc.toURI());
             if (source.isDirectory()) {
                 File classFile = new File(source, name);
-                if (!classFile.isFile() || classFile.length() > 4 * 1024 * 1024) {
+                if (!classFile.isFile() || classFile.length() > GuardianClassFile.MAX_BYTES) {
                     return null;
                 }
                 try (InputStream in = Files.newInputStream(classFile.toPath())) {
-                    return constantPoolAPIs(in);
+                    return GuardianClassFile.read(in);
                 }
             }
             try (JarFile jar = new JarFile(source, false)) {
@@ -185,52 +208,15 @@ public class GuardianMemShellAgent {
                     return null;
                 }
                 JarEntry entry = jar.getJarEntry(name);
-                if (entry != null && entry.getSize() <= 4 * 1024 * 1024) {
+                if (entry != null && entry.getSize() <= GuardianClassFile.MAX_BYTES) {
                     try (InputStream in = jar.getInputStream(entry)) {
-                        return constantPoolAPIs(in);
+                        return GuardianClassFile.read(in);
                     }
                 }
             }
         } catch (Exception ignored) {
         }
         return null;
-    }
-
-    private static Set<String> constantPoolAPIs(InputStream input) throws IOException {
-        DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(input));
-        if (in.readInt() != 0xCAFEBABE) {
-            throw new IOException("not a class file");
-        }
-        in.readInt();
-        int count = in.readUnsignedShort();
-        Set<String> found = new LinkedHashSet<String>();
-        for (int i = 1; i < count; i++) {
-            switch (in.readUnsignedByte()) {
-                case 1:
-                    String value = in.readUTF();
-                    if (APIS.contains(value)) {
-                        found.add(value);
-                    }
-                    break;
-                case 3: case 4: case 9: case 10: case 11: case 12: case 17: case 18:
-                    in.readInt();
-                    break;
-                case 5: case 6:
-                    in.readLong();
-                    i++;
-                    break;
-                case 7: case 8: case 16: case 19: case 20:
-                    in.readUnsignedShort();
-                    break;
-                case 15:
-                    in.readUnsignedByte();
-                    in.readUnsignedShort();
-                    break;
-                default:
-                    throw new IOException("invalid constant pool tag");
-            }
-        }
-        return found;
     }
 
     private static String componentKind(Class<?> c) {
@@ -256,8 +242,10 @@ public class GuardianMemShellAgent {
                 case "org.springframework.web.reactive.function.server.RouterFunction": return "Spring WebFlux RouterFunction";
                 case "org.springframework.web.reactive.result.method.annotation.RequestMappingHandlerMapping":
                     return "Spring WebFlux HandlerMapping";
-                case "com.opensymphony.xwork2.interceptor.Interceptor": return "Struts2 Interceptor";
-                case "com.opensymphony.xwork2.Action": return "Struts2 Action";
+                case "com.opensymphony.xwork2.interceptor.Interceptor":
+                case "org.apache.struts2.interceptor.Interceptor": return "Struts2 Interceptor";
+                case "com.opensymphony.xwork2.Action":
+                case "org.apache.struts2.action.Action": return Proxy.isProxyClass(c) ? null : "Struts2 Action";
                 case "io.netty.channel.ChannelHandler": return "Netty ChannelHandler";
                 case "org.eclipse.jetty.server.Handler": return "Jetty Handler";
                 case "weblogic.servlet.internal.ServletStubImpl": return "WebLogic ServletStub";

@@ -2,6 +2,7 @@ package collector
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -157,8 +158,14 @@ func TestJVMScanRetransformOptIn(t *testing.T) {
 	}
 	const java = `#!/bin/sh
 case "$GUARDIAN_TEST_RETRANSFORM:$6" in
-  off:|on:--retransform) printf '%s' "$GUARDIAN_TEST_ATTACH_RESULT" > "$5" ;;
+  off:|on:--retransform) ;;
   *) exit 1 ;;
+esac
+case "$GUARDIAN_TEST_ATTACH_RESULT" in
+  missing) exit 0 ;;
+  denied) echo 'AttachNotSupportedException: Operation not permitted' >&2; exit 1 ;;
+  dependency) echo 'java.lang.module.FindException: Module jdk.attach not found' >&2; exit 1 ;;
+  *) printf '%s' "$GUARDIAN_TEST_ATTACH_RESULT" > "$5" ;;
 esac
 `
 	if err := os.WriteFile(filepath.Join(dir, "bin", "java"), []byte(java), 0o700); err != nil {
@@ -174,6 +181,12 @@ esac
 		{"opt-in empty", "on", `[]`, inconclusive, 0, SourceRead},
 		{"opt-in finding", "on", `[{"class":"Fixture","kind":"关键类字节码","detail":"test marker"}]`, inconclusive, 1, SourceRead},
 		{"invalid result", "off", `null`, skipped, 0, SourceNoPermission},
+		{"invalid entry", "off", `[null]`, skipped, 0, SourceNoPermission},
+		{"malformed JSON", "off", `[{]`, skipped, 0, SourceNoPermission},
+		{"missing result", "off", "missing", skipped, 0, SourceNoPermission},
+		{"empty file", "off", " ", skipped, 0, SourceNoPermission},
+		{"attach refused", "off", "denied", skipped, 0, SourceNoPermission},
+		{"missing attach module", "off", "dependency", skipped, 0, SourceMissingDep},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			SetJVMRetransform(tc.mode == "on")
@@ -189,6 +202,40 @@ esac
 			}
 			if statuses := tracker.List(); len(statuses) != 1 || statuses[0].Status != tc.state || statuses[0].Count != tc.hits || !strings.HasSuffix(statuses[0].Detail, tc.note) {
 				t.Fatalf("unexpected Attach status: %+v", statuses)
+			}
+		})
+	}
+}
+
+func TestCLRScanResultCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name, output, stderr string
+		runErr               error
+		state                SourceState
+		detail               string
+		count                int
+	}{
+		{"missing", "missing", "", nil, SourceMissingDep, "未产出结果文件", 0},
+		{"empty", " ", "", nil, SourceMissingDep, "文件为空", 0},
+		{"malformed", "{", "", nil, SourceMissingDep, "JSON 解析失败", 0},
+		{"null", "null", "", nil, SourceMissingDep, "不是结果数组", 0},
+		{"invalid row", "[null]", "", nil, SourceMissingDep, "缺少模块和程序集字段", 0},
+		{"denied in JSON", `{"error":"Access is denied"}`, "", errors.New("exit status 1"), SourceNoPermission, "access is denied", 0},
+		{"denied on stderr", "missing", "Permission denied", errors.New("exit status 1"), SourceNoPermission, "permission denied", 0},
+		{"failed with array", "[]", "", errors.New("exit status 1"), SourceMissingDep, "未能完成", 0},
+		{"valid empty scan", "[]", "", nil, SourceRead, "", 0},
+		{"valid module", `[{"module":"","assembly":"Fixture"}]`, "", nil, SourceRead, "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "result.json")
+			if tc.output != "missing" {
+				if err := os.WriteFile(path, []byte(tc.output), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hits, status, detail := readCLRScanResult(path, tc.runErr, tc.stderr)
+			if status != tc.state || len(hits) != tc.count || !strings.Contains(detail, tc.detail) {
+				t.Fatalf("CLR coverage: hits=%v status=%s detail=%q", hits, status, detail)
 			}
 		})
 	}

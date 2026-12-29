@@ -1,0 +1,75 @@
+package collector
+
+import (
+	"archive/zip"
+	"bytes"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestJVMRegistryPackaged(t *testing.T) {
+	jar, err := zip.NewReader(bytes.NewReader(jvmAgentJar), int64(len(jvmAgentJar)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"GuardianMemShellAgent.class", "GuardianClassFile.class", "GuardianFrameworkRegistry.class"} {
+		f, err := jar.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestJVMBytecodeParser(t *testing.T) {
+	java, _ := locateJavaTools("")
+	if java == "" {
+		t.Skip("no JDK available for Java bytecode fixtures")
+	}
+	javac := "javac" + filepath.Ext(java)
+	javac, err := exec.LookPath(filepath.Join(filepath.Dir(java), javac))
+	if err != nil {
+		t.Skipf("no JDK compiler: %v", err)
+	}
+	dir := t.TempDir()
+	if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+		"jvmagent/GuardianClassFile.java", "jvmagent/GuardianClassFileTest.java").CombinedOutput(); err != nil {
+		t.Fatalf("compile bytecode fixtures: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(java, "-cp", dir, "GuardianClassFileTest").CombinedOutput(); err != nil {
+		t.Fatalf("parse bytecode fixtures: %v\n%s", err, out)
+	}
+	t.Run("StrutsRegistry", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianFrameworkRegistry.java", "jvmagent/testdata/StrutsPrepareAndExecuteFilter.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile registry fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "org.apache.struts2.dispatcher.filter.StrutsPrepareAndExecuteFilter").CombinedOutput(); err != nil {
+			t.Fatalf("scan registry fixtures: %v\n%s", err, out)
+		}
+	})
+	t.Run("ProxyProvenance", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianMemShellAgent.java", "jvmagent/GuardianFrameworkRegistry.java", "jvmagent/GuardianClassFile.java",
+			"jvmagent/testdata/Action.java", "jvmagent/testdata/GuardianProxyTest.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile proxy fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "GuardianProxyTest").CombinedOutput(); err != nil {
+			t.Fatalf("scan proxy fixtures: %v\n%s", err, out)
+		}
+	})
+	t.Run("SpringControllerOrigin", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianFrameworkRegistry.java", "jvmagent/testdata/SpringControllerOriginTest.java",
+			"jvmagent/testdata/HandlerMethod.java", "jvmagent/testdata/FactoryBean.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile Spring controller fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "SpringControllerOriginTest").CombinedOutput(); err != nil {
+			t.Fatalf("check Spring controller origins: %v\n%s", err, out)
+		}
+	})
+}
