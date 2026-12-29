@@ -1,64 +1,90 @@
-//go:build linux
-
 package collector
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
-// CollectFirewallRules 审计 iptables/nftables 规则中的可疑项：端口重定向(DNAT/REDIRECT，可做流量劫持/隐蔽转发)。
+type firewallSnapshot struct {
+	source string
+	body   string
+	chains []firewallChain
+}
+
 func CollectFirewallRules() []PersistenceItem {
 	var out []PersistenceItem
-	out = append(out, auditIptables()...)
-	out = append(out, auditNftables()...)
-	return out
-}
-
-func auditIptables() []PersistenceItem {
-	var out []PersistenceItem
-	for _, bin := range []string{"iptables-save", "ip6tables-save"} {
-		txt := runCmd(bin)
-		if strings.TrimSpace(txt) == "" {
-			continue
-		}
-		for _, raw := range strings.Split(txt, "\n") {
-			line := strings.TrimSpace(raw)
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ":") ||
-				strings.HasPrefix(line, "*") || strings.HasPrefix(line, "COMMIT") {
-				continue
+	for _, snapshot := range collectFirewallSnapshots(runLinuxSnapshotCommand, SourceFor(DimPersistence, "防火墙规则")) {
+		for _, chain := range snapshot.chains {
+			name := chain.label()
+			out = append(out, newPersist("防火墙规则", name, chain.summary(), snapshot.source, riskAccumulator{}))
+			for _, rule := range chain.rules {
+				if r := firewallRuleRisk(rule, snapshot.source == "nft list ruleset"); len(r.reasons) != 0 {
+					out = append(out, newPersist("防火墙规则", name, rule, snapshot.source, r))
+				}
 			}
-			low := strings.ToLower(line)
-			var r riskAccumulator
-			if strings.Contains(low, "-j dnat") || strings.Contains(low, "-j redirect") {
-				r.add(35, "防火墙端口重定向(DNAT/REDIRECT)，核实是否流量劫持/隐蔽转发后门")
-			}
-			if len(r.reasons) == 0 {
-				continue
-			}
-			out = append(out, newPersist("防火墙规则", bin, line, "iptables", r))
 		}
 	}
 	return out
 }
 
-func auditNftables() []PersistenceItem {
-	txt := runCmd("nft", "list", "ruleset")
-	if strings.TrimSpace(txt) == "" {
-		return nil
+func collectFirewallSnapshots(run func(time.Duration, string, ...string) (string, SourceState, string), src SourceScope) []firewallSnapshot {
+	var out []firewallSnapshot
+	for _, cmd := range [][]string{{"iptables-save"}, {"ip6tables-save"}, {"nft", "list", "ruleset"}} {
+		source := strings.Join(cmd, " ")
+		body, state, detail := run(3*time.Second, cmd[0], cmd[1:]...)
+		parse := parseIPTablesSnapshot
+		if cmd[0] == "nft" {
+			parse = parseNFTSnapshot
+		}
+		chains := parse(body)
+		rules := 0
+		for _, chain := range chains {
+			rules += len(chain.rules)
+		}
+		if state == SourceRead && len(chains) == 0 && hasFirewallContent(body) {
+			state, detail = SourceNoPermission, "无法读取有效的防火墙规则"
+		}
+		if detail == "" {
+			detail = strconv.Itoa(len(chains)) + " 个表/链条目"
+		}
+		src.Record(source, state, rules, detail)
+		if state == SourceRead || state == SourceHitLimit {
+			out = append(out, firewallSnapshot{source: source, body: body, chains: chains})
+		}
 	}
-	var out []PersistenceItem
-	for _, raw := range strings.Split(txt, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
+	return out
+}
+
+func firewallNetItems(snapshots []firewallSnapshot) []NetReconItem {
+	var out []NetReconItem
+	for _, snapshot := range snapshots {
+		if !hasFirewallContent(snapshot.body) {
 			continue
 		}
-		low := strings.ToLower(line)
+		var detail strings.Builder
 		var r riskAccumulator
-		if strings.Contains(low, "dnat") || strings.Contains(low, "redirect") {
-			r.add(35, "nftables 端口重定向(DNAT/redirect)，核实是否流量劫持/隐蔽转发后门")
+		seen := make(map[string]bool)
+		for _, chain := range snapshot.chains {
+			detail.WriteString(chain.label() + ": " + chain.summary() + "\n")
+			for _, rule := range chain.rules {
+				risk := firewallRuleRisk(rule, snapshot.source == "nft list ruleset")
+				_, score, reasons := risk.result()
+				if score > r.score {
+					r.score = score
+				}
+				for _, reason := range reasons {
+					if !seen[reason] {
+						seen[reason] = true
+						r.reasons = append(r.reasons, reason)
+					}
+				}
+			}
 		}
-		if len(r.reasons) == 0 {
-			continue
-		}
-		out = append(out, newPersist("防火墙规则", "nftables", line, "nftables", r))
+		detail.WriteByte('\n')
+		detail.WriteString(snapshot.body)
+		level, _, reasons := r.result()
+		out = append(out, NetReconItem{Kind: "Firewall", Value: snapshot.source, Detail: detail.String(), RiskLevel: level, RiskReasons: reasons})
 	}
 	return out
 }

@@ -3,27 +3,38 @@
 package collector
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-// CollectNetRecon 采集网络现场快照：DNS 配置 / ARP 邻居 / 监听端口。
+// CollectNetRecon 采集网络现场快照：DNS、ARP、监听端口、路由、防火墙和进程打开文件。
 //
-// 全部直读 /proc 与 /etc，不调用 ss、netstat、arp、ip 等用户态工具。这不只是为了少依赖：
-// 这几个命令是 LD_PRELOAD / 替换二进制型 rootkit 的首要挂钩目标，用它们排查后门端口，
-// 相当于让嫌疑人自己写口供。内核导出的 /proc 文本要伪造得改内核模块，门槛高一个量级。
+// 防火墙以外的现场优先直读 /proc 与 /etc，不调用 ss、netstat、arp、ip 或 lsof。
 func CollectNetRecon() []NetReconItem {
+	const dnsLimit, arpLimit, listenLimit, routeLimit, fileLimit = 25, 50, 150, 75, 100
+	const firewallLimit = netReconMaxItems - dnsLimit - arpLimit - listenLimit - routeLimit - fileLimit
+	src := SourceFor(DimNetRecon, "网络现场快照")
 	var out []NetReconItem
-	add := func(it NetReconItem) bool {
-		out = append(out, it)
-		return len(out) < netReconMaxItems
+	addSection := func(section string, items []NetReconItem, limit int) {
+		if len(items) > limit {
+			src.HitLimit(section, limit, "网络快照分区条目达到上限")
+			items = items[:limit]
+		}
+		out = append(out, items...)
 	}
+	var items []NetReconItem
 
 	// 1. DNS 配置。命中已知 C2 域名的检测由 CollectHostsTamper 覆盖 hosts 侧，
 	// 这里补的是「域名交给谁解析」。
-	for _, ns := range parseResolvConf(readFileLimit("/etc/resolv.conf", 64*1024)) {
+	const dnsPath = "/etc/resolv.conf"
+	body, state, detail := readLinuxSnapshot(dnsPath, 64*1024)
+	dns := parseResolvConf(body)
+	src.Record(dnsPath, state, len(dns), detail)
+	for _, ns := range dns {
 		it := NetReconItem{Kind: "DNS", Value: ns, Detail: "/etc/resolv.conf 配置的 DNS 服务器", RiskLevel: RiskInfo}
 		if silverFoxIPs[ns] {
 			it.RiskLevel = RiskHigh
@@ -32,26 +43,17 @@ func CollectNetRecon() []NetReconItem {
 			it.RiskLevel = RiskLow
 			it.RiskReasons = []string{"DNS 指向公网地址，若本机应使用内网 DNS 需核实是否被改（T1584.002）"}
 		}
-		if !add(it) {
-			return out
-		}
+		items = append(items, it)
 	}
+	addSection("DNS", items, dnsLimit)
+	items = nil
 
 	// 2. ARP 邻居。
-	for _, a := range parseProcNetARP(readFileLimit("/proc/net/arp", 512*1024)) {
-		detail := a.MAC + " @ " + a.Device
-		if a.MAC == "" {
-			detail = "未完成解析(仅发出过 ARP 请求，对方未应答) @ " + a.Device
-		}
-		it := NetReconItem{Kind: "ARP", Value: a.IP, Detail: detail, RiskLevel: RiskInfo}
-		if silverFoxIPs[a.IP] {
-			it.RiskLevel = RiskHigh
-			it.RiskReasons = []string{"⚠ ARP 邻居含已知银狐 C2 IP: " + a.IP}
-		}
-		if !add(it) {
-			return out
-		}
-	}
+	const arpPath = "/proc/net/arp"
+	body, state, detail = readLinuxSnapshot(arpPath, 512*1024)
+	arp := parseProcNetARP(body)
+	src.Record(arpPath, state, len(arp), detail)
+	addSection("ARP", arpNetItems(arp), arpLimit)
 
 	// 3. 监听端口，并把套接字 inode 反查到进程。
 	var socks []listenEntry
@@ -59,9 +61,18 @@ func CollectNetRecon() []NetReconItem {
 		{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"},
 		{"/proc/net/udp", "udp"}, {"/proc/net/udp6", "udp6"},
 	} {
-		socks = append(socks, parseProcNetSock(readFileLimit(s.path, 4*1024*1024), s.proto)...)
+		body, state, detail := readLinuxSnapshot(s.path, 4*1024*1024)
+		parsed := parseProcNetSock(body, s.proto)
+		src.Record(s.path, state, len(parsed), detail)
+		socks = append(socks, parsed...)
 	}
-	owners := socketOwners()
+	owners, files, fdState := collectProcFDs("/proc", fileLimit)
+	fdPath := "/proc/<pid>/fd"
+	if fdState.rootErr != nil {
+		src.RecordFileErr(fdPath, fdState.rootErr, "")
+	} else {
+		recordLinuxSnapshot(src, fdPath, len(files), fdState.limited || fdState.filesLimited, fdState.denied)
+	}
 	// resolved 用来区分「反查不到是因为权限不足」还是「这个套接字真的没有对应进程」。
 	// 不加这个判断的话，非 root 运行时每一行都会反查失败，满屏「进程未知」告警——
 	// 而误报会训练使用者忽略这个维度，比不做检测更糟。
@@ -79,20 +90,55 @@ func CollectNetRecon() []NetReconItem {
 			if o.name != "" {
 				it.Detail += " (" + o.name + ")"
 			}
-		} else if resolved > 0 {
+		} else if resolved > 0 && !fdState.denied && !fdState.limited {
 			// 其它套接字都能反查到，唯独这个不行：可能是刚退出的进程留下的 TIME_WAIT 残留，
 			// 也可能是进程被藏了。给低分让它排到眼前，判断留给人。
 			it.Detail = "持有进程未知（其它套接字均已反查到进程）"
 			it.RiskLevel = RiskLow
 			it.RiskReasons = []string{"监听套接字反查不到持有进程，需确认是否被隐藏"}
 		} else {
-			it.Detail = "持有进程未知（当前权限不足以读取其它进程的 fd，建议以 root 重跑）"
+			it.Detail = "持有进程未知（可能受进程退出、访问权限或扫描上限影响）"
 		}
-		if !add(it) {
-			return out
+		items = append(items, it)
+	}
+	addSection("Listen", items, listenLimit)
+	items = nil
+
+	for _, s := range []struct {
+		path  string
+		parse func(string) []routeEntry
+	}{{"/proc/net/route", parseProcNetRoute}, {"/proc/net/ipv6_route", parseProcNetIPv6Route}} {
+		body, state, detail := readLinuxSnapshot(s.path, 4*1024*1024)
+		routes := s.parse(body)
+		src.Record(s.path, state, len(routes), detail)
+		for _, route := range routes {
+			items = append(items, routeNetItem(route))
 		}
 	}
+	addSection("Route", items, routeLimit)
+	addSection("Firewall", firewallNetItems(collectFirewallSnapshots(runLinuxSnapshotCommand, src)), firewallLimit)
+	out = append(out, files...)
 	return out
+}
+
+func arpNetItems(arp []arpEntry) []NetReconItem {
+	var items []NetReconItem
+	for _, a := range arp {
+		detail := a.MAC + " @ " + a.Device
+		if a.MAC == "" {
+			detail = "未完成解析(仅发出过 ARP 请求，对方未应答) @ " + a.Device
+		}
+		it := NetReconItem{Kind: "ARP", Value: a.IP, Detail: detail, RiskLevel: RiskInfo}
+		if silverFoxIPs[a.IP] {
+			it.RiskLevel = RiskHigh
+			it.RiskReasons = []string{"⚠ ARP 邻居含已知银狐 C2 IP: " + a.IP}
+		}
+		items = append(items, it)
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return items[i].RiskLevel != RiskInfo && items[j].RiskLevel == RiskInfo
+	})
+	return items
 }
 
 // socketOwner 持有某个套接字的进程。
@@ -101,19 +147,29 @@ type socketOwner struct {
 	name string
 }
 
-// socketOwners 建立 套接字 inode → 进程 的映射。
-//
-// 做法是遍历 /proc/[pid]/fd/ 下的符号链接，值形如 "socket:[12345]"。这是 ss/lsof 的同一条路径，
-// 只是不经过它们的二进制。非 root 时读不到其它用户的 fd 目录，此时映射会是不完整的——
-// 调用方必须能区分「查不到」与「不存在」，否则会把权限问题报成隐藏进程。
-func socketOwners() map[uint64]socketOwner {
-	out := make(map[uint64]socketOwner)
-	entries, err := os.ReadDir("/proc")
+type procFDStatus struct {
+	rootErr                       error
+	limited, denied, filesLimited bool
+}
+
+func collectProcFDs(proc string, fileLimit int) (map[uint64]socketOwner, []NetReconItem, procFDStatus) {
+	owners := make(map[uint64]socketOwner)
+	var files []NetReconItem
+	var status procFDStatus
+	root, err := os.Open(proc)
 	if err != nil {
-		return out
+		status.rootErr = err
+		return owners, files, status
 	}
-	const maxScanPIDs = 4096 // 防御性上限：容器逃逸等场景下 /proc 可能异常庞大
-	scanned := 0
+	defer root.Close()
+	const maxProcEntries, maxFDsPerPID, maxFDs = 4096, 4096, 65536
+	entries, err := root.ReadDir(maxProcEntries + 1)
+	status.denied = err != nil && err != io.EOF
+	if len(entries) > maxProcEntries {
+		status.limited = true
+		entries = entries[:maxProcEntries]
+	}
+	scannedFDs := 0
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -122,31 +178,62 @@ func socketOwners() map[uint64]socketOwner {
 		if err != nil {
 			continue // 非数字目录（/proc/net 等）
 		}
-		if scanned++; scanned > maxScanPIDs {
-			break
-		}
-		fdDir := "/proc/" + e.Name() + "/fd"
-		fds, err := os.ReadDir(fdDir)
+		procDir := filepath.Join(proc, e.Name())
+		fdDir := filepath.Join(procDir, "fd")
+		dir, err := os.Open(fdDir)
 		if err != nil {
-			continue // 权限不足或进程已退出
+			status.denied = status.denied || !os.IsNotExist(err)
+			continue
 		}
-		name := ""
+		fds, err := dir.ReadDir(maxFDsPerPID + 1)
+		dir.Close()
+		status.denied = status.denied || (err != nil && err != io.EOF && !os.IsNotExist(err))
+		if len(fds) > maxFDsPerPID {
+			status.limited = true
+			fds = fds[:maxFDsPerPID]
+		}
+		var name string
+		haveName := false
+		processName := func() string {
+			if !haveName {
+				name = strings.TrimSpace(readFileLimit(filepath.Join(procDir, "comm"), 256))
+				haveName = true
+			}
+			return name
+		}
 		for _, fd := range fds {
+			if scannedFDs == maxFDs {
+				status.limited = true
+				return owners, files, status
+			}
+			scannedFDs++
 			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
-			if err != nil || !strings.HasPrefix(link, "socket:[") {
-				continue
-			}
-			ino, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]"), 10, 64)
 			if err != nil {
+				status.denied = status.denied || !os.IsNotExist(err)
 				continue
 			}
-			if name == "" {
-				name = strings.TrimSpace(readFileLimit("/proc/"+e.Name()+"/comm", 256))
+			if strings.HasPrefix(link, "socket:[") {
+				ino, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(link, "socket:["), "]"), 10, 64)
+				if err == nil {
+					owners[ino] = socketOwner{pid: pid, name: processName()}
+				}
+				continue
 			}
-			out[ino] = socketOwner{pid: pid, name: name}
+			if reason, level := openFileRisk(link); reason != "" {
+				if len(files) >= fileLimit {
+					status.filesLimited = true
+					continue
+				}
+				info := "PID " + e.Name()
+				if name := processName(); name != "" {
+					info += " (" + name + ")"
+				}
+				info += " fd " + fd.Name()
+				files = append(files, NetReconItem{Kind: "OpenFile", Value: link, Detail: info, RiskLevel: level, RiskReasons: []string{reason}})
+			}
 		}
 	}
-	return out
+	return owners, files, status
 }
 
 // net6Bracket 给 IPv6 地址加方括号，避免与端口分隔符混淆（"::" + ":80" 读起来是三个冒号）。

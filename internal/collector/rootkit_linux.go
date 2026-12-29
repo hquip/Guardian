@@ -125,29 +125,8 @@ func CollectRootkitExtra() []PersistenceItem {
 	return out
 }
 
-// collectKernelModules 检测加载了已知内核级 Rootkit 特征的模块（/proc/modules + /sys/module）。
 func collectKernelModules() []PersistenceItem {
-	var out []PersistenceItem
-	seen := map[string]bool{}
-	check := func(name, src string) {
-		if hit, ok := matchAny(strings.ToLower(name), knownRootkitModules); ok && !seen[name] {
-			seen[name] = true
-			item := newPersistItem("内核模块", name, src, src, "")
-			item = bump(item, 90, "加载了已知内核级 Rootkit 模块特征: "+hit)
-			out = append(out, item)
-		}
-	}
-	for _, line := range readTextLines("/proc/modules") {
-		if f := strings.Fields(line); len(f) > 0 {
-			check(f[0], "/proc/modules")
-		}
-	}
-	if entries, err := os.ReadDir("/sys/module"); err == nil {
-		for _, e := range entries {
-			check(e.Name(), "/sys/module/"+e.Name())
-		}
-	}
-	return out
+	return auditKernelModules("/proc", "/sys/module", kernelModuleTree(), SourceFor(DimPersistence, "内核模块"))
 }
 
 // collectHiddenPorts 比对 /proc/net/tcp 的 LISTEN 端口与 ss/netstat 输出，找出被隐藏的端口。
