@@ -255,6 +255,20 @@ type kubeAuditEvent struct {
 	RequestObject  json.RawMessage
 }
 
+func (e kubeAuditEvent) outcomeRank() int {
+	if e.ResponseStatus.Code == 0 {
+		return 0
+	}
+	switch e.Stage {
+	case "ResponseComplete", "Panic":
+		return 3
+	case "ResponseStarted":
+		return 2
+	default:
+		return 1
+	}
+}
+
 func (e kubeAuditEvent) risk() (r riskAccumulator) {
 	obj := e.ObjectRef
 	if obj.Resource == "" {

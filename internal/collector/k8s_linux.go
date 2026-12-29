@@ -130,8 +130,8 @@ func (s runtimeSources) collectKubernetesAPI() (out []PersistenceItem) {
 	return out
 }
 
-func (s runtimeSources) collectKubernetesAudit() (out []PersistenceItem) {
-	seen := map[string]bool{}
+func (s runtimeSources) collectKubernetesAudit() []PersistenceItem {
+	results := kubeAuditResults{seen: make(map[string]kubeAuditPosition)}
 	for _, name := range []string{
 		"/var/log/kubernetes/audit.log",
 		"/var/log/kubernetes/audit/audit.log",
@@ -141,9 +141,18 @@ func (s runtimeSources) collectKubernetesAudit() (out []PersistenceItem) {
 		"/var/log/audit/kube-apiserver-audit.log",
 		"/var/log/apiserver/audit.log",
 	} {
-		out = append(out, s.auditFile(name, seen)...)
+		s.auditFile(name, &results)
 	}
-	return out
+	return results.items
+}
+
+type kubeAuditResults struct {
+	items []PersistenceItem
+	seen  map[string]kubeAuditPosition
+}
+
+type kubeAuditPosition struct {
+	index, outcomeRank int
 }
 
 const (
@@ -152,30 +161,30 @@ const (
 	kubeAuditFindings = 1024
 )
 
-func (s runtimeSources) auditFile(name string, seen map[string]bool) (out []PersistenceItem) {
+func (s runtimeSources) auditFile(name string, results *kubeAuditResults) {
 	f, err := s.open(name)
 	if err != nil {
 		s.fileError(name, err)
-		return nil
+		return
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
 		s.fileError(name, err)
-		return nil
+		return
 	}
 	skip := ""
 	if stat.Size() > kubeAuditBytes {
 		if _, err = f.Seek(stat.Size()-kubeAuditBytes, io.SeekStart); err != nil {
 			s.fileError(name, err)
-			return nil
+			return
 		}
 		skip = "仅检查文件尾部"
 	}
 	data, err := io.ReadAll(io.LimitReader(f, kubeAuditBytes+1))
 	if err != nil {
 		s.fileError(name, err)
-		return nil
+		return
 	}
 	if len(data) > kubeAuditBytes {
 		data = data[:kubeAuditBytes]
@@ -195,6 +204,7 @@ func (s runtimeSources) auditFile(name string, seen map[string]bool) (out []Pers
 	}
 	lines := bytes.Split(data, []byte{'\n'})
 	malformed, count := 0, 0
+	initialCount := len(results.items)
 	for i, line := range lines {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
@@ -215,15 +225,14 @@ func (s runtimeSources) auditFile(name string, seen map[string]bool) (out []Pers
 		}
 		// 同一 API 请求可记录多个阶段；保留能提供独立判据的记录。
 		key := e.AuditID + "\x00" + strings.Join(r.reasons, "\x00")
-		if e.AuditID != "" && seen[key] {
+		outcomeRank := e.outcomeRank()
+		position, duplicate := results.seen[key]
+		if duplicate && outcomeRank <= position.outcomeRank {
 			continue
 		}
-		if len(out) == kubeAuditFindings {
+		if !duplicate && len(results.items)-initialCount == kubeAuditFindings {
 			skip = "高危记录数上限"
-			break
-		}
-		if e.AuditID != "" {
-			seen[key] = true
+			continue
 		}
 		where := fmt.Sprintf("%s:%d", name, i+1+offset)
 		if stat.Size() > kubeAuditBytes {
@@ -237,7 +246,17 @@ func (s runtimeSources) auditFile(name string, seen map[string]bool) (out []Pers
 		if e.ResponseStatus.Code != 0 {
 			summary += fmt.Sprintf(" (HTTP %d)", e.ResponseStatus.Code)
 		}
-		out = append(out, newPersist(kubernetesCategory, "Kubernetes 审计", summary, where, r))
+		item := newPersist(kubernetesCategory, "Kubernetes 审计", summary, where, r)
+		if duplicate {
+			results.items[position.index] = item
+		} else {
+			position.index = len(results.items)
+			results.items = append(results.items, item)
+		}
+		if e.AuditID != "" {
+			position.outcomeRank = outcomeRank
+			results.seen[key] = position
+		}
 	}
 	detail := ""
 	if malformed > 0 {
@@ -251,5 +270,4 @@ func (s runtimeSources) auditFile(name string, seen map[string]bool) (out []Pers
 	} else {
 		s.src.Read(name, count, detail)
 	}
-	return out
 }

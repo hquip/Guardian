@@ -54,8 +54,28 @@ func TestCollectKubernetesAuditFile(t *testing.T) {
 	checkRuntimeStatus(t, tr, name, SourceHitLimit)
 	checkRuntimeStatus(t, tr, "/var/log/kube-apiserver/audit.log", SourceNotFound)
 	runtimeTestFile(t, s.root, "/empty.log", "", 0o644)
-	if out := s.auditFile("/empty.log", map[string]bool{}); len(out) != 0 {
-		t.Fatalf("empty audit log=%+v", out)
+	results := kubeAuditResults{seen: make(map[string]kubeAuditPosition)}
+	s.auditFile("/empty.log", &results)
+	if len(results.items) != 0 {
+		t.Fatalf("empty audit log=%+v", results.items)
 	}
 	checkRuntimeStatus(t, tr, "/empty.log", SourceRead)
+}
+
+func TestCollectKubernetesAuditPreservesHTTPOutcome(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const first = "/var/log/kubernetes/audit.log"
+	const second = "/var/log/kube-apiserver/audit.log"
+	runtimeTestFile(t, s.root, first, `{"auditID":"same","stage":"RequestReceived","verb":"get","objectRef":{"resource":"secrets"}}
+{"auditID":"same","stage":"ResponseStarted","verb":"get","objectRef":{"resource":"secrets"},"responseStatus":{"code":200}}
+`, 0o644)
+	runtimeTestFile(t, s.root, second, `{"auditID":"same","stage":"ResponseComplete","verb":"get","objectRef":{"resource":"secrets"},"responseStatus":{"code":403}}
+{"auditID":"same","stage":"ResponseStarted","verb":"get","objectRef":{"resource":"secrets"},"responseStatus":{"code":200}}
+`, 0o644)
+	got := s.collectKubernetesAudit()
+	if len(got) != 1 || !strings.Contains(got[0].Command, "HTTP 403") || got[0].Location != second+":1" {
+		t.Fatalf("audit findings=%+v", got)
+	}
+	checkRuntimeStatus(t, tr, first, SourceRead)
+	checkRuntimeStatus(t, tr, second, SourceRead)
 }
