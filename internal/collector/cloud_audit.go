@@ -104,15 +104,22 @@ func readCloudAuditFile(scope SourceScope, path string, cutoff time.Time, maxFin
 		defer gz.Close()
 		reader = gz
 	}
-	limited := &io.LimitedReader{R: reader, N: cloudAuditMaxBytes + 1}
+	limited := &io.LimitedReader{R: reader, N: cloudAuditMaxBytes}
 	result := cloudAuditResult{cutoff: cutoff, maxFindings: maxFindings}
 	buffer := bufio.NewReader(limited)
 	if bom, _ := buffer.Peek(3); bytes.Equal(bom, []byte{0xef, 0xbb, 0xbf}) {
 		buffer.Discard(3)
 	}
 	result.read(buffer, strings.HasSuffix(strings.ToLower(path), ".jsonl"))
+	var overByteLimit bool
+	if limited.N == 0 {
+		var extra [1]byte
+		n, err := io.ReadFull(reader, extra[:])
+		overByteLimit = n != 0
+		result.invalid = result.invalid || err != nil && err != io.EOF
+	}
 	switch {
-	case limited.N == 0 || result.clipped:
+	case overByteLimit || result.clipped:
 		scope.HitLimit(path, len(result.items), "云审计字节数、记录数或命中数达到上限")
 	case result.invalid:
 		scope.Record(path, SourceNotFound, len(result.items), "文件包含无效或无法识别的云审计 JSON，结果可能不完整")
@@ -133,11 +140,14 @@ type cloudAuditResult struct {
 func (r *cloudAuditResult) read(rd io.Reader, jsonl bool) {
 	if jsonl {
 		s := bufio.NewScanner(rd)
-		s.Buffer(make([]byte, 32<<10), cloudAuditMaxBytes+2)
+		s.Buffer(make([]byte, 32<<10), cloudAuditMaxBytes+1)
 		for !r.clipped && !ScanAborted() && s.Scan() {
 			line := bytes.TrimSpace(s.Bytes())
-			if len(line) != 0 && r.parse(line, "", 0) != nil {
-				r.invalid = true
+			if len(line) != 0 {
+				dec := json.NewDecoder(bytes.NewReader(line))
+				if !json.Valid(line) || r.readValue(dec, "", 0, false) != nil {
+					r.invalid = true
+				}
 			}
 		}
 		if s.Err() != nil {
@@ -148,71 +158,124 @@ func (r *cloudAuditResult) read(rd io.Reader, jsonl bool) {
 
 	dec := json.NewDecoder(rd)
 	for !r.clipped && !ScanAborted() {
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			r.invalid = r.invalid || err != io.EOF
+		switch err := r.readValue(dec, "", 0, false); err {
+		case nil:
+		case io.EOF:
 			return
-		}
-		if r.parse(raw, "", 0) != nil {
+		case errCloudAuditFormat:
 			r.invalid = true
+		default:
+			r.invalid = true
+			return
 		}
 	}
 }
 
-func (r *cloudAuditResult) parse(raw json.RawMessage, provider string, depth int) error {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || depth > 8 {
-		return errCloudAuditFormat
-	}
-	if raw[0] == '[' {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		if _, err := dec.Token(); err != nil {
+func (r *cloudAuditResult) readValue(dec *json.Decoder, provider string, depth int, embedded bool) (err error) {
+	if depth > 8 {
+		var skipped json.RawMessage
+		if err := dec.Decode(&skipped); err != nil {
 			return err
 		}
+		return errCloudAuditFormat
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		if err == io.EOF && depth > 0 {
+			return io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	defer func() {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+	}()
+	switch tok {
+	case json.Delim('['):
 		for dec.More() && !r.clipped && !ScanAborted() {
-			var record json.RawMessage
-			if err := dec.Decode(&record); err != nil {
-				return err
-			}
-			if r.parse(record, provider, depth+1) != nil {
+			if err := r.readValue(dec, provider, depth+1, false); err == errCloudAuditFormat {
 				r.invalid = true
+			} else if err != nil {
+				return err
 			}
 		}
 		if r.clipped || ScanAborted() {
 			return nil
 		}
-		if _, err := dec.Token(); err != nil {
+		_, err := dec.Token()
+		return err
+	case json.Delim('{'):
+		return r.readObject(dec, provider, depth)
+	default:
+		if s, ok := tok.(string); ok && embedded {
+			nested := json.NewDecoder(strings.NewReader(s))
+			if err := r.readValue(nested, provider, depth, false); err != nil {
+				return errCloudAuditFormat
+			}
+			if !r.clipped && !ScanAborted() {
+				if _, err := nested.Token(); err != io.EOF {
+					return errCloudAuditFormat
+				}
+			}
+			return nil
+		}
+		return errCloudAuditFormat
+	}
+}
+
+func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth int) error {
+	record := make(cloudAuditObject)
+	var wrapped bool
+	for !r.clipped && !ScanAborted() && dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
 			return err
 		}
-		var extra json.RawMessage
-		if err := dec.Decode(&extra); err != io.EOF {
-			return errCloudAuditFormat
-		}
-		return nil
-	}
-	var record cloudAuditObject
-	if err := json.Unmarshal(raw, &record); err != nil {
-		return err
-	}
-	for _, envelope := range []struct{ key, provider string }{
-		{"Records", "AWS CloudTrail"}, {"Events", provider}, {"EventSet", "Tencent CloudAudit"}, {"traces", "Huawei CTS"},
-		{"Response", provider}, {"CloudTrailEvent", "AWS CloudTrail"}, {"Event", provider},
-	} {
-		if nested := record.field(envelope.key); len(nested) > 0 {
-			if nested[0] == '"' {
-				var value string
-				if err := json.Unmarshal(nested, &value); err != nil {
-					return err
-				}
-				nested = json.RawMessage(value)
+		key := tok.(string)
+		nestedProvider := provider
+		switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
+		case "records", "cloudtrailevent":
+			nestedProvider = "AWS CloudTrail"
+		case "eventset":
+			nestedProvider = "Tencent CloudAudit"
+		case "traces":
+			nestedProvider = "Huawei CTS"
+		case "events", "response", "event":
+		default:
+			var field json.RawMessage
+			if err := dec.Decode(&field); err != nil {
+				return err
 			}
-			if err := r.parse(nested, envelope.provider, depth+1); err == nil {
-				return nil
-			} else if record.text("eventName", "traceName", "action") == "" {
+			record[key] = field
+			continue
+		}
+		if !wrapped {
+			if err := r.readValue(dec, nestedProvider, depth+1, true); err == nil {
+				wrapped = true
+			} else if err != errCloudAuditFormat {
+				return err
+			}
+		} else {
+			var skipped json.RawMessage
+			if err := dec.Decode(&skipped); err != nil {
 				return err
 			}
 		}
 	}
+	if r.clipped || ScanAborted() {
+		return nil
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	if wrapped {
+		return nil
+	}
+	return r.parseRecord(record, provider)
+}
+
+func (r *cloudAuditResult) parseRecord(record cloudAuditObject, provider string) error {
 	name := record.text("eventName", "traceName", "action")
 	if name == "" {
 		return errCloudAuditFormat

@@ -154,6 +154,30 @@ func TestCloudAuditEmptyMalformedAndLimits(t *testing.T) {
 	}
 }
 
+func TestCloudAuditByteLimitKeepsCompleteRecords(t *testing.T) {
+	for _, tc := range []struct{ name, prefix, separator, suffix string }{
+		{"cloudtrail.json.gz", `{"Records":[`, ",", "]}"},
+		{"array.json", "[", ",", "]"},
+		{"actiontrail.jsonl", "", "\n", "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := tc.prefix + `{"eventName":"CreateUser"}` + tc.separator + `{"eventName":"DeleteTrail","padding":"`
+			path := putCloudAuditTestFile(t, t.TempDir(), tc.name,
+				prefix+strings.Repeat("x", cloudAuditMaxBytes-len(prefix)-1)+`"}`+tc.suffix)
+			st := NewSourceTracker()
+			WithSourceTracker(st, func() {
+				got := CollectCloudAudit(path, 0)
+				if len(got) != 1 || got[0].Category != "CreateUser" {
+					t.Fatalf("expected only the complete record inside the byte limit, got %+v", got)
+				}
+			})
+			if statuses := st.List(); len(statuses) != 1 || statuses[0].Status != SourceHitLimit || statuses[0].Count != 1 {
+				t.Fatalf("expected a bounded import with one finding, got %+v", statuses)
+			}
+		})
+	}
+}
+
 func TestCloudAuditTimelineRescan(t *testing.T) {
 	rescanStubs(t, 0)
 	dir := t.TempDir()
