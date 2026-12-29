@@ -99,6 +99,25 @@ function First-Value($properties, $name) {
     if ($values.Count) { $values[0] }
 }
 
+function Read-IISAttribute($iis, $xpath) {
+    $values = @{}
+    $rootValue = $iis.SelectSingleNode("/configuration/$xpath").Value
+    if (-not [string]::IsNullOrWhiteSpace($rootValue)) { $values[''] = $rootValue.Trim() }
+    foreach ($location in $iis.SelectNodes("/configuration/location[$xpath]")) {
+        $value = $location.SelectSingleNode($xpath).Value
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $values[$location.GetAttribute('path').TrimEnd('/')] = $value.Trim()
+        }
+    }
+    $values
+}
+
+function Resolve-IISAttribute($values, $siteName, $appPath) {
+    foreach ($key in @(($siteName + $appPath).TrimEnd('/'), $siteName, '')) {
+        if ($values.ContainsKey($key)) { return $values[$key] }
+    }
+}
+
 function Add-GroupMember($source, $group, $groupDN, $p, $dn, $seen) {
     if (-not $seen.Add($dn)) { return }
     $sid = ''
@@ -142,6 +161,8 @@ if ($snapshot.DC) {
     $snapshot.Groups = [Collections.Generic.List[object]]::new()
     $snapshot.Trusts = [Collections.Generic.List[object]]::new()
     $snapshot.Policies = [Collections.Generic.List[object]]::new()
+    $snapshot.GPOs = [Collections.Generic.List[object]]::new()
+    $snapshot.GPLinks = [Collections.Generic.List[object]]::new()
     $snapshot.Templates = [Collections.Generic.List[object]]::new()
     $snapshot.Services = [Collections.Generic.List[object]]::new()
     $snapshot.CAs = [Collections.Generic.List[object]]::new()
@@ -295,8 +316,35 @@ if ($snapshot.DC) {
                 $source.Count++
             }
         }
+        Scan-Source 'gpos' {
+            param($source)
+            $attrs = @('name','displayName','distinguishedName','gPCFileSysPath','whenChanged','ntSecurityDescriptor')
+            Query-AD "CN=Policies,CN=System,$domain" '(objectClass=groupPolicyContainer)' $attrs $source $limit OneLevel -ACL | ForEach-Object {
+                $p = $_
+                $gpo = @{
+                    Name = [string](First-Value $p 'displayname'); DN = [string]$p['distinguishedname'][0]
+                    SYSVOL = [string](First-Value $p 'gpcfilesyspath')
+                }
+                if (-not $gpo.Name) { $gpo.Name = [string](First-Value $p 'name') }
+                $snapshot.GPOs.Add($gpo)
+                $source.Count++
+                try {
+                    $changed = First-Value $p 'whenchanged'
+                    if ($null -ne $changed) { $gpo.ChangedUnix = ([DateTimeOffset]([datetime]$changed)).ToUnixTimeSeconds() }
+                    $gpo.ACL = @(Get-ADACL $p)
+                } catch { Catch-Source $source $_ }
+            }
+        }
+        Scan-Source 'gpLinks' {
+            param($source)
+            $filter = '(&(gPLink=*)(|(objectClass=domainDNS)(objectClass=organizationalUnit)))'
+            Query-AD $domain $filter @('distinguishedName','gPLink') $source | ForEach-Object {
+                $snapshot.GPLinks.Add(@{DN = [string]$_['distinguishedname'][0]; Links = [string](First-Value $_ 'gplink')})
+                $source.Count++
+            }
+        }
     } else {
-        foreach ($key in @('directory', 'groups', 'krbtgt', 'holder', 'domainACL', 'trusts')) {
+        foreach ($key in @('directory', 'groups', 'krbtgt', 'holder', 'domainACL', 'trusts', 'gpos', 'gpLinks')) {
             Scan-Source $key {
                 param($source)
                 if ($rootError) { Catch-Source $source $rootError }
@@ -391,7 +439,6 @@ if ($snapshot.DC) {
             $p = $_
             $flags = [int64](First-Value $p 'mspki-certificate-name-flag') -band 4294967295L
             $source.Count++
-            if (-not ($flags -band 1)) { return }
             try {
                 $eku = @($p['mspki-certificate-application-policy'] | Where-Object { $_ })
                 if (-not $eku.Count) { $eku = @($p['pkiextendedkeyusage'] | Where-Object { $_ }) }
@@ -410,9 +457,12 @@ if ($snapshot.DC) {
             throw 'Configuration naming context not available'
         }
         $base = "CN=Enrollment Services,CN=Public Key Services,CN=Services,$config"
-        Query-AD $base '(objectClass=pKIEnrollmentService)' @('cn','distinguishedName','msPKI-Enrollment-Servers') $source | ForEach-Object {
+        $source.Detail = 'Forest configuration directory only; does not read remote CA service registry or IIS'
+        $attrs = @('cn','distinguishedName','dNSHostName','certificateTemplates','msPKI-Enrollment-Servers','ntSecurityDescriptor')
+        Query-AD $base '(objectClass=pKIEnrollmentService)' $attrs $source -ACL | ForEach-Object {
+            $p = $_
             $endpoints = @(
-                foreach ($value in $_['mspki-enrollment-servers']) {
+                foreach ($value in $p['mspki-enrollment-servers']) {
                     foreach ($line in ($value -split '\r?\n')) {
                         $uri = $null
                         if ([Uri]::TryCreate($line.Trim(), [UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -in ('http', 'https')) {
@@ -421,8 +471,14 @@ if ($snapshot.DC) {
                     }
                 }
             )
-            $snapshot.Services.Add(@{Name = [string]$_['cn'][0]; DN = [string]$_['distinguishedname'][0]; Endpoints = $endpoints})
+            $service = @{
+                Name = [string]$p['cn'][0]; DN = [string]$p['distinguishedname'][0]; Endpoints = $endpoints
+                DNSHostName = [string](First-Value $p 'dnshostname')
+                CertificateTemplates = @($p['certificatetemplates'] | Where-Object { $_ })
+            }
+            $snapshot.Services.Add($service)
             $source.Count++
+            try { $service.ACL = @(Get-ADACL $p) } catch { Catch-Source $source $_ }
         }
         if ($source.Count -eq 0) { $source.State = 'absent' }
     }
@@ -462,34 +518,38 @@ if ($snapshot.DC) {
         $reader = [Xml.XmlReader]::Create($file, $settings)
         try { $iis = [Xml.XmlDocument]::new(); $iis.Load($reader) }
         finally { $reader.Dispose() }
-        $accessPath = 'system.webServer/security/access/@sslFlags'
-        $rootSslFlags = $iis.SelectSingleNode("/configuration/$accessPath").Value
-        $locationSslFlags = @{}
-        foreach ($location in $iis.SelectNodes("/configuration/location[$accessPath]")) {
-            $flags = $location.SelectSingleNode($accessPath).Value
-            if (-not [string]::IsNullOrWhiteSpace($flags)) {
-                $locationSslFlags[$location.GetAttribute('path').TrimEnd('/')] = $flags
-            }
-        }
+        $authPath = 'system.webServer/security/authentication/windowsAuthentication'
+        $sslByLocation = Read-IISAttribute $iis 'system.webServer/security/access/@sslFlags'
+        $authByLocation = Read-IISAttribute $iis "$authPath/@enabled"
+        $epaByLocation = Read-IISAttribute $iis "$authPath/extendedProtection/@tokenChecking"
+        $source.Detail = 'Local applicationHost.config only; does not evaluate per-directory web.config'
         foreach ($site in $iis.SelectNodes('/configuration/system.applicationHost/sites/site')) {
             $siteName = $site.GetAttribute('name')
             foreach ($application in $site.SelectNodes('application')) {
                 $path = $application.GetAttribute('path')
                 if ($path -notmatch '^/certsrv/?$|_CES_[^/]+/?$') { continue }
                 $source.Count++
-                $sslFlags = $locationSslFlags[($siteName + $path).TrimEnd('/')]
-                if (-not $sslFlags) { $sslFlags = $locationSslFlags[$siteName] }
-                if (-not $sslFlags) { $sslFlags = $rootSslFlags }
-                if (($sslFlags -split '\s*,\s*').Trim() -contains 'Ssl') { continue }
-                $endpoints = @(foreach ($binding in $site.SelectNodes('bindings/binding[@protocol="http"]')) {
+                $sslFlags = Resolve-IISAttribute $sslByLocation $siteName $path
+                $requireSSL = $sslFlags -match '(?:^|,)\s*Ssl\s*(?:,|$)'
+                $authValue = Resolve-IISAttribute $authByLocation $siteName $path
+                $windowsAuth = $null
+                if ($authValue -eq 'true') { $windowsAuth = $true }
+                if ($authValue -eq 'false') { $windowsAuth = $false }
+                $epa = Resolve-IISAttribute $epaByLocation $siteName $path
+                $endpoints = @(foreach ($binding in $site.SelectNodes('bindings/binding[@protocol="http" or @protocol="https"]')) {
+                    $protocol = $binding.GetAttribute('protocol')
+                    if ($requireSSL -and $protocol -eq 'http') { continue }
                     if ($binding.GetAttribute('bindingInformation') -match '^.*:(\d+):(.*)$') {
                         $port = $Matches[1]
                         $hostname = $Matches[2]
                         if (-not $hostname) { $hostname = [Net.Dns]::GetHostName() }
-                        "http://${hostname}:${port}$path"
+                        "${protocol}://${hostname}:${port}$path"
                     }
                 })
-                $snapshot.Services.Add(@{Name = $siteName; DN = $file; Endpoints = $endpoints})
+                $snapshot.Services.Add(@{
+                    Name = $siteName; DN = $file; Endpoints = $endpoints; LocalIIS = $true
+                    WindowsAuthEnabled = $windowsAuth; ExtendedProtection = [string]$epa
+                })
             }
         }
         if ($source.Count -eq 0) { $source.State = 'absent' }
