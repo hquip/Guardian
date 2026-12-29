@@ -4,9 +4,116 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestMiddlewareAuditIISHandlersRestrictionsAndTraceLogs(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SystemDrive", dir)
+	t.Setenv("SystemRoot", dir)
+	t.Setenv("windir", dir)
+	config := middlewareFixture(t, dir, "applicationHost.config", `
+		<configuration><system.applicationHost><sites>
+		 <siteDefaults><traceFailedRequestsLogging enabled="true" directory="%systemdrive%/traces"/></siteDefaults>
+		 <site id="1"/><site id="2"><traceFailedRequestsLogging directory="%SystemRoot%/custom"/></site>
+		 <site id="3"><traceFailedRequestsLogging enabled="false" directory="%windir%/disabled"/></site>
+		</sites></system.applicationHost><system.webServer>
+		 <security><isapiCgiRestriction><add path="custom/enabled.dll" allowed="true"/><add path="custom/omitted.dll"/>
+		 <add path="custom/enabled-uppercase.dll" allowed="TRUE"/><add path="custom/disabled.dll" allowed="false"/>
+		 </isapiCgiRestriction></security>
+		 <handlers><add scriptProcessor="%windir%/custom/php-cgi.exe|-arg"/><add modules="StaticFileModule"/></handlers>
+		</system.webServer><location path="example"><system.webServer>
+		 <handlers><add scriptProcessor="custom/local.dll"/></handlers>
+		</system.webServer></location></configuration>
+	`)
+	expectedLogs := []string{
+		middlewareFixture(t, dir, "traces/W3SVC1/fr0001.xml", ""),
+		middlewareFixture(t, dir, "custom/W3SVC2/fr0002.log", ""),
+	}
+	middlewareFixture(t, dir, "disabled/W3SVC3/fr0003.xml", "")
+	d := discoverMiddleware([]middlewareConfig{{kind: "iis", path: config}}, SourceScope{})
+	if !slices.Equal(d.errorLogs, expectedLogs) {
+		t.Errorf("trace logs = %q, want %q", d.errorLogs, expectedLogs)
+	}
+	want := map[string]bool{"enabled.dll": true, "enabled-uppercase.dll": true, "php-cgi.exe": true, "local.dll": true}
+	for _, it := range auditMiddleware(d) {
+		base := filepath.Base(it.Command)
+		if !want[base] || it.Location != config {
+			t.Errorf("unexpected IIS finding: %+v", it)
+		}
+		delete(want, base)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing IIS findings: %v", want)
+	}
+}
+
+func TestMiddlewareAuditTomcatAppDescriptors(t *testing.T) {
+	dir := t.TempDir()
+	config := middlewareFixture(t, dir, "conf/server.xml", `<Server><Service><Engine><Host appBase="apps">
+		<Context path="/external" docBase="../external"/><Context path="/missing" docBase="../missing"/>
+		</Host></Engine></Service></Server>`)
+	app := middlewareFixture(t, dir, "apps/app/WEB-INF/web.xml", `<web-app>
+		<filter><filter-name>auth</filter-name><filter-class>com.example.AuthFilter</filter-class></filter>
+		<filter><filter-name>unknown</filter-name><filter-class>A1</filter-class></filter>
+		<filter-mapping><filter-name>auth</filter-name><url-pattern>/*</url-pattern></filter-mapping>
+		<filter-mapping><filter-name>unknown</filter-name><url-pattern>/*</url-pattern></filter-mapping>
+		<servlet><servlet-name>jsp</servlet-name><servlet-class>org.apache.jasper.servlet.JspServlet</servlet-class></servlet>
+		<listener><listener-class>com.example.MemShellListener</listener-class></listener>
+		</web-app>`)
+	external := middlewareFixture(t, dir, "external/WEB-INF/web.xml", `<web-app>
+		<servlet><servlet-name>jsp</servlet-name><servlet-class>com.example.CustomJsp</servlet-class></servlet>
+		</web-app>`)
+	invalid := middlewareFixture(t, dir, "apps/invalid/WEB-INF/web.xml", "<web-app>")
+	tracker := NewSourceTracker()
+	d := discoverMiddleware([]middlewareConfig{{kind: "tomcat", path: config}}, tracker.Scope(DimPersistence, partMiddlewareAudit))
+	for _, p := range []string{app, external, invalid} {
+		if !slices.Contains(d.ConfigFiles, p) {
+			t.Errorf("missing descriptor in evidence configs: %s", p)
+		}
+	}
+	want := map[string]string{"A1": app, "com.example.MemShellListener": app, "com.example.CustomJsp": external}
+	for _, it := range auditMiddleware(d) {
+		if want[it.Command] != it.Location || it.Location == "" {
+			t.Errorf("unexpected Tomcat finding: %+v", it)
+		}
+		delete(want, it.Command)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing Tomcat findings: %v", want)
+	}
+	for _, s := range tracker.List() {
+		if s.Source == invalid && s.Status == SourceHitLimit {
+			return
+		}
+	}
+	t.Errorf("invalid descriptor did not report incomplete parsing: %+v", tracker.List())
+}
+
+func TestMiddlewareAuditPHPExtensionResolution(t *testing.T) {
+	dir := t.TempDir()
+	cfg := middlewareFixture(t, dir, "php/php.ini", "extension=custom\n")
+	middlewareFixture(t, dir, "php/conf.d/20-config.ini", "extension_dir = ./ext\nzend_extension=missing.so\n")
+	bare := middlewareFixture(t, dir, "other/php.ini", "extension=memshell\nextension=ordinary_unknown\n")
+	module := "custom.so"
+	if runtime.GOOS == "windows" {
+		module = "php_custom.dll"
+	}
+	resolved := middlewareFixture(t, dir, "php/ext/"+module, "")
+	d := discoverMiddleware([]middlewareConfig{{kind: "php", path: cfg}, {kind: "php", path: bare}}, SourceScope{})
+	want := map[string]string{resolved: "文件近 30 天有修改", filepath.Join(dir, "php", "ext", "missing.so"): "不在标准目录", "memshell": "后门特征"}
+	for _, it := range auditMiddleware(d) {
+		if reason := want[it.Command]; reason == "" || !strings.Contains(strings.Join(it.RiskReasons, " "), reason) {
+			t.Errorf("unexpected PHP finding: %+v", it)
+		}
+		delete(want, it.Command)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing PHP findings: %v", want)
+	}
+}
 
 func TestMiddlewareAuditFindingsWithoutCredentials(t *testing.T) {
 	dir := t.TempDir()
