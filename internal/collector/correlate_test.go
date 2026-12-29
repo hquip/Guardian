@@ -21,7 +21,7 @@ func TestCollectCorrelationsLinux(t *testing.T) {
 	for _, e := range CollectCorrelations(r) {
 		got = append(got, e.Category)
 	}
-	want := []string{"研判:疑似爆破成功入侵", "研判:疑似后门账号", "研判:活动反弹shell", "研判:无文件驻留进程"}
+	want := []string{"研判:疑似爆破成功入侵", "研判:疑似后门账号", "研判:爆破成功并新建后门账号", "研判:活动反弹shell", "研判:无文件驻留进程"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
