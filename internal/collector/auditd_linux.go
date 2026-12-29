@@ -129,6 +129,8 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 			collectionFileError(scope, path, err)
 		case limited:
 			scope.HitLimit(path, n, "审计日志解压字节数或事件数上限")
+		case n == 0:
+			scope.Read(path, 0, "日志为空")
 		default:
 			scope.Read(path, n, "")
 		}

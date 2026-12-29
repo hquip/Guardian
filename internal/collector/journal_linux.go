@@ -3,6 +3,7 @@
 package collector
 
 import (
+	"os/exec"
 	"strconv"
 	"strings"
 )
@@ -13,10 +14,16 @@ func CollectJournalAuth(days int) []EventLogItem {
 	if len(readLines("/var/log/auth.log")) > 0 || len(readLines("/var/log/secure")) > 0 {
 		return nil // 已有文本认证日志，交给 collectAuthLog，避免重复
 	}
+	src := SourceFor(DimLogAudit, partSysLog)
+	if _, err := exec.LookPath("journalctl"); err != nil {
+		src.MissingDep("journalctl", "无文本认证日志且未找到 journalctl，无法读取 systemd 认证日志")
+		return nil
+	}
 	since := strconv.Itoa(normDays(days)) + " days ago"
 	var out []EventLogItem
 
 	txt := runCmd("journalctl", "-q", "--no-pager", "--since", since, "-o", "short-iso", "_COMM=sshd")
+	src.Read("journalctl (_COMM=sshd)", len(strings.Split(strings.TrimSpace(txt), "\n")), "")
 	failCount := 0
 	failures := failureTimes{}
 	var lastFail string
