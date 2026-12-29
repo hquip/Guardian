@@ -555,6 +555,25 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	printUnrunDimensions(w, r)
 	printTimeouts(w, r)
 	printPlatformGaps(w, r)
+	printSourceStatus(w, r)
+}
+
+// printSourceStatus 列出本次扫描中未完整读取的采集源（无权限 / 依赖缺失 / 触发上限）。
+//
+// Source 与 Detail 可能携带目标机路径或系统错误信息，因此统一经过 safeField 清洗。
+func printSourceStatus(w io.Writer, r collector.ScanResult) {
+	inc := r.IncompleteSources()
+	if len(inc) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n[ 采集源受限 %d/%d ] %s\n", len(inc), len(r.Sources), r.SourceHeadline())
+	for _, s := range inc {
+		if s.Detail != "" {
+			fmt.Fprintf(w, "  - [%s] %s / %s：%s\n", s.Status, safeField(s.Dimension), safeField(s.Source), safeField(s.Detail))
+		} else {
+			fmt.Fprintf(w, "  - [%s] %s / %s\n", s.Status, safeField(s.Dimension), safeField(s.Source))
+		}
+	}
 }
 
 // printPlatformGaps 列出本平台没有的检查项。

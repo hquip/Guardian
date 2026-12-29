@@ -4,17 +4,25 @@ package collector
 
 import (
 	"os"
+	"os/exec"
 	"strings"
 )
 
 // CollectContainers 容器取证（并入「自启/持久化」维度）：docker.sock 暴露、特权容器、危险挂载/命名空间共享。
 func CollectContainers() []PersistenceItem {
+	src := SourceFor(DimPersistence, "服务端取证补全")
 	var out []PersistenceItem
+	foundSock := false
 	for _, sock := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
 		fi, err := os.Stat(sock)
 		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(sock, err.Error())
+			}
 			continue
 		}
+		foundSock = true
+		src.Read(sock, 1, "")
 		mode := fi.Mode().Perm()
 		var r riskAccumulator
 		r.add(8, "存在 docker.sock（容器运行时控制面，能控它≈宿主 root）")
@@ -27,7 +35,18 @@ func CollectContainers() []PersistenceItem {
 		break
 	}
 
-	for _, id := range strings.Fields(runCmd("docker", "ps", "-q")) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		if foundSock {
+			src.MissingDep("docker CLI", "发现 docker.sock 但未找到 docker 命令，无法检查容器配置")
+		} else {
+			src.NotFound("docker", "未发现 docker.sock 且未安装 docker 命令")
+		}
+		return out
+	}
+
+	ids := strings.Fields(runCmd("docker", "ps", "-q"))
+	src.Read("docker ps", len(ids), "")
+	for _, id := range ids {
 		insp := strings.TrimSpace(runCmd("docker", "inspect", "-f",
 			"{{.Name}}|{{.Config.Image}}|{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{.HostConfig.NetworkMode}}|{{range .HostConfig.Binds}}{{.}},{{end}}", id))
 		if insp == "" {

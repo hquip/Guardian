@@ -23,12 +23,18 @@ var integrityTargets = []string{
 
 // CollectIntegrity 校验关键系统命令是否被替换：优先 rpm -V，其次 dpkg -V；都不可用则返回空。
 func CollectIntegrity() []IntegrityItem {
+	src := SourceFor(DimIntegrity, "包管理器校验")
 	if _, err := exec.LookPath("rpm"); err == nil {
-		return integrityRPM()
+		items := integrityRPM()
+		src.Read("rpm -V", len(items), "")
+		return items
 	}
 	if _, err := exec.LookPath("dpkg"); err == nil {
-		return integrityDpkg()
+		items := integrityDpkg()
+		src.Read("dpkg -V", len(items), "")
+		return items
 	}
+	src.MissingDep("rpm / dpkg", "未找到 rpm 或 dpkg，无法进行包管理器命令完整性校验")
 	return nil
 }
 

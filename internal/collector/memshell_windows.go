@@ -4,6 +4,9 @@ package collector
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"os"
 	"sort"
 	"unsafe"
 
@@ -16,15 +19,15 @@ const (
 	pageNoAccess  = 0x01
 )
 
-// scanMemShell 读取进程可读已提交内存，匹配内存马家族签名，并统计私有内存里的 CAFEBABE
-// (动态定义的 Java 类，信息量参考)。仅对内存马高发载体进程调用。无 VM_READ 权限时静默返回。
-// 返回：命中标签、私有内存动态类(CAFEBABE)计数。
 // forProcMemChunks 遍历进程可读已提交内存，分块回调 fn(chunk, 是否私有内存)。供内存马签名扫描
-// 与 YARA 内存规则共用。无 VM_READ 权限时静默返回。
-func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
+// 与 YARA 内存规则共用，并返回本次内存读取的真实状态。
+func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag {
 	h, err := windows.OpenProcess(procQueryInformation|procVMRead, false, uint32(pid))
 	if err != nil {
-		return
+		if errors.Is(err, os.ErrPermission) || err == windows.ERROR_ACCESS_DENIED {
+			return memScanDiag{status: SourceNoPermission, detail: fmt.Sprintf("OpenProcess(VM_READ) 权限不足（需管理员或 SeDebugPrivilege）：%v", err)}
+		}
+		return memScanDiag{status: SourceNotFound, detail: fmt.Sprintf("无法打开进程句柄：%v", err)}
 	}
 	defer windows.CloseHandle(h)
 
@@ -72,12 +75,20 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
 		}
 		addr = next
 	}
+	if scanned >= maxScan {
+		return memScanDiag{
+			status: SourceHitLimit,
+			bytes:  scanned,
+			detail: fmt.Sprintf("已扫描 %dMB，达到单进程内存扫描上限（可用 -mem-limit 调大）", maxScan/(1024*1024)),
+		}
+	}
+	return memScanDiag{status: SourceRead, bytes: scanned}
 }
 
-func scanMemShell(pid int32) ([]string, int) {
+func scanMemShell(pid int32) ([]string, int, memScanDiag) {
 	hits := map[string]bool{}
 	dyn := 0
-	forProcMemChunks(pid, func(buf []byte, private bool) {
+	diag := forProcMemChunks(pid, func(buf []byte, private bool) {
 		for _, lbl := range searchMemShellSigs(buf) {
 			hits[lbl] = true
 		}
@@ -90,10 +101,10 @@ func scanMemShell(pid int32) ([]string, int) {
 		out = append(out, k)
 	}
 	sort.Strings(out)
-	return out, dyn
+	return out, dyn, diag
 }
 
 // feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
 func feedProcMem(pid int32, acc *ruleMemAcc) {
-	forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
+	_ = forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
 }

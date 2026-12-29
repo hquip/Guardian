@@ -60,6 +60,13 @@ var memShellSigs = []memShellSig{
 	{[]byte("expressmemshell"), "Node/Express 内存马"},
 }
 
+// memScanDiag 描述一次进程内存扫描的实际读取状态，用于避免把「无权限读内存」误报为「已扫描无特征」。
+type memScanDiag struct {
+	status SourceState
+	detail string
+	bytes  int64
+}
+
 // searchMemShellSigs 在一段进程内存里大小写不敏感匹配内存马签名，返回命中标签（去重由调用方做）。
 func searchMemShellSigs(buf []byte) []string {
 	if len(buf) == 0 {

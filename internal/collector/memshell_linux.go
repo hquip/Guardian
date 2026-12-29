@@ -5,27 +5,33 @@ package collector
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 )
 
-// scanMemShell 解析 /proc/<pid>/maps 并读 /proc/<pid>/mem，匹配内存马家族签名，并统计匿名内存里的
-// CAFEBABE(动态定义的 Java 类，信息量参考)。需同用户或 root 读 mem；无权限时静默跳过。
-// 返回：命中标签、匿名内存动态类(CAFEBABE)计数。
 // forProcMemChunks 解析 /proc/<pid>/maps + 读 /proc/<pid>/mem，分块回调 fn(chunk, 是否匿名内存)。
-// 供内存马签名扫描与 YARA 内存规则共用。无权限时静默返回。
-func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
+// 供内存马签名扫描与 YARA 内存规则共用，并返回本次内存读取的真实状态。
+func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag {
 	pids := strconv.Itoa(int(pid))
-	maps, err := os.Open("/proc/" + pids + "/maps")
+	mapsPath := "/proc/" + pids + "/maps"
+	maps, err := os.Open(mapsPath)
 	if err != nil {
-		return
+		if st, ok := ClassifyFileErr(err); ok {
+			return memScanDiag{status: st, detail: fmt.Sprintf("打开 %s 失败：%v", mapsPath, err)}
+		}
+		return memScanDiag{status: SourceNoPermission, detail: fmt.Sprintf("无法读取 %s：%v", mapsPath, err)}
 	}
 	defer maps.Close()
-	mem, err := os.Open("/proc/" + pids + "/mem")
+	memPath := "/proc/" + pids + "/mem"
+	mem, err := os.Open(memPath)
 	if err != nil {
-		return
+		if st, ok := ClassifyFileErr(err); ok {
+			return memScanDiag{status: st, detail: fmt.Sprintf("打开 %s 失败（需 root 或同用户/CAP_SYS_PTRACE）：%v", memPath, err)}
+		}
+		return memScanDiag{status: SourceNoPermission, detail: fmt.Sprintf("无法读取 %s：%v", memPath, err)}
 	}
 	defer mem.Close()
 
@@ -36,6 +42,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
 		overlap   = uint64(64)
 	)
 	var scanned int64
+	var lastErr error
 	sc := bufio.NewScanner(maps)
 	for sc.Scan() && scanned < maxScan {
 		fields := strings.Fields(sc.Text())
@@ -67,6 +74,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
 				fn(buf[:n], anon)
 			}
 			if e != nil {
+				lastErr = e
 				break
 			}
 			if toRead < uint64(len(buf)) {
@@ -75,12 +83,26 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
 			off += toRead - overlap
 		}
 	}
+	if scanned >= maxScan {
+		return memScanDiag{
+			status: SourceHitLimit,
+			bytes:  scanned,
+			detail: fmt.Sprintf("已扫描 %dMB，达到单进程内存扫描上限（可用 -mem-limit 调大）", maxScan/(1024*1024)),
+		}
+	}
+	if scanned == 0 && lastErr != nil {
+		if st, ok := ClassifyFileErr(lastErr); ok {
+			return memScanDiag{status: st, detail: fmt.Sprintf("读取 %s 失败：%v", memPath, lastErr)}
+		}
+		return memScanDiag{status: SourceNoPermission, detail: fmt.Sprintf("未能从 %s 读出任何可读内存页：%v", memPath, lastErr)}
+	}
+	return memScanDiag{status: SourceRead, bytes: scanned}
 }
 
-func scanMemShell(pid int32) ([]string, int) {
+func scanMemShell(pid int32) ([]string, int, memScanDiag) {
 	hits := map[string]bool{}
 	dyn := 0
-	forProcMemChunks(pid, func(buf []byte, private bool) {
+	diag := forProcMemChunks(pid, func(buf []byte, private bool) {
 		for _, lbl := range searchMemShellSigs(buf) {
 			hits[lbl] = true
 		}
@@ -93,10 +115,10 @@ func scanMemShell(pid int32) ([]string, int) {
 		out = append(out, k)
 	}
 	sort.Strings(out)
-	return out, dyn
+	return out, dyn, diag
 }
 
 // feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
 func feedProcMem(pid int32, acc *ruleMemAcc) {
-	forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
+	_ = forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
 }
