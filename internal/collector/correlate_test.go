@@ -154,3 +154,54 @@ func TestBruteForceLoginCreationChain(t *testing.T) {
 		})
 	}
 }
+
+func TestCorrelationsDeduplicateAuditAndTextCreations(t *testing.T) {
+	const auditAt = "2026-08-21T03:12:00Z"
+	for _, tt := range []struct {
+		name, channel, textAt, text, audit string
+		pairCount, chainScore              int
+	}{
+		{"matching audit attribution", "auth.log", "2026-08-21T03:11:55Z", "name=operator", `acct="operator" addr=203.0.113.9 auid=0`, 1, 90},
+		{"audit actor conflict", "journald", "2026-08-21T03:12:05Z", "name=operator", `acct="operator" addr=203.0.113.9 auid=1000`, 0, 0},
+		{"audit IP conflict", "syslog", auditAt, "name=operator, addr=203.0.113.9, actor=root", `acct="operator" addr=203.0.113.10 auid=0`, 0, 0},
+		{"missing audit IP supplied by text", "auth.log", auditAt, "name=operator, addr=203.0.113.9", `acct="operator" auid=0`, 1, 90},
+		{"same account outside window", "auth.log", "2026-08-21T03:12:06Z", "name=operator", `acct="operator" addr=203.0.113.10 auid=0`, 1, 75},
+		{"different accounts", "auth.log", auditAt, "name=another", `acct="operator" addr=203.0.113.10 auid=0`, 1, 75},
+		{"no audit account", "auth.log", auditAt, "name=operator", "addr=203.0.113.10 auid=0", 1, 75},
+		{"no audit event", "auth.log", auditAt, "name=operator", "", 1, 75},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ScanResult{
+				EventLogs: []EventLogItem{
+					{Time: "2026-08-21T03:10:00Z", Channel: "btmp", Category: "失败登录来源(爆破)", Detail: "203.0.113.9 root 10 次"},
+					{Time: "2026-08-21T03:11:00Z", Channel: "wtmp", Category: "登录成功会话", Detail: "root @ 203.0.113.9"},
+					{Time: tt.textAt, Channel: tt.channel, Category: "新建用户", Detail: "host useradd[42]: new user: " + tt.text},
+				},
+				Accounts: []AccountItem{{Username: "root", UID: 0}},
+			}
+			if tt.audit != "" {
+				r.EventLogs = append(r.EventLogs, EventLogItem{
+					Time: auditAt, Channel: "auditd", Category: "新建用户", Detail: "audit(1787281920.000:44) " + tt.audit,
+				})
+			}
+			for i := 0; i < 2; i++ {
+				got := CollectCorrelations(r)
+				pairCount, chainScore := 0, 0
+				for _, e := range got {
+					switch e.Category {
+					case "研判:疑似后门账号":
+						pairCount = strings.Count(e.Detail, "; [") + 1
+					case "研判:爆破成功并新建后门账号", "研判:爆破成功后新建用户(来源未确认)":
+						chainScore = e.RiskScore
+					}
+				}
+				if pairCount != tt.pairCount || chainScore != tt.chainScore {
+					t.Fatalf("pair count = %d, chain score = %d; want %d, %d; got %+v", pairCount, chainScore, tt.pairCount, tt.chainScore, got)
+				}
+				if tt.audit != "" {
+					r.EventLogs[2], r.EventLogs[3] = r.EventLogs[3], r.EventLogs[2]
+				}
+			}
+		})
+	}
+}

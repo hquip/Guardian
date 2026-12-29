@@ -12,6 +12,7 @@ import (
 
 const (
 	correlationWindow = 24 * time.Hour
+	creationLogWindow = 5 * time.Second
 	minBruteFailures  = 5
 )
 
@@ -62,6 +63,8 @@ var (
 	sshIdentity      = regexp.MustCompile(`(?i)(?:Failed \S+|Accepted \S+) for (?:invalid user )?(\S+) from (\S+)|Invalid user (\S+) from (\S+)`)
 	correlationField = regexp.MustCompile(`(?:^|[\s,])(?i:addr|rhost|ip|acct|ruser|user|actor|name)=("[^"]*"|[^\s,]+)`)
 	creationField    = regexp.MustCompile(`(?i)(?:^|[\s,])(?:['])?(addr|rhost|ip|actor|creator|by|auid)=("[^"]*"|'[^']*'|[^\s,]+)`)
+	auditCreatedUser = regexp.MustCompile(`(?:^|\s)acct=("[^"]*"|[^\s,]+)`)
+	textCreatedUser  = regexp.MustCompile(`(?i)\bnew user:\s*name=("[^"]*"|[^\s,]+)`)
 	sudoInvoker      = regexp.MustCompile(`(?:^|\s)sudo(?:\[\d+\])?:\s+(\S+)\s*:`)
 )
 
@@ -234,6 +237,87 @@ func (c creationIdentity) compare(id loginIdentity, accountUIDs map[string]strin
 	return a, true
 }
 
+type creationEvent struct {
+	at     time.Time
+	id     creationIdentity
+	detail string
+}
+
+func correlatedCreations(events []EventLogItem) []creationEvent {
+	type record struct {
+		creationEvent
+		channel, account string
+		duplicate        bool
+	}
+	var records []record
+	auditByAccount := map[string][]int{}
+	for _, e := range events {
+		if e.Category != "新建用户" {
+			continue
+		}
+		var name *regexp.Regexp
+		switch e.Channel {
+		case "auditd":
+			name = auditCreatedUser
+		case "auth.log", "journald", "syslog":
+			name = textCreatedUser
+		default:
+			continue
+		}
+		at := correlationTime(e)
+		if at.IsZero() {
+			continue
+		}
+		var account string
+		if m := name.FindStringSubmatch(e.Detail); m != nil {
+			account = strings.Trim(m[1], `"'`)
+		}
+		if e.Channel == "auditd" && account != "" && account != "?" {
+			auditByAccount[account] = append(auditByAccount[account], len(records))
+		}
+		records = append(records, record{
+			creationEvent: creationEvent{at, accountCreator(e.Detail), at.Format(time.RFC3339) + " " + e.Detail},
+			channel:       e.Channel,
+			account:       account,
+		})
+	}
+	for i := range records {
+		r := &records[i]
+		if r.channel == "auditd" {
+			continue
+		}
+		best, distance := -1, creationLogWindow+1
+		for _, j := range auditByAccount[r.account] {
+			delta := r.at.Sub(records[j].at).Abs()
+			if delta < distance {
+				best, distance = j, delta
+			}
+		}
+		if best < 0 {
+			continue
+		}
+		r.duplicate = true
+		audit := &records[best]
+		before := audit.id
+		if !audit.id.ip.IsValid() {
+			audit.id.ip = r.id.ip
+		}
+		if audit.id.actor == "" && audit.id.auid == "" {
+			audit.id.actor, audit.id.auid = r.id.actor, r.id.auid
+		}
+		if audit.id != before {
+			audit.detail += fmt.Sprintf(" [%s: %s]", r.channel, r.detail)
+		}
+	}
+	var out []creationEvent
+	for _, r := range records {
+		if !r.duplicate {
+			out = append(out, r.creationEvent)
+		}
+	}
+	return out
+}
+
 // CollectCorrelations 内置检测规则引擎（Sigma 式多条件关联）：跨「日志/登录会话/持久化/进程」维度
 // 关联已采集痕迹，产出高置信度的攻击研判结论（区别于单点告警，直接给出"是否被入侵"的判断）。
 func CollectCorrelations(r *ScanResult) []EventLogItem {
@@ -274,45 +358,37 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		at    time.Time
 		burst correlationFailure
 	}
-	type creationEvent struct {
-		at     time.Time
-		id     creationIdentity
-		detail string
-	}
 	var chainLogins []chainLogin
 	var creations []creationEvent
+	for _, creation := range correlatedCreations(r.EventLogs) {
+		best := -1
+		var attribution creationAttribution
+		for _, attempt := range brute {
+			if !attempt.inWindow(creation.at) {
+				continue
+			}
+			if a, ok := creation.id.compare(attempt.identity, accountUIDs); ok && a.strength() > best {
+				attribution, best = a, a.strength()
+			}
+			if best == 2 {
+				break
+			}
+		}
+		if best >= 0 && len(created) < 3 {
+			created = append(created, "["+attribution.String()+"] "+creation.detail)
+		}
+		if best >= 0 {
+			creations = append(creations, creation)
+		}
+	}
 	for _, e := range r.EventLogs {
-		newUser := e.Category == "新建用户" && (e.Channel == "auth.log" || e.Channel == "journald" || e.Channel == "auditd")
 		login := (e.Channel == "wtmp" && e.Category == "登录成功会话") ||
 			((e.Channel == "auth.log" || e.Channel == "journald") && e.Category == "SSH 登录成功")
-		if !newUser && !login {
+		if !login {
 			continue
 		}
 		at := correlationTime(e)
 		sample := at.Format(time.RFC3339) + " " + e.Detail
-		if newUser {
-			id := accountCreator(e.Detail)
-			best := -1
-			var attribution creationAttribution
-			for _, attempt := range brute {
-				if !attempt.inWindow(at) {
-					continue
-				}
-				if a, ok := id.compare(attempt.identity, accountUIDs); ok && a.strength() > best {
-					attribution, best = a, a.strength()
-				}
-				if best == 2 {
-					break
-				}
-			}
-			if best >= 0 && len(created) < 3 {
-				created = append(created, "["+attribution.String()+"] "+sample)
-			}
-			if best >= 0 {
-				creations = append(creations, creationEvent{at, id, sample})
-			}
-			continue
-		}
 		id := eventLoginIdentity(e.Detail)
 		var matched bool
 		var chainBurst correlationFailure
