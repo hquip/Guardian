@@ -454,7 +454,13 @@ func TestDBRuntimeCLI(t *testing.T) {
 	clients := map[string]string{
 		"mysql": `case "$*" in
 *"mysql.func"*) printf '2\n' ;;
-*"TRIGGERS"*) printf '0\n' ;;
+*"TRIGGERS"*) printf '%s\n' "${GUARDIAN_MYSQL_TEST_MARKERS:-0}" ;;
+*"EVENTS"*)
+  if [ "$GUARDIAN_MYSQL_TEST_MARKERS" = 1 ]; then
+    printf '1\n'
+  else
+    printf 'ERROR Access denied for user ` + dbFixtureSecret + `\n' >&2; exit 1
+  fi ;;
 *) printf 'ERROR Access denied for user ` + dbFixtureSecret + `\n' >&2; exit 1 ;;
 esac`,
 		"redis-cli": `case "$*" in
@@ -483,6 +489,17 @@ esac`,
 	dbAssertState(t, states, "mysql CLI: mysql.func", SourceRead)
 	dbAssertState(t, states, "mysql CLI: information_schema.EVENTS", SourceNoPermission)
 	dbAssertState(t, states, "mysql CLI: information_schema.TRIGGERS", SourceRead)
+	t.Setenv("GUARDIAN_MYSQL_TEST_MARKERS", "1")
+	mysql, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertFindings(t, mysql, "information_schema.EVENTS", "information_schema.TRIGGERS")
+	for _, source := range []string{"mysql CLI: information_schema.EVENTS", "mysql CLI: information_schema.TRIGGERS"} {
+		dbAssertState(t, states, source, SourceRead)
+		for _, item := range mysql {
+			if item.Location == source && !strings.Contains(strings.Join(item.RiskReasons, ""), "命中高风险操作关键词") {
+				t.Errorf("expected keyword evidence rather than a claim of execution: %+v", item)
+			}
+		}
+	}
 	redis, states := dbCheckFixture(t, "Redis", (*dbCheck).redisRuntime)
 	dbAssertFindings(t, redis, "异常持久化目录", "异常快照文件名", "运行中实例存在上游复制", "可疑 MODULE")
 	if len(redis) != 4 {

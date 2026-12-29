@@ -183,8 +183,8 @@ func (d *dbCheck) mysqlRuntime() {
 		score                 int
 	}{
 		{"mysql.func", "SELECT COUNT(*) FROM mysql.func", "存在注册的可加载 UDF，需核验库来源", 55},
-		{"information_schema.EVENTS", "SELECT COUNT(*) FROM information_schema.EVENTS WHERE LOWER(EVENT_DEFINITION) REGEXP '[s]ys_exec|[s]ys_eval|outfile|dumpfile|load_file|grant[[:space:]]+all'", "事件定义中存在高风险操作", 60},
-		{"information_schema.TRIGGERS", "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE LOWER(ACTION_STATEMENT) REGEXP '[s]ys_exec|[s]ys_eval|outfile|dumpfile|load_file|grant[[:space:]]+all'", "触发器中存在高风险操作", 60},
+		{"information_schema.EVENTS", "SELECT COUNT(*) FROM information_schema.EVENTS WHERE LOWER(EVENT_DEFINITION) REGEXP '[s]ys_exec|[s]ys_eval|outfile|dumpfile|load_file|grant[[:space:]]+all'", "事件定义命中高风险操作关键词，需核验实际语义", 60},
+		{"information_schema.TRIGGERS", "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE LOWER(ACTION_STATEMENT) REGEXP '[s]ys_exec|[s]ys_eval|outfile|dumpfile|load_file|grant[[:space:]]+all'", "触发器定义命中高风险操作关键词，需核验实际语义", 60},
 		{"mysql.user", "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')", "存在不限制客户端主机的高权限用户", 55},
 	}
 	for _, q := range queries {
