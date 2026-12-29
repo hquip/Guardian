@@ -1,10 +1,13 @@
 package collector
 
 import (
+	"io"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 )
 
@@ -136,6 +139,8 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 		}
 		if value := cfg["hba_file"]; value != "" {
 			hbas = append(hbas, dbLogPath(dir, value))
+		} else {
+			hbas = append(hbas, filepath.Join(dir, "pg_hba.conf"))
 		}
 		if value := cfg["log_directory"]; value != "" {
 			logs = append(logs, filepath.Join(dbLogPath(dir, value), "*.log"), filepath.Join(dbLogPath(dir, value), "*.csv"))
@@ -156,20 +161,107 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			}
 		}
 	}
-	for _, path := range d.paths(hbas) {
-		if text, ok := d.read(path, dbConfigLimit, false); ok {
-			d.pgHBA(path, text)
-		}
-	}
+	d.pgHBAFiles(hbas)
 	d.logs(logs, pgLogSignals, pgAuthFailure)
 }
 
 var pgHBAField = regexp.MustCompile(`(?:"(?:[^"]|"")*"|[^\s"#])+`)
 
-func (d *dbCheck) pgHBA(path, text string) {
+const pgHBAIncludeDepth = 10
+
+func (d *dbCheck) pgHBAFiles(patterns []string) {
+	active, seen := make(map[string]bool), make(map[string]bool)
+	var walk func(path string, depth int)
+	walk = func(path string, depth int) {
+		path = filepath.Clean(path)
+		if dbNonlocalPath(path) {
+			d.src.NoPermission("pg_hba.conf include", "不读取网络或设备路径")
+			return
+		}
+		key, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			key = path
+		}
+		if absolute, err := filepath.Abs(key); err == nil {
+			key = absolute
+		}
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if active[key] {
+			d.src.HitLimit(path+" (pg_hba include)", depth, "检测到 pg_hba.conf 循环引用")
+			return
+		}
+		if seen[key] {
+			return
+		}
+		if depth > pgHBAIncludeDepth || len(seen) >= dbPathLimit {
+			d.src.HitLimit(path+" (pg_hba include)", depth, "达到 pg_hba.conf 引用深度或数量上限")
+			return
+		}
+		seen[key], active[key] = true, true
+		defer delete(active, key)
+		text, ok := d.read(path, dbConfigLimit, false)
+		if !ok {
+			return
+		}
+		d.pgHBA(path, text, func(kind, value string) {
+			include := dbLogPath(filepath.Dir(path), value)
+			if kind == "include_dir" {
+				for _, name := range d.pgHBAIncludeDir(include) {
+					walk(name, depth+1)
+				}
+			} else {
+				walk(include, depth+1)
+			}
+		})
+	}
+	for _, path := range d.paths(patterns) {
+		walk(path, 0)
+	}
+}
+
+func (d *dbCheck) pgHBAIncludeDir(path string) []string {
+	if dbNonlocalPath(path) {
+		d.src.NoPermission("pg_hba.conf include_dir", "不读取网络或设备路径")
+		return nil
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		d.fileError(path, err)
+		return nil
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(dbPathLimit + 1)
+	if err != nil && err != io.EOF {
+		d.fileError(path, err)
+		return nil
+	}
+	var files []string
+	for _, e := range entries[:min(len(entries), dbPathLimit)] {
+		if name := e.Name(); !e.IsDir() && !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".conf") {
+			files = append(files, filepath.Join(path, name))
+		}
+	}
+	if len(entries) > dbPathLimit {
+		d.src.HitLimit(path, len(files), "达到 pg_hba.conf 引用目录条目上限")
+	} else {
+		d.src.Read(path, len(files), "")
+	}
+	sort.Strings(files)
+	return files
+}
+
+func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 	trust, broad := false, false
 	for _, line := range strings.Split(text, "\n") {
-		fields := pgHBAField.FindAllString(dbSetting(line), -1)
+		line = dbSetting(line)
+		kind, value, _ := strings.Cut(strings.ReplaceAll(strings.TrimSpace(line), "\t", " "), " ")
+		if value = dbSetting(value); value != "" && containsDBValue([]string{"include", "include_if_exists", "include_dir"}, kind) {
+			include(kind, value)
+			continue
+		}
+		fields := pgHBAField.FindAllString(line, -1)
 		if len(fields) < 5 || !containsDBValue(strings.Fields("host hostssl hostnossl hostgssenc hostnogssenc"), fields[0]) {
 			continue
 		}

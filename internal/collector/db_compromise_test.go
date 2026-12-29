@@ -193,6 +193,27 @@ func TestDBPostgresAutoConfig(t *testing.T) {
 	}
 }
 
+func TestDBPostgresHBAIncludes(t *testing.T) {
+	root, included := t.TempDir(), t.TempDir()
+	hba := dbFixture(t, filepath.Join(root, "pg_hba.conf"), "include 'nested file.conf'\ninclude_if_exists absent.conf\ninclude_dir '"+included+"'\n")
+	nested := dbFixture(t, filepath.Join(root, "nested file.conf"), "include pg_hba.conf\nhost all all 192.0.2.0/24 trust\n")
+	dirRule := dbFixture(t, filepath.Join(included, "rules.conf"), "hostssl all all ::/0 scram-sha-256\n")
+	dbFixture(t, filepath.Join(included, ".ignored.conf"), "host all all 0.0.0.0/0 trust\n")
+	dbFixture(t, filepath.Join(included, "ignored.txt"), "host all all 0.0.0.0/0 trust\n")
+	items, statuses := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgFiles(nil, []string{hba}, nil)
+	})
+	dbAssertFindings(t, items, "pg_hba.conf 远程 trust", "pg_hba.conf 允许全部地址")
+	if len(items) != 2 {
+		t.Fatalf("duplicate or ignored file findings: %+v", items)
+	}
+	for _, path := range []string{hba, nested, included, dirRule} {
+		dbAssertState(t, statuses, path, SourceRead)
+	}
+	dbAssertState(t, statuses, filepath.Join(root, "absent.conf"), SourceNotFound)
+	dbAssertState(t, statuses, hba+" (pg_hba include)", SourceHitLimit)
+}
+
 func TestDBMongo(t *testing.T) {
 	dir := t.TempDir()
 	config := dbFixture(t, filepath.Join(dir, "mongod.conf"), "net:\n  bindIp: \"127.0.0.1,::\"\nsystemLog:\n  path: custom.log\n")
