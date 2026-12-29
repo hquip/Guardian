@@ -37,7 +37,15 @@ func (s runtimeSources) fileError(name string, err error) {
 }
 
 func (s runtimeSources) open(name string) (*os.File, error) {
-	fd, err := unix.Open(s.path(name), unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	return s.openRuntimeFile(name, false)
+}
+
+func (s runtimeSources) openRuntimeFile(name string, follow bool) (*os.File, error) {
+	flags := unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK
+	if !follow {
+		flags |= unix.O_NOFOLLOW
+	}
+	fd, err := unix.Open(s.path(name), flags, 0)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: name, Err: err}
 	}
@@ -54,7 +62,11 @@ func (s runtimeSources) open(name string) (*os.File, error) {
 }
 
 func (s runtimeSources) file(name string, limit int, parse func([]byte) (int, error)) bool {
-	f, err := s.open(name)
+	return s.readRuntimeFile(name, limit, false, parse)
+}
+
+func (s runtimeSources) readRuntimeFile(name string, limit int, follow bool, parse func([]byte) (int, error)) bool {
+	f, err := s.openRuntimeFile(name, follow)
 	if err != nil {
 		s.fileError(name, err)
 		return false

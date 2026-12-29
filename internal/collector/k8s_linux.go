@@ -17,11 +17,24 @@ func (s runtimeSources) collectStaticPods() (out []PersistenceItem) {
 	const manifests = "/etc/kubernetes/manifests"
 	s.entries(manifests, 256, func(e os.DirEntry) {
 		ext := strings.ToLower(filepath.Ext(e.Name()))
-		if !e.Type().IsRegular() || ext != ".yaml" && ext != ".yml" && ext != ".json" {
+		if ext != ".yaml" && ext != ".yml" && ext != ".json" {
 			return
 		}
 		name := filepath.Join(manifests, e.Name())
-		s.file(name, runtimeFileLimit, func(data []byte) (int, error) {
+		follow := e.Type()&os.ModeSymlink != 0
+		if follow {
+			info, err := os.Stat(s.path(name))
+			if err != nil {
+				s.fileError(name, err)
+				return
+			}
+			if !info.Mode().IsRegular() {
+				return
+			}
+		} else if !e.Type().IsRegular() {
+			return
+		}
+		s.readRuntimeFile(name, runtimeFileLimit, follow, func(data []byte) (int, error) {
 			objects, parseErr := parseKubeManifest(data)
 			count := 0
 			for _, o := range objects {

@@ -3,6 +3,7 @@
 package collector
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,28 @@ esac
 	for _, source := range []string{"cronjob -A", "roles -A", "rolebindings -A", "mutatingwebhookconfigurations"} {
 		checkRuntimeStatus(t, tr, "kubectl get "+source, SourceNoPermission)
 	}
+}
+
+func TestCollectStaticPodsFollowsManifestSymlinks(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const dir = "/etc/kubernetes/manifests/"
+	runtimeTestFile(t, s.root, "/etc/kubernetes/target.json", `{"kind":"Pod","metadata":{"name":"linked"},"spec":{"hostPID":true}}`, 0o644)
+	if err := os.MkdirAll(s.path(dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"pod.yaml": "../target.json", "missing.yml": "../missing", "directory.json": "../", "ignored.backup": "../target.json",
+	} {
+		if err := os.Symlink(target, s.path(dir+name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := s.collectStaticPods()
+	if len(got) != 1 || got[0].Name != "静态 Pod linked" || got[0].Location != dir+"pod.yaml" {
+		t.Fatalf("static pods=%+v", got)
+	}
+	checkRuntimeStatus(t, tr, dir+"pod.yaml", SourceRead)
+	checkRuntimeStatus(t, tr, dir+"missing.yml", SourceNotFound)
 }
 
 func TestCollectKubernetesAuditFile(t *testing.T) {
