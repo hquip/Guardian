@@ -181,7 +181,7 @@ func TestEvidenceNetNSSnapshot(t *testing.T) {
 			}
 			if statuses["ip netns list"] != tt.listStatus ||
 				(statuses["命名网络命名空间"] == SourceNotFound) != (tt.name == "empty") ||
-				(calls > 0 && statuses[`ip netns exec "blue" ss -tunap`] != SourceNoPermission) {
+				(calls > 0 && statuses[`ip netns exec "blue" ss -anp`] != SourceNoPermission) {
 				t.Fatal(statuses)
 			}
 		})

@@ -351,7 +351,7 @@ func evidenceNetNSSnapshot(scope SourceScope, run func(SourceScope, string, int6
 			return []byte(out.String())
 		}
 		seen[ns] = true
-		for _, command := range [][]string{{"ss", "-tunap"}, {"ip", "addr"}, {"ip", "-4", "route", "show", "table", "all"}, {"ip", "-6", "route", "show", "table", "all"}} {
+		for _, command := range [][]string{{"ss", "-anp"}, {"ip", "addr"}, {"ip", "-4", "route", "show", "table", "all"}, {"ip", "-6", "route", "show", "table", "all"}} {
 			source := fmt.Sprintf("ip netns exec %q %s", ns, strings.Join(command, " "))
 			fmt.Fprintf(&out, "=== %s ===\n", source)
 			if command[0] == "ss" && ssErr != nil {
