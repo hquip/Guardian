@@ -410,8 +410,12 @@ func TestMFTVolumeFindingEnrichment(t *testing.T) {
 	if scan.enrichFinding((sequence+1)<<48|42, path) {
 		t.Fatal("a newer occupant of the same MFT slot must not enrich an older finding")
 	}
-	if !scan.enrichFinding(sequence<<48|42, path) || len(scan.items) != 1 ||
-		scan.items[0].Name != "sample.exe" || scan.items[0].Detail != path+"；"+original {
+	if scan.enrichFinding(sequence<<48|42, `C:\Windows\Temp\alias.exe`) || scan.items[0].Detail != original {
+		t.Fatal("a hard link with a different basename must not enrich the finding")
+	}
+	const matchingPath = `C:\Windows\Temp\SAMPLE.EXE`
+	if !scan.enrichFinding(sequence<<48|42, matchingPath) || len(scan.items) != 1 ||
+		scan.items[0].Name != "sample.exe" || scan.items[0].Detail != matchingPath+"；"+original {
 		t.Fatalf("expected one finding with the full path and original evidence: %+v", scan.items)
 	}
 	info.InUse = false

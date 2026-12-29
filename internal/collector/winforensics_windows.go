@@ -492,13 +492,14 @@ func collectMFTCheck() []ExecArtifactItem {
 			if seen[index] {
 				return 0, nil
 			}
-			seen[index] = true
 			if result.enrichFinding(index, path) {
+				seen[index] = true
 				return 1, nil
 			}
 			if index&mftFileIndexMask < result.scanned {
 				return 0, nil
 			}
+			seen[index] = true
 			raw, err := readMFTFileRecord(volume, index, buf)
 			if err != nil {
 				return 0, err

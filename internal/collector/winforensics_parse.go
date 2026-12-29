@@ -927,10 +927,11 @@ func (s *mftVolumeScan) addFinding(info MFTRecordInfo, sequence uint16) {
 
 func (s *mftVolumeScan) enrichFinding(index uint64, path string) bool {
 	pos, ok := s.live[index]
-	if ok {
-		s.items[pos].Detail = path + "；" + s.items[pos].Detail
+	if !ok || !strings.EqualFold(winBase(path), s.items[pos].Name) {
+		return false
 	}
-	return ok
+	s.items[pos].Detail = path + "；" + s.items[pos].Detail
+	return true
 }
 
 type mftRun struct{ lcn, clusters int64 }
