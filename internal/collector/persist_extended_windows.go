@@ -192,8 +192,8 @@ $results=@(
         $base=$owner.Value
         $hives[$sid]=$base
         foreach($entry in @(
-            @{Key='Software\Microsoft\Windows\CurrentVersion\Run';Kind='run'}
-            @{Key='Software\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run'}
+            @{Key='Software\Microsoft\Windows\CurrentVersion\Run';Kind='run';CollectedInHKCU=$true}
+            @{Key='Software\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run';CollectedInHKCU=$true}
             @{Key='Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run';Kind='run'}
             @{Key='Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce';Kind='run'}
             @{Key='Software\Microsoft\Windows NT\CurrentVersion\Winlogon';Kind='shell';Name='Shell'}
@@ -203,7 +203,7 @@ $results=@(
             @{Key='Software\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
             @{Key='Software\Wow6432Node\Microsoft\Command Processor';Kind='autorun';Name='AutoRun'}
         )){
-            if($sid -eq $currentSID -and $entry.Kind -eq 'run'){ continue }
+            if($sid -eq $currentSID -and $entry.CollectedInHKCU){ continue }
             $label='HKU\'+$sid+'\'+$entry.Key
             if($entry.Name){ $label+=' ['+$entry.Name+']' }
             ReadSource $label { Values ($base+'\'+$entry.Key) $entry.Kind $sid $entry.Name }
