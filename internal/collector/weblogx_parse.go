@@ -139,7 +139,7 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 				if t := webServerLogTime(line); !t.IsZero() {
 					logTime = t
 				}
-				if !logTime.IsZero() && logTime.Before(spec.Cutoff) {
+				if logTime.IsZero() || logTime.Before(spec.Cutoff) {
 					continue
 				}
 			}

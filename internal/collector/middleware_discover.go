@@ -31,6 +31,7 @@ type middlewareDirective struct {
 type middlewareDiscovery struct {
 	roots                             []middlewareRoot
 	AccessLogRoots                    map[string][]middlewareRoot
+	accessLogHosts                    map[string]map[string][]middlewareRoot
 	accessLogs, errorLogs, tomcatLogs []string
 	ConfigFiles                       []string
 	routingConfigs                    []string
@@ -79,6 +80,7 @@ func defaultMiddlewareConfigs() []middlewareConfig {
 func discoverMiddleware(configs []middlewareConfig, scope SourceScope) middlewareDiscovery {
 	r := middlewareReader{seen: make(map[string]bool), scope: scope}
 	r.AccessLogRoots = make(map[string][]middlewareRoot)
+	r.accessLogHosts = make(map[string]map[string][]middlewareRoot)
 	for _, c := range configs {
 		c.path, _ = filepath.Abs(c.path)
 		dir := filepath.Dir(c.path)
@@ -101,7 +103,7 @@ func discoverMiddleware(configs []middlewareConfig, scope SourceScope) middlewar
 			site := new(middlewareSite)
 			walk := webConfigWalk{active: make(map[string]bool), seenSites: make(map[webConfigVisit]bool), data: make(map[string][]byte)}
 			r.readWebConfig(c, dir, &base, "", site, &walk)
-			r.bindWebSites(site, nil, nil)
+			r.bindWebSites(site, nil, nil, nil)
 		case "tomcat":
 			r.readTomcat(c, dir)
 		case "iis":
@@ -125,13 +127,21 @@ func discoverMiddleware(configs []middlewareConfig, scope SourceScope) middlewar
 	}
 	r.accessLogs = expandLogGlobs(r.accessLogs)
 	expanded := make(map[string][]middlewareRoot)
+	expandedHosts := make(map[string]map[string][]middlewareRoot)
 	for pattern, roots := range r.AccessLogRoots {
 		for _, p := range expandLogGlobs([]string{pattern}) {
 			key := webLogPathKey(p)
 			expanded[key] = append(expanded[key], roots...)
+			for host, bound := range r.accessLogHosts[pattern] {
+				if expandedHosts[key] == nil {
+					expandedHosts[key] = make(map[string][]middlewareRoot)
+				}
+				expandedHosts[key][host] = append(expandedHosts[key][host], bound...)
+			}
 		}
 	}
 	r.AccessLogRoots = expanded
+	r.accessLogHosts = expandedHosts
 	r.errorLogs = expandLogGlobs(r.errorLogs)
 	r.tomcatLogs = expandLogGlobs(r.tomcatLogs)
 	return r.middlewareDiscovery
@@ -279,6 +289,7 @@ func configWords(s string, separators string, yield func([]string, byte)) error 
 }
 
 type middlewareSite struct {
+	hosts []string
 	roots []middlewareRoot
 	logs  []string
 	sites []*middlewareSite
@@ -295,13 +306,26 @@ type webConfigWalk struct {
 	data      map[string][]byte
 }
 
-func (r *middlewareReader) bindAccessLog(p string, roots []middlewareRoot) {
+func (r *middlewareReader) bindAccessLog(p string, roots []middlewareRoot, hosts []string) {
 	if p != "" {
 		r.AccessLogRoots[p] = append(r.AccessLogRoots[p], roots...)
+		for _, h := range hosts {
+			host := normalizeWebHost(h)
+			if host == "" || strings.ContainsAny(host, "*?~$") {
+				continue
+			}
+			if r.accessLogHosts[p] == nil {
+				r.accessLogHosts[p] = make(map[string][]middlewareRoot)
+			}
+			r.accessLogHosts[p][host] = append(r.accessLogHosts[p][host], roots...)
+		}
 	}
 }
 
-func (r *middlewareReader) bindWebSites(site *middlewareSite, defaults []middlewareRoot, parentLogs []string) {
+func (r *middlewareReader) bindWebSites(site *middlewareSite, defaults []middlewareRoot, parentLogs, hosts []string) {
+	if len(site.hosts) != 0 {
+		hosts = site.hosts
+	}
 	roots := append([]middlewareRoot(nil), site.roots...)
 	hasDocRoot := false
 	for _, root := range roots {
@@ -317,10 +341,10 @@ func (r *middlewareReader) bindWebSites(site *middlewareSite, defaults []middlew
 		logs = parentLogs
 	}
 	for _, p := range logs {
-		r.bindAccessLog(p, roots)
+		r.bindAccessLog(p, roots, hosts)
 	}
 	for _, child := range site.sites {
-		r.bindWebSites(child, roots, logs)
+		r.bindWebSites(child, roots, logs, hosts)
 	}
 }
 
@@ -397,6 +421,8 @@ func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string
 				value = strings.NewReplacer("${APACHE_LOG_DIR}", "/var/log/apache2", "${APACHE_RUN_DIR}", "/run/apache2").Replace(value)
 			}
 			switch name {
+			case "server_name", "servername", "serveralias":
+				site.hosts = append(site.hosts, words[1:]...)
 			case "serverroot":
 				if !nginx {
 					if dir := middlewarePath(*base, value); dir != "" {
@@ -545,6 +571,8 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 					Valves []tomcatValve `xml:"Valve"`
 					Hosts  []struct {
 						Base     string        `xml:"appBase,attr"`
+						Name     string        `xml:"name,attr"`
+						Aliases  []string      `xml:"Alias"`
 						Valves   []tomcatValve `xml:"Valve"`
 						Contexts []struct {
 							Path   string        `xml:"path,attr"`
@@ -558,7 +586,8 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 		if err := xml.Unmarshal(data, &server); err != nil {
 			return err
 		}
-		valves := func(list []tomcatValve, roots []middlewareRoot) {
+		valves := func(list []tomcatValve, roots []middlewareRoot, hosts []string) []string {
+			var logs []string
 			for _, v := range list {
 				if v.Class != "" {
 					r.directive(c, "Valve", v.Class)
@@ -576,15 +605,18 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 						}
 						p := filepath.Join(logDir, prefix+"*"+v.Suffix)
 						r.accessLogs = append(r.accessLogs, p)
-						r.bindAccessLog(p, roots)
+						r.bindAccessLog(p, roots, hosts)
+						logs = append(logs, p)
 					}
 				}
 			}
+			return logs
 		}
 		for _, service := range server.Services {
-			engineStart := len(r.roots)
+			engineLogs := valves(service.Engine.Valves, nil, nil)
 			for _, host := range service.Engine.Hosts {
 				hostStart := len(r.roots)
+				hosts := append([]string{host.Name}, host.Aliases...)
 				base := host.Base
 				if base == "" {
 					base = "webapps"
@@ -596,24 +628,31 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 					for _, p := range expandLogGlobs([]string{filepath.Join(base, "*", "WEB-INF", "web.xml")}) {
 						r.readTomcatWebXML(middlewareConfig{c.kind, p, c.base}, true)
 					}
+					for _, p := range expandLogGlobs([]string{filepath.Join(base, "*.[wW][aA][rR]")}) {
+						r.readTomcatWAR(c, p)
+					}
 				}
 				for _, ctx := range host.Contexts {
 					ctxStart := len(r.roots)
 					doc := tomcatPath(c.base, ctx.Doc)
 					if base != "" || filepath.IsAbs(doc) {
 						r.root(base, doc, ctx.Path)
-						if p := middlewarePath(base, doc); p != "" && !strings.EqualFold(filepath.Ext(p), ".war") {
+						if p := middlewarePath(base, doc); strings.EqualFold(filepath.Ext(p), ".war") {
+							r.readTomcatWAR(c, p)
+						} else if p != "" {
 							web := filepath.Join(p, "WEB-INF", "web.xml")
 							if _, err := os.Stat(web); !errors.Is(err, os.ErrNotExist) {
 								r.readTomcatWebXML(middlewareConfig{c.kind, web, c.base}, true)
 							}
 						}
 					}
-					valves(ctx.Valves, r.roots[ctxStart:])
+					valves(ctx.Valves, r.roots[ctxStart:], hosts)
 				}
-				valves(host.Valves, r.roots[hostStart:])
+				valves(host.Valves, r.roots[hostStart:], hosts)
+				for _, p := range engineLogs {
+					r.bindAccessLog(p, r.roots[hostStart:], hosts)
+				}
 			}
-			valves(service.Engine.Valves, r.roots[engineStart:])
 		}
 		logDirs := []string{filepath.Join(c.base, "logs")}
 		if filepath.Dir(dir) == "/etc" {
@@ -713,7 +752,11 @@ func (r *middlewareReader) readIIS(c middlewareConfig) {
 				DefaultLog   iisLogFile `xml:"siteDefaults>logFile"`
 				DefaultTrace iisLogFile `xml:"siteDefaults>traceFailedRequestsLogging"`
 				Sites        []struct {
-					ID    string     `xml:"id,attr"`
+					ID       string `xml:"id,attr"`
+					Name     string `xml:"name,attr"`
+					Bindings []struct {
+						Information string `xml:"bindingInformation,attr"`
+					} `xml:"bindings>binding"`
 					Log   iisLogFile `xml:"logFile"`
 					Trace iisLogFile `xml:"traceFailedRequestsLogging"`
 					Apps  []struct {
@@ -745,7 +788,14 @@ func (r *middlewareReader) readIIS(c middlewareConfig) {
 				if d := middlewarePath(c.base, iisPath(log.Directory)); d != "" {
 					p := filepath.Join(d, "W3SVC"+site.ID, "*.log")
 					r.accessLogs = append(r.accessLogs, p, filepath.Join(d, "*.log"))
-					r.bindAccessLog(p, r.roots[start:])
+					hosts := []string{site.Name, "W3SVC" + site.ID}
+					for _, binding := range site.Bindings {
+						if i := strings.LastIndexByte(binding.Information, ':'); i >= 0 {
+							hosts = append(hosts, binding.Information[i+1:])
+						}
+					}
+					r.bindAccessLog(p, r.roots[start:], hosts)
+					r.bindAccessLog(filepath.Join(d, "*.log"), r.roots[start:], hosts)
 				}
 			}
 			trace := site.Trace.withDefaults(config.Sites.DefaultTrace)
