@@ -49,6 +49,10 @@ func evidenceTargets() []string {
 
 func middlewareEvidenceTargets(d middlewareDiscovery) []string {
 	var out []string
+	var findingConfigs []string
+	for _, item := range auditMiddleware(d) {
+		findingConfigs = append(findingConfigs, item.Location)
+	}
 	var keyConfigs, otherConfigs []string
 	for _, p := range d.configs {
 		switch filepath.Base(p) {
@@ -59,7 +63,8 @@ func middlewareEvidenceTargets(d middlewareDiscovery) []string {
 			otherConfigs = append(otherConfigs, p)
 		}
 	}
-	for _, paths := range [][]string{dedupPaths(keyConfigs, otherConfigs), d.accessLogs, d.errorLogs, d.tomcatLogs} {
+	configs := dedupPaths(findingConfigs, d.routingConfigs, keyConfigs, otherConfigs)
+	for _, paths := range [][]string{configs, d.accessLogs, d.errorLogs, d.tomcatLogs} {
 		added := 0
 		for _, p := range paths {
 			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= evidenceMaxFileSize {
