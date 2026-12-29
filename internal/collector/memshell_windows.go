@@ -3,8 +3,7 @@
 package collector
 
 import (
-	"bytes"
-	"sort"
+	"errors"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -16,15 +15,15 @@ const (
 	pageNoAccess  = 0x01
 )
 
-// scanMemShell 读取进程可读已提交内存，匹配内存马家族签名，并统计私有内存里的 CAFEBABE
-// (动态定义的 Java 类，信息量参考)。仅对内存马高发载体进程调用。无 VM_READ 权限时静默返回。
-// 返回：命中标签、私有内存动态类(CAFEBABE)计数。
 // forProcMemChunks 遍历进程可读已提交内存，分块回调 fn(chunk, 是否私有内存)。供内存马签名扫描
-// 与 YARA 内存规则共用。无 VM_READ 权限时静默返回。
-func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
+// 与 YARA 内存规则共用。
+func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCoverage {
 	h, err := windows.OpenProcess(procQueryInformation|procVMRead, false, uint32(pid))
 	if err != nil {
-		return
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return memReadCoverage{SourceNotFound, "进程已退出"}
+		}
+		return memReadOpenError(err)
 	}
 	defer windows.CloseHandle(h)
 
@@ -37,9 +36,12 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
 	var mbi memoryBasicInformation
 	var addr uintptr
 	var scanned int64
-	for i := 0; i < 200000 && scanned < maxScan; i++ {
-		ret, _, _ := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
+	var limited, failed bool
+	i := 0
+	for ; i < 200000 && scanned < maxScan; i++ {
+		ret, _, err := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
 		if ret == 0 || mbi.RegionSize == 0 {
+			failed = failed || !errors.Is(err, windows.ERROR_INVALID_PARAMETER)
 			break
 		}
 		prot := mbi.Protect & 0xff
@@ -49,49 +51,36 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) {
 			region := mbi.RegionSize
 			if region > maxRegion {
 				region = maxRegion
+				limited = true
 			}
 			for off := uintptr(0); off < region && scanned < maxScan; {
-				toRead := uintptr(len(buf))
-				if off+toRead > region {
-					toRead = region - off
+				toRead := min(uintptr(len(buf)), region-off)
+				if int64(toRead) > maxScan-scanned {
+					toRead = uintptr(maxScan - scanned)
 				}
 				var n uintptr
-				if windows.ReadProcessMemory(h, mbi.BaseAddress+off, &buf[0], toRead, &n) == nil && n > 0 {
+				err := windows.ReadProcessMemory(h, mbi.BaseAddress+off, &buf[0], toRead, &n)
+				if n > 0 {
 					scanned += int64(n)
 					fn(buf[:n], priv)
 				}
+				failed = failed || err != nil || n < toRead
 				if toRead < uintptr(len(buf)) {
 					break
 				}
 				off += toRead - overlap
 			}
 		}
-		next := addr + mbi.RegionSize
+		next := mbi.BaseAddress + mbi.RegionSize
 		if next <= addr {
 			break
 		}
 		addr = next
 	}
+	return memReadResult(scanned, limited || scanned >= maxScan || i == 200000, failed)
 }
 
-func scanMemShell(pid int32) ([]string, int) {
-	hits := map[string]bool{}
-	dyn := 0
-	forProcMemChunks(pid, func(buf []byte, private bool) {
-		for _, lbl := range searchMemShellSigs(buf) {
-			hits[lbl] = true
-		}
-		if private {
-			dyn += bytes.Count(buf, cafeMagic)
-		}
-	})
-	out := make([]string, 0, len(hits))
-	for k := range hits {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out, dyn
-}
+func memRuntimeEnv(pid int32) []string { return nil }
 
 // feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
 func feedProcMem(pid int32, acc *ruleMemAcc) {

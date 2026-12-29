@@ -5,19 +5,19 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // jvmAgentJar 内置的 JVM 内存马检测 agent（编译自 jvmagent/GuardianMemShellAgent.java）。
-// agent 在目标 JVM 内枚举无磁盘来源的 Filter/Servlet/Listener/Valve = 动态注入的内存马。
+// agent 在目标 JVM 内检查框架组件的来源与关键类的字节码。
 //
 //go:embed jvmagent/agent.jar
 var jvmAgentJar []byte
@@ -28,8 +28,8 @@ var jvmAttachOn atomic.Bool
 // 属侵入式操作，仅在确需深查 Java 内存马时由 -jvm-attach 显式开启。
 func SetJVMAttach(on bool) { jvmAttachOn.Store(on) }
 
-// isJVMProc 仅 JVM 进程可 attach（排除 w3wp/php 等非 JVM 载体）。
-func isJVMProc(name string) bool {
+// IsJVMProc 判断进程名是否符合 JVM 或 Java 中间件载体。
+func IsJVMProc(name string) bool {
 	n := strings.ToLower(name)
 	for _, w := range []string{"java", "javaw", "jsvc", "tomcat", "catalina", "weblogic", "jboss", "wildfly"} {
 		if strings.Contains(n, w) {
@@ -39,86 +39,154 @@ func isJVMProc(name string) bool {
 	return false
 }
 
-var (
-	jarOnce       sync.Once
-	jarPathCached string
-)
-
-func extractAgentJar() string {
-	jarOnce.Do(func() {
-		p := filepath.Join(os.TempDir(), "guardian-msagent.jar")
-		if os.WriteFile(p, jvmAgentJar, 0o644) == nil {
-			jarPathCached = p
+func jvmStartupHits(args []string) []string {
+	var hits []string
+	for _, arg := range args {
+		arg = strings.Trim(arg, "\"'")
+		switch {
+		case arg == "-XX:+DisableAttachMechanism":
+			hits = append(hits, "JVM 启动参数禁用 Attach（影响应急取证）")
+		case strings.HasPrefix(arg, "-javaagent:"):
+			hits = append(hits, jvmAgentHit(arg, "JVM 启动时加载 Java agent"))
+		case strings.HasPrefix(arg, "-agentlib:"):
+			hits = append(hits, jvmAgentHit(arg, "JVM 启动时加载原生 agent 库"))
+		case strings.HasPrefix(arg, "-agentpath:"):
+			hits = append(hits, jvmAgentHit(arg, "JVM 启动时从指定路径加载原生 agent"))
 		}
-	})
-	return jarPathCached
+	}
+	return hits
 }
 
-// jvmAttachScan 用 Attach API 把 agent 注入目标 JVM，枚举「无磁盘 class 来源」的 Filter/Servlet
-// (= 运行时动态注入的内存马，与是否加密无关)。仅在 -jvm-attach 开启且能定位 java+tools.jar 时执行；
-// 任何失败都静默返回 nil（不影响主扫描）。
-func jvmAttachScan(pid int32, javaExe string) []string {
-	if !jvmAttachOn.Load() || len(jvmAgentJar) == 0 {
+func jvmAgentHit(arg, label string) string {
+	_, spec, _ := strings.Cut(arg, ":")
+	artifact, _, _ := strings.Cut(spec, "=")
+	if artifact == "" {
+		return label + "（核验来源）"
+	}
+	return fmt.Sprintf("%s %q（核验来源）", label, artifact)
+}
+
+// jvmAttachScan 仅在 -jvm-attach 开启时执行，失败不影响主扫描。
+func jvmAttachScan(src SourceScope, pid int32, javaExe string) []string {
+	if !jvmAttachOn.Load() {
+		return nil
+	}
+	source := fmt.Sprintf("JVM PID %d", pid)
+	if len(jvmAgentJar) == 0 {
+		src.MissingDep(source, "内置检测 agent 缺失")
 		return nil
 	}
 	java, tools := locateJavaTools(javaExe)
-	if java == "" || tools == "" {
+	if java == "" {
+		src.MissingDep(source, "找不到 JDK java（JDK 8 需要 tools.jar，JDK 9+ 需要 jdk.attach）")
 		return nil
 	}
-	jarPath := extractAgentJar()
-	if jarPath == "" {
+	dir, err := os.MkdirTemp("", "guardian-ms-")
+	if err != nil {
+		src.NoPermission(source, "无法创建 Attach 工作目录: "+err.Error())
 		return nil
 	}
-	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("guardian-ms-%d.json", pid))
-	_ = os.Remove(outPath)
-	defer os.Remove(outPath)
+	defer os.RemoveAll(dir)
+	jarPath := filepath.Join(dir, "agent.jar")
+	if err := os.WriteFile(jarPath, jvmAgentJar, 0o600); err != nil {
+		src.NoPermission(source, "无法写入检测 agent: "+err.Error())
+		return nil
+	}
+	outPath := filepath.Join(dir, "result.json")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cp := jarPath + string(os.PathListSeparator) + tools
-	cmd := exec.CommandContext(ctx, java, "-cp", cp, "GuardianMemShellAgent", strconv.Itoa(int(pid)), outPath)
-	_ = cmd.Run() // 结果以 outPath 文件为准
+	args := []string{"--add-modules", "jdk.attach", "-cp", jarPath}
+	if tools != "" {
+		args = []string{"-cp", jarPath + string(os.PathListSeparator) + tools}
+	}
+	args = append(args, "GuardianMemShellAgent", strconv.Itoa(int(pid)), outPath)
+	if err := exec.CommandContext(ctx, java, args...).Run(); err != nil {
+		if ctx.Err() != nil {
+			src.HitLimit(source, 0, "Attach 超过 30 秒")
+		} else {
+			src.NoPermission(source, "Attach 未完成（检查进程身份、Attach 配置及 JVM 兼容性）: "+err.Error())
+		}
+		return nil
+	}
 
-	data, err := os.ReadFile(outPath)
-	if err != nil || len(data) == 0 {
+	f, err := os.Open(outPath)
+	if err != nil {
+		src.NoPermission(source, "无法打开 Attach 结果: "+err.Error())
+		return nil
+	}
+	defer f.Close()
+	const maxResult = 4 * 1024 * 1024
+	data, err := io.ReadAll(io.LimitReader(f, maxResult+1))
+	if err != nil {
+		src.NoPermission(source, "无法读取 Attach 结果: "+err.Error())
+		return nil
+	}
+	if len(data) > maxResult {
+		src.HitLimit(source, 0, "Attach 结果超过 4 MiB")
 		return nil
 	}
 	var arr []struct {
 		Class  string `json:"class"`
 		Kind   string `json:"kind"`
 		Loader string `json:"loader"`
+		Detail string `json:"detail"`
 	}
-	if json.Unmarshal(data, &arr) != nil {
+	if json.Unmarshal(data, &arr) != nil || arr == nil {
+		src.NoPermission(source, "Attach 结果无效")
 		return nil
 	}
+	src.Read(source, len(arr), "")
 	var out []string
 	for _, e := range arr {
-		out = append(out, e.Kind+" 动态注入(无磁盘 class): "+e.Class)
+		detail := e.Detail
+		if detail == "" {
+			detail = "无磁盘 class 来源"
+		}
+		out = append(out, e.Kind+": "+e.Class+"（"+detail+"）")
 	}
 	return out
 }
 
-// locateJavaTools 定位可用的 java 与 tools.jar（JDK 才有 tools.jar）。优先用目标进程自带的 java
-// (版本兼容性最好)，再退到 JAVA_HOME、PATH。
+// locateJavaTools 定位可执行的 JDK；不执行仅由被扫描进程的路径指定的程序。
 func locateJavaTools(javaExe string) (java, tools string) {
-	var bins []string
-	if javaExe != "" {
-		bins = append(bins, filepath.Dir(javaExe))
-	}
-	if jh := os.Getenv("JAVA_HOME"); jh != "" {
-		bins = append(bins, filepath.Join(jh, "bin"))
-	}
-	if p, err := exec.LookPath(javaName()); err == nil {
-		bins = append(bins, filepath.Dir(p))
-	}
-	for _, bin := range bins {
-		j := filepath.Join(bin, javaName())
-		t := filepath.Join(filepath.Dir(bin), "lib", "tools.jar")
-		if fileExists(j) && fileExists(t) {
+	for _, bin := range javaToolDirs(javaExe) {
+		j, err := exec.LookPath(filepath.Join(bin, javaName()))
+		if err != nil {
+			continue
+		}
+		home := filepath.Dir(bin)
+		t := filepath.Join(home, "lib", "tools.jar")
+		if fileExists(t) {
 			return j, t
+		}
+		if fileExists(filepath.Join(home, "jmods", "jdk.attach.jmod")) {
+			return j, ""
 		}
 	}
 	return "", ""
+}
+
+func javaToolDirs(javaExe string) []string {
+	var bins []string
+	if home := os.Getenv("JAVA_HOME"); filepath.IsAbs(home) {
+		bins = append(bins, filepath.Join(home, "bin"))
+	}
+	if p, err := exec.LookPath(javaName()); err == nil {
+		if path, err := filepath.EvalSymlinks(p); err == nil && filepath.IsAbs(path) {
+			bins = append(bins, filepath.Dir(path))
+		}
+	}
+	if p, err := filepath.EvalSymlinks(javaExe); javaExe != "" && err == nil {
+		target := filepath.Dir(p)
+		for i, bin := range bins {
+			if resolved, err := filepath.EvalSymlinks(bin); err == nil && resolved == target {
+				bins[0], bins[i] = bins[i], bins[0]
+				break
+			}
+		}
+	}
+	return bins
 }
 
 func javaName() string {

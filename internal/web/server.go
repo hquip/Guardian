@@ -131,6 +131,7 @@ func (s *Server) Handler() http.Handler {
 		_, err := action.QuarantineFile(path)
 		return err
 	}))
+	mux.HandleFunc("/action/jcmd-dump", s.handleJcmdDump)
 	mux.HandleFunc("/action/ban", s.actionHandler("封禁 IP", func(r *http.Request) error {
 		return action.BanIP(r.FormValue("ip"))
 	}))
@@ -197,7 +198,7 @@ func quarantineCandidates(res *collector.ScanResult) map[string]bool {
 		add(p.Exe)
 	}
 	for _, p := range res.Persistence {
-		add(p.Command) // SUID/SGID、启动文件夹等类别的 Command 就是文件路径
+		add(p.Command) // Webshell、SUID/SGID、启动文件夹等类别的 Command 就是文件路径
 		add(p.Location)
 	}
 	for _, f := range res.FileTimeline {
@@ -213,6 +214,43 @@ func quarantineCandidates(res *collector.ScanResult) map[string]bool {
 		add(it.Path)
 	}
 	return set
+}
+
+func (s *Server) handleJcmdDump(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "只接受 POST", http.StatusMethodNotAllowed)
+		return
+	}
+	pid, err := strconv.ParseInt(r.FormValue("pid"), 10, 32)
+	if err != nil || pid <= 0 {
+		http.Error(w, "非法 JVM PID", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	var selected collector.MemShellItem
+	if s.hasLast {
+		for _, item := range s.last.MemShell {
+			if item.PID == int32(pid) && collector.IsJVMProc(item.Name) {
+				selected = item
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if selected.PID == 0 {
+		http.Error(w, "该 PID 不在最近一次内存马扫描的 JVM 进程中", http.StatusNotFound)
+		return
+	}
+	snapshot, err := collector.CollectJVMSnapshotContext(r.Context(), selected.PID, selected.Exe)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="jcmd-%d.txt"`, pid))
+	fmt.Fprint(w, snapshot)
 }
 
 // normQuarantinePath 归一化路径以便比较：统一为正斜杠并 Clean；Windows 下大小写不敏感。
@@ -1154,6 +1192,7 @@ var dashboardTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
 	"hsize": humanSize,
 	"ts":    unixMilliTime,
 	"uts":   unixSecTime,
+	"isJVM": collector.IsJVMProc,
 }).Parse(dashboardHTML))
 
 func riskLabel(l collector.RiskLevel) string {
@@ -1518,7 +1557,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td>
         {{if eq .Category "计划任务"}}<form class="inline" method="post" action="/action/del-task" onsubmit="return confirm('确认删除计划任务 {{.Name}} ？')"><input type="hidden" name="name" value="{{.Name}}"><button class="act danger" type="submit">删除任务</button></form>
         {{else if eq .Category "自启服务"}}<form class="inline" method="post" action="/action/del-service" onsubmit="return confirm('确认删除服务 {{.Name}} ？')"><input type="hidden" name="name" value="{{.Name}}"><button class="act danger" type="submit">删除服务</button></form>
-        {{else if or (eq .Category "SUID/SGID") (eq .Category "启动文件夹")}}<form class="inline" method="post" action="/action/quarantine" onsubmit="return confirm('确认隔离文件 {{.Command}} ？')"><input type="hidden" name="path" value="{{.Command}}"><button class="act" type="submit">隔离文件</button></form>
+        {{else if or (eq .Category "SUID/SGID") (eq .Category "启动文件夹") (eq .Category "Webshell")}}<form class="inline" method="post" action="/action/quarantine" onsubmit="return confirm('确认隔离文件 {{.Command}} ？')"><input type="hidden" name="path" value="{{.Command}}"><button class="act" type="submit">隔离文件</button></form>
         {{else}}—{{end}}
       </td>
     </tr>{{end}}
@@ -1762,7 +1801,7 @@ const dashboardHTML = `<!DOCTYPE html>
   </section>
 
   <section class="pane" id="memshell">
-    <div class="tlhint">扫描 Java/Tomcat/Weblogic/JBoss、.NET(w3wp/IIS)、PHP、Python、Node 等进程内存，匹配跨语言内存马家族特征（哥斯拉/冰蝎/Suo5/蚁剑/Meterpreter、IIS-Raid/SharpMemshell 等）。命中 = 疑似无文件 Webshell（MITRE T1505.003）。Java 可加 <b>-jvm-attach</b> 深度枚举 Filter/Servlet、.NET 可加 <b>-clr-scan</b> 深度枚举无磁盘程序集（均抓加密/自定义）；纯 Go 签名层零依赖、不需任何运行时。</div>
+    <div class="tlhint">扫描 Java、.NET、PHP、Python、Node 等进程的内存马家族特征及运行时异常。启动参数与行为特征是排查线索，不等于确认入侵。Java 可显式开启 <b>-jvm-attach</b> 检查框架组件和关键类字节码；其 Attach 和重转换可能影响目标 JVM，宜使用目标进程的运行账户。也可用 JDK 的 <b>jcmd</b> 下载 JVM 现场快照，快照可能含敏感启动参数，请妥善保管。.NET 可用 <b>-clr-scan</b> 枚举无磁盘程序集。</div>
     <div class="tlbar">
       <input class="filter" id="tm_q" placeholder="过滤内存马扫描…" onkeyup="tfApply('tm',1)" style="width:auto;flex:1;min-width:120px">
       <label>起 <input type="datetime-local" id="tm_from" step="1" onchange="tfApply('tm',1)"></label>
@@ -1771,7 +1810,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <button class="tlbtn" onclick="tfSort('tm')">⇅ 时间正序/倒序</button>
       <span id="tm_cnt" class="tlcount"></span>
     </div>
-    <table id="tm"><thead><tr><th>风险</th><th>扫描时间</th><th>PID</th><th>进程</th><th>命中特征</th><th>动态类(CAFEBABE)</th><th>说明</th></tr></thead><tbody>
+    <table id="tm"><thead><tr><th>风险</th><th>扫描时间</th><th>PID</th><th>进程</th><th>命中特征</th><th>动态类(CAFEBABE)</th><th>说明</th><th>操作</th></tr></thead><tbody>
     {{range .Res.MemShell}}<tr>
       <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
       <td class="mono">{{$.Res.ScanTime}}</td>
@@ -1780,6 +1819,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td class="mono">{{if .Hits}}{{join .Hits}}{{else}}—{{end}}</td>
       <td class="mono">{{.DynClasses}}</td>
       <td>{{.Note}}</td>
+      <td>{{if isJVM .Name}}<form class="inline" method="post" action="/action/jcmd-dump"><input type="hidden" name="pid" value="{{.PID}}"><button class="act" type="submit">jcmd 现场采集</button></form>{{end}}</td>
     </tr>{{end}}
     </tbody></table>
     {{if not .Res.MemShell}}<div class="empty">未发现运行中的可注入运行时进程(java/tomcat/weblogic/jboss、.NET w3wp/iisexpress/dotnet、php、python、node 等)，本机无需扫描内存马；有相应中间件/应用运行时，重扫后这里会列出每个被扫描进程及结果。</div>{{end}}

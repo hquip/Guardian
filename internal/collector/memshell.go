@@ -2,6 +2,8 @@ package collector
 
 import (
 	"bytes"
+	"fmt"
+	"sort"
 	"sync/atomic"
 )
 
@@ -65,7 +67,10 @@ func searchMemShellSigs(buf []byte) []string {
 	if len(buf) == 0 {
 		return nil
 	}
-	low := bytes.ToLower(buf)
+	return memShellFamilyHits(bytes.ToLower(buf))
+}
+
+func memShellFamilyHits(low []byte) []string {
 	var out []string
 	for _, s := range memShellSigs {
 		if bytes.Contains(low, s.pat) {
@@ -73,4 +78,56 @@ func searchMemShellSigs(buf []byte) []string {
 		}
 	}
 	return out
+}
+
+type memReadCoverage struct {
+	status SourceState
+	detail string
+}
+
+func memReadOpenError(err error) memReadCoverage {
+	if state, ok := ClassifyFileErr(err); ok {
+		return memReadCoverage{state, err.Error()}
+	}
+	return memReadCoverage{SourceNoPermission, "无法打开进程内存: " + err.Error()}
+}
+
+func memReadResult(scanned int64, limited, failed bool) memReadCoverage {
+	switch {
+	case limited:
+		detail := fmt.Sprintf("触发进程内存扫描上限，已读 %d 字节", scanned)
+		if failed {
+			detail += "；部分区域读取失败"
+		}
+		return memReadCoverage{SourceHitLimit, detail}
+	case scanned == 0 || failed:
+		return memReadCoverage{SourceNoPermission, fmt.Sprintf("无法完整读取进程内存，已读 %d 字节", scanned)}
+	default:
+		return memReadCoverage{SourceRead, fmt.Sprintf("已读 %d 字节", scanned)}
+	}
+}
+
+func scanMemShell(pid int32, rt memRuntime) (families, heuristics []string, dyn int, coverage memReadCoverage) {
+	family, heuristic := map[string]bool{}, map[string]bool{}
+	coverage = forProcMemChunks(pid, func(buf []byte, private bool) {
+		low := bytes.ToLower(buf)
+		for _, lbl := range memShellFamilyHits(low) {
+			family[lbl] = true
+		}
+		for _, lbl := range runtimeMemoryHits(rt, low) {
+			heuristic[lbl] = true
+		}
+		if private {
+			dyn += bytes.Count(buf, cafeMagic)
+		}
+	})
+	for hit := range family {
+		families = append(families, hit)
+	}
+	for hit := range heuristic {
+		heuristics = append(heuristics, hit)
+	}
+	sort.Strings(families)
+	sort.Strings(heuristics)
+	return
 }
