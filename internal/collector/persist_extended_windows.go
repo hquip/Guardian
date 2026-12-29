@@ -156,9 +156,18 @@ $results=@(
     }
     foreach($thumb in $auth.Rows){ $known[$thumb]=$true }
     [pscustomobject]@{Source=$auth.Source;State=$auth.State;Detail=$auth.Detail;Rows=@(foreach($thumb in $auth.Rows){ RegRow 'authroot' $thumb '' $authPath '' })}
-    foreach($store in @('Cert:\LocalMachine\Root','Cert:\CurrentUser\Root')){
-        ReadSource $store {
-            foreach($cert in Get-ChildItem -LiteralPath $store){ RootRow $cert $store '' ($store -eq 'Cert:\LocalMachine\Root') }
+    $machineRoots=ReadSource 'Cert:\LocalMachine\Root' {
+        foreach($cert in Get-ChildItem -LiteralPath 'Cert:\LocalMachine\Root'){
+            RootRow $cert 'Cert:\LocalMachine\Root' '' $true
+        }
+    }
+    $machineRoots
+    $machineThumbprints=@{}
+    foreach($row in $machineRoots.Rows){ $machineThumbprints[$row.Thumbprint]=$true }
+    ReadSource 'Cert:\CurrentUser\Root' {
+        foreach($cert in Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root'){
+            if($machineThumbprints.ContainsKey($cert.Thumbprint)){ continue }
+            RootRow $cert 'Cert:\CurrentUser\Root' '' $false
         }
     }
     foreach($k in @('SOFTWARE\Microsoft\Command Processor','SOFTWARE\Wow6432Node\Microsoft\Command Processor')){
