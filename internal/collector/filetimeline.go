@@ -210,11 +210,14 @@ func timelineTruncNotice(dropped, kept, days int) FileTimelineItem {
 // 时间戳篡改迹象分才收录：包管理器解包普遍造成 mtime << ctime，不设门槛的话每次系统更新
 // 后整个 /usr/bin 都会涌进时间线，把真信号淹掉。
 func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string) (FileTimelineItem, bool) {
+	mode := info.Mode()
+	if !mode.IsRegular() {
+		return FileTimelineItem{}, false
+	}
 	name := info.Name()
 	lname := strings.ToLower(name)
 	ext := strings.ToLower(filepath.Ext(name))
 	lpath := strings.ToLower(path)
-	mode := info.Mode()
 	stdBinPath := isSystemBinPath(lpath)
 
 	// 时间戳判据先跑：它只读已缓存的 stat 结果，不产生 IO，却能让 mtime 造假的文件在做
@@ -232,7 +235,7 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	isExec := timelineExecExt[ext]
 	temp := inTempDir(path)
 	hidden := strings.HasPrefix(name, ".")
-	execBit := mode.IsRegular() && mode&0o111 != 0
+	execBit := mode&0o111 != 0
 	stdBin := stdBinPath
 	nameKw, kwHit := matchAny(lname, timelineNameKeywords)
 	minerKw, minerHit := matchAny(lname, minerNames)

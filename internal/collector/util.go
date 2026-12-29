@@ -34,6 +34,10 @@ func globFiles(dir string) []string {
 
 // readHead 读取文件前 n 字节（Webshell 特征匹配用，避免读超大文件）。
 func readHead(path string, n int) []byte {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil
