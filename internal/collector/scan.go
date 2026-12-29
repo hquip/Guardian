@@ -171,6 +171,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		persist = append(persist, runPart(tr, dim, partRootkit, 1, CollectRootkitExtra)...)
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, CollectDefenseEvasion)...)
+		persist = append(persist, runPart(tr, dim, dbCompromisePart, slowPartMult, CollectDatabaseCompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, CollectBrowserExt)...)
 		persist = append(persist, runPart(tr, dim, "服务端取证补全", slowPartMult,
