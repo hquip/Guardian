@@ -1880,7 +1880,7 @@ const dashboardHTML = `<!DOCTYPE html>
   </section>
 
   <section class="pane" id="netrecon">
-    <div class="tlhint">网络现场快照：DNS、ARP 邻居、本机监听端口；Windows 另查 UDP 端点、IPv4 路由及入站 SMB 会话和打开的文件。Linux 从 <span class="mono">/proc/net/*</span> 直接读网络信息，不依赖 ss/netstat。发现隧道接口、备用网关或管理共享不等于入侵，请结合授权配置和其他证据核实。</div>
+    <div class="tlhint">网络现场快照：DNS、ARP 邻居、本机监听端口；Windows 另查 UDP 端点、IPv4/IPv6 路由及入站 SMB 会话和打开的文件。Linux 从 <span class="mono">/proc/net/*</span> 直接读网络信息，不依赖 ss/netstat。发现隧道接口、备用网关或管理共享不等于入侵，请结合授权配置和其他证据核实。</div>
     <div class="tlbar">
       <input class="filter" id="tnr_q" placeholder="过滤网络快照…" onkeyup="tfApply('tnr',1)" style="width:auto;flex:1;min-width:120px">
       <label>起 <input type="datetime-local" id="tnr_from" step="1" onchange="tfApply('tnr',1)"></label>

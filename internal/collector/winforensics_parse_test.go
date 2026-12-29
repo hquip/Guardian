@@ -341,10 +341,11 @@ func TestUSNRecentStart(t *testing.T) {
 	}
 }
 
-func TestMFT(t *testing.T) {
+func testMFTRecord(name string, flags uint16) ([]byte, int) {
 	record := make([]byte, 1024)
 	copy(record, "FILE")
 	winLE.PutUint16(record[20:], 56)
+	winLE.PutUint16(record[22:], flags)
 	pos := 56
 	add := func(kind uint32, value []byte) {
 		attr := record[pos:]
@@ -363,13 +364,18 @@ func TestMFT(t *testing.T) {
 	fn := make([]byte, 66)
 	winLE.PutUint64(fn[8:], winTestTime+72000000000)
 	winLE.PutUint64(fn[16:], winTestTime+72000000001)
-	name := "sample.exe"
 	fn[64], fn[65] = byte(len(name)), 1
 	add(0x30, append(fn, winTestUTF16(name)...))
 	winLE.PutUint32(record[pos:], 0xffffffff)
 	winLE.PutUint32(record[24:], uint32(pos+4))
+	return record, pos
+}
+
+func TestMFT(t *testing.T) {
+	const name = "sample.exe"
+	record, pos := testMFTRecord(name, 1)
 	info, ok := ParseMFTRecord(record)
-	if !ok || info.Filename != name || info.FNCreated.Sub(info.SICreated) != 2*time.Hour || info.SIModified.IsZero() || info.FNModified.IsZero() {
+	if !ok || !info.InUse || info.IsDir || info.Filename != name || info.FNCreated.Sub(info.SICreated) != 2*time.Hour || info.SIModified.IsZero() || info.FNModified.IsZero() {
 		t.Fatalf("record %+v ok=%v", info, ok)
 	}
 	if it, ok := DetectMFTTimestomp(info); !ok || it.RiskLevel != RiskLow {
@@ -384,5 +390,95 @@ func TestMFT(t *testing.T) {
 	}
 	if _, ok := ParseMFTRecord(bytes.Repeat([]byte{0}, 1024)); ok {
 		t.Fatal("accepted empty NTFS record")
+	}
+}
+
+func TestMFTVolumeFindingEnrichment(t *testing.T) {
+	const path = `C:\Windows\Temp\sample.exe`
+	const sequence = 3
+	scan := mftVolumeScan{scanned: 42}
+	record, _ := testMFTRecord("sample.exe", 1)
+	info, ok := ParseMFTRecord(record)
+	if !ok || scan.enrichFinding(sequence<<48|42, path) {
+		t.Fatal("empty volume findings should not match a sampled path")
+	}
+	scan.addFinding(info, sequence)
+	if len(scan.items) != 1 {
+		t.Fatalf("expected one volume finding before enrichment: %+v", scan.items)
+	}
+	original := scan.items[0].Detail
+	if scan.enrichFinding((sequence+1)<<48|42, path) {
+		t.Fatal("a newer occupant of the same MFT slot must not enrich an older finding")
+	}
+	if scan.enrichFinding(sequence<<48|42, `C:\Windows\Temp\alias.exe`) || scan.items[0].Detail != original {
+		t.Fatal("a hard link with a different basename must not enrich the finding")
+	}
+	const matchingPath = `C:\Windows\Temp\SAMPLE.EXE`
+	if !scan.enrichFinding(sequence<<48|42, matchingPath) || len(scan.items) != 1 ||
+		scan.items[0].Name != "sample.exe" || scan.items[0].Detail != matchingPath+"；"+original {
+		t.Fatalf("expected one finding with the full path and original evidence: %+v", scan.items)
+	}
+	info.InUse = false
+	scan.scanned++
+	scan.addFinding(info, sequence)
+	if scan.enrichFinding(sequence<<48|43, path) || len(scan.items) != 2 {
+		t.Fatalf("deleted record must not be associated with a live file path: %+v", scan.items)
+	}
+}
+
+func TestMFTDeletedRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint16
+		risk  RiskLevel
+	}{
+		{"sample.exe", 0, RiskLow},
+		{"collect.ps1", 0, RiskLow},
+		{"mimikatz", 0, RiskMedium},
+		{"notes.txt", 0, ""},
+		{"sample.exe", 2, ""},
+		{"sample.exe", 1, RiskLow},
+	} {
+		record, _ := testMFTRecord(tc.name, tc.flags)
+		winLE.PutUint16(record[4:], 48)
+		winLE.PutUint16(record[6:], 3)
+		for _, offset := range []int{48, 510, 1022} {
+			winLE.PutUint16(record[offset:], 0xcafe)
+		}
+		info, ok := parseMFTRecord(record, true)
+		if !ok || info.InUse != (tc.flags&1 != 0) || info.IsDir != (tc.flags&2 != 0) {
+			t.Fatalf("%s flags %d: parsed %+v ok=%v", tc.name, tc.flags, info, ok)
+		}
+		if item, ok := mftRecordFinding(info); ok != (tc.risk != "") || ok && (item.RiskLevel != tc.risk || !info.InUse && item.Time != "") {
+			t.Fatalf("%s flags %d: got %+v ok=%v, want %s", tc.name, tc.flags, item, ok, tc.risk)
+		}
+		record[510] ^= 1
+		if _, ok := parseMFTRecord(record, true); ok {
+			t.Fatalf("%s: parsed raw record with a mismatched sector trailer", tc.name)
+		}
+	}
+}
+
+func TestMFTDataRuns(t *testing.T) {
+	record := make([]byte, 1024)
+	copy(record, "FILE")
+	winLE.PutUint16(record[20:], 56)
+	winLE.PutUint32(record[24:], 56+80+4)
+	attr := record[56:]
+	winLE.PutUint32(attr, 0x80)
+	winLE.PutUint32(attr[4:], 80)
+	attr[8] = 1
+	winLE.PutUint16(attr[32:], 64)
+	winLE.PutUint32(attr[80:], 0xffffffff)
+	mapping := []byte{0x11, 3, 20, 0x11, 2, 0xf6, 0}
+	copy(attr[64:], mapping)
+	if got := mftDataRuns(record, 40); len(got) != 2 || got[0] != (mftRun{20, 3}) || got[1] != (mftRun{10, 2}) {
+		t.Fatalf("got %+v, want two noncontiguous data runs", got)
+	}
+	if got := mftDataRuns(record, 22); len(got) != 0 {
+		t.Fatalf("accepted out-of-volume mapping: %+v", got)
+	}
+	if got := parseMFTRuns(mapping[:len(mapping)-1], 40); len(got) != 0 {
+		t.Fatalf("accepted truncated mapping: %+v", got)
 	}
 }

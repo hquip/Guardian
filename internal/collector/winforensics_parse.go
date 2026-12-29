@@ -799,24 +799,29 @@ type MFTRecordInfo struct {
 	Filename              string
 	SICreated, SIModified time.Time
 	FNCreated, FNModified time.Time
+	InUse, IsDir          bool
 }
 
 func ParseMFTRecord(record []byte) (MFTRecordInfo, bool) {
+	return parseMFTRecord(record, false)
+}
+
+func prepareMFTRecord(record []byte, raw bool) ([]byte, int, int) {
 	if len(record) < 48 || string(record[:4]) != "FILE" {
-		return MFTRecordInfo{}, false
+		return nil, 0, 0
 	}
 	first, used := int(winLE.Uint16(record[20:])), int(winLE.Uint32(record[24:]))
 	if first < 48 || used < first+4 || used > len(record) {
-		return MFTRecordInfo{}, false
+		return nil, 0, 0
 	}
 	if count := int(winLE.Uint16(record[6:])); count > 1 {
 		off := int(winLE.Uint16(record[4:]))
 		if off < 8 || off+2*count > first || len(record)%(count-1) != 0 {
-			return MFTRecordInfo{}, false
+			return nil, 0, 0
 		}
 		sector := len(record) / (count - 1)
 		if sector < 512 {
-			return MFTRecordInfo{}, false
+			return nil, 0, 0
 		}
 		// DeviceIoControl may supply already restored sector tails.
 		r := bytes.Clone(record)
@@ -824,18 +829,31 @@ func ParseMFTRecord(record []byte) (MFTRecordInfo, bool) {
 			end := i*sector - 2
 			if bytes.Equal(r[end:end+2], r[off:off+2]) {
 				copy(r[end:end+2], r[off+2*i:off+2*i+2])
+			} else if raw {
+				return nil, 0, 0
 			}
 		}
 		record = r
+	} else if raw {
+		return nil, 0, 0
 	}
-	var info MFTRecordInfo
+	return record, first, used
+}
+
+func parseMFTRecord(record []byte, raw bool) (MFTRecordInfo, bool) {
+	record, first, used := prepareMFTRecord(record, raw)
+	if record == nil {
+		return MFTRecordInfo{}, false
+	}
+	flags := winLE.Uint16(record[22:])
+	info := MFTRecordInfo{InUse: flags&1 != 0, IsDir: flags&2 != 0}
 	var hasSI, hasFN bool
 	var namespace byte = 2
 	for offset := first; offset+4 <= used; {
 		attr := record[offset:used]
 		kind := winLE.Uint32(attr)
 		if kind == 0xffffffff {
-			return info, hasSI && hasFN
+			return info, hasFN && (hasSI || !info.InUse)
 		}
 		if len(attr) < 16 {
 			break
@@ -865,6 +883,112 @@ func ParseMFTRecord(record []byte) (MFTRecordInfo, bool) {
 		offset += size
 	}
 	return MFTRecordInfo{}, false
+}
+
+func mftRecordFinding(info MFTRecordInfo) (ExecArtifactItem, bool) {
+	if info.IsDir || info.Filename == "" {
+		return ExecArtifactItem{}, false
+	}
+	executable := winExecutable(info.Filename)
+	if info.InUse {
+		if _, tool := matchAny(strings.ToLower(info.Filename), execSuspectNames); !executable && !tool {
+			return ExecArtifactItem{}, false
+		}
+		return DetectMFTTimestomp(info)
+	}
+	it := winArtifact("$MFT", info.Filename, "NTFS FILE 记录未在用；无法据此确定删除时间", "")
+	if executable {
+		winArtifactRisk(&it, RiskLow, "$MFT 保留已删除的脚本/可执行文件记录")
+	}
+	winArtifactPathRisk(&it, info.Filename)
+	return it, it.RiskLevel != RiskInfo
+}
+
+type mftVolumeScan struct {
+	items   []ExecArtifactItem
+	live    map[uint64]int
+	scanned uint64
+}
+
+func (s *mftVolumeScan) addFinding(info MFTRecordInfo, sequence uint16) {
+	item, ok := mftRecordFinding(info)
+	if !ok {
+		return
+	}
+	item.Detail = fmt.Sprintf("FILE #%d；%s", s.scanned, item.Detail)
+	if info.InUse {
+		if s.live == nil {
+			s.live = make(map[uint64]int)
+		}
+		s.live[uint64(sequence)<<48|s.scanned] = len(s.items)
+	}
+	s.items = append(s.items, item)
+}
+
+func (s *mftVolumeScan) enrichFinding(index uint64, path string) bool {
+	pos, ok := s.live[index]
+	if !ok || !strings.EqualFold(winBase(path), s.items[pos].Name) {
+		return false
+	}
+	s.items[pos].Detail = path + "；" + s.items[pos].Detail
+	return true
+}
+
+type mftRun struct{ lcn, clusters int64 }
+
+func mftDataRuns(record []byte, totalClusters int64) []mftRun {
+	record, first, used := prepareMFTRecord(record, false)
+	for offset := first; offset+16 <= used; {
+		attr := record[offset:used]
+		size := int(winLE.Uint32(attr[4:]))
+		if size < 16 || size > len(attr) {
+			break
+		}
+		if winLE.Uint32(attr) == 0x80 && attr[8] == 1 && attr[9] == 0 && size >= 64 && winLE.Uint64(attr[16:]) == 0 {
+			runOffset := int(winLE.Uint16(attr[32:]))
+			if runOffset < 64 || runOffset >= size {
+				break
+			}
+			return parseMFTRuns(attr[runOffset:size], totalClusters)
+		}
+		offset += size
+	}
+	return nil
+}
+
+func parseMFTRuns(data []byte, totalClusters int64) []mftRun {
+	var runs []mftRun
+	var lcn int64
+	var logicalClusters int64
+	read := func(value []byte) uint64 {
+		var n uint64
+		for i, b := range value {
+			n |= uint64(b) << (8 * i)
+		}
+		return n
+	}
+	for len(data) > 0 && data[0] != 0 {
+		n, d := int(data[0]&15), int(data[0]>>4)
+		if n == 0 || d == 0 || n > 8 || d > 8 || len(data) < 1+n+d {
+			return nil
+		}
+		clusters := int64(read(data[1 : 1+n]))
+		delta := int64(read(data[1+n:1+n+d])<<(64-8*d)) >> (64 - 8*d)
+		if delta < -lcn || delta >= totalClusters-lcn || clusters <= 0 || clusters > totalClusters-logicalClusters {
+			return nil
+		}
+		lcn += delta
+		if clusters > totalClusters-lcn {
+			return nil
+		}
+		runs = append(runs, mftRun{lcn, clusters})
+		logicalClusters += clusters
+		data = data[1+n+d:]
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	return runs
 }
 
 func DetectMFTTimestomp(info MFTRecordInfo) (ExecArtifactItem, bool) {

@@ -191,24 +191,32 @@ type WinRouteRow struct {
 var winTunnelRoute = regexp.MustCompile(`(?i)(^|[^\pL\pN])(?:tun\d*|tap\d*|wg\d*|tailscale|frp|chisel|wireguard|wintun)(?:$|[^\pL\pN])`)
 
 func ParseWinRoutes(rows []WinRouteRow) []NetReconItem {
-	defaults := map[netip.Addr]bool{}
-	for _, row := range rows {
-		if gw, err := netip.ParseAddr(row.NextHop); row.DestinationPrefix == "0.0.0.0/0" && err == nil && !gw.IsUnspecified() {
-			defaults[gw] = true
-		}
+	type gateway struct {
+		addr  netip.Addr
+		iface string
 	}
+	defaults := map[int]map[gateway]bool{32: {}, 128: {}}
+	defaultIndexes := map[int][]int{}
 	var out []NetReconItem
 	for _, row := range rows {
 		dest, err := netip.ParsePrefix(row.DestinationPrefix)
 		gw, gwErr := netip.ParseAddr(row.NextHop)
-		if err != nil || gwErr != nil {
+		if err != nil || gwErr != nil || dest.Addr().BitLen() != gw.BitLen() {
 			continue
 		}
 		it := NetReconItem{Kind: "Route", Value: dest.String(), Detail: fmt.Sprintf("下一跳 %s；接口 %s；metric %d", gw, row.InterfaceAlias, row.RouteMetric), RiskLevel: RiskInfo}
-		if dest.String() == "0.0.0.0/0" && !gw.IsUnspecified() && len(defaults) > 1 {
-			winNetRisk(&it, RiskLow, "存在多个不同的 IPv4 默认网关；核实多网卡或 VPN 的预期配置")
+		if dest.Bits() == 0 && !gw.IsUnspecified() {
+			key := gateway{addr: gw}
+			if gw.Is6() && gw.IsLinkLocalUnicast() {
+				key = gateway{addr: gw.WithZone(""), iface: row.InterfaceAlias}
+			}
+			defaults[gw.BitLen()][key] = true
+			defaultIndexes[gw.BitLen()] = append(defaultIndexes[gw.BitLen()], len(out))
+			if gw.Is6() && !gw.IsLinkLocalUnicast() && !gw.IsLoopback() && !gw.IsMulticast() {
+				winNetRisk(&it, RiskLow, "IPv6 默认路由使用非链路本地下一跳；核实静态或隧道路由配置")
+			}
 		}
-		if !gw.IsUnspecified() && (gw.IsLoopback() || gw.IsMulticast() || gw.IsLinkLocalUnicast() ||
+		if !gw.IsUnspecified() && (gw.IsLoopback() || gw.IsMulticast() || gw.Is4() && gw.IsLinkLocalUnicast() ||
 			(dest.Bits() == dest.Addr().BitLen() && isPublicIP(dest.Addr().String()) && isPublicIP(gw.String()))) {
 			winNetRisk(&it, RiskLow, "路由下一跳或公网主机静态路由异常；核实来源")
 		}
@@ -216,6 +224,18 @@ func ParseWinRoutes(rows []WinRouteRow) []NetReconItem {
 			winNetRisk(&it, RiskLow, "路由关联 VPN/隧道接口；核实是否为授权服务")
 		}
 		out = append(out, it)
+	}
+	for bits, indexes := range defaultIndexes {
+		if len(defaults[bits]) <= 1 {
+			continue
+		}
+		family := "IPv4"
+		if bits == 128 {
+			family = "IPv6"
+		}
+		for _, i := range indexes {
+			winNetRisk(&out[i], RiskLow, "存在多个不同的 "+family+" 默认网关；核实多网卡或 VPN 的预期配置")
+		}
 	}
 	return out
 }
