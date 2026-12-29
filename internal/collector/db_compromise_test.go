@@ -167,6 +167,32 @@ func TestDBRedisModuleResponseFormats(t *testing.T) {
 	}
 }
 
+func TestDBRedisProtectedMode(t *testing.T) {
+	for _, tc := range []struct {
+		label, bind, protected string
+		major                  int
+		want                   string
+	}{
+		{"unbound-default", "", "yes", 6, ""},
+		{"modern-explicit", "0.0.0.0", "yes", 7, ""},
+		{"legacy-explicit", "0.0.0.0", "yes", 6, "疑似未授权暴露"},
+		{"static-explicit", "0.0.0.0", "", 0, "监听全部地址（需核验 Redis 版本）"},
+		{"disabled", "", "no", 7, "疑似未授权暴露"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			d := dbCheck{engine: "Redis"}
+			d.redisSettings("test", redisDBConfig{bind: tc.bind, protected: tc.protected}, tc.major)
+			if tc.want == "" {
+				if len(d.items) != 0 {
+					t.Fatalf("protected instance was flagged: %+v", d.items)
+				}
+			} else {
+				dbAssertFindings(t, d.items, tc.want)
+			}
+		})
+	}
+}
+
 func TestDBMSSQL(t *testing.T) {
 	dir := t.TempDir()
 	config := dbFixture(t, filepath.Join(dir, "mssql.conf"),

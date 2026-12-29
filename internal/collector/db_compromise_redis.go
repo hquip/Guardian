@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -64,7 +65,7 @@ func (d *dbCheck) redisFiles(patterns []string) {
 				d.redisModule(path, value)
 			}
 		}
-		d.redisSettings(path, cfg)
+		d.redisSettings(path, cfg, 0)
 	}
 }
 
@@ -89,9 +90,16 @@ func dbSlashPath(value string) string {
 	return strings.ToLower(strings.ReplaceAll(value, "\\", "/"))
 }
 
-func (d *dbCheck) redisSettings(source string, cfg redisDBConfig) {
-	if !cfg.password && !cfg.acl && (dbWildcard(cfg.bind) || cfg.bind == "" && strings.EqualFold(cfg.protected, "no")) {
-		d.finding(source, "疑似未授权暴露", "监听配置允许非本机连接，未发现默认用户口令限制", 70)
+func (d *dbCheck) redisSettings(source string, cfg redisDBConfig, major int) {
+	if !cfg.password && !cfg.acl {
+		wildcard := dbWildcard(cfg.bind)
+		protectionDisabled := strings.EqualFold(cfg.protected, "no")
+		switch {
+		case protectionDisabled && (wildcard || cfg.bind == "") || wildcard && major > 0 && major < 7:
+			d.finding(source, "疑似未授权暴露", "监听配置允许非本机连接，未发现默认用户口令限制", 70)
+		case wildcard && major == 0:
+			d.finding(source, "监听全部地址（需核验 Redis 版本）", "未发现默认用户口令限制；旧版 Redis 的显式 bind 可能绕过保护模式", 30)
+		}
 	}
 	dir := "/" + strings.Trim(dbSlashPath(cfg.dir), "/") + "/"
 	for _, part := range []string{"/.ssh/", "/etc/cron", "/var/spool/cron", "/var/www/", "/usr/share/nginx/html/", "/inetpub/wwwroot/", "/htdocs/"} {
@@ -159,15 +167,24 @@ func (d *dbCheck) redisRuntime() {
 		}
 	}
 	if complete {
-		d.redisSettings("redis-cli: CONFIG GET", cfg)
+		major := 0
+		if dbWildcard(cfg.bind) && !cfg.password && !strings.EqualFold(cfg.protected, "no") {
+			const source = "redis-cli: INFO server"
+			if output, ok := d.cli(source, names, append(base, "INFO", "server"), drop); ok {
+				version, _, _ := strings.Cut(redisInfo(output)["redis_version"], ".")
+				major, _ = strconv.Atoi(version)
+				if major > 0 {
+					d.src.Read(source, 1, "")
+				} else {
+					d.src.NoPermission(source, "客户端未返回可识别的 Redis 版本")
+				}
+			}
+		}
+		d.redisSettings("redis-cli: CONFIG GET", cfg, major)
 	}
 	source := "redis-cli: INFO replication"
 	if output, ok := d.cli(source, names, append(base, "INFO", "replication"), drop); ok {
-		properties := make(map[string]string)
-		for _, line := range strings.Split(output, "\n") {
-			key, value, _ := strings.Cut(strings.TrimSpace(line), ":")
-			properties[key] = value
-		}
+		properties := redisInfo(output)
 		if properties["role"] == "" {
 			d.src.NoPermission(source, "客户端未返回实例复制角色")
 		} else {
@@ -194,6 +211,16 @@ func (d *dbCheck) redisRuntime() {
 			}
 		}
 	}
+}
+
+func redisInfo(output string) map[string]string {
+	values := make(map[string]string)
+	for line := range strings.SplitSeq(output, "\n") {
+		if key, value, ok := strings.Cut(strings.TrimSpace(line), ":"); ok {
+			values[key] = value
+		}
+	}
+	return values
 }
 
 type redisModuleMetadata struct {
