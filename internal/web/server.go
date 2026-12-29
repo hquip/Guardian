@@ -605,7 +605,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	page.Msg = q.Get("msg")
 	page.Err = q.Get("err")
 	options := make(url.Values)
-	for _, key := range []string{"aiModel", "includeSensitive", "provider", "backupSource", "restoreTarget"} {
+	for _, key := range []string{"aiModel", "provider", "backupSource", "restoreTarget"} {
 		if value := q.Get(key); value != "" {
 			options.Set(key, value)
 		}

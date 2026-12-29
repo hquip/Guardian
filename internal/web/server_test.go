@@ -81,7 +81,7 @@ func TestDashboardAIReportFormPreservesOptionsAndAuth(t *testing.T) {
 	s.SetAuthToken("test-token")
 	s.hasLast = true
 	rr := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?token=test-token&aiModel=model%2Bv2&aiEndpoint=ignored", nil))
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?token=test-token&aiModel=model%2Bv2&aiEndpoint=ignored&includeSensitive=1", nil))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("dashboard status = %d", rr.Code)
 	}
@@ -93,8 +93,10 @@ func TestDashboardAIReportFormPreservesOptionsAndAuth(t *testing.T) {
 			t.Errorf("AI form missing %s", want)
 		}
 	}
-	if strings.Contains(rr.Body.String(), "aiEndpoint=") || strings.Contains(rr.Body.String(), "test-token") {
-		t.Error("dashboard unexpectedly forwarded an endpoint override or embedded the token")
+	for _, forbidden := range []string{"aiEndpoint=", "test-token", "includeSensitive="} {
+		if strings.Contains(rr.Body.String(), forbidden) {
+			t.Errorf("dashboard unexpectedly embedded %q", forbidden)
+		}
 	}
 	cookies := rr.Result().Cookies()
 	if len(cookies) != 1 || cookies[0].Name != "guardian_token" || cookies[0].Value != "test-token" {
