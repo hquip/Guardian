@@ -28,3 +28,5 @@ func CollectHiddenProcs() []PersistenceItem {
 func CollectRootkitExtra() []PersistenceItem {
 	return nil
 }
+
+func CollectKernelModuleNames() []string { return nil }

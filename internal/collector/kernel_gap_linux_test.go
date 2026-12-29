@@ -56,6 +56,26 @@ func TestAuditKernelModules(t *testing.T) {
 	}
 }
 
+func TestCollectKernelModuleNames(t *testing.T) {
+	root := t.TempDir()
+	writeLinuxGapFixture(t, root, "modules", "zeta 1 0 - Live 0x0\nalpha 1 0 - Loading 0x0\nzeta 1 0 - Live 0x0\ninvalid\n")
+	writeLinuxGapFixture(t, root, "empty", "")
+	tracker := NewSourceTracker()
+	src := tracker.Scope(DimPersistence, "内核模块基线")
+	if got := collectKernelModuleNames(filepath.Join(root, "modules"), src); strings.Join(got, ",") != "alpha,zeta" {
+		t.Fatalf("inventory: %v", got)
+	}
+	for _, name := range []string{"empty", "missing"} {
+		if got := collectKernelModuleNames(filepath.Join(root, name), src); len(got) != 0 {
+			t.Fatalf("%s inventory: %v", name, got)
+		}
+	}
+	if got := tracker.List(); len(got) != 3 || got[0].Status != SourceRead || got[0].Count != 2 ||
+		got[1].Status != SourceRead || got[2].Status != SourceNotFound {
+		t.Fatalf("statuses: %+v", got)
+	}
+}
+
 func TestCollectEbpfSnapshot(t *testing.T) {
 	root := t.TempDir()
 	writeLinuxGapFixture(t, root, "pins/nested/object", "")
@@ -68,8 +88,11 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 		return "7: kprobe name odd tag abcd gpl\n  pids demo(36)\n8: xdp name cilium_ingress tag foo", SourceRead, ""
 	}
 	items := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), src)
-	if len(items) != 2 || !strings.Contains(items[0].Command, "pids=36(demo)") || !strings.HasSuffix(items[1].Location, "nested/object") {
+	if len(items) != 3 || !strings.Contains(items[0].Command, "pids=36(demo)") || items[1].RiskScore != 0 || !strings.HasSuffix(items[2].Location, "nested/object") {
 		t.Fatalf("findings: %+v", items)
+	}
+	if got := BaselineFingerprints(&ScanResult{Persistence: items}); len(got) != 3 || !strings.Contains(strings.Join(got, "\n"), "EBPF|xdp|cilium_ingress|foo") {
+		t.Fatalf("inventory missed unflagged program: %v", got)
 	}
 	for _, want := range []SourceState{SourceMissingDep, SourceNoPermission, SourceNotFound} {
 		run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
@@ -103,7 +126,7 @@ func TestEbpfOwnerEvidenceOverridesNameBaseline(t *testing.T) {
 	}
 	tracker := NewSourceTracker()
 	got := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, tracker.Scope(DimPersistence, "eBPF"))
-	if len(got) != 1 || got[0].Name != "程序 2" || len(got[0].RiskReasons) != 3 {
+	if len(got) != 2 || got[0].Name != "程序 1" || got[0].RiskScore != 0 || got[1].Name != "程序 2" || len(got[1].RiskReasons) != 3 {
 		t.Fatalf("findings: %+v", got)
 	}
 	if statuses := tracker.List(); len(statuses) != 3 || statuses[1].Status != SourceRead || statuses[1].Count != 4 {

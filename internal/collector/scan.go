@@ -153,6 +153,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	}
 
 	var persist []PersistenceItem
+	var kernelModules []string
 	if !opt.SkipPersistence {
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
 		// 这个维度由十来个独立子采集拼成，逐个计时而不是整体包一个超时：
@@ -168,6 +169,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, partHiddenProcs, 1, CollectHiddenProcs)...)
 		persist = append(persist, runPart(tr, dim, partRootkit, 1, CollectRootkitExtra)...)
+		kernelModules = runPart(tr, dim, "内核模块基线", 1, CollectKernelModuleNames)
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, CollectDefenseEvasion)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
@@ -242,6 +244,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Processes:     procs,
 		Connections:   conns,
 		Persistence:   persist,
+		KernelModules: kernelModules,
 		Accounts:      accounts,
 		EventLogs:     eventLogs,
 		FileTimeline:  fileTimeline,

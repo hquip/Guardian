@@ -255,6 +255,7 @@ type ScanResult struct {
 	Processes     []ProcessInfo      `json:"processes"`
 	Connections   []Connection       `json:"connections"`
 	Persistence   []PersistenceItem  `json:"persistence"`
+	KernelModules []string           `json:"kernelModules,omitempty"`
 	Accounts      []AccountItem      `json:"accounts"`
 	EventLogs     []EventLogItem     `json:"eventLogs"`
 	FileTimeline  []FileTimelineItem `json:"fileTimeline"`

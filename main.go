@@ -85,7 +85,7 @@ func main() {
 	hardenOut := flag.String("harden", "", "根据扫描结果生成一键加固脚本(.sh)：关 root 登录、封爆破源、提示装 fail2ban")
 	dumpPID := flag.Int("dump-pid", 0, "dump 指定 PID 的进程内存到文件（取证留样，供离线分析/YARA）")
 	procGraph := flag.Int("procgraph", 0, "打印指定 PID 的取证画像（exe/cmd/打开的 socket·文件/deleted 内存映射）")
-	baseSave := flag.String("baseline-save", "", "扫描后把基线指纹(账号/持久化/监听端口)保存到文件，作为干净基线")
+	baseSave := flag.String("baseline-save", "", "扫描后把基线指纹(账号/持久化/内核模块/eBPF/监听端口)保存到文件，作为干净基线")
 	baseDiff := flag.String("baseline-diff", "", "与指定基线文件对比，只报新增/消失项(drift 漂移检测，抓入侵后改动)")
 	watchSec := flag.Int("watch", 0, "实时监控模式：每 N 秒刷新，打印新出现的进程/外联连接(应急盯现场，Ctrl+C 退出)")
 	yaraScanDir := flag.String("yara-scan", "", "全盘/指定目录 YARA filescan：递归扫描该目录落地文件并报命中(如 -yara-scan /var/www 或 /)")

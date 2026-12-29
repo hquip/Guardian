@@ -105,9 +105,7 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 				r.add(max(0, 45-r.score), fmt.Sprintf("持有进程 PID %d：%s (%s)", owner.PID, reason, exe))
 			}
 		}
-		if len(r.reasons) > 0 {
-			out = append(out, newPersist("eBPF", "程序 "+strconv.Itoa(prog.ID), prog.describe(), source, r))
-		}
+		out = append(out, newPersist("eBPF", "程序 "+strconv.Itoa(prog.ID), prog.describe(), source, r))
 	}
 	if len(owners) > 0 || limited {
 		path := filepath.Join(proc, "<pid>/exe")
