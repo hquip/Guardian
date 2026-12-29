@@ -75,6 +75,9 @@ func TestCollectCorrelationsWindows(t *testing.T) {
 			Persistence: []PersistenceItem{{RiskLevel: RiskHigh}}},
 		{Host: HostInfo{OS: "windows"}, Processes: []ProcessInfo{{PID: 10, RiskLevel: RiskHigh, RiskReasons: []string{"反射注入"}}},
 			Connections: []Connection{{PID: 11, RiskLevel: RiskHigh, RemoteAddr: "203.0.113.1"}}},
+		{Host: HostInfo{OS: "windows"}, Processes: []ProcessInfo{{PID: 10, RiskLevel: RiskMedium, RiskReasons: []string{
+			"进程路径可疑", "反射注入", "（本机共 20 个进程存在相同内存特征，疑似安全软件/输入法/加速器等向全局注入而非定向攻击，已降级为关注）",
+		}}}, Connections: []Connection{{PID: 10, RiskLevel: RiskHigh, RemoteAddr: "203.0.113.1"}}},
 	} {
 		if got := CollectCorrelations(r); len(got) != 0 {
 			t.Fatalf("unexpected correlation: %+v", got)

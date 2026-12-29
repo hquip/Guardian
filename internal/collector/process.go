@@ -69,6 +69,8 @@ func CollectProcesses() []ProcessInfo {
 	return out
 }
 
+const memAnomalyDowngraded = "已降级为关注"
+
 // annotateMemAnomaly 并发扫描各进程内存区（内存马/注入检测），命中即加分标注。
 // 用工作池并发，避免逐进程串行 VirtualQueryEx 拖慢整体扫描。
 func annotateMemAnomaly(procs []ProcessInfo) {
@@ -122,7 +124,7 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 			p.RiskScore += 10
 			p.RiskReasons = append(p.RiskReasons, r.reasons...)
 			p.RiskReasons = append(p.RiskReasons,
-				fmt.Sprintf("（本机共 %d 个进程存在相同内存特征，疑似安全软件/输入法/加速器等向全局注入而非定向攻击，已降级为关注）", anomalous))
+				fmt.Sprintf("（本机共 %d 个进程存在相同内存特征，疑似安全软件/输入法/加速器等向全局注入而非定向攻击，%s）", anomalous, memAnomalyDowngraded))
 		} else {
 			p.RiskScore += r.score
 			p.RiskReasons = append(p.RiskReasons, r.reasons...)

@@ -302,7 +302,7 @@ func corrWindowsMemoryNetwork(r *ScanResult, add func(int, string, string, strin
 	for _, p := range r.Processes {
 		reasons := strings.Join(p.RiskReasons, " ")
 		if riskRank(p.RiskLevel) >= riskRank(RiskMedium) &&
-			!strings.Contains(reasons, "环境性") && corrEventHas(reasons, winStompSignal, "反射注入", "反射加载", "reflective PE") {
+			!strings.Contains(reasons, memAnomalyDowngraded) && corrEventHas(reasons, winStompSignal, "反射注入", "反射加载", "reflective PE") {
 			note(p.PID, p.Name+" "+corrSample(reasons))
 		}
 	}
