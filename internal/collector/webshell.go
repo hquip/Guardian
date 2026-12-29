@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,7 +94,16 @@ func CollectWebshell() []PersistenceItem {
 			}
 			seen[path] = true
 
-			low := strings.ToLower(string(readHead(path, 256*1024)))
+			f, err := os.Open(path)
+			if err != nil {
+				if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+					permDenied++
+				}
+				return nil
+			}
+			head, _ := io.ReadAll(io.LimitReader(f, 256*1024))
+			f.Close()
+			low := strings.ToLower(string(head))
 			hit, ok := matchAny(low, webshellSigs)
 			recent := info.ModTime().After(cutoff)
 			if !ok && !recent {
