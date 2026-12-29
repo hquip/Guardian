@@ -3,10 +3,86 @@
 package collector
 
 import (
+	"bytes"
+	"compress/gzip"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 )
+
+func TestCollectKubernetesCustomAndRotatedAuditLogs(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const base = "/host/log/custom.log"
+	runtimeTestFile(t, s.root, "/etc/kubernetes/manifests/control.yaml", `
+kind: Pod
+metadata: {name: control}
+spec:
+  containers:
+  - name: kube-apiserver
+    command: [kube-apiserver]
+    args: [--audit-log-path=/logs/custom.log]
+    volumeMounts:
+    - {name: audit, mountPath: /logs}
+  volumes:
+  - name: audit
+    hostPath: {path: /host/log}
+`, 0o644)
+	runtimeTestFile(t, s.root, "/proc/123/comm", "kube-apiserver\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/123/cmdline", "kube-apiserver\x00--audit-log-path\x00/other/log.json\x00", 0o644)
+	runtimeTestFile(t, s.root, "/proc/456/comm", "unrelated\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/456/cmdline", "unrelated\x00--audit-log-path=/ignored.log\x00", 0o644)
+	event := func(id, name string, code int) string {
+		return fmt.Sprintf("{\"auditID\":%q,\"verb\":\"get\",\"objectRef\":{\"resource\":\"secrets\",\"name\":%q},\"responseStatus\":{\"code\":%d}}\n", id, name, code)
+	}
+	for _, fixture := range []struct{ path, event string }{
+		{base, event("one", "current", 200)},
+		{base + ".1", event("two", "numbered", 0)},
+		{"/host/log/custom-2026-01-01.log.gz", event("two", "numbered", 403)},
+		{base + ".2.gz", event("three", "numbered-gzip", 200)},
+		{base + ".3.gz", "invalid gzip"},
+		{"/other/log.json", event("four", "process", 200)},
+		{"/ignored.log", event("ignored", "ignored", 200)},
+		{"/host/log/different-2026.log", event("ignored", "unrelated", 200)},
+	} {
+		data := fixture.event
+		if strings.HasSuffix(fixture.path, ".gz") && data != "invalid gzip" {
+			var compressed bytes.Buffer
+			z := gzip.NewWriter(&compressed)
+			if _, err := z.Write([]byte(data)); err != nil {
+				t.Fatal(err)
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			data = compressed.String()
+		}
+		runtimeTestFile(t, s.root, fixture.path, data, 0o644)
+	}
+	got := s.collectKubernetesAudit()
+	if len(got) != 4 {
+		t.Fatalf("audit=%+v", got)
+	}
+	for _, item := range got {
+		if strings.Contains(item.Command, "numbered ") && !strings.Contains(item.Command, "(HTTP 403)") {
+			t.Fatalf("deduplicated audit lost outcome: %+v", item)
+		}
+	}
+	checkRuntimeStatus(t, tr, base, SourceRead)
+	checkRuntimeStatus(t, tr, "/other/log.json", SourceRead)
+	checkRuntimeStatus(t, tr, base+".3.gz", SourceRead)
+}
+
+func TestKubeAuditRotationLimit(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const base = "/audit/audit.log"
+	for i := 1; i <= 64; i++ {
+		runtimeTestFile(t, s.root, fmt.Sprintf("%s.%d", base, i), "", 0o644)
+	}
+	s.scanKubeAuditLogs([]string{base, base}, &kubeAuditResults{seen: make(map[string]kubeAuditPosition)})
+	checkRuntimeStatus(t, tr, "Kubernetes 审计日志", SourceHitLimit)
+	checkRuntimeStatus(t, tr, base, SourceNotFound)
+}
 
 func TestCollectKubernetesSources(t *testing.T) {
 	s, tr := runtimeTestScope(t)

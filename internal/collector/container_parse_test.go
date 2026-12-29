@@ -21,7 +21,7 @@ func TestDockerArtifactRisk(t *testing.T) {
 	if c.state() != "running" || c.workload().risk().score != 0 {
 		t.Fatalf("unexpected benign Docker result: %+v", c)
 	}
-	c.MountPoints = map[string]struct{ Source, Destination string }{"/sock": {"/run/docker.sock", "/sock"}}
+	c.MountPoints = map[string]dockerMountPoint{"/sock": {Source: "/run/docker.sock", Destination: "/sock"}}
 	if r := c.workload().risk(); r.score != 45 {
 		t.Fatalf("offline mount: %+v", r)
 	}
