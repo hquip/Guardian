@@ -3,10 +3,22 @@
 package collector
 
 import (
+	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const (
@@ -17,6 +29,8 @@ const (
 	winPersistLocalUsers = "Get-LocalUser"
 	winPersistHKU        = "HKU (已加载用户 SID)"
 	winPersistProfiles   = "用户配置文件启动目录"
+	winHiveMountBase     = "GuardianTmp_"
+	winHiveLoaderFile    = "loader.pid"
 )
 
 func CollectPersistExtendedWin() []PersistenceItem {
@@ -27,12 +41,20 @@ func CollectPersistExtendedWin() []PersistenceItem {
 		`HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Extensions`, `HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes`,
 		`HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Extensions`, `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Processes`}
 	scratch, err := os.MkdirTemp("", "guardian-user-hives-")
+	mountPrefix := fmt.Sprintf("%s%d_%s_", winHiveMountBase, os.Getpid(), rand.Text())
+	cleanupUserHiveMounts(scope, "")
 	if err == nil {
 		defer os.RemoveAll(scratch)
+		defer func() {
+			if err := waitUserHiveLoader(scratch); err != nil {
+				scope.HitLimit("HKU 临时挂载", 0, err.Error())
+			}
+			cleanupUserHiveMounts(scope, mountPrefix)
+		}()
 	}
-	body := fmt.Sprintf("$services='%s'\n$tasks='%s'\n$samRecords='%s'\n$samNames='%s'\n$localUsers='%s'\n$hku='%s'\n$profiles='%s'\n$hiveScratch='%s'\n",
+	body := fmt.Sprintf("$services='%s'\n$tasks='%s'\n$samRecords='%s'\n$samNames='%s'\n$localUsers='%s'\n$hku='%s'\n$profiles='%s'\n$hiveScratch='%s'\n$mountPrefix='%s'\n$loaderFile='%s'\n",
 		winPersistServices, winPersistTaskCache, winPersistSAMRecords, winPersistSAMNames, winPersistLocalUsers, winPersistHKU, winPersistProfiles,
-		strings.ReplaceAll(scratch, "'", "''")) + winPersistScript
+		strings.ReplaceAll(scratch, "'", "''"), mountPrefix, winHiveLoaderFile) + winPersistScript
 	var rows, local []winPersistRecord
 	localRead := false
 	for _, result := range readWinExtSources[winPersistRecord](scope, names, body, 80*time.Second) {
@@ -55,6 +77,158 @@ func CollectPersistExtendedWin() []PersistenceItem {
 		}
 	}
 	return scoreWinPersistRecords(rows, local, localRead)
+}
+
+var (
+	winHiveMountName       = regexp.MustCompile(`(?i)^GuardianTmp_([1-9][0-9]*)_[A-Z2-7]{26,}_([1-9][0-9]*)_[0-9a-f]{32}$`)
+	winLegacyHiveMountName = regexp.MustCompile(`(?i)^GuardianTmp_[0-9a-f]{32}$`)
+)
+
+func winHiveProcessSnapshot() (map[uint32]windows.ProcessEntry32, error) {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer windows.CloseHandle(snap)
+	processes := make(map[uint32]windows.ProcessEntry32)
+	var p windows.ProcessEntry32
+	p.Size = uint32(unsafe.Sizeof(p))
+	if err := windows.Process32First(snap, &p); err != nil {
+		return nil, err
+	}
+	for {
+		processes[p.ProcessID] = p
+		if err := windows.Process32Next(snap, &p); err != nil {
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				return processes, nil
+			}
+			return nil, err
+		}
+	}
+}
+
+// A native reg.exe may outlive a timed-out PowerShell parent.
+func waitUserHiveLoader(scratch string) error {
+	data, err := os.ReadFile(filepath.Join(scratch, winHiveLoaderFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	parent, err := strconv.ParseUint(string(data), 10, 32)
+	if err != nil {
+		return err
+	}
+	processes, err := winHiveProcessSnapshot()
+	if err != nil {
+		return err
+	}
+	for _, p := range processes {
+		if p.ParentProcessID != uint32(parent) || !strings.EqualFold(windows.UTF16ToString(p.ExeFile[:]), "reg.exe") {
+			continue
+		}
+		h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, p.ProcessID)
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			continue // 已退出
+		}
+		if err != nil {
+			return err
+		}
+		event, err := windows.WaitForSingleObject(h, 5000)
+		windows.CloseHandle(h)
+		if err != nil {
+			return err
+		}
+		if event != windows.WAIT_OBJECT_0 {
+			return fmt.Errorf("等待临时注册表挂载命令退出失败（状态 %d）", event)
+		}
+	}
+	return nil
+}
+
+func cleanupUserHiveMounts(scope SourceScope, prefix string) {
+	names, err := registry.USERS.ReadSubKeyNames(-1)
+	if err != nil {
+		scope.HitLimit("HKU 临时挂载", 0, err.Error())
+		return
+	}
+	prefix = strings.ToUpper(prefix)
+	var mounts []string
+	for _, name := range names {
+		if prefix != "" {
+			if strings.HasPrefix(strings.ToUpper(name), prefix) && winHiveMountName.MatchString(name) {
+				mounts = append(mounts, name)
+			}
+		} else if winHiveMountName.MatchString(name) || winLegacyHiveMountName.MatchString(name) {
+			mounts = append(mounts, name)
+		}
+	}
+	if len(mounts) == 0 {
+		return
+	}
+	if prefix == "" {
+		processes, err := winHiveProcessSnapshot()
+		if err != nil {
+			scope.HitLimit("HKU 临时挂载", 0, err.Error())
+			return
+		}
+		mounts = staleUserHiveMounts(mounts, processes)
+	}
+	if len(mounts) == 0 {
+		return
+	}
+	sysdir, err := windows.GetSystemDirectory()
+	if err != nil {
+		scope.HitLimit("HKU 临时挂载", 0, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, name := range mounts {
+		key := `HKU\` + name
+		cmd := exec.CommandContext(ctx, filepath.Join(sysdir, "reg.exe"), "unload", key)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+		if err := cmd.Run(); err != nil {
+			k, openErr := registry.OpenKey(registry.USERS, name, registry.ENUMERATE_SUB_KEYS)
+			if openErr == nil {
+				k.Close()
+			}
+			if !errors.Is(openErr, registry.ErrNotExist) {
+				scope.HitLimit(key, 0, "无法卸载临时用户注册表："+err.Error())
+			}
+		}
+	}
+}
+
+func staleUserHiveMounts(mounts []string, processes map[uint32]windows.ProcessEntry32) []string {
+	legacyBusy := false
+	regParents := make(map[uint32]bool)
+	for _, p := range processes {
+		exe := windows.UTF16ToString(p.ExeFile[:])
+		switch strings.ToLower(exe) {
+		case "reg.exe":
+			regParents[p.ParentProcessID] = true
+			legacyBusy = true
+		case "powershell.exe":
+			legacyBusy = true
+		}
+	}
+	var stale []string
+	for _, name := range mounts {
+		if match := winHiveMountName.FindStringSubmatch(name); match != nil {
+			owner, ownerErr := strconv.ParseUint(match[1], 10, 32)
+			loader, loaderErr := strconv.ParseUint(match[2], 10, 32)
+			_, ownerActive := processes[uint32(owner)]
+			_, loaderActive := processes[uint32(loader)]
+			if ownerErr == nil && loaderErr == nil && !ownerActive && !loaderActive && !regParents[uint32(loader)] {
+				stale = append(stale, name)
+			}
+		} else if !legacyBusy && winLegacyHiveMountName.MatchString(name) {
+			stale = append(stale, name)
+		}
+	}
+	return stale
 }
 
 const winPersistScript = `
@@ -197,7 +371,9 @@ function MountUserHive($action,$key,$file){
 function ReadOfflineUserHive($file,$sid,$profilePath){
     try { $root=OpenOfflineHive $file }
     catch {
-        $mount='GuardianTmp_'+[Guid]::NewGuid().ToString('N')
+        $mount=$mountPrefix+$PID+'_'+[Guid]::NewGuid().ToString('N')
+        $loaderPath=[IO.Path]::Combine($hiveScratch,$loaderFile)
+        [IO.File]::WriteAllText($loaderPath,[string]$PID)
         MountUserHive 'load' ('HKU\'+$mount) $file
         try {
             $root=OpenUserKey ([Microsoft.Win32.Registry]::Users) $mount
@@ -205,6 +381,7 @@ function ReadOfflineUserHive($file,$sid,$profilePath){
         } finally {
             [GC]::Collect()
             MountUserHive 'unload' ('HKU\'+$mount)
+            [IO.File]::Delete($loaderPath)
         }
         return
     }
