@@ -89,7 +89,7 @@ guardian -serve -no-open      # 服务器上不弹浏览器
 guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快速排查）
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
-guardian -json -cloud-audit ./cloud-logs  # 离线导入 CloudTrail / ActionTrail / CloudAudit / CTS 文件或目录（.json/.jsonl/.json.gz）
+guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
 guardian -recover recovery.html # 生成 AI 快速恢复与溯源报告（恢复优先级、根因候选、验证清单）
 guardian -recover-dir ./recovery-kit   # 生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量运行表
 guardian -recover-provider restic -backup-source sftp:repo -restore-target /mnt/recovery -recover-dir ./kit
@@ -138,6 +138,7 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 
 ## 说明
 
+- **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
 - **Web 端访问控制**：无论监听地址是否为回环，启动时都会生成一次性访问 token 并打印在终端（自动打开的 URL 已带上，操作员无感）。回环不是可信边界——本机任意低权用户都能访问 `127.0.0.1:8088`，而 Web 端能杀进程、删账号、整机断网。
 - **Web 端写操作只接受同源提交**：`/action/*`、`/scan`、`/ioc`、`/feed` 等会校验浏览器的 `Sec-Fetch-Site` / `Origin`，阻断挂马页面跨站触发处置。命令行（curl / 脚本）不带来源头，仍可正常驱动，只需带 token。
 - **隔离动作只允许作用于扫描结果中出现过的路径**，避免任意路径被误传或篡改而移走关键文件。

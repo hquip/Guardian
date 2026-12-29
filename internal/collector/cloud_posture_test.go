@@ -1,0 +1,108 @@
+package collector
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCloudPostureSecurityGroups(t *testing.T) {
+	tests := []struct {
+		provider, port, snapshot string
+	}{
+		{"AWS VPC", "22", `{"SecurityGroups":[{"GroupId":"sg-aws","IpPermissions":[
+			{"IpProtocol":"tcp","FromPort":20,"ToPort":23,"IpRanges":[{"CidrIp":"0.0.0.0/0"}]},
+			{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"Ipv6Ranges":[{"CidrIpv6":"::/0"}]},
+			{"IpProtocol":"tcp","FromPort":22,"ToPort":22,"IpRanges":[{"CidrIp":"192.0.2.0/24"}]}
+		],"IpPermissionsEgress":[{"IpProtocol":"-1","IpRanges":[{"CidrIp":"0.0.0.0/0"}]}]}]}`},
+		{"Aliyun ECS", "3306", `{"SecurityGroupId":"sg-ali","Permissions":{"Permission":[
+			{"IpProtocol":"TCP","PortRange":"3306/3306","SourceCidrIp":"0.0.0.0/0","Policy":"Accept","Direction":"ingress"},
+			{"IpProtocol":"ALL","PortRange":"-1/-1","SourceCidrIp":"0.0.0.0/0","Policy":"Drop"}
+		]}}`},
+		{"Tencent VPC", "2375", `{"Response":{"SecurityGroupPolicySet":{"Ingress":[
+			{"Protocol":"TCP","Port":"21,2374-2376","Ipv6CidrBlock":"::/0","Action":"ACCEPT"},
+			{"Protocol":"TCP","Port":"9000-9001","CidrBlock":"0.0.0.0/0","Action":"ACCEPT"}
+		],"Egress":[{"Protocol":"ALL","Port":"ALL","CidrBlock":"0.0.0.0/0","Action":"ACCEPT"}]}}}`},
+		{"Huawei VPC", "全部端口", `{"security_group_rules":[
+			{"security_group_id":"sg-huawei","direction":"ingress","protocol":"tcp","port_range_min":null,"port_range_max":null,"remote_ip_prefix":"::/0"},
+			{"direction":"egress","protocol":null,"remote_ip_prefix":"0.0.0.0/0"},
+			{"direction":"ingress","protocol":"icmp","remote_ip_prefix":"0.0.0.0/0"}
+		]}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.provider, func(t *testing.T) {
+			items, status := importPostureTest(t, tc.snapshot)
+			if len(items) != 1 || items[0].Channel != tc.provider || items[0].RiskScore < 80 || !strings.Contains(items[0].Detail, tc.port) ||
+				status.Status != SourceRead || status.Count != 1 {
+				t.Fatalf("unexpected posture import: %+v, %+v", items, status)
+			}
+		})
+	}
+}
+
+func TestCloudPostureBucketExposure(t *testing.T) {
+	tests := []struct {
+		name, snapshot string
+		want           []string
+	}{
+		{"s3 grants", `{"Bucket":"test-bucket","Grants":[{"Grantee":{"URI":"http://acs.amazonaws.com/groups/global/AuthenticatedUsers"},"Permission":"READ"}]}`,
+			[]string{"对象存储公开授权"}},
+		{"oss acl", `{"BucketInfo":{"Bucket":{"Name":"test-bucket","AccessControlList":{"Grant":"public-read"}}}}`,
+			[]string{"对象存储公开授权"}},
+		{"wildcard policy", `{"Buckets":[{"Name":"test-bucket","Policy":"{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"*\"},\"Action\":\"s3:GetObject\"}]}"}]}`,
+			[]string{"对象存储公开授权"}},
+		{"restricted policy", `{"Policy":{"Statement":{"Effect":"Allow","Principal":"*","Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-example"}}}}}`, nil},
+		{"blocked acl and policy", `{"ACL":"public-read-write","Policy":{"Statement":[{"Effect":"Allow","Principal":"*"}]},
+			"PublicAccessBlockConfiguration":{"IgnorePublicAcls":true,"RestrictPublicBuckets":true,"BlockPublicAcls":true,"BlockPublicPolicy":true}}`, nil},
+		{"write block alone does not suppress existing grants", `{"ACL":"public-read","PublicAccessBlockConfiguration":{"BlockPublicAcls":true}}`,
+			[]string{"对象存储公开授权"}},
+		{"disabled public-access block", `{"PublicAccessBlockConfiguration":{"BlockPublicAcls":false,"IgnorePublicAcls":false}}`,
+			[]string{"对象存储公开访问防护"}},
+		{"deny and private", `{"BucketInfo":{"Bucket":{"AccessControlList":{"Grant":"private"},"Policy":{"Statement":{"Effect":"Deny","Principal":"*"}}}}}`, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			items, status := importPostureTest(t, tc.snapshot)
+			if len(items) != len(tc.want) || status.Status != SourceRead || status.Count != len(tc.want) {
+				t.Fatalf("unexpected bucket import: %+v, %+v", items, status)
+			}
+			for i, item := range items {
+				if item.Category != tc.want[i] || item.RiskScore < 65 {
+					t.Fatalf("unexpected bucket finding: %+v", item)
+				}
+			}
+		})
+	}
+}
+
+func TestCloudPostureEmptyMalformedAndFindingLimit(t *testing.T) {
+	items, source := importPostureTest(t, `{"SecurityGroups":[],"Buckets":[]}`)
+	if len(items) != 0 || source.Status != SourceRead {
+		t.Fatalf("unexpected empty posture import: %+v, %+v", items, source)
+	}
+	items, source = importPostureTest(t, `{"SecurityGroups":"invalid"}`)
+	if len(items) != 0 || source.Status != SourceNotFound {
+		t.Fatalf("malformed posture should not be marked read: %+v, %+v", items, source)
+	}
+	path := putCloudAuditTestFile(t, t.TempDir(), "posture.json", `{"Buckets":[{"ACL":"public-read"},{"ACL":"public-read"}]}`)
+	tracker := NewSourceTracker()
+	WithSourceTracker(tracker, func() {
+		items = readCloudAuditFile(SourceFor(DimLogAudit, partCloudAudit), path, time.Time{}, 1)
+	})
+	if statuses := tracker.List(); len(items) != 1 || len(statuses) != 1 || statuses[0].Status != SourceHitLimit {
+		t.Fatalf("posture results did not honor the finding limit: %+v, %+v", items, statuses)
+	}
+}
+
+func importPostureTest(t *testing.T, snapshot string) ([]EventLogItem, SourceStatus) {
+	t.Helper()
+	path := putCloudAuditTestFile(t, t.TempDir(), "posture.json", snapshot)
+	tracker := NewSourceTracker()
+	var items []EventLogItem
+	WithSourceTracker(tracker, func() { items = CollectCloudAudit(path, 0) })
+	statuses := tracker.List()
+	if len(statuses) != 1 || statuses[0].Source != path || statuses[0].Dimension != DimLogAudit || statuses[0].Part != partCloudAudit {
+		t.Fatalf("unexpected posture source statuses: %+v", statuses)
+	}
+	return items, statuses[0]
+}
