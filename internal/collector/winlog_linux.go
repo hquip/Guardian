@@ -56,6 +56,7 @@ func collectAuthLog(days int) []EventLogItem {
 	cutoff := time.Now().AddDate(0, 0, -normDays(days))
 	var out []EventLogItem
 	failCount := 0
+	failures := failureTimes{}
 	var lastFailTime, lastFailDetail string
 	var success, sudoN, userN int
 
@@ -80,6 +81,7 @@ func collectAuthLog(days int) []EventLogItem {
 			case strings.Contains(low, "failed password"), strings.Contains(low, "authentication failure"), strings.Contains(line, "Invalid user"):
 				failCount++
 				lastFailTime, lastFailDetail = ts, line
+				failures.add(eventLoginIdentity(line), evtTime)
 			case strings.Contains(line, "sudo:") && strings.Contains(line, "COMMAND="):
 				if sudoN < 40 {
 					var r riskAccumulator
@@ -87,7 +89,7 @@ func collectAuthLog(days int) []EventLogItem {
 					out = append(out, newAuthEvent(ts, "sudo 提权命令", line, r))
 				}
 				sudoN++
-			case strings.Contains(low, "new user"), strings.Contains(low, "useradd["):
+			case strings.Contains(low, "new user:") && strings.Contains(low, "useradd"):
 				if userN < 20 {
 					var r riskAccumulator
 					r.add(40, "auth 日志记录到新建用户/用户组")
@@ -108,7 +110,9 @@ func collectAuthLog(days int) []EventLogItem {
 		default:
 			r.add(15, strconv.Itoa(failCount)+" 次登录失败")
 		}
-		out = append(out, newAuthEvent(lastFailTime, "登录失败 / 爆破", lastFailDetail, r))
+		event := newAuthEvent(lastFailTime, "登录失败 / 爆破", lastFailDetail, r)
+		event.loginFailures = failures.bursts()
+		out = append(out, event)
 	}
 	return out
 }
@@ -166,9 +170,14 @@ func parseAuthTime(line string) (string, time.Time) {
 		if sp := strings.IndexByte(line, ' '); sp > 0 {
 			tok = line[:sp]
 		}
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05-0700"} {
 			if pt, err := time.Parse(layout, tok); err == nil {
-				return tok, pt
+				return pt.Format(time.RFC3339Nano), pt
+			}
+		}
+		for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+			if pt, err := time.ParseInLocation(layout, line[:19], time.Local); err == nil {
+				return fmtTime(pt), pt
 			}
 		}
 	}
@@ -180,7 +189,7 @@ func parseAuthTime(line string) (string, time.Time) {
 			if pt.After(now.Add(24 * time.Hour)) {
 				pt = pt.AddDate(-1, 0, 0)
 			}
-			return disp, pt
+			return fmtTime(pt), pt
 		}
 		return disp, time.Time{}
 	}

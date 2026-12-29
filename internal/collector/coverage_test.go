@@ -31,13 +31,13 @@ func TestCoverageDistinguishesSkipFromUnsupported(t *testing.T) {
 	if netw.Status != coverageSkipped || netw.Count != 0 || netw.Note == "" {
 		t.Errorf("网络连接维度 = %+v，期望已跳过、计数 0、且带原因说明", netw)
 	}
-	// Linux 上没有 Prefetch/UserAssist，必须明说不支持，而不是显示「已执行 0 条」。
+	// Linux 的执行痕迹采集独立于 Windows 的 Prefetch/UserAssist。
 	exec, _ := findCoverage(got, "程序执行痕迹")
-	if exec.Status != coverageNoPlat {
-		t.Errorf("Linux 上程序执行痕迹 = %q，期望 %q", exec.Status, coverageNoPlat)
+	if exec.Status != coverageDone {
+		t.Errorf("Linux 上程序执行痕迹 = %q，期望 %q", exec.Status, coverageDone)
 	}
 	if exec.Note == "" {
-		t.Error("不支持的维度必须给出替代覆盖途径，否则使用者会以为这块完全是盲区")
+		t.Error("程序执行痕迹维度必须说明各平台的来源")
 	}
 	// 反过来：完整性校验依赖包管理器基线，Windows 上没有。
 	win := buildCoverageFor("windows", ScanOptions{}, res)

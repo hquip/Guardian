@@ -36,6 +36,7 @@ type Options struct {
 	GuardianPath  string `json:"guardianPath"`
 	WorkDir       string `json:"workDir"`
 	HostsFile     string `json:"hostsFile"`
+	BaselinePath  string `json:"baselinePath,omitempty"`
 }
 
 type Plan struct {
@@ -48,6 +49,7 @@ type Plan struct {
 	Provider      string             `json:"provider"`
 	BackupSource  string             `json:"backupSource,omitempty"`
 	RestoreTarget string             `json:"restoreTarget,omitempty"`
+	BaselinePath  string             `json:"baselinePath,omitempty"`
 	GuardianPath  string             `json:"guardianPath"`
 	WorkDir       string             `json:"workDir"`
 	ProviderSteps []string           `json:"providerSteps"`
@@ -122,6 +124,9 @@ func BuildPlan(res collector.ScanResult, opt Options) Plan {
 		ProviderSteps: providerSteps(opt),
 		Capabilities:  DetectCapabilities(strings.ToLower(opt.OS)),
 		IOC:           firstIOCs(res, 30),
+	}
+	if plan.OS == "linux" {
+		plan.BaselinePath = opt.BaselinePath
 	}
 	plan.Actions = plannedActions(res, plan)
 	if opt.HostsFile != "" {
@@ -299,6 +304,9 @@ func plannedActions(scan collector.ScanResult, plan Plan) []PlannedAction {
 		add("restore", "枚举 Linux 备份/快照工具", "automatic", "restic snapshots / borg list / timeshift --list / snapper list", "low", "定位可用恢复点", true)
 		add("restore", "从 restic/borg/rsync/timeshift/snapper 恢复", "confirmed-external", "see generated script", "high", "需要确认仓库、快照 ID 和恢复目录", true)
 		add("reinstall", "生成 Linux 重装后恢复脚本", "manual-console", "PXE/镜像重装后运行恢复脚本", "critical", "系统级篡改或勒索后建议重装再恢复数据", true)
+	}
+	if plan.OS == "linux" && plan.BaselinePath != "" {
+		add("verify", "使用干净基线复核恢复结果", "post-restore", shellQuote(plan.GuardianPath)+" -recover-baseline "+shellQuote(plan.BaselinePath), "low", "恢复并启动目标主机后复扫，检查指纹漂移和剩余高危项", true)
 	}
 	if plan.Provider != "auto" {
 		add("provider", "备份平台适配: "+plan.Provider, "confirmed-external", "see providerSteps", "high", "平台凭据、恢复点和目标需要在备份/虚拟化平台确认", true)
@@ -599,6 +607,13 @@ WORKDIR={{quote .WorkDir}}
 GUARDIAN={{quote .GuardianPath}}
 mkdir -p "$WORKDIR"
 chmod 700 "$WORKDIR"
+{{if .BaselinePath}}
+BASELINE={{quote .BaselinePath}}
+if [ "${1:-}" = verify ]; then
+  "$GUARDIAN" -recover-baseline "$BASELINE" > "$WORKDIR/guardian-baseline-verify.json"
+  exit
+fi
+{{end}}
 
 echo "[0/6] Preserve evidence"
 $GUARDIAN -evidence auto || true
@@ -640,6 +655,11 @@ echo "[4/6] Rebuild guidance"
 echo "For ransomware/rootkit/system tamper: reinstall OS from trusted media/PXE, patch, rotate credentials, then restore business data."
 
 echo "[5/6] Post-restore verification"
+{{if .BaselinePath}}
+echo 'After restoring and booting the target, rerun this script with the verify argument.'
+echo 'See guardian-baseline-verify.json in the work directory for drift and remaining high-risk findings.'
+{{else}}
 $GUARDIAN -json > "$WORKDIR/guardian-post-restore.json" || true
+{{end}}
 echo "Import guardian-ioc.txt to other hosts and verify no high-risk items remain."
 `

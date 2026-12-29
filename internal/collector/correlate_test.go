@@ -1,0 +1,63 @@
+package collector
+
+import (
+	"testing"
+	"time"
+)
+
+func TestLoginCorrelations(t *testing.T) {
+	for _, tt := range []struct {
+		name, failed, success, created, at string
+		wantLogin, wantAccount             bool
+	}{
+		{"matching", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root, addr=203.0.113.9", "2026-08-21 03:11:00", true, true},
+		{"different IP", "203.0.113.9 root 1200 次", "root @ 203.0.113.10 (pts/2)", "new user: name=root, addr=203.0.113.10", "2026-08-21 03:11:00", false, false},
+		{"different account", "203.0.113.9 root 1200 次", "operator @ 203.0.113.9 (pts/2)", "new user: name=operator, addr=203.0.113.9", "2026-08-21 03:11:00", false, false},
+		{"no IP", "acct=root", "root @ (本地/控制台)", "new user: name=root", "2026-08-21 03:11:00", true, true},
+		{"out of window", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "2026-08-22 03:11:01", false, false},
+		{"before brute force", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "2026-08-20 03:10:59", false, false},
+		{"missing time", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "", false, false},
+		{"unknown creation actor", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user", "2026-08-21 03:11:00", true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &ScanResult{EventLogs: []EventLogItem{
+				{Time: "2026-08-20 03:11:00", Channel: "btmp", Category: "失败登录来源(爆破)", Detail: tt.failed},
+				{Time: tt.at, Channel: "wtmp", Category: "登录成功会话", Detail: tt.success},
+				{Time: tt.at, Channel: "auth.log", Category: "新建用户", Detail: tt.created},
+			}}
+			found := map[string]bool{}
+			for _, e := range CollectCorrelations(r) {
+				found[e.Category] = true
+			}
+			if found["研判:疑似爆破成功入侵"] != tt.wantLogin || found["研判:疑似后门账号"] != tt.wantAccount {
+				t.Fatalf("unexpected categories: %v", found)
+			}
+		})
+	}
+	if got := CollectCorrelations(nil); len(got) != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestAuthFailureBurstNotMixedAcrossAccountsOrDates(t *testing.T) {
+	id := eventLoginIdentity("host sshd: Failed password for invalid user root from 203.0.113.9 port 22")
+	other := eventLoginIdentity("host sshd: Failed password for guest from 203.0.113.9 port 22")
+	at := time.Date(2026, 8, 20, 3, 0, 0, 0, time.Local)
+	f := failureTimes{}
+	for i := 0; i < minBruteFailures-1; i++ {
+		f.add(id, at.Add(time.Duration(i)*time.Minute))
+	}
+	f.add(other, at)
+	f.add(id, at.Add(-3*correlationWindow))
+	if got := f.bursts(); len(got) != 0 {
+		t.Fatal(got)
+	}
+	f.add(id, at.Add(4*time.Minute))
+	r := &ScanResult{EventLogs: []EventLogItem{
+		{Time: fmtTime(at), Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
+		{Time: fmtTime(at.Add(5 * time.Minute)), Channel: "wtmp", Category: "登录成功会话", Detail: "root @ 203.0.113.9 (pts/2)"},
+	}}
+	if got := CollectCorrelations(r); len(got) != 1 || got[0].Category != "研判:疑似爆破成功入侵" {
+		t.Fatal(got)
+	}
+}

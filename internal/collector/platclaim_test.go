@@ -369,6 +369,7 @@ func TestPlatClaimDetectorCatchesTheOriginalBug(t *testing.T) {
 	for _, s := range []string{
 		"内存马签名扫描目前仅在 Windows / Linux 上实现，其它平台返回空",
 		"容器 / WSL / 虚拟化的识别目前只覆盖 Linux 与 Windows",
+		"程序执行痕迹在 Linux 与 Windows 上各有实现",
 		"账号安全排查在 Linux 与 Windows 上各有实现，其它平台返回空集",
 		"证据采集在当前平台没有实现；本工具的证据采集在 Linux 与 Windows 上均可用",
 	} {

@@ -2,40 +2,340 @@
 
 package collector
 
-import "strings"
+import (
+	"bufio"
+	"compress/gzip"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
 
-// CollectAuditLog 解析 auditd 日志(/var/log/audit/audit.log)的高危事件（execve 高危特征、认证失败），
-// 并入「日志审计」维度。auditd 时间戳为 audit(epoch:id) 格式，按日志轮转控制范围、不做逐行天数过滤。
-func CollectAuditLog(days int) []EventLogItem {
-	lines := readLines("/var/log/audit/audit.log")
-	if len(lines) == 0 {
-		return nil
+const auditDir = "/var/log/audit"
+
+var (
+	auditID    = regexp.MustCompile(`audit\(([0-9]+)(?:\.([0-9]{1,9}))?:([0-9]+)\)`)
+	auditField = regexp.MustCompile(`([\w\[\]]+)=("[^"]*"|[^\s]+)`)
+	auditArg   = regexp.MustCompile(`^a([0-9]+)(?:\[([0-9]+)\])?$`)
+)
+
+type auditEvent struct {
+	id                   string
+	at                   time.Time
+	metadata, user       map[string]string
+	args                 map[int]map[int]string
+	paths                map[int]string
+	cwd, title, userType string
+	exec                 bool
+}
+
+func collectionFileError(scope SourceScope, path string, err error) {
+	if !scope.RecordFileErr(path, err, "") {
+		scope.HitLimit(path, 0, "未完整读取: "+err.Error())
 	}
+}
+
+func auditLogPaths(dir string, scope SourceScope) []string {
+	base := filepath.Join(dir, "audit.log")
+	paths := []string{base}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		collectionFileError(scope, dir, err)
+		return paths
+	}
+	rotated := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "audit.log.") && !entry.IsDir() {
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+			rotated++
+		}
+	}
+	if rotated == 0 {
+		scope.NotFound(base+".*", "没有轮转日志")
+	} else {
+		scope.Read(base+".*", rotated, "已枚举轮转日志")
+	}
+	sort.SliceStable(paths[1:], func(i, j int) bool {
+		n := func(path string) int {
+			v, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(path, base+"."), ".gz"))
+			if err != nil {
+				return int(^uint(0) >> 1)
+			}
+			return v
+		}
+		return n(paths[i+1]) < n(paths[j+1])
+	})
+	return paths
+}
+
+func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEvent {
+	const maxFiles, maxBytes, maxTotalBytes, maxEvents = 32, 32 << 20, 128 << 20, 40000
+	events := map[string]*auditEvent{}
+	remaining := int64(maxTotalBytes)
+	for i, path := range auditLogPaths(dir, scope) {
+		if i >= maxFiles || remaining == 0 {
+			scope.HitLimit(path, 0, "审计日志文件数或总解压字节数上限")
+			continue
+		}
+		n, used, limited, err := readAuditFile(path, min(maxBytes, remaining), func(line string) bool {
+			var host string
+			if !strings.HasPrefix(line, "type=") {
+				node, rest, ok := strings.Cut(line, " type=")
+				if !ok || !strings.HasPrefix(node, "node=") {
+					return true
+				}
+				host, line = node+" ", "type="+rest
+			}
+			recordType, _, _ := strings.Cut(strings.TrimPrefix(line, "type="), " ")
+			switch recordType {
+			case "SYSCALL", "EXECVE", "CWD", "PATH", "PROCTITLE", "USER_AUTH", "USER_LOGIN", "USER_CMD":
+			default:
+				return true
+			}
+			id := auditID.FindStringSubmatch(line)
+			if id == nil {
+				return true
+			}
+			sec, err := strconv.ParseInt(id[1], 10, 64)
+			if err != nil {
+				return true
+			}
+			ns, _ := strconv.ParseInt(id[2]+strings.Repeat("0", 9-len(id[2])), 10, 64)
+			at := time.Unix(sec, ns)
+			if at.Before(cutoff) {
+				return true
+			}
+			key := host + id[0]
+			e := events[key]
+			if e == nil {
+				if len(events) >= maxEvents {
+					return false
+				}
+				e = &auditEvent{id: key, at: at}
+				events[key] = e
+			}
+			e.addRecord(recordType, line)
+			return true
+		})
+		remaining -= used
+		switch {
+		case err != nil:
+			collectionFileError(scope, path, err)
+		case limited:
+			scope.HitLimit(path, n, "审计日志解压字节数或事件数上限")
+		default:
+			scope.Read(path, n, "")
+		}
+	}
+	out := make([]*auditEvent, 0, len(events))
+	for _, e := range events {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].at.Equal(out[j].at) {
+			return out[i].id < out[j].id
+		}
+		return out[i].at.After(out[j].at)
+	})
+	return out
+}
+
+func readAuditFile(path string, maxBytes int64, consume func(string) bool) (int, int64, bool, error) {
+	f, err := openEvidenceFile(path)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if strings.HasSuffix(path, ".gz") {
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		defer gz.Close()
+		r = gz
+	}
+	limited := &io.LimitedReader{R: r, N: maxBytes}
+	lines := bufio.NewReaderSize(limited, 64<<10)
+	n := 0
+	for {
+		line, err := lines.ReadSlice('\n')
+		if err != nil && err != io.EOF {
+			if err == bufio.ErrBufferFull {
+				return n, maxBytes - limited.N, true, nil
+			}
+			return n, maxBytes - limited.N, false, err
+		}
+		if len(line) > 0 && (err == nil || limited.N > 0) {
+			n++
+			if !consume(string(line)) {
+				return n, maxBytes - limited.N, true, nil
+			}
+		}
+		if err == io.EOF {
+			return n, maxBytes - limited.N, limited.N == 0, nil
+		}
+	}
+}
+
+func decodeAuditValue(raw string) string {
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		return raw[1 : len(raw)-1]
+	}
+	if b, err := hex.DecodeString(raw); err == nil {
+		return string(b)
+	}
+	return raw
+}
+
+func (e *auditEvent) addRecord(kind, line string) {
+	fields := map[string]string{}
+	for _, field := range auditField.FindAllStringSubmatch(line, -1) {
+		fields[field[1]] = strings.TrimSuffix(field[2], "'")
+	}
+	switch kind {
+	case "SYSCALL":
+		e.metadata = fields
+	case "EXECVE":
+		e.exec = true
+		if e.args == nil {
+			e.args = make(map[int]map[int]string)
+		}
+		for key, raw := range fields {
+			m := auditArg.FindStringSubmatch(key)
+			if m == nil {
+				continue
+			}
+			idx, err := strconv.Atoi(m[1])
+			if err != nil {
+				continue
+			}
+			part := 0
+			if m[2] != "" {
+				part, err = strconv.Atoi(m[2])
+				if err != nil {
+					continue
+				}
+			}
+			if e.args[idx] == nil {
+				e.args[idx] = map[int]string{}
+			}
+			e.args[idx][part] = decodeAuditValue(raw)
+		}
+	case "CWD":
+		e.cwd = decodeAuditValue(fields["cwd"])
+	case "PATH":
+		i, err := strconv.Atoi(fields["item"])
+		if err != nil {
+			return
+		}
+		if e.paths == nil {
+			e.paths = map[int]string{}
+		}
+		e.paths[i] = decodeAuditValue(fields["name"])
+	case "PROCTITLE":
+		e.title = decodeAuditValue(fields["proctitle"])
+	default:
+		e.user, e.userType = fields, kind
+	}
+}
+
+func auditValues[V any](m map[int]V) []V {
+	keys := make([]int, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Ints(keys)
+	out := make([]V, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, m[key])
+	}
+	return out
+}
+
+func (e *auditEvent) command() string {
+	var args []string
+	for _, parts := range auditValues(e.args) {
+		args = append(args, strings.Join(auditValues(parts), ""))
+	}
+	if len(args) == 0 && e.title != "" {
+		args = strings.Split(strings.TrimSuffix(e.title, "\x00"), "\x00")
+	}
+	for i, arg := range args {
+		if arg == "" || strings.ContainsAny(arg, " \t\r\n\"'\\") {
+			args[i] = strconv.Quote(arg)
+		}
+	}
+	return strings.Join(args, " ")
+}
+
+func (e *auditEvent) detail() string {
+	parts := []string{e.id}
+	if command := e.command(); command != "" {
+		parts = append(parts, "cmd="+command)
+	}
+	for _, pair := range []struct {
+		fields map[string]string
+		keys   []string
+	}{
+		{e.metadata, []string{"uid", "auid", "exe", "comm", "pid", "ppid"}},
+		{e.user, []string{"acct", "addr", "res", "exe", "cmd", "uid", "auid", "pid"}},
+	} {
+		for _, key := range pair.keys {
+			if v := pair.fields[key]; v != "" {
+				parts = append(parts, key+"="+v)
+			}
+		}
+	}
+	if e.cwd != "" {
+		parts = append(parts, "cwd="+strconv.Quote(e.cwd))
+	}
+	for _, path := range auditValues(e.paths) {
+		parts = append(parts, "path="+strconv.Quote(path))
+	}
+	return strings.Join(parts, " ")
+}
+
+// CollectAuditLog 将 auditd 当前和轮转日志的高危事件并入「日志审计」。
+func CollectAuditLog(days int) []EventLogItem {
+	scope := SourceFor(DimLogAudit, partSysLog)
+	var cutoff time.Time
+	if days > 0 {
+		cutoff = time.Now().AddDate(0, 0, -days)
+	}
+	return auditLogFindings(readAuditEvents(auditDir, cutoff, scope), scope)
+}
+
+func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 	var out []EventLogItem
-	cnt := 0
-	for _, line := range lines {
-		low := strings.ToLower(line)
+	for _, e := range events {
 		var r riskAccumulator
 		cat := ""
-		if strings.Contains(low, "type=execve") {
-			if hit, ok := matchAny(low, suspiciousCmd); ok {
+		if e.exec || e.userType == "USER_CMD" {
+			if hit, ok := matchAny(strings.ToLower(e.command()+" "+decodeAuditValue(e.user["cmd"])), suspiciousCmd); ok {
 				r.add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
 				cat = "可疑 execve"
 			}
 		}
-		if cat == "" && strings.Contains(low, "res=failed") &&
-			(strings.Contains(low, "type=user_auth") || strings.Contains(low, "type=user_login")) {
+		if cat == "" && (e.user["res"] == "failed" || e.user["res"] == "failure") &&
+			(e.userType == "USER_AUTH" || e.userType == "USER_LOGIN") {
 			r.add(20, "auditd 认证失败事件")
 			cat = "认证失败"
 		}
 		if cat == "" {
 			continue
 		}
-		if cnt >= 80 {
+		if len(out) >= 80 {
+			scope.HitLimit("auditd", len(out), fmt.Sprintf("高危事件展示上限: %d", len(out)))
 			break
 		}
-		cnt++
-		it := EventLogItem{Channel: "auditd", Category: cat, Detail: cleanLine(line)}
+		it := EventLogItem{Time: fmtTime(e.at), Channel: "auditd", Category: cat, Detail: cleanLine(e.detail())}
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
 	}
