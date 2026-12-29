@@ -2,17 +2,32 @@
 
 package collector
 
-import "strings"
+import (
+	"os"
+	"strings"
+)
 
 // CollectAuditLog 解析 auditd 日志(/var/log/audit/audit.log)的高危事件（execve 高危特征、认证失败），
 // 并入「日志审计」维度。auditd 时间戳为 audit(epoch:id) 格式，按日志轮转控制范围、不做逐行天数过滤。
 func CollectAuditLog(days int) []EventLogItem {
-	lines := readLines("/var/log/audit/audit.log")
+	src := SourceFor(DimLogAudit, partSysLog)
+	const auditPath = "/var/log/audit/audit.log"
+	if f, err := os.Open(auditPath); err != nil {
+		if !src.RecordFileErr(auditPath, err, "") {
+			src.NotFound(auditPath, err.Error())
+		}
+		return nil
+	} else {
+		f.Close()
+	}
+	lines := readLines(auditPath)
 	if len(lines) == 0 {
+		src.Read(auditPath, 0, "日志为空")
 		return nil
 	}
 	var out []EventLogItem
 	cnt := 0
+	hitLimit := false
 	for _, line := range lines {
 		low := strings.ToLower(line)
 		var r riskAccumulator
@@ -32,12 +47,18 @@ func CollectAuditLog(days int) []EventLogItem {
 			continue
 		}
 		if cnt >= 80 {
+			hitLimit = true
 			break
 		}
 		cnt++
 		it := EventLogItem{Channel: "auditd", Category: cat, Detail: cleanLine(line)}
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
+	}
+	if hitLimit {
+		src.HitLimit(auditPath, cnt, "auditd 命中事件达到单次上限 80 条")
+	} else {
+		src.Read(auditPath, len(lines), "")
 	}
 	return out
 }

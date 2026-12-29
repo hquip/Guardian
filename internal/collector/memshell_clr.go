@@ -71,17 +71,17 @@ func extractClrHelper() string {
 
 // clrScan 用 ClrMD helper 读取目标 .NET 进程 CLR，枚举「内存加载的程序集」(无磁盘 + 非 Emit =
 // Assembly.Load(byte[])，.NET 内存马典型)。仅 -clr-scan 开启且能定位 dotnet 运行时时执行。
-func clrScan(pid int32) []string {
+func clrScan(pid int32) ([]string, SourceState, string) {
 	if !clrScanOn.Load() {
-		return nil
+		return nil, "", ""
 	}
 	dotnet := locateDotnet()
 	if dotnet == "" {
-		return nil
+		return nil, SourceMissingDep, "未找到 dotnet 运行时，无法执行 -clr-scan"
 	}
 	dir := extractClrHelper()
 	if dir == "" {
-		return nil
+		return nil, SourceNoPermission, "无法在临时目录释放内置 ClrMD helper"
 	}
 	out := filepath.Join(os.TempDir(), "guardian-clr-"+strconv.Itoa(int(pid))+".json")
 	_ = os.Remove(out)
@@ -90,18 +90,21 @@ func clrScan(pid int32) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, dotnet, filepath.Join(dir, "clrscan.dll"), strconv.Itoa(int(pid)), out)
-	_ = cmd.Run()
+	runErr := cmd.Run()
 
 	data, err := os.ReadFile(out)
 	if err != nil || len(data) == 0 {
-		return nil
+		if runErr != nil {
+			return nil, SourceNoPermission, "ClrMD helper 执行失败（可能权限不足或运行时不匹配）：" + runErr.Error()
+		}
+		return nil, SourceNotFound, "ClrMD helper 未产出结果文件"
 	}
 	var arr []struct {
 		Module   string `json:"module"`
 		Assembly string `json:"assembly"`
 	}
 	if json.Unmarshal(data, &arr) != nil {
-		return nil
+		return nil, SourceNotFound, "ClrMD helper 输出 JSON 解析失败"
 	}
 	var res []string
 	for _, e := range arr {
@@ -114,7 +117,7 @@ func clrScan(pid int32) []string {
 		}
 		res = append(res, ".NET 内存加载程序集(无磁盘 class): "+m)
 	}
-	return res
+	return res, SourceRead, ""
 }
 
 // locateDotnet 定位 dotnet 运行时（运行内置 ClrMD helper 用）。

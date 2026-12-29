@@ -293,7 +293,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	if days > 0 { // 仅「近N天」时按时间截断；days<=0 解析全部
 		cutoff = time.Now().AddDate(0, 0, -days)
 	}
-	files = selectWebLogFiles(files, weblogMaxFiles, time.Time{}, scope, partAccessLog)
+	files = selectWebLogFiles(files, weblogMaxFiles, time.Time{}, scope, "Web 访问日志文件列表")
 	roots = existingMiddlewareRoots(roots)
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
@@ -312,10 +312,12 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		sc := bufio.NewScanner(rc)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		lines := 0
+		hitLineLimit := false
 		var w3cIdx map[string]int // 每文件独立的 IIS W3C 列映射（遇 #Fields: 重建）
 		for sc.Scan() {
 			lines++
 			if lines > weblogMaxLinesPerFile {
+				hitLineLimit = true
 				break
 			}
 			line := sc.Text()
@@ -381,7 +383,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			}
 		}
 		switch {
-		case lines > weblogMaxLinesPerFile:
+		case hitLineLimit:
 			scope.HitLimit(fp, weblogMaxLinesPerFile, "访问日志行数达到上限")
 		case sc.Err() != nil:
 			recordWebLogError(scope, fp, lines, sc.Err())

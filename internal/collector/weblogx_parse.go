@@ -184,8 +184,10 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 
 func selectWebLogFiles(paths []string, max int, cutoff time.Time, scope SourceScope, source string) []string {
 	var eligible []string
+	allMissing := true
 	for _, p := range dedupPaths(paths) {
 		fi, err := os.Stat(p)
+		allMissing = allMissing && os.IsNotExist(err)
 		switch {
 		case err != nil:
 			recordWebLogError(scope, p, 0, err)
@@ -195,11 +197,11 @@ func selectWebLogFiles(paths []string, max int, cutoff time.Time, scope SourceSc
 			eligible = append(eligible, p)
 		}
 	}
-	if len(paths) == 0 {
+	if allMissing {
 		scope.NotFound(source, "未发现日志文件")
 	}
 	if max > 0 && len(eligible) > max {
-		scope.HitLimit(source, max, "日志文件数达到扫描上限")
+		scope.HitLimit(source, max, "候选日志文件共 "+itoa(len(eligible))+" 个，仅解析其中 "+itoa(max)+" 个")
 	}
 	return pickRecentLogs(eligible, max)
 }

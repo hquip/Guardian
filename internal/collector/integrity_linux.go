@@ -23,12 +23,26 @@ var integrityTargets = []string{
 
 // CollectIntegrity 校验关键系统命令是否被替换：优先 rpm -V，其次 dpkg -V；都不可用则返回空。
 func CollectIntegrity() []IntegrityItem {
+	src := SourceFor(DimIntegrity, "包管理器校验")
 	if _, err := exec.LookPath("rpm"); err == nil {
-		return integrityRPM()
+		items, timedOut := integrityRPM()
+		if timedOut > 0 {
+			src.HitLimit("rpm -V", len(items), "有 "+itoa(timedOut)+" 个关键命令校验超时，校验结果不完整")
+		} else {
+			src.Read("rpm -V", len(items), "")
+		}
+		return items
 	}
 	if _, err := exec.LookPath("dpkg"); err == nil {
-		return integrityDpkg()
+		items, timedOut := integrityDpkg()
+		if timedOut {
+			src.HitLimit("dpkg -V", 0, "dpkg -V 执行超过 40s 超时，未能完成完整性校验")
+		} else {
+			src.Read("dpkg -V", len(items), "")
+		}
+		return items
 	}
+	src.MissingDep("rpm / dpkg", "未找到 rpm 或 dpkg，无法进行包管理器命令完整性校验")
 	return nil
 }
 
@@ -60,15 +74,17 @@ func newIntegrityItem(path, tool, flags string) IntegrityItem {
 	return item
 }
 
-func integrityRPM() []IntegrityItem {
+func integrityRPM() ([]IntegrityItem, int) {
 	var out []IntegrityItem
 	seen := map[string]bool{}
+	timedOut := 0
 	for _, path := range integrityTargets {
 		if _, err := os.Stat(path); err != nil || seen[path] {
 			continue
 		}
 		res, ok := runVerifyCmd(15*time.Second, "rpm", "-Vf", path)
 		if !ok {
+			timedOut++
 			continue
 		}
 		for _, line := range strings.Split(res, "\n") {
@@ -88,13 +104,13 @@ func integrityRPM() []IntegrityItem {
 			break
 		}
 	}
-	return out
+	return out, timedOut
 }
 
-func integrityDpkg() []IntegrityItem {
+func integrityDpkg() ([]IntegrityItem, bool) {
 	res, ok := runVerifyCmd(40*time.Second, "dpkg", "-V")
 	if !ok {
-		return nil
+		return nil, true
 	}
 	targets := map[string]bool{}
 	for _, t := range integrityTargets {
@@ -117,5 +133,5 @@ func integrityDpkg() []IntegrityItem {
 			out = append(out, item)
 		}
 	}
-	return out
+	return out, false
 }
