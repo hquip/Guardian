@@ -223,10 +223,11 @@ final class GuardianFrameworkRegistry {
     private void spring(Object context) {
         if (context == null || !visit(context)) return;
         Object factory = field(context, "beanFactory");
-        for (Map.Entry<?, ?> bean : entries(field(factory, "singletonObjects"))) {
+        Object singletons = field(factory, "singletonObjects");
+        for (Map.Entry<?, ?> bean : entries(singletons)) {
             Object value = bean.getValue();
-            if (is(value, MVC)) springMapping(value, false);
-            if (is(value, FLUX)) springMapping(value, true);
+            if (is(value, MVC)) springMapping(value, false, singletons);
+            if (is(value, FLUX)) springMapping(value, true, singletons);
             if (is(value, "org.springframework.web.server.WebFilter")) {
                 finding(value, "Spring WebFlux WebFilter 注册表", "", text(bean.getKey()), Collections.<String>emptyList());
             }
@@ -246,7 +247,7 @@ final class GuardianFrameworkRegistry {
         jetty(field(web, "server"));
     }
 
-    private void springMapping(Object mapping, boolean flux) {
+    private void springMapping(Object mapping, boolean flux, Object singletons) {
         if (!visit(mapping)) return;
         String label = flux ? "Spring WebFlux 路由注册表" : "Spring MVC 路由注册表";
         Object registry = field(mapping, "mappingRegistry");
@@ -254,7 +255,7 @@ final class GuardianFrameworkRegistry {
         for (Map.Entry<?, ?> entry : entries(backing)) {
             Object method = first(field(entry.getValue(), "handlerMethod"), entry.getValue());
             Object bean = field(method, "bean");
-            Object type = first(bean instanceof String ? null : bean, call(method, "getBeanType"));
+            Object type = first(bean instanceof String ? mapGet(singletons, (String) bean) : bean, call(method, "getBeanType"));
             Object info = entry.getKey();
             Object patterns = first(call(info, "getPatternValues"), call(call(info, "getPatternsCondition"), "getPatterns"));
             finding(type, label, "", "", strings(patterns));

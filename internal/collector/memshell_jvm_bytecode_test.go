@@ -52,4 +52,14 @@ func TestJVMBytecodeParser(t *testing.T) {
 			t.Fatalf("scan registry fixtures: %v\n%s", err, out)
 		}
 	})
+	t.Run("ProxyProvenance", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianMemShellAgent.java", "jvmagent/GuardianFrameworkRegistry.java", "jvmagent/GuardianClassFile.java",
+			"jvmagent/testdata/Action.java", "jvmagent/testdata/GuardianProxyTest.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile proxy fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "GuardianProxyTest").CombinedOutput(); err != nil {
+			t.Fatalf("scan proxy fixtures: %v\n%s", err, out)
+		}
+	})
 }

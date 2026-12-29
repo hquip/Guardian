@@ -245,7 +245,7 @@ public class GuardianMemShellAgent {
                 case "com.opensymphony.xwork2.interceptor.Interceptor":
                 case "org.apache.struts2.interceptor.Interceptor": return "Struts2 Interceptor";
                 case "com.opensymphony.xwork2.Action":
-                case "org.apache.struts2.action.Action": return "Struts2 Action";
+                case "org.apache.struts2.action.Action": return Proxy.isProxyClass(c) ? null : "Struts2 Action";
                 case "io.netty.channel.ChannelHandler": return "Netty ChannelHandler";
                 case "org.eclipse.jetty.server.Handler": return "Jetty Handler";
                 case "weblogic.servlet.internal.ServletStubImpl": return "WebLogic ServletStub";
