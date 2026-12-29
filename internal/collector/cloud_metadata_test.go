@@ -1,0 +1,85 @@
+package collector
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCloudMetadataIndicators(t *testing.T) {
+	tests := []struct {
+		raw, want string
+		history   bool
+	}{
+		{"http://169.254.169.254/latest/meta-data/", "169.254.169.254", false},
+		{"/fetch?url=http%3A%2F%2F100.100.100.200%2F", "100.100.100.200", false},
+		{"http://169.254.170.2/", "169.254.170.2", false},
+		{"metadata.google.internal:80", "metadata.google.internal", false},
+		{"/latest/meta-data/iam", "/latest/meta-data", false},
+		{"/meta-data/ram/security-credentials/svc", "/meta-data/ram/security-credentials", false},
+		{"/metadata/instance?api-version=1", "/metadata/instance", false},
+		{"latest/meta-data/", "/latest/meta-data", true},
+		{"security-credentials/", "security-credentials", true},
+		{"/metadata/instances", "", false},
+		{"http://metadata.google.internal.example/", "", false},
+		{"http://169.254.169.2540/", "", false},
+		{"", "", false},
+		{"/%ZZ", "", false},
+	}
+	for _, test := range tests {
+		if got := cloudMetadataIndicator(test.raw, test.history); got != test.want {
+			t.Errorf("indicator(%q, %v) = %q, want %q", test.raw, test.history, got, test.want)
+		}
+	}
+}
+
+func TestCloudMetadataWebAccessLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	lines := []string{
+		`192.0.2.1 - - [10/Jan/2025:00:00:00 +0000] "GET /test?url=http://169.254.169.254/&value=SyntheticNeverReported HTTP/1.1" 403 5 "-" "SyntheticNeverReported"`,
+		`{"remote_addr":"192.0.2.2","uri":"/","host":"metadata.google.internal","status":200}`,
+		"#Fields: date time c-ip cs-uri-stem cs-host sc-status",
+		"2025-01-10 00:00:00 192.0.2.3 / 169.254.170.2 400",
+		"invalid line",
+		"2025-01-10 00:00:00 192.0.2.4 /index public.example 200",
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{path, path + ".missing"}
+	items := collectWebAccessLogs(files, 0)
+	if len(items) != 3 {
+		t.Fatalf("got %d web findings, want 3", len(items))
+	}
+	for _, i := range items {
+		if i.RiskScore < 70 || !strings.Contains(strings.Join(i.RiskReasons, " "), "T1552.005") {
+			t.Fatalf("metadata request not scored: %+v", i)
+		}
+	}
+	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
+		t.Fatal("raw metadata request leaked")
+	}
+	if got := collectWebAccessLogs(nil, 0); len(got) != 0 {
+		t.Fatalf("empty input generated findings: %v", got)
+	}
+}
+
+func TestCloudMetadataCommandHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".bash_history")
+	if err := os.WriteFile(path, []byte("echo regular\ncurl -H 'X-Token: SyntheticNeverReported' http://100.100.100.200/latest/meta-data/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectCmdHistory([]string{path, path + ".missing"})
+	if len(items) != 1 || !strings.Contains(items[0].Command, "100.100.100.200") ||
+		!strings.Contains(strings.Join(items[0].RiskReasons, " "), "T1552.005") {
+		t.Fatalf("unexpected metadata command findings: %+v", items)
+	}
+	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
+		t.Fatal("raw metadata command leaked")
+	}
+	if got := collectCmdHistory(nil); len(got) != 0 {
+		t.Fatalf("empty input generated findings: %v", got)
+	}
+}

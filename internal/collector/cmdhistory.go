@@ -149,6 +149,10 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 	hit(histPrivEsc, 40, "提权/后门")
 	hit(histLateral, 30, "内网横向/扫描")
 	hit(histObfuscate, 25, "编码混淆")
+	if metadata := cloudMetadataIndicator(l, true); metadata != "" {
+		sc += 65
+		rs = append(rs, "访问云元数据端点（T1552.005）: "+metadata)
+	}
 	if strings.Contains(l, "|bash") || strings.Contains(l, "| bash") ||
 		strings.Contains(l, "|sh") || strings.Contains(l, "| sh") {
 		sc += 30
@@ -159,11 +163,15 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 
 // CollectCmdHistory 解析全用户命令历史，上报命中可疑模式的命令（按风险分降序）。
 func CollectCmdHistory() []CmdHistoryItem {
+	return collectCmdHistory(cmdHistoryPaths())
+}
+
+func collectCmdHistory(paths []string) []CmdHistoryItem {
 	var out []CmdHistoryItem
 	seen := map[string]bool{}
 
 collect:
-	for _, fp := range cmdHistoryPaths() {
+	for _, fp := range paths {
 		f, err := os.Open(fp)
 		if err != nil {
 			continue
@@ -212,7 +220,7 @@ collect:
 			out = append(out, CmdHistoryItem{
 				User:        user,
 				Shell:       shell,
-				Command:     line,
+				Command:     redactCloudMetadataCommand(line),
 				Source:      fp,
 				Time:        ts,
 				RiskLevel:   levelFromScore(score),

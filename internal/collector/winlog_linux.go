@@ -144,7 +144,7 @@ func collectBashHistory() []EventLogItem {
 				cnt++
 				var r riskAccumulator
 				r.add(45, "历史命令含高危特征: "+strings.TrimSpace(hit))
-				it := EventLogItem{Channel: "bash_history", Category: "可疑历史命令", Detail: "[" + user + "] " + t}
+				it := EventLogItem{Channel: "bash_history", Category: "可疑历史命令", Detail: "[" + user + "] " + redactCloudMetadataCommand(t)}
 				it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 				out = append(out, it)
 			}

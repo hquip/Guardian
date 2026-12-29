@@ -1,0 +1,179 @@
+package collector
+
+import (
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func putCloudAuditTestFile(t *testing.T, dir, name, body string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	var data = []byte(body)
+	if strings.HasSuffix(name, ".gz") {
+		var compressed bytes.Buffer
+		writer := gzip.NewWriter(&compressed)
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		data = compressed.Bytes()
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCloudAuditProviderExports(t *testing.T) {
+	dir := t.TempDir()
+	aws := putCloudAuditTestFile(t, dir, "aws.json.gz", `{"Records":[
+		{"eventName":"CreateAccessKey","eventTime":"2025-01-10T10:11:12Z","sourceIPAddress":"192.0.2.9",
+		 "userIdentity":{"userName":"incident-operator","accessKeyId":"AKIA0123456789ABCDXY"},
+		 "responseElements":{"accessKey":{"secretAccessKey":"SyntheticAuditNeverReported"}}},
+		{"eventName":"AuthorizeSecurityGroupIngress","requestParameters":{"ipPermissions":{"items":[{"ipv6Ranges":{"items":[{"cidrIpv6":"::/0"}]}}]}}},
+		{"eventName":"AuthorizeSecurityGroupEgress","requestParameters":{"cidrIp":"192.0.2.0/24"}},
+		{"eventName":"PutBucketPolicy","requestParameters":{"bucketPolicy":"{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"*\"}}]}"}},
+		{"eventName":"PutBucketAcl","requestParameters":{"accessControlPolicy":{"grant":{"grantee":{"uri":"http://acs.amazonaws.com/groups/global/AllUsers"}}}}},
+		{"eventName":"ListBuckets"}
+	]}`)
+	ali := putCloudAuditTestFile(t, dir, "actiontrail.jsonl", strings.Join([]string{
+		`{"eventName":"AttachPolicyToUser","eventTime":"2025-01-10T02:11:12-08:00","sourceIpAddress":"2001:db8::1","userIdentity":{"userName":"ram-operator"}}`,
+		`{"Events":[{"eventName":"AuthorizeSecurityGroup","requestParameters":{"SourceCidrIp":"0.0.0.0/0"}}]}`,
+		`[{"eventName":"CreateInstance"},{"eventName":"ListInstances"}]`,
+	}, "\n"))
+	tencent := putCloudAuditTestFile(t, dir, "tencent.json", `{"Response":{"EventSet":[
+		{"EventName":"RunCommand","EventTime":"2025-01-10 10:11:12","SourceIp":"192.0.2.10","Username":"tencent-operator"},
+		{"Events":[{"EventName":"StopAudit","SecretId":"AKIDabcdefghijklmn"}]}
+	]}}`)
+	huawei := putCloudAuditTestFile(t, dir, "cts.json", `{"traces":[
+		{"trace_name":"setBucketAcl","time":1736503872000,"source_ip":"192.0.2.11","user":{"name":"cts-operator"},
+		 "request":"{\"x-obs-acl\":\"public-read-write\"}"},
+		{"trace_name":"deleteTrail","time":1736503872000}
+	]}`)
+	putCloudAuditTestFile(t, dir, "ignore.txt", "not an audit file")
+
+	st := NewSourceTracker()
+	var items []EventLogItem
+	WithSourceTracker(st, func() { items = CollectCloudAudit(dir, 0) })
+	wants := map[string]struct {
+		channel string
+		score   int
+		detail  string
+	}{
+		"CreateAccessKey":               {"AWS CloudTrail", 75, "incident-operator；来源 IP: 192.0.2.9"},
+		"AuthorizeSecurityGroupIngress": {"AWS CloudTrail", 85, ""},
+		"AuthorizeSecurityGroupEgress":  {"AWS CloudTrail", 60, ""},
+		"PutBucketPolicy":               {"AWS CloudTrail", 90, ""},
+		"PutBucketAcl":                  {"AWS CloudTrail", 90, ""},
+		"AttachPolicyToUser":            {"Aliyun ActionTrail", 70, "ram-operator；来源 IP: 2001:db8::1"},
+		"AuthorizeSecurityGroup":        {"Aliyun ActionTrail", 85, ""},
+		"CreateInstance":                {"Aliyun ActionTrail", 60, ""},
+		"RunCommand":                    {"Tencent CloudAudit", 75, "tencent-operator；来源 IP: 192.0.2.10"},
+		"StopAudit":                     {"Tencent CloudAudit", 85, ""},
+		"SetBucketAcl":                  {"Huawei CTS", 90, "cts-operator；来源 IP: 192.0.2.11"},
+		"DeleteTrail":                   {"Huawei CTS", 85, ""},
+	}
+	for _, item := range items {
+		want, ok := wants[item.Category]
+		if !ok || item.Channel != want.channel || item.RiskScore != want.score || !strings.Contains(item.Detail, want.detail) ||
+			!strings.Contains(strings.Join(item.RiskReasons, " "), "T1") {
+			t.Fatalf("unexpected cloud audit event: %+v", item)
+		}
+		if want.detail != "" && item.Time != "2025-01-10T10:11:12Z" {
+			t.Errorf("%s timestamp = %s", item.Category, item.Time)
+		}
+		delete(wants, item.Category)
+	}
+	if len(wants) > 0 {
+		t.Fatalf("missing audit findings: %v", wants)
+	}
+	data, _ := json.Marshal(items)
+	for _, credential := range []string{"SyntheticAuditNeverReported", "AKIA0123456789ABCDXY", "AKIDabcdefghijklmn"} {
+		if bytes.Contains(data, []byte(credential)) {
+			t.Fatal("raw credential leaked from a cloud audit log")
+		}
+	}
+	wantCounts := map[string]int{dir: 4, aws: 5, ali: 3, tencent: 2, huawei: 2}
+	for _, status := range st.List() {
+		want, ok := wantCounts[status.Source]
+		if !ok || status.Part != partCloudAudit || status.Dimension != DimLogAudit || status.Status != SourceRead || status.Count != want {
+			t.Fatalf("unexpected audit status: %+v", status)
+		}
+		delete(wantCounts, status.Source)
+	}
+	if len(wantCounts) != 0 {
+		t.Fatalf("missing audit statuses: %v", wantCounts)
+	}
+}
+
+func TestCloudAuditEmptyMalformedAndLimits(t *testing.T) {
+	dir := t.TempDir()
+	empty := putCloudAuditTestFile(t, dir, "empty.JSON", `{"Records":[]}`)
+	malformed := putCloudAuditTestFile(t, dir, "bad.jsonl",
+		"{invalid with SyntheticAuditNeverReported\n"+`{"eventName":"CreateUser"}`)
+	corrupt := putCloudAuditTestFile(t, dir, "corrupt.txt", "not gzip")
+	if err := os.Rename(corrupt, corrupt+".json.gz"); err != nil {
+		t.Fatal(err)
+	}
+	corrupt += ".json.gz"
+	missing := filepath.Join(dir, "missing.json")
+	st := NewSourceTracker()
+	WithSourceTracker(st, func() {
+		for _, path := range []string{"", empty, missing, corrupt} {
+			if items := CollectCloudAudit(path, 0); len(items) != 0 {
+				t.Fatalf("unexpected findings for %q", path)
+			}
+		}
+		if items := CollectCloudAudit(malformed, 0); len(items) != 1 || items[0].Category != "CreateUser" {
+			t.Fatal("valid JSONL record after malformed input was not recovered")
+		}
+		scope := SourceFor(DimLogAudit, partCloudAudit)
+		limits := putCloudAuditTestFile(t, dir, "limit.json", `[{"eventName":"CreateUser"},{"eventName":"DeleteAudit"}]`)
+		if items := readCloudAuditFile(scope, limits, time.Time{}, 1); len(items) != 1 {
+			t.Fatal("finding limit not applied")
+		}
+	})
+	want := map[string]SourceState{empty: SourceRead, missing: SourceNotFound, corrupt: SourceNotFound, malformed: SourceNotFound,
+		filepath.Join(dir, "limit.json"): SourceHitLimit}
+	for _, s := range st.List() {
+		if s.Status != want[s.Source] || strings.Contains(s.Detail, "SyntheticAuditNeverReported") {
+			t.Fatalf("unexpected source status: %+v", s)
+		}
+		delete(want, s.Source)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing statuses: %v", want)
+	}
+}
+
+func TestCloudAuditTimelineRescan(t *testing.T) {
+	rescanStubs(t, 0)
+	dir := t.TempDir()
+	log := putCloudAuditTestFile(t, dir, "audit.json", `{"Records":[{"eventName":"CreateUser","eventTime":"2025-01-10T10:11:12Z"},
+		{"eventName":"DeleteTrail","eventTime":"`+time.Now().UTC().Format(time.RFC3339)+`"}]}`)
+	opt := ScanOptions{TimelineDays: 1, CloudAuditPath: log}
+	r := RescanTimelineDims(opt)
+	var auditItems []EventLogItem
+	for _, item := range r.EventLogs {
+		if item.Channel == "AWS CloudTrail" {
+			auditItems = append(auditItems, item)
+		}
+	}
+	if len(auditItems) != 1 || auditItems[0].Category != "DeleteTrail" {
+		t.Fatalf("unexpected audit events after date-filtered rescan: %+v", auditItems)
+	}
+	for _, s := range r.Sources {
+		if s.Source == log && s.Part == partCloudAudit && s.Status == SourceRead && s.Count == 1 {
+			return
+		}
+	}
+	t.Fatal("rescan did not carry cloud audit source status")
+}

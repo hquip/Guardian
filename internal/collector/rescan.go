@@ -88,6 +88,10 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 	el = append(el, runPart(tr, dimLogAudit, partWebSrvLog, slowPartMult,
 		func() []EventLogItem { return src.webSrvLogs(days) })...)
 	el = append(el, runPart(tr, dimLogAudit, partBrowserHist, 1, src.browserHist)...)
+	if !opt.SkipEventLogs && opt.CloudAuditPath != "" {
+		el = append(el, runPart(tr, DimLogAudit, partCloudAudit, 1,
+			func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, days) })...)
+	}
 
 	setProgress("分析 Web 访问日志…")
 	wl := runPart(tr, dimWebLog, partAccessLog, slowPartMult,

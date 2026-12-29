@@ -22,6 +22,7 @@ type ScanOptions struct {
 	SkipCmdHistory   bool
 	SkipIntegrity    bool
 	SkipRules        bool
+	CloudAuditPath   string // 离线云控制面审计日志文件或目录；留空不导入。
 	// TimelineDays 时间相关维度的采集回溯天数：文件时间线、事件日志、Web 日志、
 	// 持久化取证都按它过滤。> 0 时所有片段一致采用它（上限 timelineDaysMax）。
 	//
@@ -174,6 +175,8 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, CollectBrowserExt)...)
 		persist = append(persist, runPart(tr, dim, "服务端取证补全", slowPartMult,
 			func() []PersistenceItem { return CollectForensicsPersist(opt.TimelineDays) })...) // SSH/提权/计划任务/无文件
+		persist = append(persist, runPart(tr, dim, partCloudEnv, 1, collectCloudEnvironment)...)
+		persist = append(persist, runPart(tr, dim, partCloudIMDS, 1, collectCloudIMDS)...)
 		persist = append(persist, escapeItems...) // 容器逃逸面：仅当本工具正跑在容器内且命中判据时非空
 		persist = sortPersistence(persist)
 	}
@@ -191,6 +194,10 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		eventLogs = append(eventLogs, runPart(tr, dim, partWebSrvLog, slowPartMult,
 			func() []EventLogItem { return CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
+		if opt.CloudAuditPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, partCloudAudit, 1,
+				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
+		}
 	}
 	var fileTimeline []FileTimelineItem
 	if !opt.SkipFileTimeline {
