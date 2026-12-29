@@ -114,6 +114,40 @@ func TestCloudAuditProviderExports(t *testing.T) {
 	}
 }
 
+func TestCloudAuditFailedCallsDistinguishedFromCompletedChanges(t *testing.T) {
+	path := putCloudAuditTestFile(t, t.TempDir(), "cloudtrail.json", `{"Records":[
+		{"eventName":"StopLogging"},
+		{"eventName":"StopLogging","errorCode":"AccessDenied","errorMessage":"SyntheticMessageNotReported"},
+		{"eventName":"AuthorizeSecurityGroupIngress","errorCode":"UnauthorizedOperation",
+		 "requestParameters":{"cidrIp":"0.0.0.0/0"}},
+		{"eventName":"StopLogging","errorCode":"AKIA0123456789ABCDXY"}
+	]}`)
+	items := CollectCloudAudit(path, 0)
+	if len(items) != 4 {
+		t.Fatalf("expected four audit findings, got %d", len(items))
+	}
+	if strings.Contains(items[0].Detail, "尝试失败/被拒绝") || items[0].RiskScore != 85 {
+		t.Fatal("successful StopLogging should keep its existing severity and description")
+	}
+	if items[1].RiskScore >= items[0].RiskScore ||
+		!strings.Contains(items[1].Detail, "尝试失败/被拒绝 (AccessDenied)") ||
+		!strings.Contains(strings.Join(items[1].RiskReasons, " "), "T1562.008") {
+		t.Fatal("denied StopLogging was not distinguished from the completed change")
+	}
+	if items[2].RiskScore >= 60 || !strings.Contains(items[2].Detail, "尝试失败/被拒绝 (UnauthorizedOperation)") {
+		t.Fatal("denied security group change should not receive the exposure boost")
+	}
+	if !strings.Contains(items[3].Detail, "尝试失败/被拒绝") {
+		t.Fatal("failure with a suppressed error code still needs the attempt label")
+	}
+	text, _ := json.Marshal(items)
+	for _, raw := range []string{"SyntheticMessageNotReported", "AKIA0123456789ABCDXY"} {
+		if bytes.Contains(text, []byte(raw)) {
+			t.Fatal("unsafe error information leaked")
+		}
+	}
+}
+
 func TestCloudAuditEmptyMalformedAndLimits(t *testing.T) {
 	dir := t.TempDir()
 	empty := putCloudAuditTestFile(t, dir, "empty.JSON", `{"Records":[]}`)

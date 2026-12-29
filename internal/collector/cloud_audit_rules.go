@@ -91,6 +91,7 @@ func cloudAuditTime(s string) time.Time {
 }
 
 var cloudAuditPrincipal = regexp.MustCompile(`^[\pL\pN_.@:/+=,#-]{1,256}$`)
+var cloudAuditErrorCode = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,79}$`)
 
 func (o cloudAuditObject) principal() string {
 	u := o.object("userIdentity", "user", "identity")
@@ -131,17 +132,26 @@ func (o cloudAuditObject) finding(rule cloudAuditRule, provider string, timestam
 		}
 	}
 	var risk riskAccumulator
-	risk.add(rule.score, rule.reason+"（"+rule.technique+"）")
-	for _, key := range []string{"requestParameters", "request", "requestParams", "requestParam", "requestBody"} {
-		if request := o.field(key); len(request) != 0 {
-			var value any
-			if json.Unmarshal(request, &value) == nil && cloudAuditPublic(value, rule.exposure, false, 0) {
-				if rule.exposure == "network" {
-					risk.add(25, "安全组规则包含 0.0.0.0/0 或 ::/0")
-				} else {
-					risk.add(25, "对象存储请求包含公开访问授权")
+	var outcome string
+	if code := o.text("errorCode"); code != "" {
+		outcome = "；结果: 尝试失败/被拒绝"
+		if cloudAuditErrorCode.MatchString(code) && !cloudAKPattern.MatchString(code) {
+			outcome += " (" + code + ")"
+		}
+		risk.add(rule.score-25, "尝试失败/被拒绝："+rule.reason+"（"+rule.technique+"）")
+	} else {
+		risk.add(rule.score, rule.reason+"（"+rule.technique+"）")
+		for _, key := range []string{"requestParameters", "request", "requestParams", "requestParam", "requestBody"} {
+			if request := o.field(key); len(request) != 0 {
+				var value any
+				if json.Unmarshal(request, &value) == nil && cloudAuditPublic(value, rule.exposure, false, 0) {
+					if rule.exposure == "network" {
+						risk.add(25, "安全组规则包含 0.0.0.0/0 或 ::/0")
+					} else {
+						risk.add(25, "对象存储请求包含公开访问授权")
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -152,7 +162,7 @@ func (o cloudAuditObject) finding(rule cloudAuditRule, provider string, timestam
 	result := EventLogItem{
 		Channel:  provider,
 		Category: rule.event,
-		Detail:   "事件: " + rule.event + "；主体: " + o.principal() + "；来源 IP: " + ip,
+		Detail:   "事件: " + rule.event + "；主体: " + o.principal() + "；来源 IP: " + ip + outcome,
 	}
 	if !timestamp.IsZero() {
 		result.Time = timestamp.UTC().Format(time.RFC3339Nano)
