@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -42,6 +43,9 @@ func collectMySQLCompromise(src SourceScope) []PersistenceItem {
 		[]string{"/run/mysqld/mysqld.sock", "/tmp/mysql.sock", "/var/lib/mysql"},
 		[]string{"ProgramData/MySQL", "ProgramFiles/MariaDB*/data"},
 	))
+	if runtime.GOOS == "linux" {
+		d.mysqlJournal()
+	}
 	return d.items
 }
 
@@ -60,6 +64,21 @@ func (d *dbCheck) mysqlRuntimeIfAvailable(serverPaths []string) {
 		}
 	}
 	d.src.NotFound("mysql CLI", "未发现本地 MySQL/MariaDB 服务")
+}
+
+func (d *dbCheck) mysqlJournal() {
+	const source = "journalctl: mysql / mysqld / mariadb"
+	output, ok := d.cli(source, []string{"journalctl"},
+		[]string{"--system", "-u", "mysql.service", "-u", "mysqld.service", "-u", "mariadb.service", "--no-pager", "-n", "500", "-o", "cat"}, nil)
+	content := strings.TrimRight(output, "\r\n")
+	if ok {
+		lines := 0
+		if content != "" {
+			lines = strings.Count(content, "\n") + 1
+		}
+		d.src.Read(source, lines, "最近最多 500 条系统服务日志")
+	}
+	d.matchDBLog(source, content, mysqlLogSignals, mysqlAuthFailure)
 }
 
 func (d *dbCheck) mysqlFiles(configs, plugins, logs []string) {
@@ -235,9 +254,9 @@ func (d *dbCheck) mysqlRuntime() {
 		d.countFinding(source, q.source, q.reason, q.score, output)
 	}
 	const userSource = "mysql CLI: mysql.user"
+	const remote = " WHERE LOWER(Host) NOT IN ('localhost','::1') AND Host NOT REGEXP '^127([.][0-9]{1,3}){3}$'"
 	const users = "SELECT HEX(CONCAT(User, '@', Host)), Super_priv, File_priv, Grant_priv FROM mysql.user " +
-		"WHERE LOWER(Host) NOT IN ('localhost','::1') AND Host NOT REGEXP '^127([.][0-9]{1,3}){3}$' " +
-		"AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')"
+		remote + " AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')"
 	if lockFilter, ok := d.mysqlAccountLockFilter(query); ok {
 		if output, ok := query(userSource, users+lockFilter+" ORDER BY User, Host LIMIT "+limit); ok {
 			d.inventory(userSource, output, dbInventoryLimit, func(row string) bool {
@@ -266,6 +285,7 @@ func (d *dbCheck) mysqlRuntime() {
 				return true
 			})
 		}
+		d.mysqlEffectivePrivileges(query, remote+lockFilter, limit)
 	}
 	const settings = "mysql CLI: secure_file_priv / log_output"
 	// MariaDB 用 NULL 表示未配置目录；MySQL 用 NULL 禁止相关文件操作。
@@ -290,11 +310,92 @@ func (d *dbCheck) mysqlRuntime() {
 	}
 }
 
+func (d *dbCheck) mysqlEffectivePrivileges(query func(string, string) (string, bool), accountFilter, limit string) {
+	const metadata = "mysql CLI: privilege catalogs"
+	const sql = "SELECT COUNT(CASE WHEN TABLE_NAME='global_grants' THEN 1 END), " +
+		"COUNT(CASE WHEN TABLE_NAME='role_edges' THEN 1 END), COUNT(CASE WHEN TABLE_NAME='roles_mapping' THEN 1 END) " +
+		"FROM information_schema.TABLES WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME IN ('global_grants','role_edges','roles_mapping')"
+	output, ok := query(metadata, sql)
+	if !ok {
+		return
+	}
+	flags := strings.Fields(output)
+	if len(flags) != 3 || slices.ContainsFunc(flags, func(flag string) bool { return flag != "0" && flag != "1" }) {
+		d.src.NoPermission(metadata, "数据库客户端返回了无法识别的权限目录元数据")
+		return
+	}
+	global, roles, mariaRoles := flags[0] == "1", flags[1] == "1", flags[2] == "1"
+	d.src.Read(metadata, strings.Count(strings.Join(flags, ""), "1"), "")
+	if !global && !roles && !mariaRoles {
+		return
+	}
+	const dynamic = "('SYSTEM_USER','ROLE_ADMIN','BINLOG_ADMIN','CONNECTION_ADMIN','AUDIT_ADMIN','SET_USER_ID'," +
+		"'SET_ANY_DEFINER','ALLOW_NONEXISTENT_DEFINER','SESSION_VARIABLES_ADMIN','SYSTEM_VARIABLES_ADMIN'," +
+		"'PERSIST_RO_VARIABLES_ADMIN','BACKUP_ADMIN','CLONE_ADMIN','ENCRYPTION_KEY_ADMIN','GROUP_REPLICATION_ADMIN'," +
+		"'REPLICATION_SLAVE_ADMIN','REPLICATION_APPLIER')"
+	const seed = "SELECT User, Host, CAST('SUPER' AS CHAR(64)) AS privilege_name FROM mysql.user WHERE Super_priv='Y'" +
+		" UNION ALL SELECT User, Host, 'FILE' FROM mysql.user WHERE File_priv='Y'" +
+		" UNION ALL SELECT User, Host, 'GRANT' FROM mysql.user WHERE Grant_priv='Y'"
+	var grants []string
+	if global {
+		grants = append(grants, "SELECT User, Host, PRIV AS privilege_name FROM mysql.global_grants WHERE PRIV IN "+dynamic)
+	}
+	if roles || mariaRoles {
+		grants = append(grants, seed)
+	}
+	cte := "WITH RECURSIVE privileged AS (" + strings.Join(grants, " UNION ALL ") + "), "
+	if roles || mariaRoles {
+		edges := "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST FROM mysql.role_edges"
+		if !roles {
+			edges = "SELECT Role, CAST('' AS CHAR(255)), User, Host FROM mysql.roles_mapping"
+		}
+		cte += "edges (role_user, role_host, account_user, account_host) AS (" + edges + "), "
+		cte += "effective (User, Host, privilege_name) AS (" +
+			"SELECT e.account_user, e.account_host, p.privilege_name FROM privileged p JOIN edges e ON e.role_user=p.User AND e.role_host=p.Host" +
+			" UNION DISTINCT SELECT e.account_user, e.account_host, p.privilege_name FROM effective p JOIN edges e ON e.role_user=p.User AND e.role_host=p.Host), "
+	}
+	var evidence []string
+	if global {
+		evidence = append(evidence, "SELECT User, Host, privilege_name, 'direct' AS origin FROM privileged WHERE privilege_name NOT IN ('SUPER','FILE','GRANT')")
+	}
+	if roles || mariaRoles {
+		evidence = append(evidence, "SELECT User, Host, privilege_name, 'role' AS origin FROM effective")
+	}
+	statement := cte + "evidence AS (" + strings.Join(evidence, " UNION ALL ") + ") " +
+		"SELECT DISTINCT HEX(CONCAT(a.User,'@',a.Host)), p.privilege_name, p.origin FROM " +
+		"(SELECT User,Host FROM mysql.user" + accountFilter + ") a JOIN evidence p ON p.User=a.User AND p.Host=a.Host" +
+		" ORDER BY 1, 2, 3 LIMIT " + limit
+	const source = "mysql CLI: dynamic and role privileges"
+	if output, ok := query(source, statement); ok {
+		d.inventory(source, output, dbInventoryLimit, func(row string) bool {
+			fields := strings.Split(row, "\t")
+			if len(fields) != 3 || fields[1] == "" {
+				return false
+			}
+			account, valid := dbHexText(fields[0])
+			if !valid || account == "" {
+				return false
+			}
+			kind := "动态权限"
+			switch fields[2] {
+			case "role":
+				kind = "角色授予的权限"
+			case "direct":
+			default:
+				return false
+			}
+			d.finding(source, "高权限账号", dbDisplay(account)+"（"+kind+"："+dbDisplay(fields[1])+"）", 55)
+			return true
+		})
+	}
+}
+
 func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, bool)) (string, bool) {
 	const source = "mysql CLI: account lock metadata"
 	const sql = "SELECT CASE " +
 		"WHEN EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='account_locked') THEN 'column' " +
 		"WHEN VERSION() LIKE '%MariaDB%' AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='global_priv') THEN 'mariadb' " +
+		"WHEN EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='is_role') THEN 'roles_only' " +
 		"ELSE 'unavailable' END"
 	output, ok := query(source, sql)
 	if !ok {
@@ -306,8 +407,11 @@ func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, boo
 		return " AND account_locked <> 'Y'", true
 	case "mariadb":
 		d.src.Read(source, 1, "")
-		return " AND NOT EXISTS (SELECT 1 FROM mysql.global_priv g WHERE g.User = mysql.user.User AND g.Host = mysql.user.Host " +
+		return " AND is_role <> 'Y' AND NOT EXISTS (SELECT 1 FROM mysql.global_priv g WHERE g.User = mysql.user.User AND g.Host = mysql.user.Host " +
 			"AND JSON_UNQUOTE(JSON_EXTRACT(g.Priv, '$.account_locked')) = 'true')", true
+	case "roles_only":
+		d.src.Read(source, 1, "当前版本未提供账号锁定字段")
+		return " AND is_role <> 'Y'", true
 	case "unavailable":
 		d.src.Read(source, 0, "当前版本未提供账号锁定字段")
 		return "", true

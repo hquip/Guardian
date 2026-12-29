@@ -394,6 +394,21 @@ func (d *dbCheck) pgRuntime() {
 	}
 	var pkglibdir string
 	libdirChecked := false
+	loadLibdir := func(db string) {
+		if libdirChecked {
+			return
+		}
+		libdirChecked = true
+		const source = "psql: PKGLIBDIR"
+		if value, ok := d.psql(source, db, "SELECT encode(convert_to(setting,'UTF8'),'hex') FROM pg_catalog.pg_config() WHERE name = 'PKGLIBDIR'"); ok {
+			if name, valid := dbHexText(strings.TrimSpace(value)); valid && filepath.IsAbs(name) && !dbNonlocalPath(name) {
+				pkglibdir = name
+				d.src.Read(source, 1, "")
+			} else {
+				d.src.NoPermission(source, "客户端未返回可读取的 PKGLIBDIR")
+			}
+		}
+	}
 	const knownExtensions = "('plpgsql','pg_stat_statements','pgaudit','pgcrypto','uuid-ossp','hstore','postgis','citext','btree_gin','btree_gist','pg_trgm','unaccent','pg_cron')"
 	for _, db := range databases {
 		prefix := "psql: db:" + dbDisplay(db)
@@ -418,17 +433,8 @@ func (d *dbCheck) pgRuntime() {
 					reason += " → " + dbDisplay(library)
 				}
 				d.finding(source, "C 语言函数", reason, 65)
-				if library != "" && !filepath.IsAbs(library) && !libdirChecked {
-					libdirChecked = true
-					const libdirSource = "psql: PKGLIBDIR"
-					if value, ok := d.psql(libdirSource, db, "SELECT encode(convert_to(setting,'UTF8'),'hex') FROM pg_catalog.pg_config() WHERE name = 'PKGLIBDIR'"); ok {
-						if name, valid := dbHexText(strings.TrimSpace(value)); valid && filepath.IsAbs(name) && !dbNonlocalPath(name) {
-							pkglibdir = name
-							d.src.Read(libdirSource, 1, "")
-						} else {
-							d.src.NoPermission(libdirSource, "客户端未返回可读取的 PKGLIBDIR")
-						}
-					}
+				if library != "" && !filepath.IsAbs(library) {
+					loadLibdir(db)
 				}
 				d.pgLibrary(source, library, pkglibdir, "C 语言函数库")
 				return true
@@ -445,7 +451,73 @@ func (d *dbCheck) pgRuntime() {
 				return true
 			})
 		}
+		d.pgKnownExtensionLibraries(prefix, db, knownExtensions, limit, func() string {
+			loadLibdir(db)
+			return pkglibdir
+		})
 	}
+}
+
+func (d *dbCheck) pgKnownExtensionLibraries(prefix, db, knownExtensions, limit string, libdir func() string) {
+	source := prefix + " / 扩展库文件"
+	sql := "SELECT DISTINCT encode(convert_to(e.extname,'UTF8'),'hex'), encode(convert_to(p.probin,'UTF8'),'hex') " +
+		"FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_depend d ON d.refobjid = e.oid " +
+		"JOIN pg_catalog.pg_proc p ON p.oid = d.objid JOIN pg_catalog.pg_language l ON l.oid = p.prolang " +
+		"WHERE d.classid = 'pg_catalog.pg_proc'::regclass AND d.refclassid = 'pg_catalog.pg_extension'::regclass " +
+		"AND d.deptype = 'e' AND l.lanname = 'c' AND p.probin IS NOT NULL AND e.extname IN " + knownExtensions +
+		" ORDER BY 1, 2 LIMIT " + limit
+	if output, ok := d.psql(source, db, sql); ok {
+		d.inventory(source, output, dbInventoryLimit, func(row string) bool {
+			extension, library, found := strings.Cut(row, "\t")
+			extension, extOK := dbHexText(extension)
+			library, libOK := dbHexText(library)
+			if !found || !extOK || extension == "" || !libOK || library == "" {
+				return false
+			}
+			dir := libdir()
+			path := pgLibraryPath(library, dir)
+			if path == "" {
+				if dir != "" {
+					d.finding(source, "异常扩展库", dbDisplay(extension+": "+library)+"：库引用无法在 PKGLIBDIR 内安全解析", 65)
+				}
+				return true
+			}
+			if dbNonlocalPath(path) {
+				d.finding(source, "异常扩展库", dbDisplay(extension+": "+path)+"：不读取网络或设备路径", 65)
+				return true
+			}
+			detail, suspicious := d.inspectLibrary(path, false)
+			resolved, err := filepath.EvalSymlinks(path)
+			reason := ""
+			switch {
+			case dir != "" && (!pgLibraryWithin(dir, path) || (err == nil && !pgLibraryWithin(pgResolvedDir(dir), resolved))):
+				reason = "库路径位于 PKGLIBDIR 外"
+			case os.IsNotExist(err):
+				reason = "未找到扩展库文件"
+			case suspicious:
+				reason = "库格式或内容命中可疑特征"
+			}
+			if reason != "" {
+				if detail != "" {
+					reason += "；" + detail
+				}
+				d.finding(source, "异常扩展库", dbDisplay(extension+": "+path)+"："+reason, 65)
+			}
+			return true
+		})
+	}
+}
+
+func pgResolvedDir(dir string) string {
+	if path, err := filepath.EvalSymlinks(dir); err == nil {
+		return path
+	}
+	return dir
+}
+
+func pgLibraryWithin(dir, path string) bool {
+	relative, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(relative)
 }
 
 func (d *dbCheck) psql(source, database, sql string) (string, bool) {
@@ -457,18 +529,18 @@ func (d *dbCheck) psql(source, database, sql string) (string, bool) {
 	return d.cli(source, []string{"psql"}, args, []string{"PG"})
 }
 
-func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
+func pgLibraryPath(library, pkglibdir string) string {
 	if library == "" {
-		return
+		return ""
 	}
 	path := library
 	if !filepath.IsAbs(path) {
 		if pkglibdir == "" {
-			return
+			return ""
 		}
 		path = strings.TrimPrefix(path, "$libdir/")
 		if !filepath.IsLocal(path) {
-			return
+			return ""
 		}
 		path = filepath.Join(pkglibdir, path)
 	}
@@ -480,6 +552,14 @@ func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
 		} else {
 			path += ".so"
 		}
+	}
+	return path
+}
+
+func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
+	path := pgLibraryPath(library, pkglibdir)
+	if path == "" {
+		return
 	}
 	detail, suspicious := d.inspectLibrary(path, false)
 	score := 25

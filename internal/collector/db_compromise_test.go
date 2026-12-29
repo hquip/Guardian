@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -497,6 +498,7 @@ esac`,
 esac`,
 		"psql": `case "$*" in
 *"pg_database"*) printf '706f737467726573\n' ;;
+*"SELECT DISTINCT"*"pg_depend"*) exit 0 ;;
 *"pg_proc"*) printf '7075626c69632e6578616d706c65\t\n' ;;
 *"pg_extension"*) printf '6578616d706c65\n' ;;
 *) printf '1\n' ;;
@@ -576,7 +578,8 @@ func TestDBMySQLRuntimeInventory(t *testing.T) {
 	dbCLIStub(t, "mysql", `case "$*" in
 *"HEX(name), HEX(dl)"*"LIMIT 33") printf '6578616d706c65\t6578616d706c652e736f\n' ;;
 *"information_schema.COLUMNS"*"account_locked"*) printf 'column\n' ;;
-*"CONCAT(User, '@', Host)"*"account_locked <> 'Y'"*"LIMIT 33") printf '6f70734025\tY\tN\tY\n' ;;
+*"information_schema.TABLES"*"global_grants"*) printf '0\t0\t0\n' ;;
+*"CONCAT(User, '@', Host)"*"NOT IN ('localhost','::1')"*"account_locked <> 'Y'"*"LIMIT 33") printf '6f70734025\tY\tN\tY\n77696c646361726440\tN\tY\tN\n' ;;
 *"@@secure_file_priv"*"@@log_output")
   if [ "$GUARDIAN_DB_FILE_LOG" = 1 ]; then printf 'NULL\tFILE\n'; else printf '\tFILE,TABLE\n'; fi ;;
 *"mysql.general_log"*"ORDER BY"*|*"mysql.slow_log"*"ORDER BY"*) exit 1 ;;
@@ -592,6 +595,7 @@ esac`)
 	items, states := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
 	dbAssertEvidence(t, items, "mysql CLI: mysql.func", "example → example.so")
 	dbAssertEvidence(t, items, "mysql CLI: mysql.user", "ops@%", "SUPER, GRANT")
+	dbAssertEvidence(t, items, "mysql CLI: mysql.user", "wildcard@（FILE）")
 	dbAssertFindings(t, items, "secure_file_priv 为空", "INTO OUTFILE", "INTO DUMPFILE", "CREATE FUNCTION … SONAME", "LOAD_FILE", "sys_eval/sys_exec")
 	for _, source := range []string{settings, general, slow} {
 		dbAssertState(t, states, source, SourceRead)
@@ -606,7 +610,7 @@ esac`)
 	dbAssertState(t, states, slow, SourceNoPermission)
 	t.Setenv("GUARDIAN_DB_FILE_LOG", "1")
 	items, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
-	if len(items) != 2 {
+	if len(items) != 3 {
 		t.Errorf("NULL on MySQL with FILE-only logging should add no settings or log findings: %+v", items)
 	}
 	dbAssertState(t, states, settings, SourceRead)
@@ -624,6 +628,7 @@ func TestDBMySQLAccountLockMetadata(t *testing.T) {
 	}{
 		{"column\n", "account_locked <> 'Y'", SourceRead},
 		{"mariadb\n", "JSON_UNQUOTE(JSON_EXTRACT(g.Priv, '$.account_locked')) = 'true'", SourceRead},
+		{"roles_only\n", "is_role <> 'Y'", SourceRead},
 		{"unavailable\n", "", SourceRead},
 		{"", "", SourceNoPermission},
 	} {
@@ -754,6 +759,7 @@ func TestDBPostgresCrossDatabaseInventory(t *testing.T) {
    case "$*" in
    *"dbname='empty'"*) exit 0 ;;
    *"dbname='abc'"*) exit 1 ;;
+   *"SELECT DISTINCT"*"pg_depend"*) exit 0 ;;
    *"pg_proc"* ) [ "$found" = 1 ] && printf '7075626c69632e66\t246c69626469722f6578616d706c65\n' ;;
    *"pg_extension"* ) [ "$found" = 1 ] && printf '657874\n' ;;
    *) exit 1;;
@@ -793,4 +799,97 @@ func TestDBPostgresVersionedLibrary(t *testing.T) {
 		dbAssertState(t, states, path, SourceRead)
 		dbAssertEvidence(t, items, source, path, "SHA256=")
 	}
+}
+
+func TestDBPostgresKnownExtensionLibraries(t *testing.T) {
+	dir := t.TempDir()
+	elf := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	stock := dbFixture(t, filepath.Join(dir, "stock.so"), elf+"cannot assign to system column\x00")
+	changed := dbFixture(t, filepath.Join(dir, "changed.so"), elf+"\x00popen\x00")
+	outside := dbFixture(t, filepath.Join(t.TempDir(), "outside.so"), elf)
+	missing := filepath.Join(dir, "missing.so")
+	rows := fmt.Sprintf("%x\t%x\n%x\t%x\n%x\t%x\n%x\t%x\n", "hstore", stock, "hstore", changed, "hstore", outside, "hstore", missing)
+	dbCLIStub(t, "psql", fmt.Sprintf(`case "$*" in
+*"pg_database"*) printf '706f737467726573\n' ;;
+*"SELECT DISTINCT"*"pg_depend"*) printf '%%s' '%s' ;;
+*"PKGLIBDIR"*) printf '%x\n' ;;
+*"pg_roles"*) printf '0\n' ;;
+*) exit 0 ;;
+esac`, rows, dir))
+	items, states := dbCheckFixture(t, "PostgreSQL", (*dbCheck).pgRuntime)
+	const source = "psql: db:postgres / 扩展库文件"
+	dbAssertState(t, states, source, SourceRead)
+	dbAssertState(t, states, stock, SourceRead)
+	dbAssertState(t, states, missing, SourceNotFound)
+	dbAssertEvidence(t, items, source, changed, "popen", "SHA256=")
+	dbAssertEvidence(t, items, source, outside, "PKGLIBDIR")
+	dbAssertEvidence(t, items, source, missing, "未找到")
+	if len(items) != 3 {
+		t.Fatalf("clean stock library must not produce findings: %+v", items)
+	}
+}
+
+func TestDBMySQLEffectivePrivileges(t *testing.T) {
+	dbCLIStub(t, "mysql", `case "$*" in
+*"information_schema.COLUMNS"*) printf 'column\n' ;;
+*"information_schema.TABLES"*"global_grants"*) printf '1\t1\t0\n' ;;
+*"WITH RECURSIVE"*"mysql.global_grants"*"mysql.role_edges"*"NOT IN ('localhost','::1')"*"account_locked <> 'Y'"*)
+    if [ "$GUARDIAN_TEST_DB_DENIED" = 1 ]; then exit 1; fi
+    if [ "$GUARDIAN_TEST_DB_EMPTY" = 1 ]; then exit 0; fi
+    printf '6469726563744025\tSYSTEM_USER\tdirect\n6e657374656440\tFILE\trole\n' ;;
+*"information_schema.EVENTS"*|*"information_schema.TRIGGERS"*) printf '0\n' ;;
+*"@@secure_file_priv"*) printf 'NULL\tFILE\n' ;;
+*) exit 0 ;;
+esac`)
+	const source = "mysql CLI: dynamic and role privileges"
+	items, states := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertState(t, states, source, SourceRead)
+	dbAssertEvidence(t, items, source, "direct@%", "SYSTEM_USER")
+	dbAssertEvidence(t, items, source, "nested@（", "角色", "FILE")
+	t.Setenv("GUARDIAN_TEST_DB_EMPTY", "1")
+	items, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertState(t, states, source, SourceRead)
+	if len(items) != 0 {
+		t.Fatalf("expected no privilege findings: %+v", items)
+	}
+	t.Setenv("GUARDIAN_TEST_DB_DENIED", "1")
+	_, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertState(t, states, source, SourceNoPermission)
+}
+
+func TestDBMySQLJournal(t *testing.T) {
+	dbCLIStub(t, "journalctl", `case "$*" in
+*"mysql.service"*"mysqld.service"*"mariadb.service"*"--no-pager -n 500 -o cat") ;;
+*) exit 1 ;;
+esac
+case "$GUARDIAN_TEST_JOURNAL" in
+denied) printf 'No journal files were opened due to insufficient permissions.\n' >&2 ;;
+empty) ;;
+oversized) printf 'INTO OUTFILE\n%0*d\nINTO DUMPFILE\n' `+strconv.Itoa(dbCLILimit)+` 0 ;;
+*) printf '%s' '`+strings.Repeat("Access denied for user "+dbFixtureSecret+"\n", dbAuthThreshold)+`INTO OUTFILE
+' ;;
+esac`)
+	const source = "journalctl: mysql / mysqld / mariadb"
+	items, states := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
+	dbAssertState(t, states, source, SourceRead)
+	dbAssertFindings(t, items, "INTO OUTFILE", "集中认证失败")
+	t.Setenv("GUARDIAN_TEST_JOURNAL", "oversized")
+	items, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
+	dbAssertState(t, states, source, SourceHitLimit)
+	dbAssertFindings(t, items, "INTO OUTFILE")
+	if len(items) != 1 {
+		t.Fatalf("only captured journal content should be scanned: %+v", items)
+	}
+	t.Setenv("GUARDIAN_TEST_JOURNAL", "empty")
+	items, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
+	dbAssertState(t, states, source, SourceRead)
+	if len(items) != 0 {
+		t.Fatalf("empty journal produced findings: %+v", items)
+	}
+	t.Setenv("GUARDIAN_TEST_JOURNAL", "denied")
+	_, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
+	dbAssertState(t, states, source, SourceNoPermission)
+	t.Setenv("PATH", t.TempDir())
+	_, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
+	dbAssertState(t, states, source, SourceMissingDep)
 }
