@@ -18,7 +18,7 @@ import "strings"
 //     是攻击者收尾的一部分，比单纯发现工具更能说明主观意图。
 var execSuspectNames = []string{
 	"mimikatz", "psexec", "paexec", "procdump", "lazagne", "cobaltstrike", "beacon",
-	"meterpreter", "rubeus", "sharphound", "bloodhound", "frpc", "frps", "ngrok",
+	"meterpreter", "rubeus", "sharphound", "bloodhound", "frpc", "frps", "ngrok", "chisel",
 	"gmer", "pchunter", "powertool", "fscan", "kscan", "adfind", "nbtscan",
 	"quarkspwdump", "wce.exe", "sharpdecryptpwd", "nc.exe", "ncat", "netcat",
 	"nps.exe", "godzilla", "behinder", "sweetpotato", "juicypotato", "printspoofer",

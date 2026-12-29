@@ -1,0 +1,219 @@
+package collector
+
+import (
+	"fmt"
+	"path"
+	"strings"
+)
+
+type winTaskExec = struct {
+	Command   string `xml:"Command"`
+	Arguments string `xml:"Arguments"`
+}
+
+func scoreWinTaskActions(actions []winTaskExec, relative, filename string) []PersistenceItem {
+	isMicrosoft := strings.HasPrefix(winEvidencePath(relative), `microsoft\`)
+	var out []PersistenceItem
+	for _, action := range actions {
+		cmd := strings.TrimSpace(action.Command + " " + action.Arguments)
+		if cmd == "" {
+			continue
+		}
+		item := newPersistItem("计划任务", relative, cmd, filename, "")
+		if hit := matchAttackTool(winEvidenceBase(strings.Trim(action.Command, `"`))); hit != "" && item.RiskScore == 0 {
+			item = bump(item, 70, "执行可疑工具: "+hit)
+		}
+		if item.RiskScore == 0 && winExtSuspiciousCommand(cmd) {
+			item = bump(item, 60, "命中可疑命令特征")
+		}
+		if !isMicrosoft || item.RiskScore > 0 {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+type winPersistRecord struct {
+	Kind, Name, Value, Location, User string
+	SystemRoot                        string
+	RegistryRID, EmbeddedRID          string
+	Cloned, MissingSD, MissingXML     bool
+	Subject, Issuer, Thumbprint       string
+	PublicRoot, KnownRoot, Expired    bool
+}
+
+func winSystemBinary(value, root string) bool {
+	value = strings.Trim(winEvidencePath(value), `"`)
+	root = strings.TrimRight(winEvidencePath(root), `\`)
+	if root == "" {
+		return false
+	}
+	for _, prefix := range []string{`%systemroot%\`, `%windir%\`, `\systemroot\`} {
+		if strings.HasPrefix(value, prefix) {
+			value = root + `\` + strings.TrimPrefix(value, prefix)
+			break
+		}
+	}
+	value = strings.TrimPrefix(strings.TrimPrefix(value, `\??\`), `\\?\`)
+	normalized := strings.ReplaceAll(path.Clean(strings.ReplaceAll(value, `\`, "/")), "/", `\`)
+	return strings.HasPrefix(normalized, root+`\system32\`) || strings.HasPrefix(normalized, root+`\syswow64\`)
+}
+
+func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistRecord, localUsersRead bool) []PersistenceItem {
+	var out []PersistenceItem
+	local := make(map[string]bool)
+	for _, user := range localUsers {
+		local[strings.ToLower(user.Name)] = true
+	}
+	ridCounts := make(map[string]int)
+	for _, row := range rows {
+		if row.Kind == "sam-record" && row.EmbeddedRID != "" {
+			ridCounts[row.EmbeddedRID]++
+		}
+	}
+	for _, row := range rows {
+		var risk riskAccumulator
+		var cat string
+		value := row.Value
+		switch row.Kind {
+		case "servicedll":
+			cat = "服务 ServiceDll"
+			if value != "" && !winSystemBinary(value, row.SystemRoot) {
+				risk.add(60, "服务 DLL 不在 Windows System32/SysWOW64")
+			}
+			if winEvidenceWritable(value) {
+				risk.add(20, "DLL 引用常见可写目录或网络路径")
+			}
+		case "taskcache":
+			cat = "TaskCache 隐藏任务"
+			if row.MissingSD {
+				risk.add(85, "TaskCache 任务缺少 SD 安全描述符")
+			}
+			if row.MissingXML {
+				risk.add(65, "TaskCache 任务缺少磁盘任务文件")
+			}
+		case "sam-record":
+			cat = "SAM 克隆账号"
+			value = fmt.Sprintf("注册表 RID=%s；F 记录 RID=%s", row.RegistryRID, row.EmbeddedRID)
+			if row.EmbeddedRID != "" && row.RegistryRID != row.EmbeddedRID {
+				risk.add(85, "SAM F 记录 RID 与注册表 RID 不一致")
+			}
+			if row.EmbeddedRID != "" && ridCounts[row.EmbeddedRID] > 1 {
+				risk.add(70, "多个 SAM 记录包含同一 RID")
+			}
+			if row.Cloned {
+				risk.add(80, "多个 SAM 账号使用相同的 F 记录")
+			}
+		case "sam-name", "local-user":
+			cat = "SAM 影子账号"
+			if row.Kind == "sam-name" && localUsersRead && !local[strings.ToLower(row.Name)] {
+				risk.add(80, "账号存在于 SAM Names，但未出现在 Get-LocalUser")
+			}
+			if strings.HasSuffix(row.Name, "$") {
+				risk.add(55, "本地账号名以 $ 结尾，需核对是否为隐藏账号")
+			}
+		case "root":
+			cat = "根证书"
+			if row.Thumbprint == "" {
+				continue
+			}
+			value = "指纹=" + row.Thumbprint + "；签发者=" + row.Issuer
+			if row.KnownRoot {
+				continue
+			}
+			if row.PublicRoot {
+				risk.add(15, "非 Microsoft AuthRoot 清单中的根证书，需核对组织信任基线")
+			} else {
+				risk.add(25, "根证书不在已知 Microsoft AuthRoot 清单，需核对来源")
+			}
+			if !row.PublicRoot && row.Subject != "" && strings.EqualFold(row.Subject, row.Issuer) {
+				risk.add(10, "证书主体与签发者相同；可能为自签名的私有根证书")
+			}
+			if row.Expired {
+				risk.add(10, "根证书已过期")
+			}
+		case "autorun":
+			cat = "Command Processor AutoRun"
+			if strings.TrimSpace(value) != "" {
+				risk.add(55, "启动 cmd.exe 时执行 AutoRun 命令")
+			}
+		case "defender-extension", "defender-process":
+			cat = "Defender 扩展名排除"
+			if row.Kind == "defender-process" {
+				cat = "Defender 进程排除"
+			}
+			if row.Name != "" {
+				risk.add(50, "Defender 配置排除项，需核对其范围与来源")
+				switch strings.ToLower(strings.TrimLeft(row.Name, ".")) {
+				case "*", "*.*", "exe", "dll", "ps1", "bat", "cmd", "vbs", "js", "scr":
+					risk.add(20, "排除范围涉及可执行文件、脚本或通配符")
+				}
+				if winEvidenceWritable(row.Name) {
+					risk.add(20, "排除常见可写目录中的进程")
+				}
+			}
+		case "run", "startup", "userstartup", "shell", "userinit", "screensaver", "logon-script":
+			cat, risk = scoreWinUserPersistence(row)
+		default:
+			continue
+		}
+		if score, n, reasons := risk.result(); n > 0 {
+			out = append(out, PersistenceItem{Category: cat, Name: winPersistItemName(row), Command: value, Location: row.Location, User: row.User, RiskLevel: score, RiskScore: n, RiskReasons: reasons})
+		}
+	}
+	return out
+}
+
+func winPersistItemName(row winPersistRecord) string {
+	switch row.Kind {
+	case "run", "startup", "userstartup", "autorun", "shell", "userinit", "screensaver", "logon-script":
+		if row.User != "" {
+			prefix := row.User + `\`
+			if len(row.Name) < len(prefix) || !strings.EqualFold(row.Name[:len(prefix)], prefix) {
+				return prefix + row.Name
+			}
+		}
+	}
+	return row.Name
+}
+
+func scoreWinUserPersistence(row winPersistRecord) (string, riskAccumulator) {
+	var risk riskAccumulator
+	if strings.TrimSpace(row.Value) == "" {
+		return "", risk
+	}
+	cat := "所有用户自启"
+	v := winEvidencePath(strings.TrimSuffix(strings.TrimSpace(row.Value), ","))
+	switch row.Kind {
+	case "shell":
+		cat = "用户 Winlogon Shell"
+		root := winEvidencePath(row.SystemRoot)
+		v = strings.Trim(v, `"`)
+		if v != "explorer.exe" && (root == "" || v != root+`\explorer.exe`) {
+			risk.add(75, "非默认 Winlogon Shell")
+		}
+	case "userinit":
+		cat = "用户 Winlogon Userinit"
+		if winEvidenceBase(strings.Trim(v, `"`)) != "userinit.exe" || !winSystemBinary(v, row.SystemRoot) {
+			risk.add(75, "非默认 Winlogon Userinit")
+		}
+	case "screensaver":
+		cat = "用户屏保"
+		if !winSystemBinary(v, row.SystemRoot) {
+			risk.add(45, "屏保引用非系统目录程序")
+		}
+	case "logon-script":
+		cat = "用户登录脚本"
+		risk.add(55, "配置了 UserInitMprLogonScript")
+	case "run", "startup":
+		risk.add(15, "用户配置了自启项")
+	case "userstartup":
+		cat = "网络启动目录重定向"
+		risk.add(55, "用户启动目录指向网络路径，未访问目标")
+	}
+	if _, n, _ := risk.result(); n > 0 {
+		item := newPersistItem(cat, row.Name, row.Value, row.Location, row.User)
+		risk.merge(item.RiskScore, item.RiskReasons)
+	}
+	return cat, risk
+}

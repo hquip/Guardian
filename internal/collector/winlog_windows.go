@@ -49,10 +49,12 @@ type rawWinEvent struct {
 // CollectEventLogs 审计 Windows 事件日志，提取攻击者高相关的关键事件并评分。
 // 读取安全日志通常需要管理员权限；无权限时静默返回已能读到的部分（或空）。
 func CollectEventLogs(days int) []EventLogItem {
-	return collectEventLogs(runWinEventQuery(days), CollectUSBHistory, CollectRecycleBin, psLoggingNotice)
+	return collectEventLogs(runWinEventQuery(days), func() []EventLogItem {
+		return CollectExtendedWinEventLogs(days)
+	}, CollectUSBHistory, CollectRecycleBin, psLoggingNotice)
 }
 
-func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLogItem, loggingNotice func(int) (EventLogItem, bool)) []EventLogItem {
+func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func() []EventLogItem, loggingNotice func(int) (EventLogItem, bool)) []EventLogItem {
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
 		byID[e.ID] = append(byID[e.ID], e)
@@ -197,6 +199,7 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 	// 入口命令往往干净得像正常运维（powershell -File update.ps1），恶意逻辑全在脚本体内。
 	out = append(out, wlDetectScriptBlock(byID[psEventScriptBlock])...)
 
+	out = append(out, extended()...)
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore

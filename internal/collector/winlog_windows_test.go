@@ -11,13 +11,14 @@ func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
 		raw  []rawWinEvent
 		want []string
 	}{
-		{"missing query result", nil, []string{"USB", "Recycle Bin", "Logging notice"}},
-		{"empty query result", []rawWinEvent{}, []string{"USB", "Recycle Bin", "Logging notice"}},
-		{"logged event", []rawWinEvent{{ID: 1102, Channel: "Security"}}, []string{"Security", "USB", "Recycle Bin", "Logging notice"}},
+		{"missing query result", nil, []string{"Extended", "USB", "Recycle Bin", "Logging notice"}},
+		{"empty query result", []rawWinEvent{}, []string{"Extended", "USB", "Recycle Bin", "Logging notice"}},
+		{"logged event", []rawWinEvent{{ID: 1102, Channel: "Security"}}, []string{"Security", "Extended", "USB", "Recycle Bin", "Logging notice"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			items := collectEventLogs(tt.raw,
+				func() []EventLogItem { return []EventLogItem{{Channel: "Extended"}} },
 				func() []EventLogItem { return []EventLogItem{{Channel: "USB"}} },
 				func() []EventLogItem { return []EventLogItem{{Channel: "Recycle Bin"}} },
 				func(found int) (EventLogItem, bool) {
@@ -39,7 +40,7 @@ func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
 
 func TestCollectEventLogsNoFindings(t *testing.T) {
 	empty := func() []EventLogItem { return nil }
-	items := collectEventLogs(nil, empty, empty, func(int) (EventLogItem, bool) { return EventLogItem{}, false })
+	items := collectEventLogs(nil, empty, empty, empty, func(int) (EventLogItem, bool) { return EventLogItem{}, false })
 	if items == nil || len(items) != 0 {
 		t.Fatalf("want a non-nil empty slice, got %#v", items)
 	}
