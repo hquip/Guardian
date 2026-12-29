@@ -75,6 +75,27 @@ func TestCloudPostureBucketExposure(t *testing.T) {
 	}
 }
 
+func TestCloudPostureHuaweiMultiport(t *testing.T) {
+	for _, tc := range []struct{ multiport, want string }{
+		{"443", ""},
+		{"80,443", ""},
+		{"22-23,8080", "敏感端口 22"},
+		{"bad-value", ""},
+	} {
+		t.Run(tc.multiport, func(t *testing.T) {
+			items, _ := importPostureTest(t, `{"security_group_rules":[{"direction":"ingress","protocol":"tcp",
+				"remote_ip_prefix":"::/0","multiport":"`+tc.multiport+`"}]}`)
+			if tc.want == "" {
+				if len(items) != 0 {
+					t.Fatalf("unexpected findings: %+v", items)
+				}
+			} else if len(items) != 1 || !strings.Contains(items[0].Detail, tc.want) {
+				t.Fatalf("unexpected findings: %+v", items)
+			}
+		})
+	}
+}
+
 func TestCloudPostureEmptyMalformedAndFindingLimit(t *testing.T) {
 	items, source := importPostureTest(t, `{"SecurityGroups":[],"Buckets":[]}`)
 	if len(items) != 0 || source.Status != SourceRead {

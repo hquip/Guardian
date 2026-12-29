@@ -150,7 +150,7 @@ func cloudPosturePorts(rule cloudAuditObject) string {
 	default:
 		return ""
 	}
-	port := rule.text("PortRange", "Port")
+	port := rule.text("Multiport", "PortRange", "Port")
 	if port == "" {
 		first, last := rule.text("FromPort", "PortRangeMin"), rule.text("ToPort", "PortRangeMax")
 		if first == "" || last == "" {
