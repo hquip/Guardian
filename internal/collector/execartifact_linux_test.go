@@ -42,3 +42,23 @@ func TestLinuxFileExecutionArtifacts(t *testing.T) {
 	}
 	t.Fatal(tr.List())
 }
+
+func TestProcessAccountingCommandColumn(t *testing.T) {
+	for _, tt := range []struct {
+		line, name string
+	}{
+		{"acct marker            ubuntu   __         0.00 secs Tue Dec 29 09:15", "acct marker"},
+		{"sudo             S     ubuntu   __         0.00 secs Tue Dec 29 09:15", "sudo"},
+		{"", ""},
+		{"truncated", ""},
+	} {
+		got := processAccountingArtifacts([]byte(tt.line))
+		if tt.name == "" {
+			if len(got) != 0 {
+				t.Errorf("line %q produced artifacts: %+v", tt.line, got)
+			}
+		} else if len(got) != 1 || got[0].Name != tt.name || got[0].Detail != tt.line {
+			t.Errorf("line %q produced artifacts: %+v, want command %q", tt.line, got, tt.name)
+		}
+	}
+}

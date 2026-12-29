@@ -148,3 +148,25 @@ func TestAuditFindingTimePreservesTimelineInstant(t *testing.T) {
 		t.Fatalf("timeline = %+v, want Unix time %d", timeline, at.Unix())
 	}
 }
+
+func TestEnrichedAuditAuthenticationResult(t *testing.T) {
+	for _, tt := range []struct {
+		result string
+		want   int
+	}{
+		{"failed", 1},
+		{"success", 0},
+		{"", 0},
+	} {
+		t.Run(tt.result, func(t *testing.T) {
+			event := &auditEvent{at: time.Unix(1798535756, 297000000)}
+			line := `type=USER_AUTH msg=audit(1798535756.297:218): pid=22502 uid=1000 msg='op=PAM:authentication acct="root" exe="/usr/bin/su" res=` +
+				tt.result + "'\x1d" + `UID="ubuntu" AUID="unset"`
+			event.addRecord("USER_AUTH", line)
+			findings := auditLogFindings([]*auditEvent{event}, SourceScope{})
+			if len(findings) != tt.want || (tt.want != 0 && findings[0].Category != "认证失败") {
+				t.Fatalf("result %q produced findings: %+v", event.user["res"], findings)
+			}
+		})
+	}
+}

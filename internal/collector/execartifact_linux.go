@@ -32,11 +32,20 @@ func CollectExecArtifacts() []ExecArtifactItem {
 			continue
 		}
 		data := collectLinuxCommand(scope, path, 256<<10, "lastcomm", "-f", path)
-		for _, line := range strings.Split(string(data), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) > 0 {
-				out = append(out, ExecArtifactItem{Source: "process accounting", Name: fields[0], Detail: line, RiskLevel: RiskInfo})
-			}
+		out = append(out, processAccountingArtifacts(data)...)
+	}
+	return out
+}
+
+func processAccountingArtifacts(data []byte) []ExecArtifactItem {
+	const commandWidth = 16 // GNU lastcomm prints the kernel command name in a fixed-width column.
+	var out []ExecArtifactItem
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if len(line) <= commandWidth {
+			continue
+		}
+		if name := strings.TrimSpace(line[:commandWidth]); name != "" {
+			out = append(out, ExecArtifactItem{Source: "process accounting", Name: name, Detail: line, RiskLevel: RiskInfo})
 		}
 	}
 	return out

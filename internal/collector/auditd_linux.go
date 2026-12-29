@@ -252,6 +252,7 @@ func decodeAuditValue(raw string) string {
 }
 
 func (e *auditEvent) addRecord(kind, line string) {
+	line, _, _ = strings.Cut(line, "\x1d")
 	fields := map[string]string{}
 	for _, field := range auditField.FindAllStringSubmatch(line, -1) {
 		fields[field[1]] = strings.TrimSuffix(field[2], "'")
