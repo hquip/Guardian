@@ -33,7 +33,7 @@ import (
 // 与 coverageDims 对上，三处任何一处敲错一个字，缺口声明就会挂到一个不存在的片段上，
 // 而这种错编译器不会报，测试也未必发现——报告照样渲染，只是说了句没意义的话。
 const (
-	dimPersist = "自启/持久化"
+	dimPersist = DimPersistence
 
 	partHiddenProcs = "隐藏进程"
 	partRootkit     = "Rootkit 检查"
@@ -43,9 +43,9 @@ const (
 	// （rescan.go）会各 runPart 一遍。两处必须是同一份名字：敲错一个字不会编译失败，
 	// 只会让快速路径的超时记录挂到一个覆盖清单不认识的维度上——那条记录于是没人
 	// 消费，界面把「没查完」照旧显示成「已执行 N 条」，正好是超时声明要防的那件事。
-	dimFileTimeline = "文件时间线"
-	dimLogAudit     = "日志审计"
-	dimWebLog       = "Web 访问日志"
+	dimFileTimeline = DimFileTimeline
+	dimLogAudit     = DimLogAudit
+	dimWebLog       = DimWebLog
 
 	partFileWalk    = "文件遍历"
 	partSysLog      = "系统日志"
