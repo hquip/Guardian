@@ -340,8 +340,8 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 				add("ADCS", service.Name, service.DN, "", 65, reason)
 			}
 		}
-		if service.LocalIIS && !hasHTTP && httpsHost != "" && service.WindowsAuthEnabled != nil && *service.WindowsAuthEnabled && epaMissing {
-			add("ADCS", service.Name, service.DN, "", 35, "IIS HTTPS 注册端点（"+httpsHost+"）启用了 Windows 身份验证，但未配置扩展保护（EPA）")
+		if service.LocalIIS && !hasHTTP && httpsHost != "" && service.WindowsAuthEnabled != nil && *service.WindowsAuthEnabled && epa != "require" {
+			add("ADCS", service.Name, service.DN, "", 35, "IIS HTTPS 注册端点（"+httpsHost+"）启用了 Windows 身份验证，但未强制执行扩展保护（EPA）")
 		}
 	}
 	return items, statuses

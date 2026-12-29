@@ -206,6 +206,7 @@ func TestADCSWritePermissionsAndIISAuthentication(t *testing.T) {
 			{Name: "HTTP auth disabled", Endpoints: []string{http}, LocalIIS: true, WindowsAuthEnabled: deny},
 			{Name: "HTTP auth unknown", Endpoints: []string{http}, LocalIIS: true},
 			{Name: "HTTPS no EPA", Endpoints: []string{https}, LocalIIS: true, WindowsAuthEnabled: allow},
+			{Name: "HTTPS EPA accepted", Endpoints: []string{https}, LocalIIS: true, WindowsAuthEnabled: allow, ExtendedProtection: "Accept"},
 			{Name: "HTTPS auth unknown", Endpoints: []string{https}, LocalIIS: true},
 			{Name: "HTTPS EPA required", Endpoints: []string{https}, LocalIIS: true, WindowsAuthEnabled: allow, ExtendedProtection: "Require"},
 		},
@@ -213,7 +214,7 @@ func TestADCSWritePermissionsAndIISAuthentication(t *testing.T) {
 	want := map[string]string{
 		"Writable template": "ESC4", "Writable CA object": "remote.example.test",
 		"HTTP no EPA": "未配置扩展保护", "HTTP auth unknown": "Windows 身份验证状态未知",
-		"HTTP EPA accepted": "扩展保护未强制执行", "HTTPS no EPA": "HTTPS",
+		"HTTP EPA accepted": "扩展保护未强制执行", "HTTPS no EPA": "未强制执行扩展保护", "HTTPS EPA accepted": "未强制执行扩展保护",
 	}
 	for _, item := range adTestFindings(t, snap) {
 		reason, ok := want[item.Name]
@@ -222,7 +223,7 @@ func TestADCSWritePermissionsAndIISAuthentication(t *testing.T) {
 		}
 		delete(want, item.Name)
 		risk := RiskHigh
-		if item.Name == "HTTPS no EPA" {
+		if item.Name == "HTTPS no EPA" || item.Name == "HTTPS EPA accepted" {
 			risk = RiskMedium
 		}
 		if item.RiskLevel != risk {
