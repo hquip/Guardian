@@ -462,11 +462,25 @@ if ($snapshot.DC) {
         $reader = [Xml.XmlReader]::Create($file, $settings)
         try { $iis = [Xml.XmlDocument]::new(); $iis.Load($reader) }
         finally { $reader.Dispose() }
+        $accessPath = 'system.webServer/security/access/@sslFlags'
+        $rootSslFlags = $iis.SelectSingleNode("/configuration/$accessPath").Value
+        $locationSslFlags = @{}
+        foreach ($location in $iis.SelectNodes("/configuration/location[$accessPath]")) {
+            $flags = $location.SelectSingleNode($accessPath).Value
+            if (-not [string]::IsNullOrWhiteSpace($flags)) {
+                $locationSslFlags[$location.GetAttribute('path').TrimEnd('/')] = $flags
+            }
+        }
         foreach ($site in $iis.SelectNodes('/configuration/system.applicationHost/sites/site')) {
+            $siteName = $site.GetAttribute('name')
             foreach ($application in $site.SelectNodes('application')) {
                 $path = $application.GetAttribute('path')
                 if ($path -notmatch '^/certsrv/?$|_CES_[^/]+/?$') { continue }
                 $source.Count++
+                $sslFlags = $locationSslFlags[($siteName + $path).TrimEnd('/')]
+                if (-not $sslFlags) { $sslFlags = $locationSslFlags[$siteName] }
+                if (-not $sslFlags) { $sslFlags = $rootSslFlags }
+                if (($sslFlags -split '\s*,\s*').Trim() -contains 'Ssl') { continue }
                 $endpoints = @(foreach ($binding in $site.SelectNodes('bindings/binding[@protocol="http"]')) {
                     if ($binding.GetAttribute('bindingInformation') -match '^.*:(\d+):(.*)$') {
                         $port = $Matches[1]
@@ -475,7 +489,7 @@ if ($snapshot.DC) {
                         "http://${hostname}:${port}$path"
                     }
                 })
-                $snapshot.Services.Add(@{Name = $site.GetAttribute('name'); DN = $file; Endpoints = $endpoints})
+                $snapshot.Services.Add(@{Name = $siteName; DN = $file; Endpoints = $endpoints})
             }
         }
         if ($source.Count -eq 0) { $source.State = 'absent' }
