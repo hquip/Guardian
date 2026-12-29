@@ -147,14 +147,7 @@ func collectScheduledTasks() []PersistenceItem {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
-		cmd := strings.TrimSpace(t.Actions.Exec[0].Command + " " + t.Actions.Exec[0].Arguments)
-
-		_, suspicious := matchAny(strings.ToLower(cmd), append(append([]string{}, suspiciousCmd...), minerNames...))
-		isMS := strings.HasPrefix(strings.ToLower(rel), "microsoft"+string(os.PathSeparator))
-		if isMS && !suspicious && !inTempDir(cmd) {
-			return nil // 跳过微软内置任务，聚焦第三方/异常项
-		}
-		out = append(out, newPersistItem("计划任务", rel, cmd, path, ""))
+		out = append(out, scoreWinTaskActions(t.Actions.Exec, rel, path)...)
 		return nil
 	})
 	return out

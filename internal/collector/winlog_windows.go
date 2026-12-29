@@ -49,9 +49,6 @@ type rawWinEvent struct {
 // 读取安全日志通常需要管理员权限；无权限时静默返回已能读到的部分（或空）。
 func CollectEventLogs(days int) []EventLogItem {
 	raw := runWinEventQuery(days)
-	if len(raw) == 0 {
-		return []EventLogItem{}
-	}
 
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
@@ -169,6 +166,7 @@ func CollectEventLogs(days int) []EventLogItem {
 	// 入口命令往往干净得像正常运维（powershell -File update.ps1），恶意逻辑全在脚本体内。
 	out = append(out, wlDetectScriptBlock(byID[psEventScriptBlock])...)
 
+	out = append(out, CollectExtendedWinEventLogs(days)...)
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
