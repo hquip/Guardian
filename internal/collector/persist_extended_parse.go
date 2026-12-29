@@ -118,8 +118,11 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 				continue
 			}
 			value = "指纹=" + row.Thumbprint + "；签发者=" + row.Issuer
+			if hit := winInterceptionRoot(row.Subject, row.Issuer); hit != "" {
+				risk.add(80, "根证书名称命中已知不安全或可用于 TLS 拦截的 CA 特征: "+hit+"；请核对指纹和授权")
+			}
 			if row.KnownRoot {
-				continue
+				break
 			}
 			if row.PublicRoot {
 				risk.add(15, "非 Microsoft AuthRoot 清单中的根证书，需核对组织信任基线")
@@ -162,6 +165,16 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 		}
 	}
 	return out
+}
+
+func winInterceptionRoot(subject, issuer string) string {
+	for _, name := range []string{"superfish", "edellroot", "dsdtestprovider", "do_not_trust_fiddlerroot",
+		"portswigger", "burp suite", "charles proxy", "mitmproxy", "proxyman", "privdog"} {
+		if strings.Contains(strings.ToLower(subject), name) || strings.Contains(strings.ToLower(issuer), name) {
+			return name
+		}
+	}
+	return ""
 }
 
 func winPersistItemName(row winPersistRecord) string {
