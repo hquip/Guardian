@@ -356,6 +356,9 @@ func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string
 					site = child
 				}
 				if len(words) >= 2 && words[0] == "location" {
+					child := new(middlewareSite)
+					site.sites = append(site.sites, child)
+					site = child
 					p := words[len(words)-1]
 					mount = "-"
 					if strings.HasPrefix(p, "/") && (len(words) == 2 || words[1] == "^~" || words[1] == "=") {
@@ -415,7 +418,7 @@ func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string
 				}
 			case "root", "documentroot":
 				start := len(r.roots)
-				if nginx && mount != "" {
+				if nginx && mount != "" && mount != "/" {
 					if strings.HasPrefix(mount, "/") {
 						if path := middlewarePath(*base, value); path != "" {
 							r.root(path, strings.TrimPrefix(mount, "/"), mount)
@@ -770,7 +773,7 @@ func (r *middlewareReader) readIISWebServer(c middlewareConfig, web iisWebServer
 		r.directive(c, "isapiFilters", iisPath(f.Path))
 	}
 	for _, rule := range web.Restrictions {
-		if rule.Allowed == "" || strings.EqualFold(rule.Allowed, "true") {
+		if strings.EqualFold(rule.Allowed, "true") {
 			r.directive(c, "isapiCgiRestriction", iisPath(rule.Path))
 		}
 	}

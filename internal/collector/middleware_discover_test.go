@@ -107,6 +107,44 @@ func TestDiscoverMiddlewareConfigs(t *testing.T) {
 	}
 }
 
+func TestDiscoverMiddlewareNginxLocationAccessLogKeepsInheritedServerLog(t *testing.T) {
+	dir := t.TempDir()
+	config := middlewareFixture(t, dir, "nginx.conf", `
+		http {
+			access_log inherited.log;
+			server {
+				root site;
+				location /admin/ { root private; access_log admin.log; }
+			}
+		}
+	`)
+	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: config}}, SourceScope{})
+	serverRoot := middlewareRoot{filepath.Join(dir, "site"), ""}
+	locationRoot := middlewareRoot{filepath.Join(dir, "private", "admin"), "/admin"}
+	inherited := d.AccessLogRoots[webLogPathKey(filepath.Join(dir, "inherited.log"))]
+	if !slices.Contains(inherited, serverRoot) || slices.Contains(inherited, locationRoot) {
+		t.Errorf("inherited log should bind the server root but not the location override: %+v", inherited)
+	}
+	if location := d.AccessLogRoots[webLogPathKey(filepath.Join(dir, "admin.log"))]; !slices.Contains(location, locationRoot) {
+		t.Errorf("location log should bind the location root: %+v", location)
+	}
+}
+
+func TestDiscoverMiddlewareNginxSlashLocationRoot(t *testing.T) {
+	dir := t.TempDir()
+	config := middlewareFixture(t, dir, "nginx.conf", `
+		http { server { access_log access.log; location / { root site; } } }
+	`)
+	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: config}}, SourceScope{})
+	root := middlewareRoot{filepath.Join(dir, "site"), ""}
+	if !slices.Contains(d.roots, root) {
+		t.Errorf("location / root missing from discovered webroots: %+v", d.roots)
+	}
+	if bound := d.AccessLogRoots[webLogPathKey(filepath.Join(dir, "access.log"))]; !slices.Contains(bound, root) {
+		t.Errorf("location / root missing from inherited log binding: %+v", bound)
+	}
+}
+
 func TestDiscoverMiddlewareReportsMissingInvalidAndOversizedSources(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing.conf")

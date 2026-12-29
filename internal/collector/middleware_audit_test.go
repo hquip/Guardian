@@ -21,7 +21,8 @@ func TestMiddlewareAuditIISHandlersRestrictionsAndTraceLogs(t *testing.T) {
 		 <site id="3"><traceFailedRequestsLogging enabled="false" directory="%windir%/disabled"/></site>
 		</sites></system.applicationHost><system.webServer>
 		 <security><isapiCgiRestriction><add path="custom/enabled.dll" allowed="true"/><add path="custom/omitted.dll"/>
-		 <add path="custom/disabled.dll" allowed="false"/></isapiCgiRestriction></security>
+		 <add path="custom/enabled-uppercase.dll" allowed="TRUE"/><add path="custom/disabled.dll" allowed="false"/>
+		 </isapiCgiRestriction></security>
 		 <handlers><add scriptProcessor="%windir%/custom/php-cgi.exe|-arg"/><add modules="StaticFileModule"/></handlers>
 		</system.webServer><location path="example"><system.webServer>
 		 <handlers><add scriptProcessor="custom/local.dll"/></handlers>
@@ -36,7 +37,7 @@ func TestMiddlewareAuditIISHandlersRestrictionsAndTraceLogs(t *testing.T) {
 	if !slices.Equal(d.errorLogs, expectedLogs) {
 		t.Errorf("trace logs = %q, want %q", d.errorLogs, expectedLogs)
 	}
-	want := map[string]bool{"enabled.dll": true, "omitted.dll": true, "php-cgi.exe": true, "local.dll": true}
+	want := map[string]bool{"enabled.dll": true, "enabled-uppercase.dll": true, "php-cgi.exe": true, "local.dll": true}
 	for _, it := range auditMiddleware(d) {
 		base := filepath.Base(it.Command)
 		if !want[base] || it.Location != config {
