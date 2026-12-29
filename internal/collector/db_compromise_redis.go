@@ -195,15 +195,16 @@ func (d *dbCheck) redisRuntime() {
 		}
 	}
 	source = "redis-cli: MODULE LIST"
-	if output, ok := d.cli(source, names, []string{"-h", "127.0.0.1", "-p", "6379", "--json", "MODULE", "LIST"}, drop); ok {
-		var modules []json.RawMessage
-		if json.Unmarshal([]byte(output), &modules) != nil {
+	address := []string{"-h", "127.0.0.1", "-p", "6379"}
+	if output, ok := d.cliWithFallback(source, names, append(address, "--json", "MODULE", "LIST"), drop,
+		"--json", append(address, "--csv", "MODULE", "LIST")); ok {
+		modules, valid := redisModuleList(output)
+		if !valid {
 			d.src.NoPermission(source, "客户端返回了无法识别的模块列表")
 			return
 		}
 		d.src.Read(source, len(modules), "")
-		for _, module := range modules {
-			info := redisModuleInfo(module)
+		for _, info := range modules {
 			if info.Path != "" {
 				d.redisModule(source, `"`+info.Path+`"`)
 			} else if info.Name != "" {
@@ -226,6 +227,33 @@ func redisInfo(output string) map[string]string {
 type redisModuleMetadata struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
+}
+
+var redisCSVModule = regexp.MustCompile(`(?:^|,)"name",("(?:[^"\\]|\\.)*"),"ver",[0-9]+(?:,"path",("(?:[^"\\]|\\.)*"))?`)
+
+func redisModuleList(output string) ([]redisModuleMetadata, bool) {
+	output = strings.TrimSpace(output)
+	if output == "" {
+		return nil, true
+	}
+	var raw []json.RawMessage
+	if json.Unmarshal([]byte(output), &raw) == nil {
+		modules := make([]redisModuleMetadata, 0, len(raw))
+		for _, module := range raw {
+			modules = append(modules, redisModuleInfo(module))
+		}
+		return modules, true
+	}
+	var modules []redisModuleMetadata
+	for _, match := range redisCSVModule.FindAllStringSubmatch(output, -1) {
+		name, err := strconv.Unquote(match[1])
+		if err != nil {
+			continue
+		}
+		path, _ := strconv.Unquote(match[2])
+		modules = append(modules, redisModuleMetadata{Name: name, Path: path})
+	}
+	return modules, len(modules) > 0
 }
 
 func redisModuleInfo(raw json.RawMessage) redisModuleMetadata {

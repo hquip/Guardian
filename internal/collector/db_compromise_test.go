@@ -175,6 +175,30 @@ func TestDBRedisModuleResponseFormats(t *testing.T) {
 	}
 }
 
+func TestDBRedisLegacyModuleList(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture client is a POSIX shell script")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	path := dbFixture(t, filepath.Join(dir, "redis-cli"), `#!/bin/sh
+case "$*" in
+*"--json MODULE LIST") printf "Unrecognized option or bad number of args for: '--json'\n" >&2; exit 1 ;;
+*"--csv MODULE LIST") printf '"name","search","ver",10202,"name","fixture","ver",2,"path","/tmp/x.so","args",\n' ;;
+*) exit 1 ;;
+esac
+`)
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	items, statuses := dbCheckFixture(t, "Redis", (*dbCheck).redisRuntime)
+	dbAssertFindings(t, items, "已加载 MODULE", "可疑 MODULE")
+	dbAssertState(t, statuses, "redis-cli: MODULE LIST", SourceRead)
+	if modules, ok := redisModuleList("\n"); !ok || len(modules) != 0 {
+		t.Fatalf("expected empty Redis CSV list, got %v %v", modules, ok)
+	}
+}
+
 func TestDBRedisProtectedMode(t *testing.T) {
 	for _, tc := range []struct {
 		label, bind, protected string

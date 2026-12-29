@@ -333,6 +333,10 @@ func (b *dbOutput) Write(p []byte) (int, error) {
 }
 
 func (d *dbCheck) cli(source string, names, args, dropEnv []string) (string, bool) {
+	return d.cliWithFallback(source, names, args, dropEnv, "", nil)
+}
+
+func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, optionalFlag string, fallback []string) (string, bool) {
 	var path string
 	for _, name := range names {
 		if resolved, err := exec.LookPath(name); err == nil {
@@ -382,6 +386,8 @@ func (d *dbCheck) cli(source string, names, args, dropEnv []string) (string, boo
 	case stdout.hit || stderr.hit:
 		d.src.HitLimit(source, stdout.buf.Len(), "数据库客户端达到输出字节上限")
 		return "", false
+	case optionalFlag != "" && strings.Contains(failure, "unrecognized option") && strings.Contains(failure, optionalFlag):
+		return d.cli(source, names, fallback, dropEnv)
 	case strings.Contains(failure, "connection refused"),
 		strings.Contains(failure, "actively refused"),
 		strings.Contains(failure, "can't connect to local"),
@@ -400,7 +406,8 @@ func (d *dbCheck) cli(source string, names, args, dropEnv []string) (string, boo
 func dbClientError(line string) bool {
 	line = strings.TrimPrefix(line, "\"")
 	return strings.HasPrefix(line, "noauth ") || strings.HasPrefix(line, "noperm ") ||
-		strings.HasPrefix(line, "err ") || strings.HasPrefix(line, "(error)") || strings.HasPrefix(line, "error:")
+		strings.HasPrefix(line, "err ") || strings.HasPrefix(line, "(error)") || strings.HasPrefix(line, "error:") ||
+		strings.HasPrefix(line, "error,")
 }
 
 func (d *dbCheck) countFinding(source, name, reason string, score int, output string) {
