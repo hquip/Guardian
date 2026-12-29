@@ -205,3 +205,45 @@ func TestCorrelationsDeduplicateAuditAndTextCreations(t *testing.T) {
 		})
 	}
 }
+
+func TestCreationChainPreservesFractionalTimestamps(t *testing.T) {
+	const second = "2026-08-21T03:12:00"
+	for _, tt := range []struct {
+		name, audit, syslog, want string
+	}{
+		{"fractional audit", second + ".750Z", second + "Z", second + ".75Z"},
+		{"fractional syslog", second + "Z", second + ".750Z", second + ".75Z"},
+		{"untimed syslog", second + ".750Z", "", second + ".75Z"},
+		{"both whole-second", second + "Z", second + "Z", ""},
+		{"earlier audit beats later syslog", second + ".250Z", second + ".750Z", ""},
+		{"earlier syslog timestamp", second + "Z", second + ".250Z", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const loginAt = second + ".5Z"
+			r := &ScanResult{
+				EventLogs: []EventLogItem{
+					{Time: "2026-08-21T03:10:00Z", Channel: "btmp", Category: "失败登录来源(爆破)", Detail: "203.0.113.9 root 10 次"},
+					{Time: loginAt, Channel: "journald", Category: "SSH 登录成功", Detail: "Accepted publickey for root from 203.0.113.9 port 22"},
+					{Time: tt.audit, Channel: "auditd", Category: "新建用户", Detail: `acct="operator" addr=203.0.113.9 auid=0`},
+					{Time: tt.syslog, Channel: "auth.log", Category: "新建用户", Detail: "host useradd[42]: new user: name=operator"},
+				},
+				Accounts: []AccountItem{{Username: "root", UID: 0}},
+			}
+			for _, e := range CollectCorrelations(r) {
+				switch e.Category {
+				case "研判:爆破成功后新建用户(来源未确认)":
+					t.Fatalf("unexpected unconfirmed chain: %+v", e)
+				case "研判:爆破成功并新建后门账号":
+					if tt.want == "" || e.RiskScore != 90 || !strings.Contains(e.Detail, loginAt) ||
+						!strings.Contains(e.Detail, ": "+tt.want+" acct=") {
+						t.Fatalf("unexpected confirmed chain: %+v", e)
+					}
+					return
+				}
+			}
+			if tt.want != "" {
+				t.Fatal("missing confirmed creation chain")
+			}
+		})
+	}
+}

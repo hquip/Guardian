@@ -243,11 +243,16 @@ type creationEvent struct {
 	detail string
 }
 
+func (e creationEvent) sample() string {
+	return e.at.Format(time.RFC3339Nano) + " " + e.detail
+}
+
 func correlatedCreations(events []EventLogItem) []creationEvent {
 	type record struct {
 		creationEvent
 		channel, account string
 		duplicate        bool
+		preciseAt        time.Time
 	}
 	var records []record
 	auditByAccount := map[string][]int{}
@@ -276,7 +281,7 @@ func correlatedCreations(events []EventLogItem) []creationEvent {
 			auditByAccount[account] = append(auditByAccount[account], len(records))
 		}
 		records = append(records, record{
-			creationEvent: creationEvent{at, accountCreator(e.Detail), at.Format(time.RFC3339) + " " + e.Detail},
+			creationEvent: creationEvent{at, accountCreator(e.Detail), e.Detail},
 			channel:       e.Channel,
 			account:       account,
 		})
@@ -305,13 +310,21 @@ func correlatedCreations(events []EventLogItem) []creationEvent {
 		if audit.id.actor == "" && audit.id.auid == "" {
 			audit.id.actor, audit.id.auid = r.id.actor, r.id.auid
 		}
-		if audit.id != before {
-			audit.detail += fmt.Sprintf(" [%s: %s]", r.channel, r.detail)
+		useTimestamp := audit.at.Nanosecond() == 0 && r.at.Nanosecond() != 0 &&
+			(audit.preciseAt.IsZero() || distance < audit.preciseAt.Sub(audit.at).Abs())
+		if useTimestamp {
+			audit.preciseAt = r.at
+		}
+		if audit.id != before || useTimestamp {
+			audit.detail += fmt.Sprintf(" [%s: %s]", r.channel, r.sample())
 		}
 	}
 	var out []creationEvent
 	for _, r := range records {
 		if !r.duplicate {
+			if !r.preciseAt.IsZero() {
+				r.at = r.preciseAt
+			}
 			out = append(out, r.creationEvent)
 		}
 	}
@@ -375,7 +388,7 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 			}
 		}
 		if best >= 0 && len(created) < 3 {
-			created = append(created, "["+attribution.String()+"] "+creation.detail)
+			created = append(created, "["+attribution.String()+"] "+creation.sample())
 		}
 		if best >= 0 {
 			creations = append(creations, creation)
@@ -439,8 +452,8 @@ chain:
 			}
 			best = a.strength()
 			chainDetail = fmt.Sprintf("爆破来源 %s，目标账号 %q，爆破成立于 %s，登录成功于 %s；新建用户 [%s]: %s",
-				login.burst.identity.ip, login.burst.identity.user, login.burst.qualified.Format(time.RFC3339),
-				login.at.Format(time.RFC3339), a.String(), creation.detail)
+				login.burst.identity.ip, login.burst.identity.user, login.burst.qualified.Format(time.RFC3339Nano),
+				login.at.Format(time.RFC3339Nano), a.String(), creation.sample())
 			if best == 2 {
 				break chain
 			}
