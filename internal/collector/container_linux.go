@@ -3,104 +3,483 @@
 package collector
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
-// CollectContainers 容器取证（并入「自启/持久化」维度）：docker.sock 暴露、特权容器、危险挂载/命名空间共享。
+const containerCategory = "容器"
+
 func CollectContainers() []PersistenceItem {
 	src := SourceFor(DimPersistence, "服务端取证补全")
+	s := runtimeSources{src: src}
+	checks := []func() []PersistenceItem{
+		s.collectDocker, s.collectDockerOverlay, s.collectCRI, s.collectHostContainerArtifacts,
+		s.collectStaticPods, s.collectKubernetesAPI, s.collectKubernetesAudit,
+	}
+	results := make([]chan []PersistenceItem, len(checks))
+	for i, check := range checks {
+		results[i] = make(chan []PersistenceItem, 1)
+		go func() { results[i] <- check() }()
+	}
 	var out []PersistenceItem
-	foundSock := false
-	for _, sock := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
-		fi, err := os.Stat(sock)
-		if err != nil {
-			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
-				src.NoPermission(sock, err.Error())
-			}
-			continue
-		}
-		foundSock = true
-		src.Read(sock, 1, "")
-		mode := fi.Mode().Perm()
-		var r riskAccumulator
-		r.add(8, "存在 docker.sock（容器运行时控制面，能控它≈宿主 root）")
-		if mode&0o006 != 0 {
-			r.add(55, "docker.sock 对 other 可读写（任意用户可控 docker = 直接 root 提权）")
-		} else if mode&0o060 != 0 {
-			r.add(18, "docker.sock 对 group 可读写（该组成员可控 docker 提权，核实组成员）")
-		}
-		out = append(out, newPersist("容器", "docker.sock", mode.String(), sock, r))
-		break
+	for _, result := range results {
+		out = append(out, (<-result)...)
 	}
+	return out
+}
 
-	if _, err := exec.LookPath("docker"); err != nil {
-		if foundSock {
-			src.MissingDep("docker CLI", "发现 docker.sock 但未找到 docker 命令，无法检查容器配置")
-		} else {
-			src.NotFound("docker", "未发现 docker.sock 且未安装 docker 命令")
-		}
-		return out
+func (s runtimeSources) socket(name string) (*PersistenceItem, bool) {
+	fi, err := os.Stat(s.path(name))
+	if err != nil {
+		s.fileError(name, err)
+		return nil, false
 	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		s.src.NotFound(name, "路径不是 Unix socket")
+		return nil, false
+	}
+	s.src.Read(name, 1, "")
+	mode := fi.Mode().Perm()
+	var r riskAccumulator
+	r.add(8, "容器运行时控制面 socket")
+	if mode&0o002 != 0 {
+		r.add(55, "运行时 socket 对任意用户可写")
+	} else if mode&0o020 != 0 {
+		r.add(18, "运行时 socket 对组成员可写，核查组成员")
+	}
+	item := newPersist(containerCategory, filepath.Base(name), mode.String(), name, r)
+	return &item, true
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+func runtimeFinding(name, summary, location string, w runtimeWorkload) []PersistenceItem {
+	r := w.risk()
+	if len(r.reasons) == 0 {
+		return nil
+	}
+	return []PersistenceItem{newPersist(containerCategory, name, summary, location, r)}
+}
+
+func (s runtimeSources) collectDocker() (out []PersistenceItem) {
+	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "ps", "-q")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = err.Error()
+	foundSocket := false
+	for _, socket := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
+		if item, ok := s.socket(socket); ok {
+			out = append(out, *item)
+			foundSocket = true
+			break
 		}
-		low := strings.ToLower(errMsg)
-		switch {
-		case ctx.Err() != nil:
-			src.HitLimit("docker ps", 0, "docker ps 执行超时")
-		case strings.Contains(low, "permission denied") || strings.Contains(low, "access denied"):
-			src.NoPermission("docker ps", "无权限访问 Docker daemon："+errMsg)
-		default:
-			src.MissingDep("docker ps", "无法通过 docker CLI 查询容器："+errMsg)
-		}
-		return out
 	}
+	configuredEndpoint := os.Getenv("DOCKER_HOST") != "" || os.Getenv("DOCKER_CONTEXT") != ""
+	_, dockerLookupErr := exec.LookPath("docker")
+	docker := func(source string, args []string, parse func([]byte, bool) (int, bool, error)) {
+		if !foundSocket && !configuredEndpoint && errors.Is(dockerLookupErr, exec.ErrNotFound) {
+			s.src.NotFound(source, "未发现 docker.sock 且未安装 docker 命令")
+			return
+		}
+		s.command(ctx, source, "docker", args, parse)
+	}
+	known := make(map[string]bool)
+	privileged := make(map[string]bool)
+	add := func(c dockerArtifact, id, location string, hostConfigRead bool) {
+		if c.ID == "" {
+			c.ID = id
+		}
+		if hostConfigRead {
+			known[c.ID] = true
+		}
+		privileged[c.ID] = c.HostConfig.Privileged
+		name := strings.TrimPrefix(c.Name, "/")
+		if name == "" {
+			name = c.ID
+		}
+		out = append(out, runtimeFinding(name, fmt.Sprintf("%s (Docker: %s)", c.Config.Image, c.state()), location, c.workload())...)
+	}
+	var ids []string
+	docker("docker ps -a -q", []string{"ps", "-a", "-q"}, func(data []byte, partial bool) (int, bool, error) {
+		if partial {
+			return 0, false, nil
+		}
+		for _, id := range runtimeColumns(data, false) {
+			if runtimeID(id) {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > runtimeObjectLimit {
+			ids = ids[:runtimeObjectLimit]
+			return len(ids), true, nil
+		}
+		return len(ids), false, nil
+	})
+	for start := 0; start < len(ids); start += 32 {
+		if ctx.Err() != nil {
+			s.src.HitLimit("docker inspect", start, "容器清单采集超时")
+			break
+		}
+		end := min(start+32, len(ids))
+		source := fmt.Sprintf("docker inspect [%d-%d]", start+1, end)
+		docker(source, append([]string{"inspect", "--type", "container"}, ids[start:end]...), func(data []byte, partial bool) (int, bool, error) {
+			if partial {
+				return 0, false, nil
+			}
+			var items []dockerArtifact
+			if err := decodeRuntimeJSON(data, &items); err != nil {
+				return 0, false, err
+			}
+			for _, c := range items {
+				if c.ID != "" {
+					add(c, c.ID, source, true)
+				}
+			}
+			return len(items), false, nil
+		})
+	}
+	s.entries("/var/lib/docker/containers", runtimeObjectLimit, func(entry os.DirEntry) {
+		id := entry.Name()
+		if !entry.IsDir() || known[id] {
+			return
+		}
+		dir := filepath.Join("/var/lib/docker/containers", id)
+		config := filepath.Join(dir, "config.v2.json")
+		hostConfig := filepath.Join(dir, "hostconfig.json")
+		var c dockerArtifact
+		var h dockerHostConfig
+		configOK := s.jsonFile(config, &c)
+		hostOK := s.jsonFile(hostConfig, &h)
+		if hostOK {
+			c.HostConfig = h
+		}
+		if configOK || hostOK {
+			location := config
+			if !configOK {
+				location = hostConfig
+			}
+			add(c, id, location, hostOK)
+		}
+	})
+	docker("docker events (24h)", []string{"events", "--since", "24h", "--until", "0s", "--format", "{{json .}}"}, func(data []byte, partial bool) (int, bool, error) {
+		scanner := bufio.NewScanner(bytes.NewReader(data))
+		scanner.Buffer(make([]byte, 4096), runtimeFileLimit)
+		count := 0
+		var parseErr error
+		for scanner.Scan() {
+			if count == 4096 {
+				return count, true, parseErr
+			}
+			count++
+			if len(bytes.TrimSpace(scanner.Bytes())) == 0 {
+				continue
+			}
+			var e dockerEvent
+			if err := decodeRuntimeJSON(scanner.Bytes(), &e); err != nil {
+				parseErr = err
+				continue
+			}
+			id := e.Actor.ID
+			if id == "" {
+				id = e.ID
+			}
+			r := e.risk()
+			action := e.Action
+			if action == "" {
+				action = e.Status
+			}
+			if action == "create" && privileged[id] && (e.Type == "" || e.Type == "container") && r.score < 60 {
+				r.add(60, "Docker 创建事件关联当前特权容器配置")
+			}
+			if len(r.reasons) > 0 {
+				out = append(out, newPersist(containerCategory, "Docker "+strings.SplitN(action, ":", 2)[0], e.Actor.Attributes["name"], fmt.Sprintf("docker events / %s / %d", id, e.Time), r))
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			return count, true, err
+		}
+		return count, false, parseErr
+	})
+	return out
+}
 
-	ids := strings.Fields(stdout.String())
-	src.Read("docker ps", len(ids), "")
-	for _, id := range ids {
-		insp := strings.TrimSpace(runCmd("docker", "inspect", "-f",
-			"{{.Name}}|{{.Config.Image}}|{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{.HostConfig.NetworkMode}}|{{range .HostConfig.Binds}}{{.}},{{end}}", id))
-		if insp == "" {
+func (s runtimeSources) collectDockerOverlay() (out []PersistenceItem) {
+	const overlay = "/var/lib/docker/overlay2"
+	const entryLimit = 16384
+	remaining := entryLimit
+	limited := false
+	findingsLimited := false
+	s.entries(overlay, runtimeObjectLimit, func(layer os.DirEntry) {
+		if !layer.IsDir() || remaining <= 0 || findingsLimited {
+			return
+		}
+		diff := filepath.Join(overlay, layer.Name(), "diff")
+		info, err := os.Lstat(s.path(diff))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.fileError(diff, err)
+		}
+		if err != nil || !info.IsDir() {
+			return
+		}
+		s.walkRuntimeDir(diff, 8, &remaining, &limited, func(rel string, entry os.DirEntry) bool {
+			if findingsLimited {
+				return false
+			}
+			if entry.IsDir() {
+				return overlayRelevantDir(filepath.ToSlash(rel))
+			}
+			info, err := entry.Info()
+			if err != nil {
+				s.fileError(filepath.Join(diff, rel), err)
+				return false
+			}
+			r := overlayArtifactRisk(filepath.ToSlash(rel), info.Mode())
+			if r.score == 0 && info.Mode().IsRegular() && strings.HasPrefix(rel, "tmp/") {
+				name := filepath.Join(diff, rel)
+				f, err := s.open(name)
+				if err != nil {
+					s.fileError(name, err)
+					return false
+				}
+				var prefix [2]byte
+				n, err := io.ReadFull(f, prefix[:])
+				f.Close()
+				if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+					s.fileError(name, err)
+				}
+				if n == 2 && string(prefix[:]) == "#!" {
+					r.add(40, "overlay2 层的 /tmp 包含脚本")
+				}
+			}
+			if len(r.reasons) > 0 {
+				if len(out) == runtimeObjectLimit {
+					findingsLimited = true
+					return false
+				}
+				out = append(out, newPersist(containerCategory, "overlay2 敏感路径", rel, filepath.Join(diff, rel), r))
+			}
+			return false
+		})
+	})
+	if findingsLimited {
+		s.src.HitLimit(overlay+"/*/diff", len(out), "命中记录上限")
+	} else if limited || remaining == 0 {
+		s.src.HitLimit(overlay+"/*/diff", entryLimit-remaining, "遍历条目或深度上限")
+	} else if remaining < entryLimit {
+		s.src.Read(overlay+"/*/diff", entryLimit-remaining, "镜像层与容器可写层均可能存在，需核查归属")
+	}
+	return out
+}
+
+func (s runtimeSources) collectCRI() (out []PersistenceItem) {
+	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Second)
+	defer cancel()
+	for _, socket := range []string{"/run/containerd/containerd.sock", "/run/crio/crio.sock"} {
+		if item, ok := s.socket(socket); ok {
+			out = append(out, *item)
+		}
+	}
+	type result struct {
+		items []PersistenceItem
+		ids   map[string]bool
+	}
+	containerd := make(chan result, 1)
+	crio := make(chan result, 1)
+	go func() {
+		items, ids := s.collectCRICTL(ctx, "/run/containerd/containerd.sock")
+		containerd <- result{items, ids}
+	}()
+	go func() {
+		items, ids := s.collectCRICTL(ctx, "/run/crio/crio.sock")
+		crio <- result{items, ids}
+	}()
+	c := <-containerd
+	out = append(out, c.items...)
+	out = append(out, (<-crio).items...)
+	for _, ns := range []string{"k8s.io", "default"} {
+		listSource := "ctr -n " + ns + " containers ls"
+		base := []string{"--address", "/run/containerd/containerd.sock", "-n", ns, "containers"}
+		var ids []string
+		s.command(ctx, listSource, "ctr", append(append([]string(nil), base...), "ls", "-q"), func(data []byte, partial bool) (int, bool, error) {
+			if partial {
+				return 0, false, nil
+			}
+			ids = runtimeColumns(data, false)
+			if len(ids) > runtimeObjectLimit {
+				ids = ids[:runtimeObjectLimit]
+				return len(ids), true, nil
+			}
+			return len(ids), false, nil
+		})
+		for i, id := range ids {
+			if !runtimeID(id) || c.ids[id] {
+				continue
+			}
+			if ctx.Err() != nil {
+				s.src.HitLimit(listSource+" info", i, "容器清单采集超时")
+				break
+			}
+			source := "ctr -n " + ns + " containers info " + id
+			s.command(ctx, source, "ctr", append(append([]string(nil), base...), "info", id), func(data []byte, partial bool) (int, bool, error) {
+				if partial {
+					return 0, false, nil
+				}
+				var c ctrArtifact
+				if err := decodeRuntimeJSON(data, &c); err != nil {
+					return 0, false, err
+				}
+				name := c.Labels["io.kubernetes.container.name"]
+				if name == "" {
+					name = id
+				}
+				out = append(out, runtimeFinding(name, c.Image+" (containerd)", source, c.workload())...)
+				return 1, false, nil
+			})
+		}
+	}
+	return out
+}
+
+func (s runtimeSources) collectCRICTL(ctx context.Context, socket string) (out []PersistenceItem, known map[string]bool) {
+	known = make(map[string]bool)
+	base := []string{"--runtime-endpoint", "unix://" + socket}
+	listSource := "crictl ps -a (" + socket + ")"
+	var list runtimeList
+	s.command(ctx, listSource, "crictl", append(append([]string(nil), base...), "ps", "-a", "-o", "json"), func(data []byte, partial bool) (int, bool, error) {
+		if partial {
+			return 0, false, nil
+		}
+		if err := decodeRuntimeJSON(data, &list); err != nil {
+			return 0, false, err
+		}
+		if len(list.Containers) > runtimeObjectLimit {
+			list.Containers = list.Containers[:runtimeObjectLimit]
+			return len(list.Containers), true, nil
+		}
+		return len(list.Containers), false, nil
+	})
+	for i, listed := range list.Containers {
+		id := listed.ID
+		if !runtimeID(id) {
 			continue
 		}
-		f := strings.Split(insp, "|")
-		if len(f) < 6 {
-			continue
+		if ctx.Err() != nil {
+			s.src.HitLimit(listSource+" inspect", i, "容器清单采集超时")
+			break
 		}
-		name, image, priv, pidm, netm, binds := f[0], f[1], f[2], f[3], f[4], f[5]
-		var r riskAccumulator
-		if priv == "true" {
-			r.add(50, "特权容器(--privileged)，可直接逃逸到宿主 root")
+		source := "crictl inspect " + id + " (" + socket + ")"
+		s.command(ctx, source, "crictl", append(append([]string(nil), base...), "inspect", "-o", "json", id), func(data []byte, partial bool) (int, bool, error) {
+			if partial {
+				return 0, false, nil
+			}
+			var c criArtifact
+			if err := decodeRuntimeJSON(data, &c); err != nil {
+				return 0, false, err
+			}
+			known[id] = c.Info.RuntimeSpec != nil
+			name := c.Status.Metadata.Name
+			if name == "" {
+				name = id
+			}
+			out = append(out, runtimeFinding(name, c.Status.Image.Image+" ("+c.Status.State+")", source, c.workload())...)
+			return 1, false, nil
+		})
+	}
+	return out, known
+}
+
+func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []PersistenceItem) {
+	configSource := "/etc/docker/daemon.json"
+	var c dockerAPIConfig
+	s.jsonFile(configSource, &c)
+	added := map[string]bool{}
+	add := func(addr, source string, observed bool) {
+		if added[addr] {
+			return
 		}
-		if pidm == "host" {
-			r.add(30, "共享宿主 PID 命名空间(--pid=host)")
+		added[addr] = true
+		out = append(out, newPersist(containerCategory, "Docker TCP", addr, source, dockerEndpointRisk(addr, observed)))
+	}
+	var unitConfigs []dockerDaemonProcess
+	units := []string{"/etc/systemd/system/docker.service", "/usr/lib/systemd/system/docker.service", "/lib/systemd/system/docker.service"}
+	for _, dir := range []string{"/etc/systemd/system/docker.service.d", "/run/systemd/system/docker.service.d", "/usr/lib/systemd/system/docker.service.d", "/lib/systemd/system/docker.service.d"} {
+		s.entries(dir, 128, func(entry os.DirEntry) {
+			if strings.HasSuffix(entry.Name(), ".conf") && entry.Type().IsRegular() {
+				units = append(units, filepath.Join(dir, entry.Name()))
+			}
+		})
+	}
+	for _, name := range units {
+		s.file(name, 128<<10, func(data []byte) (int, error) {
+			flags := dockerUnitConfigs(string(data))
+			for _, d := range flags {
+				unitConfigs = append(unitConfigs, dockerDaemonProcess{source: name, config: d})
+			}
+			return len(flags), nil
+		})
+	}
+	usesConfig := func(d dockerAPIConfig) bool {
+		return d.ConfigFile == "" || filepath.Clean(d.ConfigFile) == configSource
+	}
+	if c.TLSVerify == nil {
+		haveProcess, verify, unverified := false, false, false
+		for _, d := range procs {
+			if usesConfig(d.config) {
+				haveProcess = true
+				verify = verify || d.config.verifiesTLS()
+				unverified = unverified || !d.config.verifiesTLS()
+			}
 		}
-		if netm == "host" {
-			r.add(15, "共享宿主网络(--net=host)")
+		if !haveProcess {
+			for _, d := range unitConfigs {
+				if usesConfig(d.config) && d.config.TLSVerify != nil {
+					verify = verify || d.config.verifiesTLS()
+					unverified = unverified || !d.config.verifiesTLS()
+				}
+			}
 		}
-		lb := strings.ToLower(binds)
-		if strings.Contains(lb, ":/host") || strings.Contains(binds, "/:/") || strings.Contains(lb, "docker.sock") || strings.HasPrefix(binds, "/:") {
-			r.add(45, "挂载宿主敏感路径(/ 或 docker.sock)，容器逃逸面: "+binds)
+		if verify && !unverified {
+			c.TLSVerify = &verify
 		}
-		if len(r.reasons) == 0 {
-			continue
+	}
+	verified := make(map[string]bool)
+	check := func(d dockerAPIConfig, source string) {
+		if d.TLSVerify == nil && usesConfig(d) {
+			d.TLSVerify = c.TLSVerify
 		}
-		out = append(out, newPersist("容器", strings.TrimPrefix(name, "/"), image+" priv="+priv+" pid="+pidm+" net="+netm, "docker", r))
+		if d.verifiesTLS() {
+			for _, addr := range d.tcpEndpoints() {
+				verified[addr] = true
+			}
+			return
+		}
+		for _, addr := range d.endpoints() {
+			add(addr, source, false)
+		}
+	}
+	check(c, configSource)
+	for _, d := range procs {
+		check(d.config, d.source)
+	}
+	for _, d := range unitConfigs {
+		check(d.config, d.source)
+	}
+	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		s.file(name, runtimeFileLimit, func(data []byte) (int, error) {
+			list := parseDockerListeners(string(data), binary.NativeEndian.Uint16([]byte{1, 0}) == 1)
+			for _, l := range list {
+				if !verified[l.address] {
+					add(l.address, name, true)
+				}
+			}
+			return len(list), nil
+		})
 	}
 	return out
 }
