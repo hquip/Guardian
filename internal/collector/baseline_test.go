@@ -28,3 +28,28 @@ func TestBaselineFingerprintsExcludeProcessCapabilities(t *testing.T) {
 		t.Fatalf("capability churn produced drift: added=%q removed=%q", added, removed)
 	}
 }
+
+func TestBaselineIgnoresOnlyLiveNFTCounters(t *testing.T) {
+	const legacy = `PERSIST|防火墙规则|inet filter/input|counter packets 12 bytes 220 accept comment "counter packets 1 bytes 2"`
+	rule := PersistenceItem{Category: "防火墙规则", Name: "inet filter/input",
+		Command: `counter packets 99 bytes 8250 accept comment "counter packets 1 bytes 2"`}
+	scan := ScanResult{Persistence: []PersistenceItem{rule}}
+	got := BaselineFingerprints(&scan)
+	want := []string{`PERSIST|防火墙规则|inet filter/input|counter accept comment "counter packets 1 bytes 2"`}
+	if !slices.Equal(got, want) {
+		t.Fatalf("fingerprints = %q, want %q", got, want)
+	}
+	if added, removed := DiffBaseline([]string{legacy}, got); len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("traffic produced drift: added=%q removed=%q", added, removed)
+	}
+	for _, command := range []string{
+		`counter packets 99 bytes 8250 drop comment "counter packets 1 bytes 2"`,
+		`counter packets 99 bytes 8250 accept comment "counter packets 8 bytes 2"`,
+		`accept comment "counter packets 1 bytes 2"`,
+	} {
+		scan.Persistence[0].Command = command
+		if added, removed := DiffBaseline([]string{legacy}, BaselineFingerprints(&scan)); len(added) != 1 || len(removed) != 1 {
+			t.Errorf("rule change %q did not produce drift: added=%q removed=%q", command, added, removed)
+		}
+	}
+}
