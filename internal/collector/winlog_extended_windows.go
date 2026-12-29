@@ -9,7 +9,11 @@ import (
 	"time"
 )
 
-const winExtLogsPerEvent = 250
+const (
+	winExtLogsPerEvent      = 250
+	winExtNTLMRawLimit      = 5000
+	winExtNTLMSuccessFilter = "Data[@Name='Status']='0x0' or Data[@Name='Status']='0x00000000'"
+)
 
 type winExtLogFilter struct {
 	system, eventData string
@@ -24,7 +28,7 @@ var winExtLogQueries = []struct {
 		{"EventID=4624", "Data[@Name='LogonType']='9'"},
 		{"EventID=4769", "Data[@Name='TicketEncryptionType']='0x17'"},
 		{"EventID=4769", "Data[@Name='TicketEncryptionType']!='0x17'"},
-		{"EventID=4776", "Data[@Name='Status']='0x0' or Data[@Name='Status']='0x00000000'"},
+		{"EventID=4776", winExtNTLMSuccessFilter},
 		{"EventID=4776", "Data[@Name='Status']!='0x0' and Data[@Name='Status']!='0x00000000'"},
 	}, winExtIDFilters(4768, 4771)...)},
 	{winExtLSM, winExtIDFilters(21, 22, 23, 24, 25)},
@@ -56,7 +60,7 @@ func CollectExtendedWinEventLogs(days int) []EventLogItem {
 	scope := SourceFor(DimLogAudit, "扩展事件日志")
 	var names []string
 	var body strings.Builder
-	fmt.Fprintf(&body, "$max=%d\n", winExtLogsPerEvent)
+	fmt.Fprintf(&body, "$max=%d\n$ntlmScanMax=%d\n", winExtLogsPerEvent, winExtNTLMRawLimit)
 	body.WriteString(`
 $channels=@(
 `)
@@ -75,7 +79,7 @@ $channels=@(
 			if filter.eventData != "" {
 				xpath += " and EventData[" + filter.eventData + "]"
 			}
-			fmt.Fprintf(&body, "'%s]'", strings.ReplaceAll(xpath, "'", "''"))
+			fmt.Fprintf(&body, "@{XPath='%s]';SkipMachine=$%t}", strings.ReplaceAll(xpath, "'", "''"), filter.eventData == winExtNTLMSuccessFilter)
 		}
 		body.WriteString(")}\n")
 	}
@@ -83,6 +87,7 @@ $channels=@(
 $results=@(foreach($channel in $channels){
     $name=$channel.Name
     $capped=$false
+    $rawCapped=$false
     $detail=''
     $state='read'
     $rows=New-Object 'System.Collections.Generic.List[object]'
@@ -92,15 +97,26 @@ $results=@(foreach($channel in $channels){
         foreach($filter in $channel.Filters){
             try {
                 $n=0
-                Get-WinEvent -LogName $name -FilterXPath $filter -MaxEvents ($max+1) -ErrorAction Stop | ForEach-Object {
-                    $n++
-                    if($n -gt $max){ $capped=$true; return }
+                $scanned=0
+                $scanMax=$max
+                if($filter.SkipMachine){ $scanMax=$ntlmScanMax }
+                Get-WinEvent -LogName $name -FilterXPath $filter.XPath -MaxEvents ($scanMax+1) -ErrorAction Stop | ForEach-Object {
+                    $scanned++
+                    if($scanned -gt $scanMax){
+                        $capped=$true
+                        if($filter.SkipMachine){ $rawCapped=$true }
+                        return
+                    }
+                    if($n -gt $max){ return }
                     $e=$_
                     $d=@{}
                     $x=[xml]$e.ToXml()
                     foreach($node in $x.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][@Name]")){
                         $d[$node.GetAttribute('Name')]=$node.InnerText
                     }
+                    if($filter.SkipMachine -and ([string]$d['TargetUserName']).Trim().EndsWith('$')){ return }
+                    $n++
+                    if($n -gt $max){ $capped=$true; return }
                     foreach($node in $x.SelectNodes("/*[local-name()='Event']/*[local-name()='UserData']//*[not(*)]")){
                         $d[$node.LocalName]=$node.InnerText
                     }
@@ -117,7 +133,11 @@ $results=@(foreach($channel in $channels){
             }
         }
     } catch { $state=SourceError $_; $detail=$_.FullyQualifiedErrorId }
-    if($capped -and $state -eq 'read'){ $state='incomplete'; $detail="每个查询最多读取 $max 条事件" }
+    if($capped -and $state -eq 'read'){
+        $state='incomplete'
+        $detail="每个查询最多保留 $max 条事件"
+        if($rawCapped){ $detail+="；NTLM 成功事件最多筛查 $ntlmScanMax 条原始记录" }
+    }
     [pscustomobject]@{Source=$name;State=$state;Detail=$detail;Rows=$rows.ToArray()}
 })
 $json=ConvertTo-Json -InputObject $results -Depth 6 -Compress
