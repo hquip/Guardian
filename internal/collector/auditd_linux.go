@@ -131,7 +131,7 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 			}
 			recordType, _, _ := strings.Cut(strings.TrimPrefix(line, "type="), " ")
 			switch recordType {
-			case "SYSCALL", "EXECVE", "CWD", "PATH", "PROCTITLE", "USER_AUTH", "USER_LOGIN", "USER_CMD":
+			case "SYSCALL", "EXECVE", "CWD", "PATH", "PROCTITLE", "USER_AUTH", "USER_LOGIN", "USER_CMD", "ADD_USER":
 			default:
 				return true
 			}
@@ -440,6 +440,10 @@ func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 				r.add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
 				cat = "可疑 execve"
 			}
+		}
+		if e.userType == "ADD_USER" && e.user["res"] == "success" {
+			r.add(40, "auditd 记录到新建用户")
+			cat = "新建用户"
 		}
 		if cat == "" && (e.user["res"] == "failed" || e.user["res"] == "failure") &&
 			(e.userType == "USER_AUTH" || e.userType == "USER_LOGIN") {

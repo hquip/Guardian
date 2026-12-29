@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -60,6 +61,8 @@ func (f failureTimes) bursts() []correlationFailure {
 var (
 	sshIdentity      = regexp.MustCompile(`(?i)(?:Failed \S+|Accepted \S+) for (?:invalid user )?(\S+) from (\S+)|Invalid user (\S+) from (\S+)`)
 	correlationField = regexp.MustCompile(`(?:^|[\s,])(?i:addr|rhost|ip|acct|ruser|user|actor|name)=("[^"]*"|[^\s,]+)`)
+	creationField    = regexp.MustCompile(`(?i)(?:^|[\s,])(?:['])?(addr|rhost|ip|actor|creator|by|auid)=("[^"]*"|'[^']*'|[^\s,]+)`)
+	sudoInvoker      = regexp.MustCompile(`(?:^|\s)sudo(?:\[\d+\])?:\s+(\S+)\s*:`)
 )
 
 func correlationIP(raw string) netip.Addr {
@@ -128,12 +131,13 @@ func correlationTime(event EventLogItem) time.Time {
 	return time.Time{}
 }
 
-func (b correlationFailure) matches(id loginIdentity, at time.Time, accountCreation bool) bool {
-	if at.IsZero() || at.Before(b.qualified) || at.Sub(b.last) > correlationWindow {
+func (b correlationFailure) inWindow(at time.Time) bool {
+	return !at.IsZero() && !at.Before(b.qualified) && at.Sub(b.last) <= correlationWindow
+}
+
+func (b correlationFailure) matches(id loginIdentity, at time.Time) bool {
+	if !b.inWindow(at) {
 		return false
-	}
-	if accountCreation {
-		return !b.identity.ip.IsValid() || !id.ip.IsValid() || b.identity.ip == id.ip
 	}
 	if b.identity.ip.IsValid() && id.ip.IsValid() {
 		return b.identity.ip == id.ip && (b.identity.user == "" || id.user == "" || b.identity.user == id.user)
@@ -142,6 +146,92 @@ func (b correlationFailure) matches(id loginIdentity, at time.Time, accountCreat
 		return b.identity.user == id.user
 	}
 	return false
+}
+
+type creationIdentity struct {
+	ip    netip.Addr
+	actor string
+	auid  string
+}
+
+func accountCreator(detail string) creationIdentity {
+	var id creationIdentity
+	for _, field := range creationField.FindAllStringSubmatch(detail, -1) {
+		value := strings.Trim(field[2], `"'`)
+		if value == "" || value == "?" || value == "unset" || value == "(null)" {
+			continue
+		}
+		switch strings.ToLower(field[1]) {
+		case "addr", "rhost", "ip":
+			if ip := correlationIP(value); ip.IsValid() {
+				id.ip = ip
+			}
+		case "auid":
+			if uid, err := strconv.ParseUint(value, 10, 32); err == nil && uid != 1<<32-1 {
+				id.auid = strconv.FormatUint(uid, 10)
+			}
+		default:
+			id.actor = value
+		}
+	}
+	if id.actor == "" {
+		if m := sudoInvoker.FindStringSubmatch(detail); m != nil {
+			id.actor = m[1]
+		}
+	}
+	return id
+}
+
+type creationAttribution struct {
+	ip, actor string
+}
+
+func (a creationAttribution) strength() int {
+	switch {
+	case a.ip != "" && a.actor != "":
+		return 2
+	case a.ip != "" || a.actor != "":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (a creationAttribution) String() string {
+	switch a.strength() {
+	case 2:
+		return fmt.Sprintf("来源 IP %s 与操作账号 %q 均匹配", a.ip, a.actor)
+	case 1:
+		if a.ip != "" {
+			return fmt.Sprintf("仅来源 IP %s 匹配；操作账号未确认", a.ip)
+		}
+		return fmt.Sprintf("仅操作账号 %q 匹配；来源 IP 未确认", a.actor)
+	default:
+		return "仅时间窗关联；来源 IP 和操作账号均未确认"
+	}
+}
+
+func (c creationIdentity) compare(id loginIdentity, accountUIDs map[string]string) (creationAttribution, bool) {
+	var a creationAttribution
+	if c.ip.IsValid() && id.ip.IsValid() {
+		if c.ip != id.ip {
+			return a, false
+		}
+		a.ip = c.ip.String()
+	}
+	if c.actor != "" && id.user != "" {
+		if c.actor != id.user {
+			return a, false
+		}
+		a.actor = c.actor
+	}
+	if uid := accountUIDs[id.user]; c.auid != "" && uid != "" {
+		if c.auid != uid {
+			return a, false
+		}
+		a.actor = id.user
+	}
+	return a, true
 }
 
 // CollectCorrelations 内置检测规则引擎（Sigma 式多条件关联）：跨「日志/登录会话/持久化/进程」维度
@@ -174,13 +264,19 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	}
 
 	var success, created []string
+	accountUIDs := make(map[string]string, len(r.Accounts))
+	for _, account := range r.Accounts {
+		if account.Username != "" && account.UID >= 0 {
+			accountUIDs[account.Username] = strconv.Itoa(account.UID)
+		}
+	}
 	type chainLogin struct {
 		at    time.Time
 		burst correlationFailure
 	}
 	type creationEvent struct {
 		at     time.Time
-		ip     netip.Addr
+		id     creationIdentity
 		detail string
 	}
 	var chainLogins []chainLogin
@@ -192,15 +288,40 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		if !newUser && !login {
 			continue
 		}
-		id, at := eventLoginIdentity(e.Detail), correlationTime(e)
+		at := correlationTime(e)
+		sample := at.Format(time.RFC3339) + " " + e.Detail
+		if newUser {
+			id := accountCreator(e.Detail)
+			best := -1
+			var attribution creationAttribution
+			for _, attempt := range brute {
+				if !attempt.inWindow(at) {
+					continue
+				}
+				if a, ok := id.compare(attempt.identity, accountUIDs); ok && a.strength() > best {
+					attribution, best = a, a.strength()
+				}
+				if best == 2 {
+					break
+				}
+			}
+			if best >= 0 && len(created) < 3 {
+				created = append(created, "["+attribution.String()+"] "+sample)
+			}
+			if best >= 0 {
+				creations = append(creations, creationEvent{at, id, sample})
+			}
+			continue
+		}
+		id := eventLoginIdentity(e.Detail)
 		var matched bool
 		var chainBurst correlationFailure
 		for _, attempt := range brute {
-			if !attempt.matches(id, at, newUser) {
+			if !attempt.matches(id, at) {
 				continue
 			}
 			matched = true
-			if newUser || !id.ip.IsValid() || id.user == "" {
+			if !id.ip.IsValid() || id.user == "" {
 				break
 			}
 			if id == attempt.identity && attempt.last.After(chainBurst.last) {
@@ -210,20 +331,11 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		if !matched {
 			continue
 		}
-		sample := at.Format(time.RFC3339) + " " + e.Detail
-		if login {
-			if len(success) < 3 {
-				success = append(success, sample)
-			}
-			if !chainBurst.last.IsZero() {
-				chainLogins = append(chainLogins, chainLogin{at, chainBurst})
-			}
+		if len(success) < 3 {
+			success = append(success, sample)
 		}
-		if newUser {
-			if len(created) < 3 {
-				created = append(created, sample)
-			}
-			creations = append(creations, creationEvent{at, id.ip, sample})
+		if !chainBurst.last.IsZero() {
+			chainLogins = append(chainLogins, chainLogin{at, chainBurst})
 		}
 	}
 	if len(success) > 0 {
@@ -233,24 +345,35 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	}
 	if len(created) > 0 {
 		add(75, "研判:疑似后门账号", "新建用户样本: "+strings.Join(created, "; "),
-			"爆破后 24 小时内出现新建用户，且可比较的来源 IP 一致——核实账号创建者和用途")
+			"爆破后 24 小时内出现新建用户；样本分别标注来源 IP 和操作账号的匹配情况")
 	}
+	best := -1
+	var chainDetail string
 chain:
 	for _, login := range chainLogins {
 		for _, creation := range creations {
 			sameWholeSecond := login.at.Nanosecond() == 0 && creation.at.Equal(login.at)
 			if (!sameWholeSecond && !creation.at.After(login.at)) || creation.at.Sub(login.at) > correlationWindow ||
-				creation.at.Sub(login.burst.last) > correlationWindow ||
-				(creation.ip.IsValid() && creation.ip != login.burst.identity.ip) {
+				creation.at.Sub(login.burst.last) > correlationWindow {
 				continue
 			}
-			add(90, "研判:爆破成功并新建后门账号",
-				fmt.Sprintf("爆破来源 %s，目标账号 %q，爆破成立于 %s，登录成功于 %s；新建用户: %s",
-					login.burst.identity.ip, login.burst.identity.user, login.burst.qualified.Format(time.RFC3339),
-					login.at.Format(time.RFC3339), creation.detail),
-				"同来源 IP 和账号的爆破与登录成功之后，在时间窗内出现新建用户——核实创建者和用途")
-			break chain
+			a, ok := creation.id.compare(login.burst.identity, accountUIDs)
+			if !ok || a.strength() <= best {
+				continue
+			}
+			best = a.strength()
+			chainDetail = fmt.Sprintf("爆破来源 %s，目标账号 %q，爆破成立于 %s，登录成功于 %s；新建用户 [%s]: %s",
+				login.burst.identity.ip, login.burst.identity.user, login.burst.qualified.Format(time.RFC3339),
+				login.at.Format(time.RFC3339), a.String(), creation.detail)
+			if best == 2 {
+				break chain
+			}
 		}
+	}
+	if best == 2 {
+		add(90, "研判:爆破成功并新建后门账号", chainDetail, "新建用户日志的来源 IP 和操作账号均匹配爆破后的登录")
+	} else if best >= 0 {
+		add(75, "研判:爆破成功后新建用户(来源未确认)", chainDetail, "尚未确认新建用户的来源 IP 和操作账号均匹配成功登录")
 	}
 	for _, p := range r.Persistence {
 		if p.Category == "反弹shell" {

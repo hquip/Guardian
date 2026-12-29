@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -157,7 +159,8 @@ func TestEvidenceNetNSSnapshot(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tr := NewSourceTracker()
 			calls := 0
-			data := evidenceNetNSSnapshot(tr.Scope("证据留存", "证据包"), func(scope SourceScope, source string, _ int64, binary string, args ...string) []byte {
+			var data strings.Builder
+			evidenceNamedNetNS(t.TempDir(), tr.Scope("证据留存", "证据包"), func(scope SourceScope, source string, _ int64, binary string, args ...string) []byte {
 				if binary != "ip" {
 					t.Fatalf("unexpected command: %q", binary)
 				}
@@ -171,9 +174,9 @@ func TestEvidenceNetNSSnapshot(t *testing.T) {
 				}
 				scope.NoPermission(source, "Operation not permitted")
 				return nil
-			})
-			if calls != tt.wantCalls || (len(data) > 0) != (calls > 0) {
-				t.Fatalf("calls=%d output=%q", calls, data)
+			}, &data, map[string]bool{})
+			if calls != tt.wantCalls || (data.Len() > 0) != (calls > 0) {
+				t.Fatalf("calls=%d output=%q", calls, data.String())
 			}
 			statuses := map[string]SourceState{}
 			for _, s := range tr.List() {
@@ -185,5 +188,77 @@ func TestEvidenceNetNSSnapshot(t *testing.T) {
 				t.Fatal(statuses)
 			}
 		})
+	}
+}
+
+func TestEvidenceProcNetNS(t *testing.T) {
+	root := t.TempDir()
+	for pid, inode := range map[string]string{
+		"self": "net:[1]", "10": "net:[1]", "20": "net:[2]", "30": "net:[3]",
+		"31": "net:[3]", "40": "net:[4]",
+	} {
+		dir := filepath.Join(root, pid, "ns")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(inode, filepath.Join(dir, "net")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, limit := range []int{1, 2} {
+		tr := NewSourceTracker()
+		seen := map[string]bool{"net:[2]": true}
+		got := evidenceProcNetNS(root, tr.Scope("证据留存", "证据包"), seen, limit)
+		want := []evidenceNetNSProcess{{"30", "net:[3]"}, {"40", "net:[4]"}}[:limit]
+		status := SourceRead
+		if limit == 1 {
+			status = SourceHitLimit
+		}
+		if sources := tr.List(); !slices.Equal(got, want) || len(sources) != 1 || sources[0].Status != status {
+			t.Fatalf("limit %d: got %v, sources %+v", limit, got, sources)
+		}
+	}
+	tr := NewSourceTracker()
+	if got := evidenceProcNetNS(t.TempDir(), tr.Scope("证据留存", "证据包"), map[string]bool{}, 2); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if got := tr.List(); len(got) != 1 || got[0].Status != SourceNotFound {
+		t.Fatal(got)
+	}
+}
+
+func TestEvidenceCaptureProcNetNS(t *testing.T) {
+	bin := t.TempDir()
+	for _, cmd := range []string{"ip", "ss"} {
+		if err := os.WriteFile(filepath.Join(bin, cmd), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	target, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	tr := NewSourceTracker()
+	calls := 0
+	evidenceCaptureProcNetNS("/proc", evidenceNetNSProcess{strconv.Itoa(os.Getpid()), target},
+		tr.Scope("证据留存", "证据包"), func(scope SourceScope, source string, _ int64, name string, args ...string) []byte {
+			calls++
+			if name != "nsenter" || len(args) < 3 || args[1] != "--" {
+				t.Fatalf("unexpected command: %s %v", name, args)
+			}
+			if got, err := os.Readlink(strings.TrimPrefix(args[0], "--net=")); err != nil || got != target {
+				t.Fatalf("pinned namespace = %q, %v", got, err)
+			}
+			return collectLinuxCommand(scope, source, 1024, name, args...)
+		}, &out)
+	if calls != 4 || !strings.Contains(out.String(), "ss -anp") || !strings.Contains(out.String(), target) {
+		t.Fatalf("calls=%d netns=%q", calls, out.String())
+	}
+	for _, source := range tr.List() {
+		if source.Status != SourceMissingDep {
+			t.Fatal(source)
+		}
 	}
 }

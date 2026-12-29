@@ -207,7 +207,7 @@ func (a *evidenceArchive) snapshots() error {
 	}{
 		{"proc_fds", evidenceProcSnapshot("/proc", "fd", a.scope, 8<<20, 32768)},
 		{"proc_maps", evidenceProcSnapshot("/proc", "maps", a.scope, 16<<20, 4096)},
-		{"netns", evidenceNetNSSnapshot(a.scope, collectLinuxCommand)},
+		{"netns", evidenceNetNSSnapshot("/proc", "/run/netns", a.scope, collectLinuxCommand)},
 	} {
 		if err := a.store("/snapshots/"+snapshot.name+".txt", snapshot.data, now); err != nil {
 			return err
@@ -322,7 +322,25 @@ func evidenceProcFDs(path string, scope SourceScope, out *strings.Builder, count
 	}
 }
 
-func evidenceNetNSSnapshot(scope SourceScope, run func(SourceScope, string, int64, string, ...string) []byte) []byte {
+type evidenceCommand func(SourceScope, string, int64, string, ...string) []byte
+
+var evidenceNetNSCommands = [][]string{
+	{"ss", "-anp"}, {"ip", "addr"},
+	{"ip", "-4", "route", "show", "table", "all"},
+	{"ip", "-6", "route", "show", "table", "all"},
+}
+
+func evidenceNetNSSnapshot(procRoot, namedRoot string, scope SourceScope, run evidenceCommand) []byte {
+	var out strings.Builder
+	seen := map[string]bool{}
+	evidenceNamedNetNS(namedRoot, scope, run, &out, seen)
+	for _, ns := range evidenceProcNetNS(procRoot, scope, seen, 16) {
+		evidenceCaptureProcNetNS(procRoot, ns, scope, run, &out)
+	}
+	return []byte(out.String())
+}
+
+func evidenceNamedNetNS(root string, scope SourceScope, run evidenceCommand, out *strings.Builder, seen map[string]bool) {
 	const list = "ip netns list"
 	const namespaces = "命名网络命名空间"
 	data := run(scope, list, 64<<10, "ip", "netns", "list")
@@ -332,42 +350,131 @@ func evidenceNetNSSnapshot(scope SourceScope, run func(SourceScope, string, int6
 				scope.NotFound(namespaces, "没有命名网络命名空间")
 			}
 		}
-		return nil
+		return
 	}
-	var out strings.Builder
-	seen := map[string]bool{}
-	_, ssErr := exec.LookPath("ss")
+	names := map[string]bool{}
 	lines := string(data)
 	lines = lines[:strings.LastIndexByte(lines, '\n')+1]
 	for ns := range strings.SplitSeq(lines, "\n") {
 		if i := strings.LastIndex(ns, " (id: "); i >= 0 && strings.HasSuffix(ns, ")") {
 			ns = ns[:i]
 		}
-		if ns == "" || seen[ns] {
+		if ns == "" || names[ns] {
 			continue
 		}
-		if len(seen) >= 16 {
-			scope.HitLimit(namespaces, len(seen), "命名网络命名空间数量上限")
-			return []byte(out.String())
+		if len(names) >= 16 {
+			scope.HitLimit(namespaces, len(names), "命名网络命名空间数量上限")
+			return
 		}
-		seen[ns] = true
-		for _, command := range [][]string{{"ss", "-anp"}, {"ip", "addr"}, {"ip", "-4", "route", "show", "table", "all"}, {"ip", "-6", "route", "show", "table", "all"}} {
-			source := fmt.Sprintf("ip netns exec %q %s", ns, strings.Join(command, " "))
-			fmt.Fprintf(&out, "=== %s ===\n", source)
-			if command[0] == "ss" && ssErr != nil {
-				if os.IsPermission(ssErr) || ssErr == exec.ErrDot {
-					scope.NoPermission(source, ssErr.Error())
+		names[ns] = true
+		if filepath.Base(ns) == ns && ns != "." && ns != ".." {
+			if info, err := os.Stat(filepath.Join(root, ns)); err == nil {
+				if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+					target := fmt.Sprintf("net:[%d]", stat.Ino)
+					if seen[target] {
+						continue
+					}
+					seen[target] = true
+				}
+			}
+		}
+		evidenceRunNetNS(scope, run, out, fmt.Sprintf("ip netns exec %q", ns), "ip", "netns", "exec", ns)
+	}
+	scope.Read(namespaces, len(names), "已枚举命名网络命名空间")
+}
+
+type evidenceNetNSProcess struct {
+	pid, target string
+}
+
+func evidenceProcNetNS(root string, scope SourceScope, seen map[string]bool, limit int) []evidenceNetNSProcess {
+	source := filepath.Join(root, "*", "ns", "net")
+	self := filepath.Join(root, "self", "ns", "net")
+	target, err := os.Readlink(self)
+	if err != nil {
+		collectionFileError(scope, self, err)
+		return nil
+	}
+	seen[target] = true
+	pids, err := os.ReadDir(root)
+	if err != nil {
+		collectionFileError(scope, source, err)
+		return nil
+	}
+	var namespaces []evidenceNetNSProcess
+	examined := 0
+	for _, dir := range pids {
+		pid := dir.Name()
+		if n, err := strconv.Atoi(pid); err != nil || n <= 0 || !dir.IsDir() {
+			continue
+		}
+		examined++
+		if examined > 32768 {
+			scope.HitLimit(source, len(namespaces), "扫描进程数量上限")
+			return namespaces
+		}
+		path := filepath.Join(root, pid, "ns", "net")
+		target, err := os.Readlink(path)
+		if err != nil {
+			collectionFileError(scope, path, err)
+			continue
+		}
+		if seen[target] {
+			continue
+		}
+		if len(namespaces) >= limit {
+			scope.HitLimit(source, len(namespaces), "未命名网络命名空间数量上限")
+			return namespaces
+		}
+		seen[target] = true
+		namespaces = append(namespaces, evidenceNetNSProcess{pid, target})
+	}
+	scope.Read(source, len(namespaces), "已枚举未命名网络命名空间")
+	return namespaces
+}
+
+func evidenceCaptureProcNetNS(root string, ns evidenceNetNSProcess, scope SourceScope, run evidenceCommand, out *strings.Builder) {
+	proc := filepath.Join(root, ns.pid)
+	nsPath := filepath.Join(proc, "ns", "net")
+	f, err := os.Open(nsPath)
+	if err != nil {
+		collectionFileError(scope, nsPath, err)
+		return
+	}
+	defer f.Close()
+	// Pin the namespace across all commands even if the representative PID exits.
+	pinned := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), f.Fd())
+	target, err := os.Readlink(pinned)
+	if err != nil {
+		collectionFileError(scope, nsPath, err)
+		return
+	}
+	if target != ns.target {
+		scope.HitLimit(nsPath, 0, "网络命名空间在采集前已改变")
+		return
+	}
+	comm, _ := os.ReadFile(filepath.Join(proc, "comm"))
+	label := fmt.Sprintf("nsenter PID %s (%s process %q)", ns.pid, target, strings.TrimSpace(string(comm)))
+	evidenceRunNetNS(scope, run, out, label, "nsenter", "--net="+pinned, "--")
+}
+
+func evidenceRunNetNS(scope SourceScope, run evidenceCommand, out *strings.Builder, label, binary string, prefix ...string) {
+	for _, command := range evidenceNetNSCommands {
+		source := label + " " + strings.Join(command, " ")
+		fmt.Fprintf(out, "=== %s ===\n", source)
+		if command[0] == "ss" || binary == "nsenter" {
+			if _, err := exec.LookPath(command[0]); err != nil {
+				if os.IsPermission(err) || err == exec.ErrDot {
+					scope.NoPermission(source, err.Error())
 				} else {
-					scope.MissingDep(source, ssErr.Error())
+					scope.MissingDep(source, err.Error())
 				}
 				continue
 			}
-			out.Write(run(scope, source, 256<<10, "ip", append([]string{"netns", "exec", ns}, command...)...))
-			out.WriteByte('\n')
 		}
+		out.Write(run(scope, source, 256<<10, binary, append(prefix, command...)...))
+		out.WriteByte('\n')
 	}
-	scope.Read(namespaces, len(seen), "已枚举命名网络命名空间")
-	return []byte(out.String())
 }
 
 func (a *evidenceArchive) finish(statuses []SourceStatus) error {
