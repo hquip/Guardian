@@ -38,6 +38,7 @@ const (
 	partHiddenProcs = "隐藏进程"
 	partRootkit     = "Rootkit 检查"
 	partSilverFox   = "银狐专项痕迹"
+	partADTriage    = "域控专项排查"
 
 	// 下面这三个维度连同它们的片段，完整扫描（scan.go）与「近 N 天」快速路径
 	// （rescan.go）会各 runPart 一遍。两处必须是同一份名字：敲错一个字不会编译失败，

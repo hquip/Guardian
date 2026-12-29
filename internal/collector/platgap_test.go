@@ -18,7 +18,7 @@ import (
 func TestPlatformGapsDeclaredForThisBuild(t *testing.T) {
 	want := map[string][]string{
 		"windows": {partHiddenProcs, partRootkit},
-		"linux":   {partSilverFox},
+		"linux":   {partSilverFox, partADTriage},
 	}[runtime.GOOS]
 	if want == nil {
 		t.Skipf("%s 非主要支持平台", runtime.GOOS)
