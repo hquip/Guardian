@@ -228,6 +228,39 @@ func TestCollectHostContainerArtifacts(t *testing.T) {
 	checkRuntimeStatus(t, tr, "/sys/fs/cgroup/cpu/release_agent", SourceRead)
 }
 
+func TestCollectDockerAPICombinesHostsWithTLSFlags(t *testing.T) {
+	for _, tt := range []struct {
+		name, unit string
+		flags      []string
+		wantRisk   bool
+	}{
+		{name: "daemon flags", flags: []string{"--tlsverify"}},
+		{name: "systemd startup", unit: "--tlsverify"},
+		{name: "active flags take priority", unit: "--tlsverify", flags: []string{"--tlsverify=false"}, wantRisk: true},
+		{name: "unrelated daemon", flags: []string{"--tlsverify", "--config-file=/etc/docker/other.json"}, wantRisk: true},
+		{name: "default unverified", wantRisk: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, tr := runtimeTestScope(t)
+			runtimeTestFile(t, s.root, "/etc/docker/daemon.json", `{"hosts":["tcp://0.0.0.0:2376"]}`, 0o644)
+			runtimeTestFile(t, s.root, "/proc/net/tcp", "0: 00000000:0948 0:0 0A 0:0 0:0 0 0 0 13\n", 0o644)
+			if tt.unit != "" {
+				runtimeTestFile(t, s.root, "/etc/systemd/system/docker.service", "[Service]\nExecStart=/usr/bin/dockerd "+tt.unit+"\n", 0o644)
+			}
+			var procs []dockerDaemonProcess
+			if tt.flags != nil {
+				procs = []dockerDaemonProcess{{source: "/proc/123/cmdline", config: dockerAPIFlags(tt.flags)}}
+			}
+			items := s.collectDockerAPI(procs)
+			if !tt.wantRisk && len(items) != 0 ||
+				tt.wantRisk && (len(items) != 1 || items[0].RiskScore != 70 || items[0].Location != "/etc/docker/daemon.json") {
+				t.Fatalf("findings=%+v", items)
+			}
+			checkRuntimeStatus(t, tr, "/proc/net/tcp", SourceRead)
+		})
+	}
+}
+
 func TestCollectDockerOverlay(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	runtimeTestFile(t, s.root, "/var/lib/docker/overlay2/layer/diff/root/.ssh/authorized_keys", "", 0o644)

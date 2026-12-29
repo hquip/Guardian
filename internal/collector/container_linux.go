@@ -406,20 +406,7 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 		added[addr] = true
 		out = append(out, newPersist(containerCategory, "Docker TCP", addr, source, dockerEndpointRisk(addr, observed)))
 	}
-	for _, addr := range c.endpoints() {
-		add(addr, configSource, false)
-	}
-	check := func(d dockerAPIConfig, source string) {
-		if d.TLSVerify == nil {
-			d.TLSVerify = c.TLSVerify
-		}
-		for _, addr := range d.endpoints() {
-			add(addr, source, false)
-		}
-	}
-	for _, d := range procs {
-		check(d.config, d.source)
-	}
+	var unitConfigs []dockerDaemonProcess
 	units := []string{"/etc/systemd/system/docker.service", "/usr/lib/systemd/system/docker.service", "/lib/systemd/system/docker.service"}
 	for _, dir := range []string{"/etc/systemd/system/docker.service.d", "/run/systemd/system/docker.service.d", "/usr/lib/systemd/system/docker.service.d", "/lib/systemd/system/docker.service.d"} {
 		s.entries(dir, 128, func(entry os.DirEntry) {
@@ -432,16 +419,64 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 		s.file(name, 128<<10, func(data []byte) (int, error) {
 			flags := dockerUnitConfigs(string(data))
 			for _, d := range flags {
-				check(d, name)
+				unitConfigs = append(unitConfigs, dockerDaemonProcess{source: name, config: d})
 			}
 			return len(flags), nil
 		})
+	}
+	usesConfig := func(d dockerAPIConfig) bool {
+		return d.ConfigFile == "" || filepath.Clean(d.ConfigFile) == configSource
+	}
+	if c.TLSVerify == nil {
+		haveProcess, verify, unverified := false, false, false
+		for _, d := range procs {
+			if usesConfig(d.config) {
+				haveProcess = true
+				verify = verify || d.config.verifiesTLS()
+				unverified = unverified || !d.config.verifiesTLS()
+			}
+		}
+		if !haveProcess {
+			for _, d := range unitConfigs {
+				if usesConfig(d.config) && d.config.TLSVerify != nil {
+					verify = verify || d.config.verifiesTLS()
+					unverified = unverified || !d.config.verifiesTLS()
+				}
+			}
+		}
+		if verify && !unverified {
+			c.TLSVerify = &verify
+		}
+	}
+	verified := make(map[string]bool)
+	check := func(d dockerAPIConfig, source string) {
+		if d.TLSVerify == nil && usesConfig(d) {
+			d.TLSVerify = c.TLSVerify
+		}
+		if d.verifiesTLS() {
+			for _, addr := range d.tcpEndpoints() {
+				verified[addr] = true
+			}
+			return
+		}
+		for _, addr := range d.endpoints() {
+			add(addr, source, false)
+		}
+	}
+	check(c, configSource)
+	for _, d := range procs {
+		check(d.config, d.source)
+	}
+	for _, d := range unitConfigs {
+		check(d.config, d.source)
 	}
 	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		s.file(name, runtimeFileLimit, func(data []byte) (int, error) {
 			list := parseDockerListeners(string(data), binary.NativeEndian.Uint16([]byte{1, 0}) == 1)
 			for _, l := range list {
-				add(l.address, name, true)
+				if !verified[l.address] {
+					add(l.address, name, true)
+				}
 			}
 			return len(list), nil
 		})

@@ -251,8 +251,9 @@ func generatedRuntimeMount(source string) bool {
 }
 
 type dockerAPIConfig struct {
-	Hosts     []string
-	TLSVerify *bool `json:"tlsverify"`
+	Hosts      []string
+	TLSVerify  *bool  `json:"tlsverify"`
+	ConfigFile string `json:"-"`
 }
 
 func dockerAPIFlags(argv []string) (c dockerAPIConfig) {
@@ -271,6 +272,12 @@ func dockerAPIFlags(argv []string) (c dockerAPIConfig) {
 				b = !hasValue || b
 				c.TLSVerify = &b
 			}
+		case "--config-file":
+			if !hasValue && i+1 < len(argv) {
+				i++
+				val = argv[i]
+			}
+			c.ConfigFile = val
 		default:
 			if strings.HasPrefix(flag, "-Htcp://") && !hasValue {
 				c.Hosts = append(c.Hosts, strings.TrimPrefix(flag, "-H"))
@@ -311,10 +318,14 @@ func dockerUnitConfigs(data string) (out []dockerAPIConfig) {
 func (c dockerAPIConfig) verifiesTLS() bool { return c.TLSVerify != nil && *c.TLSVerify }
 
 func (c dockerAPIConfig) endpoints() []string {
-	var out []string
 	if c.verifiesTLS() {
-		return out
+		return nil
 	}
+	return c.tcpEndpoints()
+}
+
+func (c dockerAPIConfig) tcpEndpoints() []string {
+	var out []string
 	for _, h := range c.Hosts {
 		u, err := url.Parse(h)
 		if err != nil || u.Scheme != "tcp" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Host == "" {
