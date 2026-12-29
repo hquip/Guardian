@@ -66,6 +66,32 @@ func TestCloudMetadataWebAccessLog(t *testing.T) {
 	}
 }
 
+func TestCloudMetadataWebLogChecksUpstreamBehindFrontend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.jsonl")
+	lines := []string{
+		`{"remote_addr":"192.0.2.1","uri":"/proxy","host":"public.example","upstream_addr":"169.254.169.254:80","status":200}`,
+		`{"remote_addr":"192.0.2.2","uri":"/proxy","host":"public.example","upstream_addr":"192.0.2.50:80","upstream":"http://metadata.google.internal/?token=SyntheticNeverReported","status":200}`,
+		`{"remote_addr":"192.0.2.3","uri":"/proxy","host":"public.example","upstream":"backend.example","status":200}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectWebAccessLogs([]string{path}, 0)
+	want := map[string]string{"192.0.2.1": "169.254.169.254", "192.0.2.2": "metadata.google.internal"}
+	if len(items) != len(want) {
+		t.Fatalf("expected two metadata upstream findings, got %d", len(items))
+	}
+	for _, item := range items {
+		if marker := want[item.ClientIP]; marker == "" || item.SamplePath != marker || item.RiskScore < 70 {
+			t.Fatalf("wrong metadata upstream finding for %s", item.ClientIP)
+		}
+		delete(want, item.ClientIP)
+	}
+	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
+		t.Fatal("raw upstream value leaked")
+	}
+}
+
 func TestCloudMetadataCommandHistory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), ".bash_history")
 	if err := os.WriteFile(path, []byte("echo regular\ncurl -H 'X-Token: SyntheticNeverReported' http://100.100.100.200/latest/meta-data/\n"), 0o600); err != nil {

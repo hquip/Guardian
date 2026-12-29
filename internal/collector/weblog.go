@@ -111,7 +111,7 @@ const (
 var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "[A-Z]+ ([^"]*?) [^"]*" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?`)
 
 // webHit 一行访问日志解析出的关键字段（跨格式统一）。
-type webHit struct{ ip, tm, path, status, ua, host string }
+type webHit struct{ ip, tm, path, status, ua, host, upstream, upstreamAddr string }
 
 // parseCLF 解析 Apache/Nginx/Tomcat 的 Common/Combined 格式。
 func parseCLF(line string) (webHit, bool) {
@@ -171,8 +171,9 @@ func parseJSONLine(line string) (webHit, bool) {
 	if ip == "" && path == "" {
 		return webHit{}, false
 	}
-	host := get("host", "http_host", "cs-host", "upstream_addr")
-	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua, host: host}, true
+	host := get("host", "http_host", "cs-host")
+	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua, host: host,
+		upstream: get("upstream"), upstreamAddr: get("upstream_addr")}, true
 }
 
 // parseW3CFields 解析 IIS W3C 日志的「#Fields:」指令，建立 列名→位置 映射（列名小写）。
@@ -338,9 +339,11 @@ func collectWebAccessLogs(files []string, days int) []WebLogItem {
 			}
 			a.hits++
 			a.lastTime = tm
-			metadata := cloudMetadataIndicator(path, false)
-			if metadata == "" {
-				metadata = cloudMetadataIndicator(h.host, false)
+			var metadata string
+			for _, target := range []string{path, h.host, h.upstreamAddr, h.upstream} {
+				if metadata = cloudMetadataIndicator(target, false); metadata != "" {
+					break
+				}
 			}
 			if metadata != "" {
 				a.metadata = metadata
