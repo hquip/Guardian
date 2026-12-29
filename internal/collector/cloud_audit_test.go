@@ -148,6 +148,35 @@ func TestCloudAuditFailedCallsDistinguishedFromCompletedChanges(t *testing.T) {
 	}
 }
 
+func TestCloudAuditPublicPolicyRequiresUnrestrictedWildcard(t *testing.T) {
+	const orgLimited = `{"Effect":"Allow","Principal":{"AWS":"*"},"Condition":{"StringEquals":{"aws:PrincipalOrgID":"o-example123"}}}`
+	const public = `{"Effect":"Allow","Principal":"*","Condition":{"Bool":{"aws:SecureTransport":"true"}}}`
+	for _, test := range []struct {
+		name, statements string
+		wantScore        int
+	}{
+		{"single organization", orgLimited, 65},
+		{"fixed source accounts", `{"Effect":"Allow","Principal":"*","Condition":{"StringEquals":{"aws:SourceAccount":["123456789012","234567890123"]}}}`, 65},
+		{"fixed source ARN", `{"Effect":"Allow","Principal":"*","Condition":{"ArnEquals":{"aws:SourceArn":"arn:aws:iam::123456789012:role/example"}}}`, 65},
+		{"fixed source network", `{"Effect":"Allow","Principal":"*","Condition":{"IpAddress":{"aws:SourceIp":"192.0.2.0/24"}}}`, 65},
+		{"transport only", public, 90},
+		{"empty condition", `{"Effect":"Allow","Principal":"*","Condition":{}}`, 90},
+		{"wildcard organization", `{"Effect":"Allow","Principal":"*","Condition":{"StringLike":{"aws:PrincipalOrgID":["o-example123","*"]}}}`, 90},
+		{"unrestricted network", `{"Effect":"Allow","Principal":"*","Condition":{"IpAddress":{"aws:SourceIp":"0.0.0.0/0"}}}`, 90},
+		{"optional organization", `{"Effect":"Allow","Principal":"*","Condition":{"StringEqualsIfExists":{"aws:PrincipalOrgID":"o-example123"}}}`, 90},
+		{"separate public statement", orgLimited + "," + public, 90},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := `{"eventName":"PutBucketPolicy","requestParameters":{"bucketPolicy":{"Statement":[` + test.statements + `]}}}`
+			path := putCloudAuditTestFile(t, t.TempDir(), "policy.json", input)
+			got := CollectCloudAudit(path, 0)
+			if len(got) != 1 || got[0].RiskScore != test.wantScore {
+				t.Fatalf("expected one finding at score %d, got %+v", test.wantScore, got)
+			}
+		})
+	}
+}
+
 func TestCloudAuditEmptyMalformedAndLimits(t *testing.T) {
 	dir := t.TempDir()
 	empty := putCloudAuditTestFile(t, dir, "empty.JSON", `{"Records":[]}`)

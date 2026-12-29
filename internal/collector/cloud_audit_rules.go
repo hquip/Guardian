@@ -171,26 +171,84 @@ func (o cloudAuditObject) finding(rule cloudAuditRule, provider string, timestam
 	return result
 }
 
+func cloudAuditRestrictedPrincipal(value any) bool {
+	conditions, _ := value.(map[string]any)
+	for operator, fields := range conditions {
+		operator = strings.ToLower(operator)
+		keys, _ := fields.(map[string]any)
+		for key, raw := range keys {
+			switch strings.ToLower(key) {
+			case "aws:principalorgid", "aws:sourceaccount", "aws:sourcearn", "aws:sourcevpc", "aws:sourcevpce":
+				switch operator {
+				case "stringequals", "stringlike", "arnequals", "arnlike":
+					if cloudAuditFixedCondition(raw, false) {
+						return true
+					}
+				}
+			case "aws:sourceip":
+				if operator == "ipaddress" && cloudAuditFixedCondition(raw, true) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func cloudAuditFixedCondition(raw any, ip bool) bool {
+	values, ok := raw.([]any)
+	if !ok {
+		values = []any{raw}
+	}
+	for _, value := range values {
+		s, ok := value.(string)
+		s = strings.TrimSpace(s)
+		if !ok || s == "" || strings.ContainsAny(s, "*?") || strings.Contains(s, "${") {
+			return false
+		}
+		if ip && net.ParseIP(s) == nil {
+			_, subnet, err := net.ParseCIDR(s)
+			if err != nil {
+				return false
+			}
+			ones, bits := subnet.Mask.Size()
+			if bits == 32 && ones < 8 || bits == 128 && ones < 32 {
+				return false
+			}
+		}
+	}
+	return len(values) != 0
+}
+
 func cloudAuditPublic(value any, exposure string, wildcardAllowed bool, depth int) bool {
 	if exposure == "" || depth > 16 {
 		return false
 	}
 	switch x := value.(type) {
 	case map[string]any:
+		restrictedPrincipal := false
 		if exposure == "storage" {
 			for k, v := range x {
 				if effect, ok := v.(string); ok && strings.EqualFold(k, "effect") && strings.EqualFold(effect, "deny") {
 					return false
 				}
+				if strings.EqualFold(k, "condition") && cloudAuditRestrictedPrincipal(v) {
+					restrictedPrincipal = true
+				}
 			}
 		}
 		for k, v := range x {
 			switch strings.ToLower(k) {
-			case "principal", "grantee", "acl", "x-amz-acl", "x-oss-object-acl", "x-cos-acl", "x-obs-acl":
+			case "principal":
+				if restrictedPrincipal {
+					continue
+				}
+				fallthrough
+			case "grantee", "acl", "x-amz-acl", "x-oss-object-acl", "x-cos-acl", "x-obs-acl":
 				if cloudAuditPublic(v, exposure, true, depth+1) {
 					return true
 				}
-			case "notprincipal":
+			case "notprincipal", "condition":
 				continue
 			default:
 				if cloudAuditPublic(v, exposure, wildcardAllowed, depth+1) {
