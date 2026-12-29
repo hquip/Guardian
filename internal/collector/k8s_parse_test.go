@@ -65,6 +65,28 @@ spec:
 	}
 }
 
+func TestKubeStaticManifestYAML11Booleans(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"yes", true}, {"On", true}, {"TRUE", true},
+		{"NO", false}, {"Off", false}, {"false", false},
+	} {
+		data := "kind: Pod\nspec:\n  hostPID: " + tc.value + "\n  hostNetwork: " + tc.value +
+			"\n  containers:\n  - name: sample\n    args: ['yes', \"off\"]\n    securityContext: {privileged: " + tc.value + "}\n"
+		objects, err := parseKubeManifest([]byte(data))
+		if err != nil || len(objects) != 1 {
+			t.Fatalf("%q: objects=%v err=%v", tc.value, objects, err)
+		}
+		pod, err := objects[0].podSpec()
+		if err != nil || pod.HostPID != tc.want || pod.HostNetwork != tc.want || pod.privileged() != tc.want ||
+			strings.Join(pod.Containers[0].Args, ",") != "yes,off" {
+			t.Errorf("%q: pod=%+v err=%v", tc.value, pod, err)
+		}
+	}
+}
+
 func TestKubeControllerTemplates(t *testing.T) {
 	cases := []struct {
 		raw   string

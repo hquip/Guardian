@@ -342,10 +342,10 @@ func kubeYAMLScalar(s string, depth int) (any, error) {
 		}
 		return m, nil
 	}
-	if strings.EqualFold(s, "true") {
+	switch strings.ToLower(s) {
+	case "true", "yes", "on":
 		return true, nil
-	}
-	if strings.EqualFold(s, "false") {
+	case "false", "no", "off":
 		return false, nil
 	}
 	return s, nil
