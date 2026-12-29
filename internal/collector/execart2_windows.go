@@ -130,35 +130,19 @@ func collectRDPClientHistory() []ExecArtifactItem {
 	return out
 }
 
-// collectRecentLNK 列出各用户「最近访问」快捷方式名（含可疑脚本/可执行扩展时升级）。
+// collectRecentLNK 解析各用户「最近访问」快捷方式的目标和参数。
 func collectRecentLNK() []ExecArtifactItem {
-	users, _ := filepath.Glob(`C:\Users\*`)
+	src := SourceFor(DimExecArtifacts, "RecentLNK")
 	var out []ExecArtifactItem
-	n := 0
-	for _, u := range users {
+	for _, u := range windowsForensicsUsers(src) {
 		recent := filepath.Join(u, `AppData\Roaming\Microsoft\Windows\Recent`)
-		lnks, _ := filepath.Glob(filepath.Join(recent, "*.lnk"))
-		for _, l := range lnks {
-			if n >= 200 {
-				return out
-			}
-			base := strings.TrimSuffix(filepath.Base(l), ".lnk")
-			mt := ""
-			if fi, e := os.Stat(l); e == nil {
-				mt = fi.ModTime().Format("2006-01-02 15:04:05")
-			}
-			it := ExecArtifactItem{Source: "Recent", Name: base, Detail: "最近访问: " + base, Time: mt, RiskLevel: RiskInfo}
-			lb := strings.ToLower(base)
-			for _, ext := range []string{".ps1", ".bat", ".vbs", ".js", ".hta", ".scr", ".exe"} {
-				if strings.HasSuffix(lb, ext) {
-					it.RiskLevel = RiskLow
-					it.RiskReasons = []string{"最近打开了脚本/可执行文件"}
-					break
-				}
-			}
-			out = append(out, it)
-			n++
-		}
+		readWinArtifactDir(src, recent, 200, func(name string) bool {
+			return strings.HasSuffix(strings.ToLower(name), ".lnk")
+		}, func(name, mt string, data []byte) bool {
+			out = append(out, LNKToItem(name[:len(name)-4], mt, data))
+			_, ok := ParseLNK(data)
+			return ok
+		})
 	}
 	return out
 }
@@ -272,37 +256,24 @@ var jumplistAppID = map[string]string{
 	"5d696d521de238c3": "chrome", "9839aec31243a928": "explorer",
 }
 
-// collectJumpLists 列出各用户 JumpList（自动/自定义跳转列表）文件；命中远程/执行类 AppID 升级。
+// collectJumpLists 解析各用户 JumpList 中的快捷方式目标和参数。
 func collectJumpLists() []ExecArtifactItem {
-	users, _ := filepath.Glob(`C:\Users\*`)
+	src := SourceFor(DimExecArtifacts, "JumpList")
 	var out []ExecArtifactItem
-	for _, u := range users {
+	for _, u := range windowsForensicsUsers(src) {
 		for _, sub := range []string{
 			`AppData\Roaming\Microsoft\Windows\Recent\AutomaticDestinations`,
 			`AppData\Roaming\Microsoft\Windows\Recent\CustomDestinations`,
 		} {
-			files, _ := filepath.Glob(filepath.Join(u, sub, "*"))
-			for _, f := range files {
-				bn := filepath.Base(f)
-				appid := strings.ToLower(strings.SplitN(bn, ".", 2)[0])
-				app := jumplistAppID[appid]
-				mt := ""
-				if fi, e := os.Stat(f); e == nil {
-					mt = fi.ModTime().Format("2006-01-02 15:04:05")
-				}
-				name := appid
-				detail := "JumpList: " + bn
-				if app != "" {
-					name = app
-					detail = "JumpList[" + app + "]: " + bn
-				}
-				it := ExecArtifactItem{Source: "JumpList", Name: name, Detail: detail + "（完整跳转项建议用 JLECmd 离线解析）", Time: mt, RiskLevel: RiskInfo}
-				if strings.Contains(app, "mstsc") || strings.Contains(app, "powershell") || app == "cmd" {
-					it.RiskLevel = RiskLow
-					it.RiskReasons = []string{"远程/执行类应用的 JumpList 活动记录"}
-				}
-				out = append(out, it)
-			}
+			readWinArtifactDir(src, filepath.Join(u, sub), 200, func(name string) bool {
+				name = strings.ToLower(name)
+				return strings.HasSuffix(name, ".automaticdestinations-ms") || strings.HasSuffix(name, ".customdestinations-ms")
+			}, func(name, mt string, data []byte) bool {
+				appid := strings.ToLower(strings.SplitN(name, ".", 2)[0])
+				items, ok := parseJumpList(name, jumplistAppID[appid], mt, data)
+				out = append(out, items...)
+				return ok
+			})
 		}
 	}
 	return out

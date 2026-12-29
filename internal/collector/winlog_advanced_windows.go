@@ -153,7 +153,9 @@ func wlDetectRDP(evts []rawWinEvent) []EventLogItem {
 			reason += " 来自 " + ip
 		}
 		reason += "（T1021.001 远程桌面，留意横向移动）"
-		out = append(out, wlItem(e, "RDP 远程登录", 55, reason))
+		it := wlItem(e, "RDP 远程登录", 55, reason)
+		it.Detail = winLogonDetail(acct, ip, it.Detail)
+		out = append(out, it)
 		if len(out) >= 40 {
 			break
 		}

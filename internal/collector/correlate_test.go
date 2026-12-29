@@ -1,0 +1,79 @@
+package collector
+
+import (
+	"reflect"
+	"testing"
+)
+
+func TestCollectCorrelationsLinux(t *testing.T) {
+	r := &ScanResult{
+		Host: HostInfo{OS: "linux"},
+		EventLogs: []EventLogItem{
+			{Channel: "btmp", Detail: "203.0.113.1 user"},
+			{Channel: "wtmp", Category: "登录成功会话", Detail: "203.0.113.1 user", RiskReasons: []string{"公网地址"}},
+			{Category: "新建用户"},
+		},
+		Persistence: []PersistenceItem{{Category: "反弹shell"}, {Category: "无文件进程(deleted)"}},
+	}
+	var got []string
+	for _, e := range CollectCorrelations(r) {
+		got = append(got, e.Category)
+	}
+	want := []string{"研判:疑似爆破成功入侵", "研判:疑似后门账号", "研判:活动反弹shell", "研判:无文件驻留进程"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestCollectCorrelationsWindows(t *testing.T) {
+	failure := EventLogItem{Channel: "Security", EventID: 4625, Time: "2026-01-01 09:00:00",
+		Detail: "登录账号=User；来源IP=203.0.113.4；failed", RiskScore: 50}
+	success := EventLogItem{Channel: "Security", EventID: 4624, Time: "2026-01-01 09:02:00",
+		Detail: "登录账号=user；来源IP=203.0.113.4；success"}
+	rules := []struct {
+		category string
+		result   ScanResult
+		level    RiskLevel
+	}{
+		{"Windows 疑似爆破成功入侵", ScanResult{EventLogs: []EventLogItem{failure, success}}, RiskHigh},
+		{"Windows 疑似爆破后建立后门账号", ScanResult{EventLogs: []EventLogItem{failure,
+			{Channel: "Security", EventID: 4732, Time: "2026-01-01 09:10:00"}}}, RiskHigh},
+		{"Windows 清日志掩盖入侵痕迹", ScanResult{EventLogs: []EventLogItem{{Channel: "System", EventID: 104}},
+			Persistence: []PersistenceItem{{Name: "startup", RiskLevel: RiskMedium}}}, RiskHigh},
+		{"Windows 内存注入/C2通道与网络活动关联", ScanResult{
+			Processes:   []ProcessInfo{{PID: 22, RiskLevel: RiskHigh, RiskReasons: []string{"模块踩踏: foo.dll"}}},
+			Connections: []Connection{{PID: 22, RemoteAddr: "203.0.113.9", RiskLevel: RiskMedium}}}, RiskHigh},
+		{"Windows 内存注入/C2通道与网络活动关联", ScanResult{
+			Persistence: []PersistenceItem{{Category: winPipeCategory, Name: "msagent_example", RiskLevel: RiskHigh}},
+			NetRecon:    []NetReconItem{{Kind: "SMB", Value: "203.0.113.9", RiskLevel: RiskMedium}}}, RiskMedium},
+		{"Windows 落地执行与持久化/反取证关联", ScanResult{
+			ExecArtifacts: []ExecArtifactItem{{Source: "$MFT", Name: "example.exe", RiskLevel: RiskLow}},
+			Processes:     []ProcessInfo{{Name: "example.exe", Exe: `C:\Temp\example.exe`, RiskLevel: RiskMedium}}}, RiskHigh},
+	}
+	for _, rule := range rules {
+		rule.result.Host.OS = "windows"
+		got := CollectCorrelations(&rule.result)
+		if len(got) != 1 || got[0].Category != rule.category || got[0].RiskLevel != rule.level || got[0].Channel != "correlation" ||
+			got[0].Detail == "" || len(got[0].RiskReasons) != 1 {
+			t.Fatalf("%s: got %+v", rule.category, got)
+		}
+	}
+	mismatch := success
+	mismatch.Detail = "登录账号=other；来源IP=203.0.113.5；success"
+	reversed := success
+	reversed.Time = "2026-01-01 08:30:00"
+	for _, r := range []*ScanResult{
+		nil, {},
+		{EventLogs: []EventLogItem{failure, mismatch}},
+		{EventLogs: []EventLogItem{failure, reversed}},
+		{Host: HostInfo{OS: "linux"}, EventLogs: []EventLogItem{failure, success}},
+		{Host: HostInfo{OS: "windows"}, EventLogs: []EventLogItem{{Channel: "System", EventID: 104, Category: "应用日志被清除"}},
+			Persistence: []PersistenceItem{{RiskLevel: RiskHigh}}},
+		{Host: HostInfo{OS: "windows"}, Processes: []ProcessInfo{{PID: 10, RiskLevel: RiskHigh, RiskReasons: []string{"反射注入"}}},
+			Connections: []Connection{{PID: 11, RiskLevel: RiskHigh, RemoteAddr: "203.0.113.1"}}},
+	} {
+		if got := CollectCorrelations(r); len(got) != 0 {
+			t.Fatalf("unexpected correlation: %+v", got)
+		}
+	}
+}
