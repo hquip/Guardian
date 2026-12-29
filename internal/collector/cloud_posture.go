@@ -385,7 +385,19 @@ func cloudBucketExternalDeny(condition any) bool {
 			case "aws:principalorgid", "aws:principalaccount", "aws:principalarn", "aws:sourceaccount", "aws:sourcearn", "aws:sourcevpc", "aws:sourcevpce":
 				switch operator {
 				case "stringnotequals", "stringnotlike", "arnnotequals", "arnnotlike":
-					return cloudAuditFixedCondition(raw, false)
+					if !cloudAuditFixedCondition(raw, false) {
+						return false
+					}
+					values, ok := raw.([]any)
+					if !ok {
+						values = []any{raw}
+					}
+					for _, value := range values {
+						if s, ok := value.(string); ok && strings.EqualFold(strings.TrimSpace(s), "anonymous") {
+							return false
+						}
+					}
+					return true
 				}
 			case "aws:sourceip":
 				return operator == "notipaddress" && cloudAuditFixedCondition(raw, true)
