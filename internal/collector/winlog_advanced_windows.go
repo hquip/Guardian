@@ -483,7 +483,7 @@ func wlDetectAcctModified(evts []rawWinEvent) []EventLogItem {
 // wlAdminGroupSID 用 well-known SID 判定特权组（语言无关，优于本地化组名匹配）。
 func wlAdminGroupSID(sid string) bool {
 	s := strings.ToUpper(strings.TrimSpace(sid))
-	if s == "S-1-5-32-544" { // 内置 Administrators
+	if s == "S-1-5-32-544" || s == "S-1-5-32-551" { // 内置 Administrators / Backup Operators
 		return true
 	}
 	// 域内特权组 RID 后缀：512 Domain Admins / 519 Enterprise Admins / 518 Schema Admins / 520 Group Policy Creator Owners

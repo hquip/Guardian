@@ -39,6 +39,9 @@ func TestCollectCorrelationsWindows(t *testing.T) {
 		{"Windows 疑似爆破后建立后门账号", ScanResult{EventLogs: []EventLogItem{failure,
 			{Channel: "Security", EventID: 4732, Time: "2026-01-01 09:10:00", Category: "加入本地组",
 				Detail: "账户 user 加入本地组 Administrators — 特权组提权(T1098)", RiskScore: 70, RiskLevel: RiskHigh}}}, RiskHigh},
+		{"Windows 疑似爆破后建立后门账号", ScanResult{EventLogs: []EventLogItem{failure,
+			{Channel: "Security", EventID: 4732, Time: "2026-01-01 09:10:00", Category: "加入本地组",
+				Detail: "账户 user 加入本地组 Backup Operators — 特权组提权(T1098)", RiskScore: 70, RiskLevel: RiskHigh}}}, RiskHigh},
 		{"Windows 清日志掩盖入侵痕迹", ScanResult{EventLogs: []EventLogItem{{Channel: "System", EventID: 104}},
 			Persistence: []PersistenceItem{{Name: "startup", RiskLevel: RiskMedium}}}, RiskHigh},
 		{"Windows 内存注入/C2通道与网络活动关联", ScanResult{
