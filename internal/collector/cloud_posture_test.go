@@ -129,6 +129,26 @@ func TestCloudPostureBucketExplicitDeny(t *testing.T) {
 	}
 }
 
+func TestCloudPostureUnnamedBucketSnapshotsUseBasename(t *testing.T) {
+	dir := t.TempDir()
+	putCloudAuditTestFile(t, dir, "bucket ACL.json", `{"Grants":[{"Grantee":{"URI":"http://acs.amazonaws.com/groups/global/AllUsers"}}]}`)
+	putCloudAuditTestFile(t, dir, "bucket-policy.json", `{"Policy":{"Statement":[{"Effect":"Allow","Principal":"*"}]}}`)
+	putCloudAuditTestFile(t, dir, "named-source.json", `{"BucketName":"explicit-bucket","ACL":"public-read"}`)
+	items := CollectCloudAudit(dir, 0)
+	if len(items) != 3 {
+		t.Fatalf("got %d findings; want 3", len(items))
+	}
+	details := items[0].Detail + "\n" + items[1].Detail + "\n" + items[2].Detail
+	for _, want := range []string{"bucket ACL.json", "bucket-policy.json", "explicit-bucket"} {
+		if !strings.Contains(details, want) {
+			t.Fatalf("missing finding source %q in %s", want, details)
+		}
+	}
+	if strings.Contains(details, dir) || strings.Contains(details, "named-source.json") {
+		t.Fatalf("unexpected full path or redundant fallback: %s", details)
+	}
+}
+
 func TestCloudPostureIngressPriority(t *testing.T) {
 	for _, tc := range []struct {
 		name, snapshot string

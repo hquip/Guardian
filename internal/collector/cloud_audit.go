@@ -110,7 +110,7 @@ func readCloudAuditFile(scope SourceScope, path string, cutoff time.Time, maxFin
 		reader = gz
 	}
 	limited := &io.LimitedReader{R: reader, N: cloudAuditMaxBytes}
-	result := cloudAuditResult{cutoff: cutoff, maxFindings: maxFindings}
+	result := cloudAuditResult{cutoff: cutoff, maxFindings: maxFindings, sourceBase: filepath.Base(path)}
 	buffer := bufio.NewReader(limited)
 	if bom, _ := buffer.Peek(3); bytes.Equal(bom, []byte{0xef, 0xbb, 0xbf}) {
 		buffer.Discard(3)
@@ -136,6 +136,7 @@ func readCloudAuditFile(scope SourceScope, path string, cutoff time.Time, maxFin
 
 type cloudAuditResult struct {
 	items            []EventLogItem
+	sourceBase       string
 	cutoff           time.Time
 	maxFindings      int
 	records          int

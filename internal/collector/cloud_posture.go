@@ -284,6 +284,13 @@ type cloudBucketStatement struct {
 
 func (r *cloudAuditResult) readPostureBucket(o cloudAuditObject) {
 	id := o.text("BucketName", "Bucket", "Name")
+	add := func(category, reason string, score int) {
+		item := cloudPostureFinding("OSS/S3", category, id, reason, score)
+		if id == "" && r.sourceBase != "" {
+			item.Detail = "快照文件 " + strconv.QuoteToGraphic(r.sourceBase) + "；" + item.Detail
+		}
+		r.addFinding(item)
+	}
 	block := o.object("PublicAccessBlockConfiguration")
 	acl := cloudPostureACL(o)
 	policy := o.object("Policy")
@@ -310,14 +317,14 @@ func (r *cloudAuditResult) readPostureBucket(o cloudAuditObject) {
 		}
 	}
 	if acl && string(block.field("IgnorePublicAcls")) != "true" {
-		r.addFinding(cloudPostureFinding("OSS/S3", "对象存储公开授权", id, "快照中存在公开或面向所有认证用户的 ACL 授权", 90))
+		add("对象存储公开授权", "快照中存在公开或面向所有认证用户的 ACL 授权", 90)
 	}
 	if publicPolicy && string(block.field("RestrictPublicBuckets")) != "true" {
-		r.addFinding(cloudPostureFinding("OSS/S3", "对象存储公开授权", id, "快照中存在不受约束的公开存储桶策略", 90))
+		add("对象存储公开授权", "快照中存在不受约束的公开存储桶策略", 90)
 	}
 	for _, key := range []string{"BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"} {
 		if string(block.field(key)) == "false" {
-			r.addFinding(cloudPostureFinding("OSS/S3", "对象存储公开访问防护", id, "快照中未启用全部公开访问阻止设置", 65))
+			add("对象存储公开访问防护", "快照中未启用全部公开访问阻止设置", 65)
 			break
 		}
 	}
