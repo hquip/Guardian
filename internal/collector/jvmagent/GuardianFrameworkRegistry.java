@@ -294,16 +294,20 @@ final class GuardianFrameworkRegistry {
                 && !is(filter, "org.apache.struts2.dispatcher.ng.filter.StrutsPrepareAndExecuteFilter")
                 && !is(filter, "org.apache.struts2.dispatcher.ng.filter.StrutsPrepareFilter")) return;
         Object dispatcher = field(filter, "dispatcher");
+        if (dispatcher == null) dispatcher = field(field(filter, "prepare"), "dispatcher");
         if (!visit(dispatcher)) return;
         Object manager = field(dispatcher, "configurationManager");
         Object config = field(manager, "configuration");
         Object runtime = first(field(config, "runtimeConfiguration"), call(config, "getRuntimeConfiguration"));
+        Object webLoader = call(field(dispatcher, "servletContext"), "getClassLoader");
+        Object actionOwner = webLoader instanceof ClassLoader ? webLoader : filter;
         for (Map.Entry<?, ?> namespace : entries(first(field(runtime, "namespaceActionConfigs"), call(runtime, "getActionConfigs")))) {
             for (Map.Entry<?, ?> action : entries(namespace.getValue())) {
                 String name = text(action.getKey());
-                String path = text(namespace.getKey()) + "/" + name;
+                String path = text(namespace.getKey());
+                path += (path.endsWith("/") ? "" : "/") + name;
                 Object cfg = action.getValue();
-                finding(loadedIn(text(call(cfg, "getClassName")), filter), "Struts2 Action 注册表", scope, name,
+                finding(loadedIn(text(call(cfg, "getClassName")), actionOwner), "Struts2 Action 注册表", scope, name,
                         Collections.singletonList(path));
                 for (Object mapping : elements(call(cfg, "getInterceptors"))) {
                     finding(first(field(mapping, "interceptor"), call(mapping, "getInterceptor")), "Struts2 Interceptor 注册表",
@@ -447,11 +451,15 @@ final class GuardianFrameworkRegistry {
 
     private Class<?> loadedIn(String name, Object owner) {
         if (name.isEmpty()) return null;
-        Object cl = call(owner, "getClassLoader");
-        if (!(cl instanceof ClassLoader)) cl = owner.getClass().getClassLoader();
         List<Class<?>> matches = loaded(name);
-        for (Class<?> match : matches) {
-            if (match.getClassLoader() == cl) return match;
+        if (owner instanceof ClassLoader) {
+            for (ClassLoader cl = (ClassLoader) owner; cl != null; cl = cl.getParent()) {
+                for (Class<?> match : matches) if (match.getClassLoader() == cl) return match;
+            }
+        } else {
+            Object cl = call(owner, "getClassLoader");
+            if (!(cl instanceof ClassLoader)) cl = owner.getClass().getClassLoader();
+            for (Class<?> match : matches) if (match.getClassLoader() == cl) return match;
         }
         return matches.size() == 1 ? matches.get(0) : null;
     }

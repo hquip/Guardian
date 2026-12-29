@@ -242,8 +242,10 @@ public class GuardianMemShellAgent {
                 case "org.springframework.web.reactive.function.server.RouterFunction": return "Spring WebFlux RouterFunction";
                 case "org.springframework.web.reactive.result.method.annotation.RequestMappingHandlerMapping":
                     return "Spring WebFlux HandlerMapping";
-                case "com.opensymphony.xwork2.interceptor.Interceptor": return "Struts2 Interceptor";
-                case "com.opensymphony.xwork2.Action": return "Struts2 Action";
+                case "com.opensymphony.xwork2.interceptor.Interceptor":
+                case "org.apache.struts2.interceptor.Interceptor": return "Struts2 Interceptor";
+                case "com.opensymphony.xwork2.Action":
+                case "org.apache.struts2.action.Action": return "Struts2 Action";
                 case "io.netty.channel.ChannelHandler": return "Netty ChannelHandler";
                 case "org.eclipse.jetty.server.Handler": return "Jetty Handler";
                 case "weblogic.servlet.internal.ServletStubImpl": return "WebLogic ServletStub";

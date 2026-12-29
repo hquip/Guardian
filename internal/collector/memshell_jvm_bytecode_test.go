@@ -43,4 +43,13 @@ func TestJVMBytecodeParser(t *testing.T) {
 	if out, err := exec.Command(java, "-cp", dir, "GuardianClassFileTest").CombinedOutput(); err != nil {
 		t.Fatalf("parse bytecode fixtures: %v\n%s", err, out)
 	}
+	t.Run("StrutsRegistry", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianFrameworkRegistry.java", "jvmagent/testdata/StrutsPrepareAndExecuteFilter.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile registry fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "org.apache.struts2.dispatcher.filter.StrutsPrepareAndExecuteFilter").CombinedOutput(); err != nil {
+			t.Fatalf("scan registry fixtures: %v\n%s", err, out)
+		}
+	})
 }
