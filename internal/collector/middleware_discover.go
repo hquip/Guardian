@@ -31,7 +31,8 @@ type middlewareDirective struct {
 type middlewareDiscovery struct {
 	roots                             []middlewareRoot
 	accessLogs, errorLogs, tomcatLogs []string
-	configs, routingConfigs           []string
+	ConfigFiles                       []string
+	routingConfigs                    []string
 	directives                        []middlewareDirective
 }
 
@@ -161,11 +162,12 @@ func (r *middlewareReader) readConfig(path string, parse func([]byte) error) {
 		return
 	}
 	before := r.routingCount()
-	if err := parse(data); err != nil {
+	err = parse(data)
+	r.ConfigFiles = append(r.ConfigFiles, path)
+	if err != nil {
 		r.scope.HitLimit(path, 0, "配置未完整解析")
 		return
 	}
-	r.configs = append(r.configs, path)
 	if r.routingCount() > before {
 		r.routingConfigs = append(r.routingConfigs, path)
 	}

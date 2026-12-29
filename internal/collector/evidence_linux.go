@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,12 +19,21 @@ import (
 )
 
 const (
-	evidenceMaxFileSize   = 50 << 20
+	evidenceMaxLogSize    = 50 << 20
 	evidenceMaxPerLogKind = 12
 )
 
+type evidenceTarget struct {
+	path     string
+	maxBytes int64
+}
+
+func (t evidenceTarget) accepts(fi os.FileInfo) bool {
+	return fi.Mode().IsRegular() && (t.maxBytes == 0 || fi.Size() <= t.maxBytes)
+}
+
 // evidenceTargets 证据采集的关键文件（日志、账号、SSH、持久化配置、shell 历史）。
-func evidenceTargets() []string {
+func evidenceTargets() []evidenceTarget {
 	t := []string{
 		"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers",
 		"/etc/crontab", "/etc/rc.local", "/etc/ld.so.preload", "/etc/hosts", "/etc/resolv.conf",
@@ -44,17 +54,34 @@ func evidenceTargets() []string {
 		t = append(t, filepath.Join(home, ".bash_history"), filepath.Join(home, ".zsh_history"),
 			filepath.Join(home, ".ssh", "authorized_keys"), filepath.Join(home, ".ssh", "known_hosts"))
 	}
-	return dedupPaths(t, middlewareEvidenceTargets(discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{})))
+	return mergeEvidenceTargets(t, middlewareEvidenceTargets(discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{})))
 }
 
-func middlewareEvidenceTargets(d middlewareDiscovery) []string {
-	var out []string
+func mergeEvidenceTargets(baseline []string, middleware []evidenceTarget) []evidenceTarget {
+	var out []evidenceTarget
+	seen := make(map[string]bool)
+	add := func(t evidenceTarget) {
+		if t.path != "" && !seen[pathKey(t.path)] {
+			seen[pathKey(t.path)] = true
+			out = append(out, t)
+		}
+	}
+	for _, p := range baseline {
+		add(evidenceTarget{path: p})
+	}
+	for _, t := range middleware {
+		add(t)
+	}
+	return out
+}
+
+func middlewareEvidenceTargets(d middlewareDiscovery) []evidenceTarget {
 	var findingConfigs []string
 	for _, item := range auditMiddleware(d) {
 		findingConfigs = append(findingConfigs, item.Location)
 	}
 	var keyConfigs, otherConfigs []string
-	for _, p := range d.configs {
+	for _, p := range d.ConfigFiles {
 		switch filepath.Base(p) {
 		case "nginx.conf", "apache2.conf", "httpd.conf", "server.xml", "tomcat-users.xml", "web.xml", "logging.properties",
 			"applicationHost.config", "php.ini", "php-fpm.conf":
@@ -64,23 +91,44 @@ func middlewareEvidenceTargets(d middlewareDiscovery) []string {
 		}
 	}
 	configs := dedupPaths(findingConfigs, d.routingConfigs, keyConfigs, otherConfigs)
-	for _, paths := range [][]string{configs, d.accessLogs, d.errorLogs, d.tomcatLogs} {
-		added := 0
-		for _, p := range paths {
-			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Size() <= evidenceMaxFileSize {
-				out = append(out, p)
-				added++
-				if added == evidenceMaxPerLogKind {
-					break
-				}
+	var selectedConfigs []string
+	for _, p := range configs {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			selectedConfigs = append(selectedConfigs, p)
+			if len(selectedConfigs) == evidenceMaxPerLogKind {
+				break
 			}
 		}
 	}
-	return dedupPaths(out)
+	var logs []evidenceTarget
+	for _, paths := range [][]string{d.accessLogs, d.errorLogs, d.tomcatLogs} {
+		logs = append(logs, recentMiddlewareEvidenceLogs(paths)...)
+	}
+	return mergeEvidenceTargets(selectedConfigs, logs)
 }
 
-func readEvidenceFile(path string, target os.FileInfo) ([]byte, os.FileInfo, error) {
-	f, err := os.Open(path)
+func recentMiddlewareEvidenceLogs(paths []string) []evidenceTarget {
+	type entry struct {
+		target evidenceTarget
+		mod    time.Time
+	}
+	var eligible []entry
+	for _, p := range dedupPaths(paths) {
+		t := evidenceTarget{path: p, maxBytes: evidenceMaxLogSize}
+		if fi, err := os.Stat(p); err == nil && t.accepts(fi) {
+			eligible = append(eligible, entry{t, fi.ModTime()})
+		}
+	}
+	sort.SliceStable(eligible, func(i, j int) bool { return eligible[i].mod.After(eligible[j].mod) })
+	var out []evidenceTarget
+	for _, e := range eligible[:min(len(eligible), evidenceMaxPerLogKind)] {
+		out = append(out, e.target)
+	}
+	return out
+}
+
+func readEvidenceFile(src evidenceTarget, target os.FileInfo) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(src.path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -89,11 +137,15 @@ func readEvidenceFile(path string, target os.FileInfo) ([]byte, os.FileInfo, err
 	if err != nil {
 		return nil, nil, err
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > evidenceMaxFileSize || os.SameFile(fi, target) {
+	if !src.accepts(fi) || os.SameFile(fi, target) {
 		return nil, nil, fmt.Errorf("跳过非常规、超限或输出文件")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, evidenceMaxFileSize+1))
-	if err == nil && len(data) > evidenceMaxFileSize {
+	var r io.Reader = f
+	if src.maxBytes > 0 {
+		r = io.LimitReader(f, src.maxBytes+1)
+	}
+	data, err := io.ReadAll(r)
+	if err == nil && src.maxBytes > 0 && int64(len(data)) > src.maxBytes {
 		err = fmt.Errorf("证据文件超过大小限制")
 	}
 	return data, fi, err
@@ -131,18 +183,14 @@ func CollectEvidence(outPath string) (string, error) {
 	manifest.WriteString(fmt.Sprintf("主机: %s  系统: %s %s (%s)\n\n", host.Hostname, host.Platform, host.PlatformVer, host.KernelArch))
 	manifest.WriteString("SHA256（每个文件的完整性哈希）  路径\n")
 
-	seen := map[string]bool{}
 	count := 0
-	for _, p := range evidenceTargets() {
-		if p == "" || seen[p] {
-			continue
-		}
-		seen[p] = true
+	for _, src := range evidenceTargets() {
+		p := src.path
 		fi, err := os.Stat(p)
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() > evidenceMaxFileSize {
+		if err != nil || !src.accepts(fi) {
 			continue
 		}
-		data, fi, err := readEvidenceFile(p, target)
+		data, fi, err := readEvidenceFile(src, target)
 		if err != nil {
 			continue
 		}

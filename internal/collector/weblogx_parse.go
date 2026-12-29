@@ -184,8 +184,21 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 
 func selectWebLogFiles(paths []string, max int, cutoff time.Time, scope SourceScope, source string) []string {
 	var eligible []string
+	seen := make(map[string]bool)
 	allMissing := true
 	for _, p := range dedupPaths(paths) {
+		resolved := p
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			resolved = real
+		}
+		if abs, err := filepath.Abs(resolved); err == nil {
+			resolved = abs
+		}
+		key := pathKey(resolved)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		fi, err := os.Stat(p)
 		allMissing = allMissing && os.IsNotExist(err)
 		switch {

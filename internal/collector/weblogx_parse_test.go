@@ -199,6 +199,28 @@ func TestScanLogSignaturesMissingFileIsSkipped(t *testing.T) {
 	}
 }
 
+func TestScanLogSignaturesDeduplicatesSymlinkedLogs(t *testing.T) {
+	dir := t.TempDir()
+	discovered := writeLog(t, dir, "discovered.log", "eval( once")
+	fallback := filepath.Join(dir, "fallback.log")
+	if err := os.Symlink(filepath.Base(discovered), fallback); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	distinct := writeLog(t, dir, "distinct.log", "eval( distinct")
+	tracker := NewSourceTracker()
+	spec := testSpec([]string{discovered, fallback, distinct})
+	spec.MaxFiles = 2
+	spec.Scope = tracker.Scope(DimLogAudit, partWebSrvLog)
+	got := scanLogSignatures(spec)
+	if len(got) != 2 || !strings.Contains(got[0].Detail, "[discovered.log]") || !strings.Contains(got[1].Detail, "[distinct.log]") {
+		t.Fatalf("expected one scan per underlying file in input order, got %+v", got)
+	}
+	assertMiddlewareLogStatuses(t, tracker, map[string]SourceState{discovered: SourceRead, distinct: SourceRead})
+}
+
 func TestPickRecentLogs(t *testing.T) {
 	dir := t.TempDir()
 	old := writeLog(t, dir, "old.log", "x")

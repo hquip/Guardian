@@ -98,12 +98,12 @@ func TestDiscoverMiddlewareConfigs(t *testing.T) {
 		filepath.Join(dir, "php", "logs", "php errors"), filepath.Join(dir, "php", "logs", "pool"))
 	checkPaths(d.tomcatLogs, tomcatLog, juliLog)
 	for _, p := range []string{nginx, nginxSite, apache, apacheModule, tomcat, juli, iis, php, phpIni, fpm, pool} {
-		if !slices.Contains(d.configs, p) {
+		if !slices.Contains(d.ConfigFiles, p) {
 			t.Errorf("missing config %s", p)
 		}
 	}
-	if len(d.configs) != 11 {
-		t.Errorf("include processed more than once or unexpected config: %v", d.configs)
+	if len(d.ConfigFiles) != 11 {
+		t.Errorf("include processed more than once or unexpected config: %v", d.ConfigFiles)
 	}
 }
 
@@ -118,8 +118,11 @@ func TestDiscoverMiddlewareReportsMissingInvalidAndOversizedSources(t *testing.T
 	tracker := NewSourceTracker()
 	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: missing}, {kind: "iis", path: invalid}, {kind: "php", path: oversized}},
 		tracker.Scope(DimPersistence, partMiddlewareAudit))
-	if len(d.configs)+len(d.roots)+len(d.directives) != 0 {
+	if len(d.roots)+len(d.directives) != 0 {
 		t.Fatalf("invalid sources yielded configuration: %+v", d)
+	}
+	if !slices.Equal(d.ConfigFiles, []string{invalid}) {
+		t.Errorf("readable malformed config should be retained for evidence: %v", d.ConfigFiles)
 	}
 	want := map[string]SourceState{missing: SourceNotFound, invalid: SourceHitLimit, oversized: SourceHitLimit}
 	for _, status := range tracker.List() {
