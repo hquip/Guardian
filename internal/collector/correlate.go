@@ -19,8 +19,8 @@ type loginIdentity struct {
 }
 
 type correlationFailure struct {
-	identity    loginIdentity
-	first, last time.Time
+	identity               loginIdentity
+	first, qualified, last time.Time
 }
 
 type failureTimes map[loginIdentity][]time.Time
@@ -50,7 +50,7 @@ func (f failureTimes) bursts() []correlationFailure {
 					continue
 				}
 			}
-			out = append(out, correlationFailure{id, at, times[end]})
+			out = append(out, correlationFailure{id, at, times[end], times[end]})
 		}
 	}
 	return out
@@ -128,7 +128,7 @@ func correlationTime(event EventLogItem) time.Time {
 }
 
 func (b correlationFailure) matches(id loginIdentity, at time.Time, accountCreation bool) bool {
-	if at.IsZero() || at.Before(b.first) || at.Sub(b.last) > correlationWindow {
+	if at.IsZero() || at.Before(b.qualified) || at.Sub(b.last) > correlationWindow {
 		return false
 	}
 	if accountCreation {
@@ -159,7 +159,7 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		if e.Channel == "btmp" || ((e.Channel == "auth.log" || e.Channel == "journald") && strings.Contains(e.Category, "爆破")) {
 			id, at := eventLoginIdentity(e.Detail), correlationTime(e)
 			if !at.IsZero() && (id.ip.IsValid() || id.user != "") {
-				brute = append(brute, correlationFailure{id, at, at})
+				brute = append(brute, correlationFailure{id, at, at, at})
 			}
 		}
 	}

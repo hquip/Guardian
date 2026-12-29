@@ -62,3 +62,35 @@ func TestAuthFailureBurstNotMixedAcrossAccountsOrDates(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestCorrelationsRequireQualifiedFailureBurst(t *testing.T) {
+	id := eventLoginIdentity("Failed password for root from 203.0.113.9 port 22")
+	start := time.Date(2026, 8, 20, 3, 0, 0, 0, time.UTC)
+	f := failureTimes{}
+	for i := 0; i <= minBruteFailures; i++ {
+		f.add(id, start.Add(time.Duration(i)*time.Minute))
+	}
+	qualified := start.Add(time.Duration(minBruteFailures-1) * time.Minute)
+	for _, tt := range []struct {
+		name string
+		at   time.Time
+		want int
+	}{
+		{"before fifth failure", qualified.Add(-time.Second), 0},
+		{"at fifth failure", qualified, 2},
+		{"after fifth failure", qualified.Add(time.Second), 2},
+		{"past last failure window", qualified.Add(time.Minute + correlationWindow + time.Second), 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			at := tt.at.Format(time.RFC3339)
+			r := &ScanResult{EventLogs: []EventLogItem{
+				{Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
+				{Time: at, Channel: "wtmp", Category: "登录成功会话", Detail: "root @ 203.0.113.9 (pts/2)"},
+				{Time: at, Channel: "auth.log", Category: "新建用户", Detail: "new user: name=operator"},
+			}}
+			if got := CollectCorrelations(r); len(got) != tt.want {
+				t.Fatalf("got %v, want %d correlations", got, tt.want)
+			}
+		})
+	}
+}
