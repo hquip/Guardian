@@ -174,6 +174,17 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	}
 
 	var success, created []string
+	type chainLogin struct {
+		at    time.Time
+		burst correlationFailure
+	}
+	type creationEvent struct {
+		at     time.Time
+		ip     netip.Addr
+		detail string
+	}
+	var chainLogins []chainLogin
+	var creations []creationEvent
 	for _, e := range r.EventLogs {
 		newUser := e.Category == "新建用户" && (e.Channel == "auth.log" || e.Channel == "journald" || e.Channel == "auditd")
 		login := (e.Channel == "wtmp" && e.Category == "登录成功会话") ||
@@ -182,18 +193,37 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 			continue
 		}
 		id, at := eventLoginIdentity(e.Detail), correlationTime(e)
+		var matched bool
+		var chainBurst correlationFailure
 		for _, attempt := range brute {
 			if !attempt.matches(id, at, newUser) {
 				continue
 			}
-			sample := at.Format(time.RFC3339) + " " + e.Detail
-			if login && len(success) < 3 {
+			matched = true
+			if newUser || !id.ip.IsValid() || id.user == "" {
+				break
+			}
+			if id == attempt.identity && attempt.last.After(chainBurst.last) {
+				chainBurst = attempt
+			}
+		}
+		if !matched {
+			continue
+		}
+		sample := at.Format(time.RFC3339) + " " + e.Detail
+		if login {
+			if len(success) < 3 {
 				success = append(success, sample)
 			}
-			if newUser && len(created) < 3 {
+			if !chainBurst.last.IsZero() {
+				chainLogins = append(chainLogins, chainLogin{at, chainBurst})
+			}
+		}
+		if newUser {
+			if len(created) < 3 {
 				created = append(created, sample)
 			}
-			break
+			creations = append(creations, creationEvent{at, id.ip, sample})
 		}
 	}
 	if len(success) > 0 {
@@ -204,6 +234,23 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	if len(created) > 0 {
 		add(75, "研判:疑似后门账号", "新建用户样本: "+strings.Join(created, "; "),
 			"爆破后 24 小时内出现新建用户，且可比较的来源 IP 一致——核实账号创建者和用途")
+	}
+chain:
+	for _, login := range chainLogins {
+		for _, creation := range creations {
+			sameWholeSecond := login.at.Nanosecond() == 0 && creation.at.Equal(login.at)
+			if (!sameWholeSecond && !creation.at.After(login.at)) || creation.at.Sub(login.at) > correlationWindow ||
+				creation.at.Sub(login.burst.last) > correlationWindow ||
+				(creation.ip.IsValid() && creation.ip != login.burst.identity.ip) {
+				continue
+			}
+			add(90, "研判:爆破成功并新建后门账号",
+				fmt.Sprintf("爆破来源 %s，目标账号 %q，爆破成立于 %s，登录成功于 %s；新建用户: %s",
+					login.burst.identity.ip, login.burst.identity.user, login.burst.qualified.Format(time.RFC3339),
+					login.at.Format(time.RFC3339), creation.detail),
+				"同来源 IP 和账号的爆破与登录成功之后，在时间窗内出现新建用户——核实创建者和用途")
+			break chain
+		}
 	}
 	for _, p := range r.Persistence {
 		if p.Category == "反弹shell" {

@@ -12,8 +12,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -324,12 +326,173 @@ func (a *evidenceArchive) snapshots() error {
 	if err := a.store("/snapshots/network.txt", []byte(network.String()), now); err != nil {
 		return err
 	}
+	for _, snapshot := range []struct {
+		name string
+		data []byte
+	}{
+		{"proc_fds", evidenceProcSnapshot("/proc", "fd", a.scope, 8<<20, 32768)},
+		{"proc_maps", evidenceProcSnapshot("/proc", "maps", a.scope, 16<<20, 4096)},
+		{"netns", evidenceNetNSSnapshot(a.scope, collectLinuxCommand)},
+	} {
+		if err := a.store("/snapshots/"+snapshot.name+".txt", snapshot.data, now); err != nil {
+			return err
+		}
+	}
 	for _, name := range []string{"tcp", "tcp6", "udp", "udp6", "raw", "raw6", "unix", "route", "ipv6_route", "arp"} {
 		if _, err := a.file(filepath.Join("/proc/net", name), 8<<20); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func evidenceProcSnapshot(root, kind string, scope SourceScope, maxBytes, maxEntries int) []byte {
+	source := filepath.Join(root, "*", kind)
+	pids, err := os.ReadDir(root)
+	if err != nil {
+		collectionFileError(scope, source, err)
+		return nil
+	}
+	var out strings.Builder
+	count := 0
+	for _, pid := range pids {
+		if n, err := strconv.Atoi(pid.Name()); err != nil || n <= 0 || !pid.IsDir() {
+			continue
+		}
+		if count >= maxEntries || out.Len() >= maxBytes {
+			scope.HitLimit(source, count, "进程快照条目或字节数上限")
+			return []byte(out.String())
+		}
+		path := filepath.Join(root, pid.Name(), kind)
+		if kind == "fd" {
+			var limited bool
+			count, limited = evidenceProcFDs(path, scope, &out, count, maxBytes, maxEntries)
+			if limited {
+				scope.HitLimit(source, count, "进程快照条目或字节数上限")
+				return []byte(out.String())
+			}
+			continue
+		}
+		count++
+		header := fmt.Sprintf("=== PID %s ===\n", pid.Name())
+		budget := maxBytes - out.Len() - len(header) - 1
+		if budget <= 0 {
+			scope.HitLimit(source, count-1, "进程快照字节数上限")
+			return []byte(out.String())
+		}
+		f, err := openEvidenceFile(path)
+		if err != nil {
+			collectionFileError(scope, path, err)
+			continue
+		}
+		limit := min(budget, 1<<20)
+		data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+		f.Close()
+		if err != nil {
+			collectionFileError(scope, path, err)
+			continue
+		}
+		if len(data) > limit {
+			data = data[:limit]
+			scope.HitLimit(path, len(data), "进程映射字节数上限")
+		} else {
+			scope.Read(path, len(data), "字节")
+		}
+		out.WriteString(header)
+		out.Write(data)
+		out.WriteByte('\n')
+	}
+	scope.Read(source, count, "已遍历进程")
+	return []byte(out.String())
+}
+
+func evidenceProcFDs(path string, scope SourceScope, out *strings.Builder, count, maxBytes, maxEntries int) (int, bool) {
+	dir, err := os.Open(path)
+	if err != nil {
+		collectionFileError(scope, path, err)
+		return count, false
+	}
+	defer dir.Close()
+	read := 0
+	for {
+		entries, err := dir.ReadDir(64)
+		for _, fd := range entries {
+			if count >= maxEntries {
+				scope.HitLimit(path, read, "文件描述符条目上限")
+				return count, true
+			}
+			count++
+			name := filepath.Join(path, fd.Name())
+			target, err := os.Readlink(name)
+			if err != nil {
+				collectionFileError(scope, name, err)
+				continue
+			}
+			line := fmt.Sprintf("%s -> %q\n", name, target)
+			if len(line) > maxBytes-out.Len() {
+				scope.HitLimit(path, read, "文件描述符快照字节数上限")
+				return count, true
+			}
+			out.WriteString(line)
+			read++
+		}
+		if err == io.EOF {
+			scope.Read(path, read, "已枚举文件描述符")
+			return count, false
+		}
+		if err != nil {
+			collectionFileError(scope, path, err)
+			return count, false
+		}
+	}
+}
+
+func evidenceNetNSSnapshot(scope SourceScope, run func(SourceScope, string, int64, string, ...string) []byte) []byte {
+	const list = "ip netns list"
+	const namespaces = "命名网络命名空间"
+	data := run(scope, list, 64<<10, "ip", "netns", "list")
+	if len(data) == 0 {
+		for _, s := range scope.tracker.List() {
+			if s.Source == list && s.Status == SourceRead {
+				scope.NotFound(namespaces, "没有命名网络命名空间")
+			}
+		}
+		return nil
+	}
+	var out strings.Builder
+	seen := map[string]bool{}
+	_, ssErr := exec.LookPath("ss")
+	lines := string(data)
+	lines = lines[:strings.LastIndexByte(lines, '\n')+1]
+	for ns := range strings.SplitSeq(lines, "\n") {
+		if i := strings.LastIndex(ns, " (id: "); i >= 0 && strings.HasSuffix(ns, ")") {
+			ns = ns[:i]
+		}
+		if ns == "" || seen[ns] {
+			continue
+		}
+		if len(seen) >= 16 {
+			scope.HitLimit(namespaces, len(seen), "命名网络命名空间数量上限")
+			return []byte(out.String())
+		}
+		seen[ns] = true
+		for _, command := range [][]string{{"ss", "-anp"}, {"ip", "addr"}, {"ip", "-4", "route", "show", "table", "all"}, {"ip", "-6", "route", "show", "table", "all"}} {
+			source := fmt.Sprintf("ip netns exec %q %s", ns, strings.Join(command, " "))
+			fmt.Fprintf(&out, "=== %s ===\n", source)
+			if command[0] == "ss" && ssErr != nil {
+				if os.IsPermission(ssErr) || ssErr == exec.ErrDot {
+					scope.NoPermission(source, ssErr.Error())
+				} else {
+					scope.MissingDep(source, ssErr.Error())
+				}
+				continue
+			}
+			out.Write(run(scope, source, 256<<10, "ip", append([]string{"netns", "exec", ns}, command...)...))
+			out.WriteByte('\n')
+		}
+	}
+	scope.Read(namespaces, len(seen), "已枚举命名网络命名空间")
+	return []byte(out.String())
 }
 
 func (a *evidenceArchive) finish(statuses []SourceStatus) error {

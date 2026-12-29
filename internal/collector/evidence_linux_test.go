@@ -111,6 +111,7 @@ func TestEvidenceArchiveEmptyJournal(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
 func TestEvidenceManifestExplainsSkippedMiddlewareLogs(t *testing.T) {
 	dir := t.TempDir()
 	config := middlewareFixture(t, dir, "nginx.conf", "access_log request.log; error_log errors.log; error_log missing; error_log subdir;")
@@ -261,5 +262,90 @@ func TestMiddlewareEvidenceIncludesMalformedConfig(t *testing.T) {
 	d := discoverMiddleware([]middlewareConfig{{kind: "iis", path: p}}, SourceScope{})
 	if got := middlewareEvidenceTargets(d); !slices.Equal(got, []evidenceTarget{{path: p}}) {
 		t.Errorf("malformed config was not selected for evidence: %+v", got)
+	}
+}
+
+func TestEvidenceProcSnapshots(t *testing.T) {
+	root := t.TempDir()
+	pid := filepath.Join(root, "123")
+	fds := filepath.Join(pid, "fd")
+	if err := os.MkdirAll(fds, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range []string{"0", "1"} {
+		if err := os.Symlink("socket:[1234]", filepath.Join(fds, fd)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(pid, "maps"), []byte("1000-2000 r-xp /usr/bin/example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSourceTracker()
+	scope := tr.Scope("证据留存", "证据包")
+	if got := string(evidenceProcSnapshot(root, "fd", scope, 4096, 1)); strings.Count(got, "socket:[1234]") != 1 {
+		t.Fatalf("descriptor snapshot: %q", got)
+	}
+	if got := string(evidenceProcSnapshot(root, "maps", scope, 4096, 8)); !strings.Contains(got, "=== PID 123 ===\n1000-2000 r-xp") {
+		t.Fatalf("maps snapshot: %q", got)
+	}
+	if got := evidenceProcSnapshot(root, "maps", scope, 20, 8); len(got) > 20 {
+		t.Fatalf("maps exceeded budget: %q", got)
+	}
+	statuses := map[string]SourceState{}
+	for _, s := range tr.List() {
+		statuses[s.Source] = s.Status
+	}
+	if statuses[fds] != SourceHitLimit || statuses[filepath.Join(pid, "maps")] != SourceHitLimit {
+		t.Fatal(statuses)
+	}
+}
+
+func TestEvidenceNetNSSnapshot(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ss"), nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	for _, tt := range []struct {
+		name, output string
+		listStatus   SourceState
+		wantCalls    int
+	}{
+		{"named", "blue (id: 1)\n", SourceRead, 4},
+		{"empty", "", SourceRead, 0},
+		{"no ip", "", SourceMissingDep, 0},
+		{"denied", "", SourceNoPermission, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := NewSourceTracker()
+			calls := 0
+			data := evidenceNetNSSnapshot(tr.Scope("证据留存", "证据包"), func(scope SourceScope, source string, _ int64, binary string, args ...string) []byte {
+				if binary != "ip" {
+					t.Fatalf("unexpected command: %q", binary)
+				}
+				if source == "ip netns list" {
+					scope.Record(source, tt.listStatus, len(tt.output), "")
+					return []byte(tt.output)
+				}
+				calls++
+				if len(args) < 4 || strings.Join(args[:3], " ") != "netns exec blue" {
+					t.Fatalf("unexpected args: %q", args)
+				}
+				scope.NoPermission(source, "Operation not permitted")
+				return nil
+			})
+			if calls != tt.wantCalls || (len(data) > 0) != (calls > 0) {
+				t.Fatalf("calls=%d output=%q", calls, data)
+			}
+			statuses := map[string]SourceState{}
+			for _, s := range tr.List() {
+				statuses[s.Source] = s.Status
+			}
+			if statuses["ip netns list"] != tt.listStatus ||
+				(statuses["命名网络命名空间"] == SourceNotFound) != (tt.name == "empty") ||
+				(calls > 0 && statuses[`ip netns exec "blue" ss -anp`] != SourceNoPermission) {
+				t.Fatal(statuses)
+			}
+		})
 	}
 }

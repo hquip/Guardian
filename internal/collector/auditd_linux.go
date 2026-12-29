@@ -4,12 +4,16 @@ package collector
 
 import (
 	"bufio"
+	"compress/bzip2"
 	"compress/gzip"
 	"container/heap"
+	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -90,7 +94,11 @@ func auditLogPaths(dir string, scope SourceScope) []string {
 	}
 	sort.SliceStable(paths[1:], func(i, j int) bool {
 		n := func(path string) int {
-			v, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(path, base+"."), ".gz"))
+			rotation := strings.TrimPrefix(path, base+".")
+			if ext := filepath.Ext(rotation); auditCompression(ext) {
+				rotation = strings.TrimSuffix(rotation, ext)
+			}
+			v, err := strconv.Atoi(rotation)
 			if err != nil {
 				return int(^uint(0) >> 1)
 			}
@@ -168,6 +176,8 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 		})
 		remaining -= used
 		switch {
+		case errors.Is(err, exec.ErrNotFound):
+			scope.MissingDep(path, err.Error())
 		case err != nil:
 			collectionFileError(scope, path, err)
 		case limited || eventLimit:
@@ -182,6 +192,15 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 	return newest
 }
 
+func auditCompression(ext string) bool {
+	switch ext {
+	case ".gz", ".bz2", ".xz", ".zst":
+		return true
+	default:
+		return false
+	}
+}
+
 func readAuditFile(path string, maxBytes int64, consume func(string) bool) (int, int64, bool, error) {
 	f, err := openEvidenceFile(path)
 	if err != nil {
@@ -189,16 +208,24 @@ func readAuditFile(path string, maxBytes int64, consume func(string) bool) (int,
 	}
 	defer f.Close()
 	var r io.Reader = f
-	compressed := strings.HasSuffix(path, ".gz")
+	ext := filepath.Ext(path)
+	compressed := auditCompression(ext)
 	truncated, discardLine := false, false
-	if compressed {
+	switch ext {
+	case ".gz":
 		gz, err := gzip.NewReader(f)
 		if err != nil {
 			return 0, 0, false, err
 		}
 		defer gz.Close()
 		r = gz
-	} else {
+	case ".bz2":
+		r = bzip2.NewReader(f)
+	case ".xz":
+		return readAuditCommand(f, maxBytes, consume, "xz", "-dc", "--memlimit-decompress=128MiB")
+	case ".zst":
+		return readAuditCommand(f, maxBytes, consume, "zstd", "-dc")
+	default:
 		info, err := f.Stat()
 		if err != nil {
 			return 0, 0, false, err
@@ -215,6 +242,39 @@ func readAuditFile(path string, maxBytes int64, consume func(string) bool) (int,
 		}
 		r = io.NewSectionReader(f, offset, size-offset)
 	}
+	return readAuditLines(r, maxBytes, compressed, truncated, discardLine, consume)
+}
+
+func readAuditCommand(file *os.File, maxBytes int64, consume func(string) bool, command string, args ...string) (int, int64, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, command, args...)
+	cmd.Stdin = file
+	stderr := boundedCommandOutput{limit: 4096}
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, 0, false, err
+	}
+	n, used, limited, readErr := readAuditLines(out, maxBytes, true, false, false, consume)
+	out.Close()
+	waitErr := cmd.Wait()
+	switch {
+	case ctx.Err() != nil:
+		return n, used, limited, fmt.Errorf("%s: %w", command, ctx.Err())
+	case readErr != nil:
+		return n, used, limited, readErr
+	case waitErr != nil && !limited:
+		return n, used, false, fmt.Errorf("%s: %w: %s", command, waitErr, strings.TrimSpace(string(stderr.data)))
+	default:
+		return n, used, limited, nil
+	}
+}
+
+func readAuditLines(r io.Reader, maxBytes int64, compressed, truncated, discardLine bool, consume func(string) bool) (int, int64, bool, error) {
 	limited := &io.LimitedReader{R: r, N: maxBytes}
 	lines := bufio.NewReaderSize(limited, 64<<10)
 	n := 0

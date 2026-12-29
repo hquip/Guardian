@@ -4,8 +4,10 @@ package collector
 
 import (
 	"compress/gzip"
+	"encoding/base64"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -198,6 +200,55 @@ func TestEnrichedAuditAuthenticationResult(t *testing.T) {
 			if len(findings) != tt.want || (tt.want != 0 && findings[0].Category != "认证失败") {
 				t.Fatalf("result %q produced findings: %+v", event.user["res"], findings)
 			}
+		})
+	}
+}
+
+func TestCompressedAuditRotations(t *testing.T) {
+	for _, tt := range []struct {
+		ext, dependency, data string
+	}{
+		{".bz2", "", "QlpoOTFBWSZTWYXDsPUAABrfgAQQUGF2kgoAAUAuol4gIABQxgAJgACYYMmaj1GepA9QaeUi8tB8LpEVo3hORkYcKHwnVOUmj0sdBaoq1Ju2EWVoH+LuSKcKEhC4dh6g"},
+		{".xz", "xz", "/Td6WFoAAATm1rRGAgAhARYAAAB0L+WjAQA6dHlwZT1FWEVDVkUgbXNnPWF1ZGl0KDE3MDAwMDAwMDAuMTI1OjQ0KTogYXJnYz0xIGEwPSJ0ZXN0IgoAACJGrsbO198rAAFTO5hSGwAftvN9AQAAAAAEWVo="},
+		{".zst", "zstd", "KLUv/QRY2QEAdHlwZT1FWEVDVkUgbXNnPWF1ZGl0KDE3MDAwMDAwMDAuMTI1OjQ0KTogYXJnYz0xIGEwPSJ0ZXN0IgqJhp2s"},
+	} {
+		t.Run(tt.ext, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "audit.log.2"+tt.ext)
+			data, err := base64.StdEncoding.DecodeString(tt.data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			check := func(want SourceState) {
+				t.Helper()
+				tr := NewSourceTracker()
+				events := readAuditEvents(dir, time.Time{}, tr.Scope(DimLogAudit, partSysLog))
+				if want == SourceRead {
+					if len(events) != 1 || events[0].serial != 44 || events[0].command() != "test" {
+						t.Fatalf("unexpected events: %+v", events)
+					}
+				} else if len(events) != 0 {
+					t.Fatalf("unexpected events: %+v", events)
+				}
+				for _, status := range tr.List() {
+					if status.Source == path && status.Status == want {
+						return
+					}
+				}
+				t.Fatalf("want %q for %s; got %+v", want, path, tr.List())
+			}
+			if tt.dependency == "" {
+				check(SourceRead)
+				return
+			}
+			if _, err := exec.LookPath(tt.dependency); err == nil {
+				check(SourceRead)
+			}
+			t.Setenv("PATH", t.TempDir())
+			check(SourceMissingDep)
 		})
 	}
 }
