@@ -183,6 +183,8 @@ func collectScheduledTasksAt(root string, scope SourceScope) []PersistenceItem {
 	switch {
 	case denied > 0:
 		scope.Record(root, SourceNoPermission, read, detail)
+	case malformed > 0:
+		scope.HitLimit(root, read-malformed, detail)
 	case failed > 0:
 		scope.HitLimit(root, read, detail)
 	default:
