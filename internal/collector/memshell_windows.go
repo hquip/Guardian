@@ -3,11 +3,9 @@
 package collector
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"os"
-	"sort"
+	"io"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -20,14 +18,14 @@ const (
 )
 
 // forProcMemChunks 遍历进程可读已提交内存，分块回调 fn(chunk, 是否私有内存)。供内存马签名扫描
-// 与 YARA 内存规则共用，并返回本次内存读取的真实状态。
+// 与 YARA 内存规则共用。
 func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag {
 	h, err := windows.OpenProcess(procQueryInformation|procVMRead, false, uint32(pid))
 	if err != nil {
-		if errors.Is(err, os.ErrPermission) || err == windows.ERROR_ACCESS_DENIED {
-			return memScanDiag{status: SourceNoPermission, detail: fmt.Sprintf("OpenProcess(VM_READ) 权限不足（需管理员或 SeDebugPrivilege）：%v", err)}
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return memScanDiag{status: SourceNotFound, detail: "进程已退出"}
 		}
-		return memScanDiag{status: SourceNotFound, detail: fmt.Sprintf("无法打开进程句柄：%v", err)}
+		return memReadOpenError(fmt.Errorf("OpenProcess(VM_READ) 失败（可能需要管理员权限或 SeDebugPrivilege）: %w", err))
 	}
 	defer windows.CloseHandle(h)
 
@@ -40,10 +38,15 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 	var mbi memoryBasicInformation
 	var addr uintptr
 	var scanned int64
-	regionCapped := 0
-	for i := 0; i < 200000 && scanned < maxScan; i++ {
-		ret, _, _ := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
+	var lastErr error
+	cappedRegions := 0
+	i := 0
+	for ; i < 200000 && scanned < maxScan; i++ {
+		ret, _, err := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
 		if ret == 0 || mbi.RegionSize == 0 {
+			if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+				lastErr = err
+			}
 			break
 		}
 		prot := mbi.Protect & 0xff
@@ -53,17 +56,23 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 			region := mbi.RegionSize
 			if region > maxRegion {
 				region = maxRegion
-				regionCapped++
+				cappedRegions++
 			}
 			for off := uintptr(0); off < region && scanned < maxScan; {
-				toRead := uintptr(len(buf))
-				if off+toRead > region {
-					toRead = region - off
+				toRead := min(uintptr(len(buf)), region-off)
+				if int64(toRead) > maxScan-scanned {
+					toRead = uintptr(maxScan - scanned)
 				}
 				var n uintptr
-				if windows.ReadProcessMemory(h, mbi.BaseAddress+off, &buf[0], toRead, &n) == nil && n > 0 {
+				err := windows.ReadProcessMemory(h, mbi.BaseAddress+off, &buf[0], toRead, &n)
+				if n > 0 {
 					scanned += int64(n)
 					fn(buf[:n], priv)
+				}
+				if err != nil {
+					lastErr = err
+				} else if n < toRead {
+					lastErr = io.ErrUnexpectedEOF
 				}
 				if toRead < uintptr(len(buf)) {
 					break
@@ -71,49 +80,18 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 				off += toRead - overlap
 			}
 		}
-		next := addr + mbi.RegionSize
+		next := mbi.BaseAddress + mbi.RegionSize
 		if next <= addr {
 			break
 		}
 		addr = next
 	}
-	if scanned >= maxScan {
-		return memScanDiag{
-			status: SourceHitLimit,
-			bytes:  scanned,
-			detail: fmt.Sprintf("已扫描 %dMB，达到单进程内存扫描上限（可用 -mem-limit 调大）", maxScan/(1024*1024)),
-		}
-	}
-	if regionCapped > 0 {
-		return memScanDiag{
-			status: SourceHitLimit,
-			bytes:  scanned,
-			detail: fmt.Sprintf("有 %d 个内存区超过单区 128MB 上限，尾部未扫描", regionCapped),
-		}
-	}
-	return memScanDiag{status: SourceRead, bytes: scanned}
+	return memReadResult(scanned, maxScan, cappedRegions, i == 200000, lastErr)
 }
 
-func scanMemShell(pid int32) ([]string, int, memScanDiag) {
-	hits := map[string]bool{}
-	dyn := 0
-	diag := forProcMemChunks(pid, func(buf []byte, private bool) {
-		for _, lbl := range searchMemShellSigs(buf) {
-			hits[lbl] = true
-		}
-		if private {
-			dyn += bytes.Count(buf, cafeMagic)
-		}
-	})
-	out := make([]string, 0, len(hits))
-	for k := range hits {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out, dyn, diag
-}
+func memRuntimeEnv(pid int32) []string { return nil }
 
 // feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
 func feedProcMem(pid int32, acc *ruleMemAcc) {
-	_ = forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
+	forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
 }

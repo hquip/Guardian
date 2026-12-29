@@ -1,7 +1,12 @@
 package collector
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/binary"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +26,7 @@ var webRoots = []string{
 var webshellExt = map[string]bool{
 	".php": true, ".php3": true, ".php4": true, ".php5": true, ".phtml": true, ".pht": true,
 	".jsp": true, ".jspx": true, ".jspf": true, ".asp": true, ".aspx": true, ".ashx": true,
-	".asmx": true, ".cer": true, ".cdx": true, ".war": true,
+	".asmx": true, ".cer": true, ".cdx": true,
 }
 
 // webshellSigs Webshell 常见危险特征（小写匹配）：执行 / 编码 / 取参 / 反序列化等。
@@ -40,70 +45,100 @@ const (
 	webshellMaxFileSize = 2 * 1024 * 1024 // 大于此的脚本基本不是 webshell，跳过
 	webshellRecentDays  = 30              // 近 N 天修改的 web 脚本视为可疑
 	webshellMaxFiles    = 200000          // 单根目录遍历上限，防极端目录
+	webshellMaxArchive  = 50 * 1024 * 1024
+	webshellMaxEntries  = 2000
+	webshellMaxEntry    = 256 * 1024
+	webshellMaxExpanded = 32 * 1024 * 1024
+	webshellMaxFindings = 25
 )
 
 // CollectWebshell 扫描 Web 目录中命中危险特征或近期修改的脚本文件，作为高危持久化项上报（可隔离）。
 func CollectWebshell() []PersistenceItem {
-	src := SourceFor(DimPersistence, "Webshell 扫描")
+	return collectWebshell(webRoots, webshellMaxFiles, SourceFor(DimPersistence, "Webshell 扫描"))
+}
+
+func collectWebshell(roots []string, maxFiles int, src SourceScope) []PersistenceItem {
 	var out []PersistenceItem
 	seen := map[string]bool{}
 	cutoff := time.Now().AddDate(0, 0, -webshellRecentDays)
-	foundRoot := false
+	allRootsMissing := true
 
-	for _, root := range webRoots {
-		fi, err := os.Stat(root)
+	for _, root := range roots {
+		fi, err := os.Lstat(root)
 		if err != nil {
-			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
-				src.NoPermission(root, "无权限访问 Web 根目录："+err.Error())
+			if !os.IsNotExist(err) {
+				allRootsMissing = false
+			}
+			if !src.RecordFileErr(root, err, "") {
+				src.NoPermission(root, "无法读取目录: "+err.Error())
 			}
 			continue
 		}
 		if !fi.IsDir() {
+			src.NotFound(root, "不是站点目录")
 			continue
 		}
-		foundRoot = true
+		allRootsMissing = false
 		count := 0
-		hitLimit := false
-		permDenied := 0
-		filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		readFailures := 0
+		rootFailed := false
+		recordPathErr := func(path, detail string, err error) {
+			if !os.IsNotExist(err) {
+				readFailures++
+			}
+			if !src.RecordFileErr(path, err, "") {
+				src.NoPermission(path, detail+err.Error())
+			}
+		}
+		walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
-				if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
-					permDenied++
-				}
+				rootFailed = rootFailed || path == root
+				recordPathErr(path, "无法遍历: ", err)
 				return nil
 			}
-			if info == nil {
+			if entry.IsDir() {
 				return nil
 			}
-			if info.IsDir() {
-				return nil
+			if count >= maxFiles {
+				return fs.SkipAll
 			}
 			count++
-			if count > webshellMaxFiles {
-				hitLimit = true
-				return filepath.SkipDir
-			}
-			if info.Size() <= 0 || info.Size() > webshellMaxFileSize {
-				return nil
-			}
-			if !webshellExt[strings.ToLower(filepath.Ext(path))] {
+			ext := strings.ToLower(filepath.Ext(path))
+			isArchive := ext == ".war" || ext == ".jar"
+			if !entry.Type().IsRegular() || !isArchive && !webshellExt[ext] {
 				return nil
 			}
 			if seen[path] {
 				return nil
 			}
 			seen[path] = true
-
-			f, err := os.Open(path)
+			info, err := entry.Info()
 			if err != nil {
-				if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
-					permDenied++
+				recordPathErr(path, "无法读取文件属性: ", err)
+				return nil
+			}
+			if isArchive {
+				if item, ok := scanWebshellArchive(path, info.ModTime(), cutoff, src); ok {
+					out = append(out, item)
 				}
 				return nil
 			}
-			head, _ := io.ReadAll(io.LimitReader(f, 256*1024))
-			f.Close()
-			low := strings.ToLower(string(head))
+			if info.Size() <= 0 || info.Size() > webshellMaxFileSize {
+				return nil
+			}
+
+			file, err := os.Open(path)
+			if err != nil {
+				recordPathErr(path, "无法打开脚本: ", err)
+				return nil
+			}
+			data, err := io.ReadAll(io.LimitReader(file, webshellMaxEntry))
+			file.Close()
+			if err != nil {
+				recordPathErr(path, "无法读取脚本: ", err)
+				return nil
+			}
+			low := strings.ToLower(string(data))
 			hit, ok := matchAny(low, webshellSigs)
 			recent := info.ModTime().After(cutoff)
 			if !ok && !recent {
@@ -121,18 +156,195 @@ func CollectWebshell() []PersistenceItem {
 			return nil
 		})
 		switch {
-		case hitLimit:
-			src.HitLimit(root, count, "单目录文件数达到上限 "+itoa(webshellMaxFiles)+"，已跳过剩余文件")
-		case permDenied > 0:
-			src.NoPermission(root, "遍历时有 "+itoa(permDenied)+" 个子路径无权限读取")
+		case count >= maxFiles:
+			detail := fmt.Sprintf("站点文件数已达上限 %d", maxFiles)
+			if readFailures > 0 {
+				detail += fmt.Sprintf("；有 %d 个子路径未能读取", readFailures)
+			}
+			src.HitLimit(root, count, detail)
+		case walkErr != nil:
+			src.NoPermission(root, "无法完整遍历站点: "+walkErr.Error())
+		case rootFailed:
+			// 根目录的错误已经由遍历回调记录。
+		case readFailures > 0:
+			src.NoPermission(root, fmt.Sprintf("遍历时有 %d 个子路径未能读取", readFailures))
 		default:
-			src.Read(root, count, "")
+			src.Read(root, count, "已遍历站点文件")
 		}
 	}
-	if !foundRoot {
+	if allRootsMissing {
 		src.NotFound("常见 Web 根目录", "固定候选 Web 目录在本机均不存在")
 	}
 	return out
+}
+
+func scanWebshellArchive(path string, modTime, cutoff time.Time, src SourceScope) (PersistenceItem, bool) {
+	item := newPersistItem("Webshell", filepath.Base(path), path, filepath.Dir(path), "")
+	f, err := os.Open(path)
+	if err != nil {
+		if !src.RecordFileErr(path, err, "") {
+			src.NoPermission(path, "无法打开归档: "+err.Error())
+		}
+		return item, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		src.NoPermission(path, "无法读取归档属性: "+err.Error())
+		return item, false
+	}
+	if info.Size() > webshellMaxArchive {
+		src.HitLimit(path, 0, "归档超过 50 MiB")
+		return item, false
+	}
+	z, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		src.NoPermission(path, "无法读取 ZIP 归档目录: "+err.Error())
+		return item, false
+	}
+	entries := z.File
+	var limit string
+	if len(entries) > webshellMaxEntries {
+		entries = entries[:webshellMaxEntries]
+		limit = "归档条目超过 2000"
+	}
+	total, scanned, findings, maxScore := 0, 0, 0, 0
+	var readFailed bool
+	for _, entry := range entries {
+		ext := strings.ToLower(filepath.Ext(entry.Name))
+		if !entry.Mode().IsRegular() || ext != ".class" && !webshellExt[ext] {
+			continue
+		}
+		if entry.UncompressedSize64 > webshellMaxEntry {
+			limit = "部分归档条目超过 256 KiB"
+			continue
+		}
+		if total >= webshellMaxExpanded {
+			limit = "达到归档累计解压上限 32 MiB"
+			break
+		}
+		r, err := entry.Open()
+		if err != nil {
+			readFailed = true
+			continue
+		}
+		budget := min(webshellMaxEntry, webshellMaxExpanded-total)
+		data, err := io.ReadAll(io.LimitReader(r, int64(budget)+1))
+		r.Close()
+		total += len(data)
+		if len(data) > budget {
+			limit = "达到归档解压字节上限"
+			continue
+		}
+		if err != nil {
+			readFailed = true
+			continue
+		}
+		scanned++
+		score, hit := 60, ""
+		if ext == ".class" {
+			mtime := entry.Modified
+			if mtime.IsZero() {
+				mtime = modTime
+			}
+			score, hit = webshellClassHit(data, mtime.After(cutoff))
+		} else {
+			hit, _ = matchAny(strings.ToLower(string(data)), webshellSigs)
+		}
+		if hit == "" {
+			continue
+		}
+		findings++
+		maxScore = max(maxScore, score)
+		if findings <= webshellMaxFindings {
+			item = bump(item, 0, fmt.Sprintf("归档条目 %q: %s", entry.Name, hit))
+		}
+	}
+	if findings > webshellMaxFindings {
+		limit = "仅保留前 25 条归档命中详情"
+	}
+	if readFailed {
+		src.NoPermission(path, "部分归档条目无法读取或校验")
+	}
+	if limit != "" {
+		src.HitLimit(path, scanned, limit)
+	} else if !readFailed {
+		src.Read(path, scanned, "已扫描归档条目")
+	}
+	if findings == 0 {
+		return item, false
+	}
+	item = bump(item, maxScore, fmt.Sprintf("疑似 Webshell：归档中 %d 个条目命中", findings))
+	return item, true
+}
+
+func webshellClassHit(data []byte, recent bool) (int, string) {
+	if len(data) < 10 || !bytes.HasPrefix(data, cafeMagic) {
+		return 0, ""
+	}
+	count := binary.BigEndian.Uint16(data[8:10])
+	data = data[10:]
+	refs := make(map[string]bool)
+	var family string
+	for i := 1; i < int(count); i++ {
+		if len(data) == 0 {
+			return 0, ""
+		}
+		tag := data[0]
+		data = data[1:]
+		size := 0
+		switch tag {
+		case 1:
+			if len(data) < 2 {
+				return 0, ""
+			}
+			size = int(binary.BigEndian.Uint16(data[:2]))
+			data = data[2:]
+			if size > len(data) {
+				return 0, ""
+			}
+			token := data[:size]
+			switch string(token) {
+			case "java/lang/Runtime", "exec", "java/lang/ProcessBuilder", "start",
+				"javax/script/ScriptEngine", "eval", "defineClass", "java/net/URLClassLoader":
+				refs[string(token)] = true
+			}
+			if family == "" {
+				if hits := searchMemShellSigs(token); len(hits) > 0 {
+					family = hits[0]
+				}
+			}
+		case 3, 4, 9, 10, 11, 12, 17, 18:
+			size = 4
+		case 5, 6:
+			size = 8
+			i++
+		case 7, 8, 16, 19, 20:
+			size = 2
+		case 15:
+			size = 3
+		default:
+			return 0, ""
+		}
+		if size > len(data) {
+			return 0, ""
+		}
+		data = data[size:]
+	}
+	if family != "" {
+		return 60, family
+	}
+	if recent {
+		for _, pair := range [][2]string{
+			{"java/lang/Runtime", "exec"}, {"java/lang/ProcessBuilder", "start"},
+			{"javax/script/ScriptEngine", "eval"}, {"java/net/URLClassLoader", "defineClass"},
+		} {
+			if refs[pair[0]] && refs[pair[1]] {
+				return 40, "近期修改的类含可疑常量池引用: " + strings.Join(pair[:], " + ")
+			}
+		}
+	}
+	return 0, ""
 }
 
 func itoa(n int) string {

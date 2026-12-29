@@ -2,4 +2,4 @@ Manifest-Version: 1.0
 Main-Class: GuardianMemShellAgent
 Agent-Class: GuardianMemShellAgent
 Can-Redefine-Classes: false
-Can-Retransform-Classes: false
+Can-Retransform-Classes: true

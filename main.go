@@ -64,6 +64,7 @@ func main() {
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
+	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+collector.JVMRetransformWarning)
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
 	evidence := flag.String("evidence", "", "采集取证证据包到指定 tar.gz（传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
@@ -107,6 +108,10 @@ func main() {
 	}
 	collector.SetMemScanLimitMB(*memScanMB)
 	collector.SetJVMAttach(*jvmAttach)
+	if *jvmRetransform {
+		fmt.Fprintln(os.Stderr, "警告 (-jvm-retransform，仅与 -jvm-attach 同用)："+collector.JVMRetransformWarning)
+	}
+	collector.SetJVMRetransform(*jvmRetransform)
 	collector.SetCLRScan(*clrScan)
 	collector.SetYaraMem(*yaraMem)
 	// 放在这里而不是在各扫描入口里传参：-timeout 说的是「本次运行怎么跑」，

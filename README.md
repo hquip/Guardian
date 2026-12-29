@@ -11,7 +11,7 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 | 网络 | 全量连接；矿池端口、公网外联、可疑高位端口监听 |
 | 自启 / 持久化 | Linux：ld.so.preload / cron / systemd / rc.local / profile；Windows：Run 键 / Winlogon / 启动目录 / 计划任务 / 自启服务；**高级持久化**：IFEO 映像劫持（含 sethc/utilman 等辅助功能「粘滞键后门」）、SilentProcessExit 监视拉起、AppInit_DLLs / AppCertDlls 全局 DLL 注入、用户级 COM 劫持（HKCU CLSID InprocServer32 指向用户可写/脚本化加载器）、Winlogon 扩展项（Taskman / GinaDLL / AppSetup / Notify）、LSA 安全/认证/通知包劫持（凭据窃取 SSP、密码过滤器） |
 | 账号安全 | Linux：/etc/passwd·shadow·group·sudoers·authorized_keys（影子账号 UID=0、克隆账号、空口令、隐藏字符用户名、sudo 提权、SSH 免密后门、近期新建）；Windows：本地账号枚举（Guest 启用、隐藏账号 `$`、非内置管理员、无需密码） |
-| Webshell / 文件落地 | 扫描 web 根目录（/var/www、wwwroot 等）的 php/jsp/asp 脚本：Webshell 危险函数特征 + 近 30 天修改；命中可一键隔离 |
+| Webshell / 文件落地 | 扫描 Web 根目录的 PHP/JSP/ASP 等脚本以及 WAR/JAR 内的脚本、Java 类。归档扫描限制文件大小、条目数和解压量；命中可隔离脚本或整个归档 |
 | 文件时间线 / 最近落地 | 全盘排查临时目录(/tmp·/dev/shm·%TEMP%) / Web 根 / 用户目录 / 系统 bin / 计划任务目录中近 7 天创建·修改的可疑文件：脚本(php/jsp/sh…)·可执行(exe/so/elf/dll…)·临时目录落地·ELF/PE 伪装头·系统二进制被替换植入·恶意命名(shell/backdoor/frpc…)·隐藏可执行，按风险+时间排序并标注属主/大小/SHA256，命中可一键隔离（对应应急 SOP `find -mtime` 最近文件取证） |
 | Web 访问日志 | 解析 apache/nginx/IIS access.log，按来源 IP 聚合：扫描器/攻击工具 UA(sqlmap/nikto/gobuster…)、目录爆破(大量 4xx)、SQL 注入·路径穿越特征、对 Webshell/敏感路径(.env/.git/phpmyadmin)的访问；命中可一键封禁 IP（对应 SOP 查 web 日志、统计高频请求 IP） |
 | 命令历史 | 全用户 bash/zsh/PowerShell 历史，识别下载执行(wget\|bash)、反弹 shell(/dev/tcp·nc -e)、提权后门(useradd·authorized_keys)、清除痕迹(history -c)、内网横向(frpc·proxychains)、编码混淆(base64 -d) 等可疑模式 |
@@ -108,6 +108,8 @@ guardian -version             # 打印版本号、构建信息与运行平台
 ```
 
 可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity`。
+
+JVM 内存马排查：`-jvm-attach` 向目标 JVM 加载 agent 以枚举可疑框架组件及其来源，默认不检查字节码篡改。**警告：重转换可能撤销一次性 `ClassFileTransformer` 在类加载时的修改，改变服务行为并破坏现场证据。** 仅在接受风险后才将 `-jvm-retransform` 与 `-jvm-attach` 同用。空结果不能排除字节码篡改，因为一次性转换器可能不会重新应用其修改。
 
 「拉取最新特征」：银狐等家族的 IOC 持续轮换，可把最新清单（纯文本，每行一个：哈希/IP/域名/关键词）挂到任意 URL，用 `-feed <url>` 或 Web 端「概览 → 拉取最新特征」动态载入，无需改代码重编译。仓库内置 `silverfox-ioc-seed.txt` 可直接作起点。
 

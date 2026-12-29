@@ -142,25 +142,19 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 }
 
 // collectMemShell 只对内存马高发载体进程(java/tomcat/weblogic/jboss/w3wp/php 等)扫描内存中的
-// 「内存马家族签名」(哥斯拉/冰蝎/Suo5/蚁剑等)。命中即把对应进程标高危(家族签名低误报，不参与
-// annotateMemAnomaly 的系统性降级)，并返回每个被扫描进程的结果(含未命中)供「内存马」标签页展示。
-// 局限：抓已知工具/未加密内存马；完全自定义加密的需 JVM-attach 枚举 Filter(见 README Option B)。
+// 内存马家族签名与运行时异常，并返回每个目标进程的覆盖情况和命中。
 func collectMemShell(procs []ProcessInfo) []MemShellItem {
-	src := SourceFor(DimMemShell, "中间件内存马扫描")
 	const workers = 6
-	type helperRes struct {
-		label  string
-		status SourceState
-		detail string
-		hits   int
-	}
+	src := SourceFor(DimMemShell, "内存马扫描")
+	jvmSource := SourceFor(DimMemShell, "JVM Attach")
+	clrSource := SourceFor(DimMemShell, "中间件内存马扫描")
 	type scanRes struct {
-		hits    []string
-		attach  []string
-		dyn     int
-		diag    memScanDiag
-		helpers []helperRes
-		scanned bool
+		families []string
+		signals  []string
+		attach   []string
+		jvmNote  string
+		dyn      int
+		coverage memScanDiag
 	}
 	results := make([]scanRes, len(procs))
 	sem := make(chan struct{}, workers)
@@ -171,73 +165,88 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, pid int32, name, exe string) {
+		go func(idx int, pid int32, name, exe, cmdline string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			h, d, diag := scanMemShell(pid)
-			var att []string
-			var helpers []helperRes
-			if isJVMProc(name) {
-				jh, jst, jdet := jvmAttachScan(pid, exe) // 仅 -jvm-attach 开启时真正执行
-				att = append(att, jh...)
-				if jst != "" {
-					helpers = append(helpers, helperRes{label: "JVM attach", status: jst, detail: jdet, hits: len(jh)})
+			rt := memRuntimeFor(name)
+			jvm := IsJVMProc(name)
+			var args []string
+			if jvm || rt != memRuntimeOther {
+				target := &process.Process{Pid: pid}
+				args, _ = target.CmdlineSlice()
+				if len(args) == 0 {
+					args = strings.Fields(cmdline)
 				}
+			}
+			h, signals, d, coverage := scanMemShell(pid, rt)
+			var env []string
+			if rt == memRuntimeNode || rt == memRuntimePython {
+				env = memRuntimeEnv(pid)
+			}
+			signals = append(signals, runtimeStartupHits(rt, args, env)...)
+			var att []string
+			var jvmNote string
+			if jvm {
+				signals = append(signals, jvmStartupHits(args)...)
+				att, jvmNote = jvmAttachScan(jvmSource, pid, exe)
 			}
 			if isDotNetProc(name) {
-				ch, cst, cdet := clrScan(pid) // 仅 -clr-scan 开启时真正执行
-				att = append(att, ch...)
-				if cst != "" {
-					helpers = append(helpers, helperRes{label: "CLR scan", status: cst, detail: cdet, hits: len(ch)})
+				clrHits, state, detail := clrScan(pid) // 仅 -clr-scan 开启时真正执行
+				att = append(att, clrHits...)
+				if state != "" {
+					clrSource.Record(fmt.Sprintf("%s(pid=%d) CLR scan", name, pid), state, len(clrHits), detail)
 				}
 			}
-			results[idx] = scanRes{hits: h, attach: att, dyn: d, diag: diag, helpers: helpers, scanned: true}
-		}(i, procs[i].PID, procs[i].Name, procs[i].Exe)
+			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, dyn: d, coverage: coverage}
+		}(i, procs[i].PID, procs[i].Name, procs[i].Exe, procs[i].Cmdline)
 	}
 	wg.Wait()
 
 	var items []MemShellItem
 	for i := range procs {
-		if !results[i].scanned {
+		result := results[i]
+		if result.coverage.status == "" {
 			continue
 		}
 		p := &procs[i]
-		diag := results[i].diag
-		srcName := fmt.Sprintf("%s(pid=%d) 内存扫描", p.Name, p.PID)
-		if diag.status != "" {
-			src.Record(srcName, diag.status, len(results[i].hits), diag.detail)
-		}
-		for _, hr := range results[i].helpers {
-			src.Record(fmt.Sprintf("%s(pid=%d) %s", p.Name, p.PID, hr.label), hr.status, hr.hits, hr.detail)
-		}
-
-		hits := append(append([]string{}, results[i].hits...), results[i].attach...)
-		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: results[i].dyn}
-		if len(hits) > 0 {
+		hits := append(append(result.families, result.attach...), result.signals...)
+		src.Record(fmt.Sprintf("%s(pid=%d) 内存扫描", p.Name, p.PID), result.coverage.status, len(result.families), result.coverage.detail)
+		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: result.dyn}
+		switch {
+		case len(result.families) > 0 || len(result.attach) > 0:
 			p.RiskScore += 85
 			p.RiskReasons = append(p.RiskReasons,
 				"⚠ 疑似中间件内存马("+p.Name+")：命中 "+strings.Join(hits, " / ")+"（无文件 Webshell，MITRE T1505.003）")
 			p.RiskLevel = levelFromScore(p.RiskScore)
 			it.RiskLevel = RiskHigh
-			if len(results[i].attach) > 0 {
-				it.Note = "JVM-attach/CLR 确认：存在无磁盘来源的动态注入组件(内存马)"
+			if len(result.attach) > 0 {
+				it.Note = "运行时深度检查发现可疑组件或字节码，需结合应用基线核验"
 			} else {
-				it.Note = "疑似内存马，建议结合 JVM-attach(-jvm-attach)深查并清除"
+				it.Note = "命中已知内存马家族特征，建议结合运行时取证核验"
 			}
-		} else {
+		case len(result.signals) > 0:
+			p.RiskScore += 30
+			p.RiskReasons = append(p.RiskReasons, "运行时异常线索，需核验: "+strings.Join(result.signals, " / "))
+			p.RiskLevel = levelFromScore(p.RiskScore)
+			it.RiskLevel = RiskMedium
+			it.Note = "运行时启发式线索，不代表已确认内存马"
+		default:
 			it.RiskLevel = RiskInfo
-			switch diag.status {
-			case SourceNoPermission:
-				it.Note = "无权限读取进程内存，未完成内存特征扫描（" + diag.detail + "）"
-			case SourceMissingDep:
-				it.Note = "缺少所需依赖，未完成内存特征扫描（" + diag.detail + "）"
-			case SourceNotFound:
-				it.Note = "未能打开目标进程，未完成内存特征扫描（" + diag.detail + "）"
-			case SourceHitLimit:
-				it.Note = "已扫描至内存上限，未发现已知内存马家族特征（" + diag.detail + "）"
-			default:
+			if result.coverage.status == SourceRead {
 				it.Note = "已扫描，未发现已知内存马家族特征"
 			}
+		}
+		if result.coverage.status != SourceRead {
+			if it.Note != "" {
+				it.Note += "；"
+			}
+			it.Note += "进程内存未完整扫描（" + string(result.coverage.status) + "）：" + result.coverage.detail
+		}
+		if result.jvmNote != "" {
+			if it.Note != "" {
+				it.Note += "；"
+			}
+			it.Note += result.jvmNote
 		}
 		items = append(items, it)
 	}
@@ -268,8 +277,7 @@ func isDevToolPath(exe string) bool {
 	return false
 }
 
-// isMemShellTarget 内存马高发的中间件载体（比 isWebRuntime 更窄：聚焦 Java/IIS/PHP，
-// 排除 node/nginx/dotnet 等以省内存扫描开销并降误报）。
+// isMemShellTarget 内存马高发的应用运行时（不扫描反向代理等进程）。
 func isMemShellTarget(name string) bool {
 	n := strings.ToLower(name)
 	for _, w := range []string{
