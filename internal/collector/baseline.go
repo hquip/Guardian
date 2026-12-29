@@ -15,7 +15,7 @@ func BaselineFingerprints(r *ScanResult) []string {
 	}
 	skip := map[string]bool{
 		"隐藏进程": true, "反弹shell": true, "无文件进程(deleted)": true, "进程伪装": true,
-		"correlation": true, "加固审计": true, "容器": true,
+		"correlation": true, "加固审计": true, "容器": true, "进程能力": true,
 	}
 	for _, p := range r.Persistence {
 		if skip[p.Category] {
