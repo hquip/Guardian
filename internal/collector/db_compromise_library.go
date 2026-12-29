@@ -18,9 +18,9 @@ var dbExecutionSymbols = []struct {
 	name string
 	re   *regexp.Regexp
 }{
-	{"system", regexp.MustCompile(`(^|[^A-Za-z0-9_])system([^A-Za-z0-9_]|$)`)},
-	{"popen", regexp.MustCompile(`(^|[^A-Za-z0-9_])popen([^A-Za-z0-9_]|$)`)},
-	{"execve", regexp.MustCompile(`(^|[^A-Za-z0-9_])execve([^A-Za-z0-9_]|$)`)},
+	{"system", regexp.MustCompile(`(^|\x00)system(\x00|$)`)},
+	{"popen", regexp.MustCompile(`(^|\x00)popen(\x00|$)`)},
+	{"execve", regexp.MustCompile(`(^|\x00)execve(\x00|$)`)},
 }
 
 func dbLibraryIndicators(data []byte, redis bool) []string {

@@ -298,14 +298,18 @@ func (d *dbCheck) logs(patterns []string, signals []dbSignal, auth *regexp.Regex
 		if !ok {
 			continue
 		}
-		for _, s := range signals {
-			if s.pattern.MatchString(content) {
-				d.finding(path, s.name, "日志存在相关操作记录，需结合业务与审计上下文确认", s.score)
-			}
+		d.matchDBLog(path, content, signals, auth)
+	}
+}
+
+func (d *dbCheck) matchDBLog(source, content string, signals []dbSignal, auth *regexp.Regexp) {
+	for _, s := range signals {
+		if s.pattern.MatchString(content) {
+			d.finding(source, s.name, "日志存在相关操作记录，需结合业务与审计上下文确认", s.score)
 		}
-		if auth != nil && dbAuthBurst(content, auth) {
-			d.finding(path, "集中认证失败", fmt.Sprintf("连续 %d 行日志内至少有 %d 条认证失败记录", dbAuthWindow, dbAuthThreshold), 40)
-		}
+	}
+	if auth != nil && dbAuthBurst(content, auth) {
+		d.finding(source, "集中认证失败", fmt.Sprintf("连续 %d 行日志内至少有 %d 条认证失败记录", dbAuthWindow, dbAuthThreshold), 40)
 	}
 }
 
@@ -394,6 +398,11 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 		return "", false
 	case optionalFlag != "" && strings.Contains(failure, "unrecognized option") && strings.Contains(failure, optionalFlag):
 		return d.cli(source, names, fallback, dropEnv)
+	case names[0] == "journalctl":
+		if err == nil && !strings.Contains(failure, "permission") && !strings.Contains(failure, "not seeing messages") {
+			return output, true
+		}
+		d.src.NoPermission(source, "无法读取 MySQL/MariaDB 系统服务日志")
 	case names[0] == "sqlcmd" && (sqlcmdCertError(failure) || sqlcmdCertError(firstLine)):
 		d.src.NoPermission(source, "SQL Server TLS 证书验证失败；请配置客户端信任的服务器证书")
 	case strings.Contains(failure, "connection refused"),
