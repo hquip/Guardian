@@ -1,0 +1,270 @@
+//go:build linux
+
+package collector
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+func (s runtimeSources) walkRuntimeDir(root string, depth int, remaining *int, limited *bool, visit func(string, os.DirEntry) bool) {
+	var walk func(string, int)
+	walk = func(rel string, level int) {
+		name := filepath.Join(root, rel)
+		if *remaining == 0 || level > depth {
+			*limited = true
+			return
+		}
+		d, err := os.Open(s.path(name))
+		if err != nil {
+			s.fileError(name, err)
+			return
+		}
+		defer d.Close()
+		for {
+			batch, err := d.ReadDir(min(64, *remaining+1))
+			if err != nil && err != io.EOF {
+				s.fileError(name, err)
+				return
+			}
+			for _, e := range batch {
+				if *remaining == 0 {
+					*limited = true
+					return
+				}
+				*remaining--
+				p := filepath.Join(rel, e.Name())
+				if visit(p, e) && e.IsDir() {
+					walk(p, level+1)
+				}
+			}
+			if err == io.EOF {
+				return
+			}
+		}
+	}
+	walk("", 0)
+}
+
+func (s runtimeSources) readNamespaces(name string) map[string]string {
+	result := make(map[string]string, len(hostNamespaceNames))
+	accessErr := false
+	for _, ns := range hostNamespaceNames {
+		p := filepath.Join(name, ns)
+		value, err := os.Readlink(s.path(p))
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				s.fileError(p, err)
+				accessErr = true
+			}
+			continue
+		}
+		if strings.Contains(value, ":[") {
+			result[ns] = value
+		}
+	}
+	if len(result) == 0 && !accessErr {
+		s.src.NotFound(name, "命名空间不可见或进程已退出")
+	} else if len(result) > 0 {
+		s.src.Read(name, len(result), "PID 1 为当前可见参考")
+	}
+	return result
+}
+
+type dockerDaemonProcess struct {
+	source string
+	config dockerAPIConfig
+}
+
+func (s runtimeSources) collectHostContainerArtifacts() (out []PersistenceItem) {
+	const processLimit = 32768
+	var dockerd []dockerDaemonProcess
+	host := s.readNamespaces("/proc/1/ns")
+	s.entries("/proc", processLimit, func(entry os.DirEntry) {
+		pid := entry.Name()
+		number, err := strconv.Atoi(pid)
+		if err != nil || number <= 0 || !entry.IsDir() {
+			return
+		}
+		root := filepath.Join("/proc", pid)
+		cmdline := filepath.Join(root, "cmdline")
+		data, err := s.open(cmdline)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				s.fileError(cmdline, err)
+			}
+		} else {
+			raw, err := io.ReadAll(io.LimitReader(data, (128<<10)+1))
+			data.Close()
+			switch {
+			case err != nil && !errors.Is(err, os.ErrNotExist):
+				s.fileError(cmdline, err)
+			case len(raw) > 128<<10:
+				s.src.HitLimit(cmdline, 128<<10, "字节上限")
+			case len(raw) > 0:
+				args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+				if filepath.Base(args[0]) == "dockerd" {
+					s.src.Read(cmdline, 1, "dockerd")
+					dockerd = append(dockerd, dockerDaemonProcess{cmdline, dockerAPIFlags(args[1:])})
+				}
+			}
+		}
+		if number == 1 || len(host) == 0 {
+			return
+		}
+		cgroup := filepath.Join(root, "cgroup")
+		data, err = s.open(cgroup)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				s.fileError(cgroup, err)
+			}
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(data, 65537))
+		data.Close()
+		switch {
+		case err != nil:
+			if !errors.Is(err, os.ErrNotExist) {
+				s.fileError(cgroup, err)
+			}
+		case len(raw) > 65536:
+			s.src.HitLimit(cgroup, 65536, "字节上限")
+		case containerCgroup(string(raw)):
+			ns := filepath.Join(root, "ns")
+			r := sharedContainerNamespace(host, s.readNamespaces(ns))
+			if len(r.reasons) > 0 {
+				out = append(out, newPersist(containerCategory, "容器进程命名空间", pid, ns, r))
+			}
+		}
+	})
+	out = append(out, s.collectDockerAPI(dockerd)...)
+	out = append(out, s.collectReleaseAgents()...)
+	out = append(out, s.collectHostContainerPersistence()...)
+	return out
+}
+
+func (s runtimeSources) collectReleaseAgents() (out []PersistenceItem) {
+	const root = "/sys/fs/cgroup"
+	const entryLimit = 32768
+	remaining := entryLimit
+	limited := false
+	agents := map[string]bool{}
+	var notifications []string
+	s.walkRuntimeDir(root, 32, &remaining, &limited, func(rel string, e os.DirEntry) bool {
+		if e.IsDir() {
+			return true
+		}
+		if !e.Type().IsRegular() {
+			return false
+		}
+		dir := filepath.Dir(rel)
+		switch e.Name() {
+		case "release_agent":
+			s.file(filepath.Join(root, rel), 8192, func(data []byte) (int, error) {
+				if len(bytes.TrimSpace(data)) > 0 {
+					agents[dir] = false
+					return 1, nil
+				}
+				return 0, nil
+			})
+		case "notify_on_release":
+			f, err := s.open(filepath.Join(root, rel))
+			if err != nil {
+				s.fileError(filepath.Join(root, rel), err)
+				return false
+			}
+			data, err := io.ReadAll(io.LimitReader(f, 17))
+			f.Close()
+			if err != nil {
+				s.fileError(filepath.Join(root, rel), err)
+				return false
+			}
+			if len(data) > 16 {
+				s.src.HitLimit(filepath.Join(root, rel), 16, "字节上限")
+			} else if string(bytes.TrimSpace(data)) == "1" {
+				notifications = append(notifications, dir)
+			}
+		}
+		return false
+	})
+	for _, dir := range notifications {
+		for {
+			if _, ok := agents[dir]; ok {
+				agents[dir] = true
+				break
+			}
+			if dir == "." {
+				break
+			}
+			dir = filepath.Dir(dir)
+		}
+	}
+	for dir, enabled := range agents {
+		out = append(out, newPersist(containerCategory, "cgroup release_agent", "", filepath.Join(root, dir, "release_agent"), releaseAgentRisk(enabled)))
+	}
+	if limited {
+		s.src.HitLimit(root, entryLimit-remaining, "遍历条目或深度上限")
+	} else if remaining < entryLimit {
+		s.src.Read(root, entryLimit-remaining, "cgroup 遍历条目")
+	} else if fi, err := os.Stat(s.path(root)); err == nil && fi.IsDir() {
+		s.src.Read(root, 0, "cgroup 目录为空")
+	}
+	return out
+}
+
+func (s runtimeSources) collectHostContainerPersistence() (out []PersistenceItem) {
+	check := func(name string) {
+		s.file(name, 256<<10, func(data []byte) (int, error) {
+			scanner := bufio.NewScanner(bytes.NewReader(data))
+			scanner.Buffer(make([]byte, 4096), 256<<10+1)
+			line := 0
+			found := false
+			for scanner.Scan() {
+				line++
+				if !found {
+					r := hostContainerPersistenceRisk(scanner.Text())
+					if len(r.reasons) > 0 {
+						out = append(out, newPersist(containerCategory, "容器关联宿主持久化", "", fmt.Sprintf("%s:%d", name, line), r))
+						found = true
+					}
+				}
+			}
+			return line, scanner.Err()
+		})
+	}
+	for _, file := range []string{"/etc/crontab", "/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2"} {
+		check(file)
+	}
+	const limit = 8192
+	remaining := limit
+	limited := false
+	for _, dir := range []string{"/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron", "/etc/systemd/system"} {
+		before := remaining
+		dirLimited := false
+		s.walkRuntimeDir(dir, 12, &remaining, &dirLimited, func(rel string, e os.DirEntry) bool {
+			if e.Type().IsRegular() {
+				check(filepath.Join(dir, rel))
+			}
+			return true
+		})
+		if dirLimited {
+			limited = true
+			s.src.HitLimit(dir, before-remaining, "遍历条目或深度上限")
+		} else if before > remaining {
+			s.src.Read(dir, before-remaining, "目录条目")
+		} else if fi, err := os.Stat(s.path(dir)); err == nil && fi.IsDir() {
+			s.src.Read(dir, 0, "目录为空")
+		}
+	}
+	if limited {
+		s.src.HitLimit("容器关联宿主持久化", limit-remaining, "遍历条目或深度上限")
+	}
+	return out
+}

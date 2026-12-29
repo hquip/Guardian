@@ -33,6 +33,7 @@ func forensicsCats() map[string]bool {
 		"SUID": true, "SGID": true, "PAM后门": true, "PAM模块": true, "文件能力": true,
 		"at任务": true, "systemd timer": true, "内核模块": true,
 		"无文件进程(deleted)": true, "环境/登录劫持": true,
+		containerCategory: true, kubernetesCategory: true,
 	}
 }
 

@@ -1,0 +1,54 @@
+//go:build linux
+
+package collector
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCollectKubernetesSources(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	runtimeTestFile(t, s.root, "/etc/kubernetes/manifests/local.yaml", "kind: Pod\nmetadata: {name: local}\nspec:\n  hostPID: true\n", 0o644)
+	runtimeTestFile(t, s.root, "/etc/kubernetes/manifests/empty.yaml", "# empty\n", 0o644)
+	runtimeTestFile(t, s.root, "/etc/kubernetes/manifests/invalid.yml", "kind: Pod\nspec: {broken", 0o644)
+	runtimeTestFile(t, s.root, "/etc/kubernetes/manifests/ignored.backup", "kind: Pod\nspec: {hostPID: true}\n", 0o644)
+	runtimeTestFile(t, s.root, "bin/kubectl", `#!/bin/sh
+case "$2" in
+  daemonset,cronjob) printf '%s\n' '{"items":[{"kind":"DaemonSet","metadata":{"namespace":"prod","name":"agent"},"spec":{"template":{"spec":{"hostPID":true}}}}]}' ;;
+  roles,clusterroles) printf '%s\n' '{"items":[{"kind":"ClusterRole","metadata":{"name":"secrets"},"rules":[{"verbs":["get"],"resources":["secrets"]}]}]}' ;;
+  clusterrolebindings,rolebindings) printf '%s\n' '{"items":[{"kind":"ClusterRoleBinding","metadata":{"name":"grant"},"roleRef":{"kind":"ClusterRole","name":"secrets"},"subjects":[{"kind":"User","name":"auditor"}]}]}' ;;
+  mutatingwebhookconfigurations,validatingwebhookconfigurations) printf '%s\n' '{"items":[{"kind":"ValidatingWebhookConfiguration","metadata":{"name":"external"},"webhooks":[{"name":"test","clientConfig":{"url":"https://webhook.example/credentials?token=redact"}}]}]}' ;;
+esac
+`, 0o755)
+	static := s.collectStaticPods()
+	if len(static) != 1 || !strings.Contains(static[0].Name, "local") {
+		t.Fatalf("static pods=%+v", static)
+	}
+	out := s.collectKubernetesAPI()
+	if len(out) != 3 || out[0].Name != "DaemonSet prod/agent" || out[1].Command != "User:auditor" || out[2].Command != "webhook.example" {
+		t.Fatalf("API findings=%+v", out)
+	}
+	checkRuntimeStatus(t, tr, "/etc/kubernetes/manifests/empty.yaml", SourceRead)
+	checkRuntimeStatus(t, tr, "/etc/kubernetes/manifests/invalid.yml", SourceRead)
+	checkRuntimeStatus(t, tr, "kubectl get roles,clusterroles -A", SourceRead)
+}
+
+func TestCollectKubernetesAuditFile(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const name = "/var/log/kubernetes/audit.log"
+	const event = `{"auditID":"key","verb":"get","objectRef":{"resource":"secrets"},"requestObject":{"data":"not-for-report"},"responseStatus":{"code":403}}`
+	runtimeTestFile(t, s.root, name, strings.Repeat("{}\n", kubeAuditLines)+"invalid JSON\n"+event+"\n"+event+"\n", 0o644)
+	got := s.collectKubernetesAudit()
+	if len(got) != 1 || strings.Contains(got[0].Command, "not-for-report") || !strings.Contains(got[0].Command, "HTTP 403") ||
+		!strings.HasSuffix(got[0].Location, ":16386") {
+		t.Fatalf("audit findings=%+v", got)
+	}
+	checkRuntimeStatus(t, tr, name, SourceHitLimit)
+	checkRuntimeStatus(t, tr, "/var/log/kube-apiserver/audit.log", SourceNotFound)
+	runtimeTestFile(t, s.root, "/empty.log", "", 0o644)
+	if out := s.auditFile("/empty.log", map[string]bool{}); len(out) != 0 {
+		t.Fatalf("empty audit log=%+v", out)
+	}
+	checkRuntimeStatus(t, tr, "/empty.log", SourceRead)
+}

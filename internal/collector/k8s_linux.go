@@ -1,0 +1,241 @@
+//go:build linux
+
+package collector
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func (s runtimeSources) collectStaticPods() (out []PersistenceItem) {
+	const manifests = "/etc/kubernetes/manifests"
+	s.entries(manifests, 256, func(e os.DirEntry) {
+		ext := strings.ToLower(filepath.Ext(e.Name()))
+		if !e.Type().IsRegular() || ext != ".yaml" && ext != ".yml" && ext != ".json" {
+			return
+		}
+		name := filepath.Join(manifests, e.Name())
+		s.file(name, runtimeFileLimit, func(data []byte) (int, error) {
+			objects, parseErr := parseKubeManifest(data)
+			count := 0
+			for _, o := range objects {
+				if o.Kind != "Pod" && o.Kind != "" {
+					continue
+				}
+				pod, err := o.podSpec()
+				if err != nil {
+					parseErr = err
+					continue
+				}
+				count++
+				r := pod.risk()
+				if len(r.reasons) > 0 {
+					out = append(out, newPersist(kubernetesCategory, "静态 Pod "+o.Metadata.name(), "", name, r))
+				}
+			}
+			return count, parseErr
+		})
+	})
+	return out
+}
+
+func kubeListParser[T any](visit func(T) error) func([]byte, bool) (int, bool, error) {
+	return func(data []byte, partial bool) (int, bool, error) {
+		if partial {
+			return 0, false, nil
+		}
+		var list kubeList[T]
+		if err := decodeRuntimeJSON(data, &list); err != nil {
+			return 0, false, err
+		}
+		limited := len(list.Items) > runtimeObjectLimit
+		items := list.Items[:min(len(list.Items), runtimeObjectLimit)]
+		var parseErr error
+		for _, item := range items {
+			if err := visit(item); err != nil {
+				parseErr = err
+			}
+		}
+		return len(items), limited, parseErr
+	}
+}
+
+func (s runtimeSources) collectKubernetesAPI() (out []PersistenceItem) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	kubectl := func(resource string, allNamespaces bool, parse func([]byte, bool) (int, bool, error)) {
+		args := []string{"get", resource, "-o", "json", "--request-timeout=4s"}
+		source := "kubectl get " + resource
+		if allNamespaces {
+			args = append(args, "-A")
+			source += " -A"
+		}
+		s.command(ctx, source, "kubectl", args, parse)
+	}
+	kubectl("daemonset,cronjob", true, kubeListParser(func(o kubeObject) error {
+		pod, err := o.podSpec()
+		if err != nil {
+			return err
+		}
+		r := pod.risk()
+		if len(r.reasons) > 0 {
+			out = append(out, newPersist(kubernetesCategory, o.Kind+" "+o.Metadata.name(), "", "kubectl get daemonset,cronjob", r))
+		}
+		return nil
+	}))
+	roles := map[kubeRoleRef]map[string]bool{}
+	kubectl("roles,clusterroles", true, kubeListParser(func(r kubeRole) error {
+		if r.dangerous() {
+			ref := kubeRoleRef{Kind: r.Kind, Name: r.Metadata.Name}
+			if roles[ref] == nil {
+				roles[ref] = map[string]bool{}
+			}
+			roles[ref][r.Metadata.Namespace] = true
+		}
+		return nil
+	}))
+	kubectl("clusterrolebindings,rolebindings", true, kubeListParser(func(b kubeBinding) error {
+		r, subjects := b.risk(roles)
+		if len(subjects) > 0 {
+			out = append(out, newPersist(kubernetesCategory, b.Kind+" "+b.Metadata.name(), strings.Join(subjects, ", "), "kubectl get clusterrolebindings,rolebindings", r))
+		}
+		return nil
+	}))
+	kubectl("mutatingwebhookconfigurations,validatingwebhookconfigurations", false, kubeListParser(func(c kubeWebhookConfig) error {
+		for _, f := range c.findings() {
+			out = append(out, newPersist(kubernetesCategory, c.Kind+" "+c.Metadata.name()+"/"+f.name, f.target, "kubectl get admission webhooks", f.risk))
+		}
+		return nil
+	}))
+	return out
+}
+
+func (s runtimeSources) collectKubernetesAudit() (out []PersistenceItem) {
+	seen := map[string]bool{}
+	for _, name := range []string{
+		"/var/log/kubernetes/audit.log",
+		"/var/log/kubernetes/audit/audit.log",
+		"/var/log/kube-apiserver/audit.log",
+		"/var/log/audit/kube-apiserver.log",
+		"/var/log/kube-apiserver-audit.log",
+		"/var/log/audit/kube-apiserver-audit.log",
+		"/var/log/apiserver/audit.log",
+	} {
+		out = append(out, s.auditFile(name, seen)...)
+	}
+	return out
+}
+
+const (
+	kubeAuditBytes    = 16 << 20
+	kubeAuditLines    = 16384
+	kubeAuditFindings = 1024
+)
+
+func (s runtimeSources) auditFile(name string, seen map[string]bool) (out []PersistenceItem) {
+	f, err := s.open(name)
+	if err != nil {
+		s.fileError(name, err)
+		return nil
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		s.fileError(name, err)
+		return nil
+	}
+	skip := ""
+	if stat.Size() > kubeAuditBytes {
+		if _, err = f.Seek(stat.Size()-kubeAuditBytes, io.SeekStart); err != nil {
+			s.fileError(name, err)
+			return nil
+		}
+		skip = "仅检查文件尾部"
+	}
+	data, err := io.ReadAll(io.LimitReader(f, kubeAuditBytes+1))
+	if err != nil {
+		s.fileError(name, err)
+		return nil
+	}
+	if len(data) > kubeAuditBytes {
+		data = data[:kubeAuditBytes]
+		skip = "字节上限"
+	}
+	if stat.Size() > kubeAuditBytes {
+		_, data, _ = bytes.Cut(data, []byte{'\n'})
+	}
+	data = bytes.TrimSuffix(data, []byte{'\n'})
+	offset := 0
+	if total := bytes.Count(data, []byte{'\n'}) + 1; total > kubeAuditLines {
+		offset = total - kubeAuditLines
+		for range offset {
+			_, data, _ = bytes.Cut(data, []byte{'\n'})
+		}
+		skip = "行数上限，仅检查尾部"
+	}
+	lines := bytes.Split(data, []byte{'\n'})
+	malformed, count := 0, 0
+	for i, line := range lines {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		if len(line) > runtimeFileLimit {
+			skip = "至少一条审计记录超过字节上限"
+			continue
+		}
+		count++
+		var e kubeAuditEvent
+		if err := decodeRuntimeJSON(line, &e); err != nil {
+			malformed++
+			continue
+		}
+		r := e.risk()
+		if len(r.reasons) == 0 {
+			continue
+		}
+		// 同一 API 请求可记录多个阶段；保留能提供独立判据的记录。
+		key := e.AuditID + "\x00" + strings.Join(r.reasons, "\x00")
+		if e.AuditID != "" && seen[key] {
+			continue
+		}
+		if len(out) == kubeAuditFindings {
+			skip = "高危记录数上限"
+			break
+		}
+		if e.AuditID != "" {
+			seen[key] = true
+		}
+		where := fmt.Sprintf("%s:%d", name, i+1+offset)
+		if stat.Size() > kubeAuditBytes {
+			where = fmt.Sprintf("%s (尾部片段行 %d)", name, i+1+offset)
+		}
+		resource := e.ObjectRef.Resource
+		if resource == "" {
+			resource, _ = kubeAuditResource(e.RequestURI)
+		}
+		summary := strings.TrimSpace(e.Verb + " " + resource + " " + e.ObjectRef.Namespace + " " + e.ObjectRef.Name + " " + e.User.Username)
+		if e.ResponseStatus.Code != 0 {
+			summary += fmt.Sprintf(" (HTTP %d)", e.ResponseStatus.Code)
+		}
+		out = append(out, newPersist(kubernetesCategory, "Kubernetes 审计", summary, where, r))
+	}
+	detail := ""
+	if malformed > 0 {
+		detail = fmt.Sprintf("%d 行 JSON 解析失败", malformed)
+	}
+	if skip != "" {
+		if detail != "" {
+			skip += "；" + detail
+		}
+		s.src.HitLimit(name, count, skip)
+	} else {
+		s.src.Read(name, count, detail)
+	}
+	return out
+}
