@@ -1,10 +1,14 @@
 package collector
 
 import (
+	"encoding/binary"
 	"encoding/xml"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -128,6 +132,44 @@ type taskXML struct {
 	} `xml:"Actions"`
 }
 
+func decodeTaskXML(data []byte, task *taskXML) error {
+	var order binary.ByteOrder
+	if len(data) >= 2 {
+		switch {
+		case data[0] == 0xff && data[1] == 0xfe:
+			order, data = binary.LittleEndian, data[2:]
+		case data[0] == 0xfe && data[1] == 0xff:
+			order, data = binary.BigEndian, data[2:]
+		case data[1] == 0 && strings.ContainsRune("< \t\r\n", rune(data[0])):
+			order = binary.LittleEndian
+		case data[0] == 0 && strings.ContainsRune("< \t\r\n", rune(data[1])):
+			order = binary.BigEndian
+		}
+	}
+	if order == nil {
+		return xml.Unmarshal(data, task)
+	}
+	if len(data)%2 != 0 {
+		return fmt.Errorf("invalid UTF-16 task XML: odd byte length")
+	}
+	units := make([]uint16, len(data)/2)
+	for i := range units {
+		units[i] = order.Uint16(data[2*i:])
+	}
+	decoder := xml.NewDecoder(strings.NewReader(string(utf16.Decode(units))))
+	decoder.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		switch {
+		case strings.EqualFold(charset, "UTF-16"),
+			order == binary.LittleEndian && strings.EqualFold(charset, "UTF-16LE"),
+			order == binary.BigEndian && strings.EqualFold(charset, "UTF-16BE"):
+			return input, nil
+		default:
+			return nil, fmt.Errorf("unexpected encoding %q for UTF-16 task XML", charset)
+		}
+	}
+	return decoder.Decode(task)
+}
+
 func collectScheduledTasks() []PersistenceItem {
 	root := filepath.Join(os.Getenv("SystemRoot"), `System32\Tasks`)
 	if root == `System32\Tasks` {
@@ -143,7 +185,7 @@ func collectScheduledTasks() []PersistenceItem {
 			return nil
 		}
 		var t taskXML
-		if xml.Unmarshal(data, &t) != nil || len(t.Actions.Exec) == 0 {
+		if decodeTaskXML(data, &t) != nil || len(t.Actions.Exec) == 0 {
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)

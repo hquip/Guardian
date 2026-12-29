@@ -48,17 +48,16 @@ type rawWinEvent struct {
 // CollectEventLogs 审计 Windows 事件日志，提取攻击者高相关的关键事件并评分。
 // 读取安全日志通常需要管理员权限；无权限时静默返回已能读到的部分（或空）。
 func CollectEventLogs(days int) []EventLogItem {
-	raw := runWinEventQuery(days)
-	if len(raw) == 0 {
-		return []EventLogItem{}
-	}
+	return collectEventLogs(runWinEventQuery(days), CollectUSBHistory, CollectRecycleBin, psLoggingNotice)
+}
 
+func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLogItem, loggingNotice func(int) (EventLogItem, bool)) []EventLogItem {
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
 		byID[e.ID] = append(byID[e.ID], e)
 	}
 
-	var out []EventLogItem
+	out := []EventLogItem{}
 
 	// 普通关键事件：按 ID 映射评分，每类最多保留 40 条（Get-WinEvent 已按时间倒序）。
 	for id, meta := range winEventMeta {
@@ -180,15 +179,15 @@ func CollectEventLogs(days int) []EventLogItem {
 	// 这类证据条目数量有限（不像事件日志能有几万条），混进去参与排序截断会被
 	// 爆破日志之类的高分噪声挤掉——而「U 盘在事发时间点插过」恰恰是量最小、
 	// 又最难替代的那种证据：它是数据外带的唯一物证，设备拔走后别处都查不到。
-	out = append(out, CollectUSBHistory()...)
+	out = append(out, usbHistory()...)
 	// 回收站删除记录同理：条目数天然很少（只报命中判定的那几条），混进上面的排序
 	// 会被爆破日志整批挤掉——而「哪个账号在事发时段删掉了哪个工具」是收尾动作的
 	// 物证，$R 内容还在时甚至能把文件原样取回，这在别处补不回来。
-	out = append(out, CollectRecycleBin()...)
+	out = append(out, recycleBin()...)
 	// 脚本块日志未开启的声明同样放在截断之外，理由是同一条：它只有 30 分，
 	// 在一台正被爆破的机器上必然被挤掉——而「这个维度查不到东西是因为日志没开」
 	// 恰恰是使用者最需要先知道的一句话，晚一步看到就已经按「没有可疑脚本」定案了。
-	if n, ok := psLoggingNotice(len(byID[psEventScriptBlock])); ok {
+	if n, ok := loggingNotice(len(byID[psEventScriptBlock])); ok {
 		out = append(out, n)
 	}
 	return out

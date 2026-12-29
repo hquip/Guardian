@@ -213,7 +213,7 @@ func isDevToolPath(exe string) bool {
 		`\appdata\local\programs\`, `\nvm\`, `\scoop\`, `\chocolatey\`, `\.cargo\`, `\go\pkg\`,
 		// 语言服务器 / 开发工具链(会索引源码，含安全特征字符串 → 自匹配误报)
 		`gopls`, `\go\bin\`, `rust-analyzer`, `\.rustup\`, `clangd`, `language-server`,
-		`\.gradle\`, `pylance`, `\jdk`, `\.dotnet\`,
+		`\.gradle\`, `pylance`, `\.dotnet\`,
 	} {
 		if strings.Contains(p, m) {
 			return true
