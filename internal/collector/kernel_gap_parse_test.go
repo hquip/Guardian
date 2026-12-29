@@ -6,6 +6,39 @@ import (
 	"testing"
 )
 
+func TestParseModuleSigner(t *testing.T) {
+	for _, tc := range []struct {
+		output, signer   string
+		supported, known bool
+	}{
+		{" Vendor Signing Key \n", "Vendor Signing Key", false, true},
+		{"\n", "", true, true},
+		{"\n", "", false, false},
+	} {
+		if signer, known := parseModuleSigner(tc.output, tc.supported); signer != tc.signer || known != tc.known {
+			t.Errorf("%+v: got %q, %v", tc, signer, known)
+		}
+	}
+}
+
+func TestModuleSigningSupported(t *testing.T) {
+	for _, tc := range []struct {
+		config, parameter string
+		read, want        bool
+	}{
+		{"CONFIG_MODULE_SIG=y\n", "", false, true},
+		{"", "Y\n", true, true},
+		{"", "N\n", true, true},
+		{"CONFIG_MODULE_SIG_ALL=y\n# CONFIG_MODULE_SIG is not set", "", false, false},
+		{"", "Y", false, false},
+		{"", "invalid", true, false},
+	} {
+		if got := moduleSigningSupported(tc.config, tc.read, tc.parameter); got != tc.want {
+			t.Errorf("%+v: got %v", tc, got)
+		}
+	}
+}
+
 func TestParseModulesDep(t *testing.T) {
 	body := "kernel/net/foo-bar.ko.zst: kernel/dep.ko.xz\nkernel/dep.ko.xz:\nnot-a-module:\nmalformed\nupdates/demo.ko.gz:\n/unsafe/other.ko:"
 	want := map[string]string{"foo_bar": "kernel/net/foo-bar.ko.zst", "dep": "kernel/dep.ko.xz", "demo": "updates/demo.ko.gz", "other": "/unsafe/other.ko"}

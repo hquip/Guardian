@@ -3,6 +3,7 @@ package collector
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,9 @@ func TestScanSystemdRoots(t *testing.T) {
 	for path, body := range map[string]string{
 		"vendor/quiet.service":             "[Service]\nExecStart=/usr/bin/true",
 		"vendor/odd.service":               "[Service]\nExecReload=/dev/shm/odd",
+		"vendor/quiet.timer":               "[Timer]\nOnBootSec=10m",
+		"vendor/service.d/override.conf":   "[Service]\nEnvironment=LD_PRELOAD=/opt/demo.so",
+		"user/timer.d/override.conf":       "[Timer]\nOnBootSec=1m",
 		"user/job.timer":                   "[Timer]\nOnCalendar=daily",
 		"user/job.timer.d/override.conf":   "[Timer]\nOnBootSec=5m\nUnit=custom.service",
 		"user/job.service.d/override.conf": "[Service]\nEnvironment=LD_PRELOAD=/opt/example.so",
@@ -41,11 +45,47 @@ func TestScanSystemdRoots(t *testing.T) {
 	}
 	tracker := NewSourceTracker()
 	items := scanSystemdRoots([]systemdRoot{{path: vendor, vendor: true}, {path: user, user: "demo"}, {path: missing}}, tracker.Scope(DimPersistence, "systemd"))
-	if len(items) != 4 {
+	if len(items) != 8 {
 		t.Fatalf("findings: %+v", items)
 	}
-	if got := tracker.List(); len(got) != 3 || got[0].Status != SourceRead || got[0].Count != 2 || got[2].Status != SourceNotFound {
+	want := map[string]string{
+		"quiet.service": "ExecStart=/usr/bin/true",
+		"quiet.timer":   "OnBootSec=10m; Unit=quiet.service",
+		"service":       "Environment=[值已隐藏]",
+		"timer":         "OnBootSec=1m; Unit 未在此片段指定",
+	}
+	for _, item := range items {
+		if command, ok := want[item.Name]; ok && item.Command == command {
+			delete(want, item.Name)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing expected findings: %v", want)
+	}
+	if got := tracker.List(); len(got) != 3 || got[0].Status != SourceRead || got[0].Count != 4 || got[2].Status != SourceNotFound {
 		t.Fatalf("statuses: %+v", got)
+	}
+}
+
+func TestVendorServiceCapKeepsRiskAndTimers(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 101; i++ {
+		path := filepath.Join(dir, strconv.Itoa(i)+".service")
+		writeLinuxGapFixture(t, dir, filepath.Base(path), "[Service]\nExecStart=/usr/bin/true")
+		if err := os.Chtimes(path, oldFixtureTime, oldFixtureTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLinuxGapFixture(t, dir, "z.service", "[Service]\nExecStart=/dev/shm/demo")
+	writeLinuxGapFixture(t, dir, "zz.service", "[Service]\nExecStart=/usr/bin/true")
+	writeLinuxGapFixture(t, dir, "z.timer", "[Timer]\nOnCalendar=daily")
+	tracker := NewSourceTracker()
+	items := scanSystemdRoots([]systemdRoot{{path: dir, vendor: true}}, tracker.Scope(DimPersistence, "systemd"))
+	if len(items) != 101 || items[0].Name != "z.timer" || items[1].Name != "z.service" || items[1].RiskScore == 0 || items[2].Name != "zz.service" || items[2].RiskScore != 0 {
+		t.Fatalf("unexpected vendor output (%d items): %.3v", len(items), items)
+	}
+	if got := tracker.List(); len(got) != 1 || got[0].Status != SourceHitLimit {
+		t.Fatalf("status: %+v", got)
 	}
 }
 

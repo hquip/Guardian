@@ -38,7 +38,7 @@ func TestAuditKernelModules(t *testing.T) {
 	}
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimPersistence, "内核模块")
-	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), src)
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), src, nil)
 	got := make(map[string]string)
 	for _, v := range items {
 		got[v.Name] = strings.Join(v.RiskReasons, "; ")
@@ -51,7 +51,7 @@ func TestAuditKernelModules(t *testing.T) {
 	if len(got) != 6 || !strings.Contains(got["unsigned"], "强制加载") {
 		t.Fatalf("findings: %+v", got)
 	}
-	if got := auditKernelModules(filepath.Join(root, "absent"), filepath.Join(root, "sys"), filepath.Join(root, "no-tree"), src); len(got) != 1 || got[0].Name != "unsigned" {
+	if got := auditKernelModules(filepath.Join(root, "absent"), filepath.Join(root, "sys"), filepath.Join(root, "no-tree"), src, nil); len(got) != 1 || got[0].Name != "unsigned" {
 		t.Fatalf("missing inventories must not create mismatch findings: %+v", got)
 	}
 }
@@ -67,7 +67,7 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 		}
 		return "7: kprobe name odd tag abcd gpl\n  pids demo(36)\n8: xdp name cilium_ingress tag foo", SourceRead, ""
 	}
-	items := collectEbpfSnapshot(run, filepath.Join(root, "pins"), src)
+	items := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), src)
 	if len(items) != 2 || !strings.Contains(items[0].Command, "pids=36(demo)") || !strings.HasSuffix(items[1].Location, "nested/object") {
 		t.Fatalf("findings: %+v", items)
 	}
@@ -78,11 +78,58 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 			}
 			return "", want, "fixture"
 		}
-		if got := collectEbpfSnapshot(run, filepath.Join(root, "absent"), src); len(got) != 0 {
+		if got := collectEbpfSnapshot(run, filepath.Join(root, "absent"), filepath.Join(root, "proc"), src); len(got) != 0 {
 			t.Fatalf("unexpected findings: %+v", got)
 		}
 		if got := tracker.List(); got[len(got)-2].Status != want || got[len(got)-1].Status != SourceNotFound {
 			t.Fatalf("statuses: %+v", got)
+		}
+	}
+}
+
+func TestEbpfOwnerEvidenceOverridesNameBaseline(t *testing.T) {
+	root := t.TempDir()
+	for pid, exe := range map[string]string{"1": "/usr/bin/normal", "2": "/usr/bin/old (deleted)", "3": "/home/ana/trace", "4": "/dev/shm/trace"} {
+		dir := filepath.Join(root, pid)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(exe, filepath.Join(dir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
+		return `[{"id":1,"type":"xdp","name":"cilium_normal","pids":[{"pid":1},{"pid":99}]},{"id":2,"type":"xdp","name":"cilium_other","pids":[{"pid":2},{"pid":3},{"pid":4}]}]`, SourceRead, ""
+	}
+	tracker := NewSourceTracker()
+	got := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, tracker.Scope(DimPersistence, "eBPF"))
+	if len(got) != 1 || got[0].Name != "程序 2" || len(got[0].RiskReasons) != 3 {
+		t.Fatalf("findings: %+v", got)
+	}
+	if statuses := tracker.List(); len(statuses) != 3 || statuses[1].Status != SourceRead || statuses[1].Count != 4 {
+		t.Fatalf("statuses: %+v", statuses)
+	}
+}
+
+func TestAuditKernelModuleSignerEvidence(t *testing.T) {
+	root := t.TempDir()
+	writeLinuxGapFixture(t, root, "proc/modules", "disk 1 0 - Live 0x0\n")
+	writeLinuxGapFixture(t, root, "sys/disk/initstate", "live\n")
+	writeLinuxGapFixture(t, root, "tree/modules.dep", "disk.ko:\n")
+	writeLinuxGapFixture(t, root, "tree/disk.ko", "")
+	for _, tc := range []struct {
+		signer string
+		ok     bool
+		want   int
+	}{{"Vendor", true, 0}, {"", false, 0}, {"", true, 1}} {
+		items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), SourceScope{}, func(file string) (string, bool) {
+			if file != filepath.Join(root, "tree/disk.ko") {
+				t.Fatalf("unexpected probe: %s", file)
+			}
+			return tc.signer, tc.ok
+		})
+		if len(items) != tc.want || (tc.want > 0 && !strings.Contains(strings.Join(items[0].RiskReasons, " "), "磁盘模块没有签名者")) {
+			t.Fatalf("%+v: %+v", tc, items)
 		}
 	}
 }

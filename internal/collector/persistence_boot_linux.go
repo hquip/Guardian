@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -77,6 +78,12 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 		walked[path] = true
 		count, visited := 0, 0
 		limited, denied := false, false
+		type vendorUnit struct {
+			items  []PersistenceItem
+			score  int
+			recent bool
+		}
+		var services []vendorUnit
 		_ = filepath.WalkDir(path, func(p string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				denied = denied || errors.Is(err, os.ErrPermission)
@@ -98,7 +105,8 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 					return nil
 				}
 			}
-			if !strings.HasSuffix(name, ".service") && !strings.HasSuffix(name, ".timer") {
+			typeWide := dropIn && (name == "service" || name == "timer")
+			if !typeWide && !strings.HasSuffix(name, ".service") && !strings.HasSuffix(name, ".timer") {
 				return nil
 			}
 			body, hitLimit, err := readLinuxSnapshotFile(p, bootFileLimit)
@@ -115,9 +123,35 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			if target != p || path != root.path {
 				writable = writable || inTempDir(target) || strings.HasPrefix(target, "/home/") || strings.HasPrefix(target, "/run/user/")
 			}
-			out = append(out, systemdFindings(name, p, root.user, body, root.vendor, dropIn, recent, writable)...)
+			items := systemdFindings(name, p, root.user, body, root.vendor, dropIn, writable)
+			if root.vendor && !dropIn && strings.HasSuffix(name, ".service") {
+				if len(items) == 0 {
+					items = []PersistenceItem{newPersist("systemd", name, "", p, riskAccumulator{})}
+				}
+				unit := vendorUnit{items: items, recent: recent}
+				for _, item := range items {
+					unit.score = max(unit.score, item.RiskScore)
+				}
+				services = append(services, unit)
+			} else {
+				out = append(out, items...)
+			}
 			return nil
 		})
+		sort.SliceStable(services, func(i, j int) bool {
+			if services[i].score != services[j].score {
+				return services[i].score > services[j].score
+			}
+			return services[i].recent && !services[j].recent
+		})
+		const vendorServiceLimit = 100
+		if len(services) > vendorServiceLimit {
+			services = services[:vendorServiceLimit]
+			limited = true
+		}
+		for _, unit := range services {
+			out = append(out, unit.items...)
+		}
 		recordLinuxSnapshot(src, root.path, count, limited, denied)
 	}
 	return out
@@ -137,7 +171,7 @@ func bootFinding(category, name, value, path, user string) PersistenceItem {
 	return item
 }
 
-func systemdFindings(name, path, user, body string, vendor, dropIn, recent, writable bool) []PersistenceItem {
+func systemdFindings(name, path, user, body string, vendor, dropIn, writable bool) []PersistenceItem {
 	service, timer := parseSystemdSettings(body)
 	category := "systemd"
 	if dropIn {
@@ -156,18 +190,14 @@ func systemdFindings(name, path, user, body string, vendor, dropIn, recent, writ
 		if setting.key == "Environment" {
 			item.Command = "Environment=[值已隐藏]"
 		}
-		if !vendor || recent || item.RiskScore > 0 {
-			out = append(out, item)
-		}
+		out = append(out, item)
 	}
-	if strings.HasSuffix(name, ".timer") && (!dropIn || len(timer) > 0) {
+	if (name == "timer" || strings.HasSuffix(name, ".timer")) && (!dropIn || len(timer) > 0) {
 		if !dropIn {
 			category = "systemd timer"
 		}
 		item := makeItem(category, systemdTimerSummary(name, timer, dropIn))
-		if !vendor || recent || item.RiskScore > 0 {
-			out = append(out, item)
-		}
+		out = append(out, item)
 	}
 	return out
 }
