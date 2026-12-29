@@ -3,11 +3,13 @@ package collector
 import (
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func kernelModuleTree() string {
@@ -25,7 +27,7 @@ func kernelModuleTree() string {
 	return filepath.Join("/lib/modules", string(release))
 }
 
-func auditKernelModules(proc, sysModules, tree string, src SourceScope) []PersistenceItem {
+func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer func(string) (string, bool)) []PersistenceItem {
 	const limit = 4 << 20
 	procPath := filepath.Join(proc, "modules")
 	txt, procState, detail := readLinuxSnapshot(procPath, limit)
@@ -106,6 +108,13 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope) []Persis
 	}
 	sort.Strings(names)
 	taintRead, taintDenied, filesRead, filesDenied := 0, false, 0, false
+	type moduleFinding struct {
+		name, path, detail string
+		risk               riskAccumulator
+		signerMissing      bool
+	}
+	var findingsToEmit []moduleFinding
+	signerFieldAvailable := false
 	for _, name := range names {
 		if !filepath.IsLocal(name) || filepath.Base(name) != name {
 			continue
@@ -121,12 +130,15 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope) []Persis
 			r.add(60, "/proc/modules 与 /sys/module/initstate 不一致，核实隐藏模块或采集期间加载/卸载")
 		}
 		var findings []string
+		unsignedTaint := false
+		signerMissing := false
 		if inProc || inSys {
 			body, state, _ := readLinuxSnapshot(filepath.Join(path, "taint"), 256)
 			taintDenied = taintDenied || (state != SourceRead && state != SourceNotFound)
 			if state == SourceRead {
 				taintRead++
 				flags := strings.TrimSpace(body)
+				unsignedTaint = strings.Contains(flags, "E")
 				if flags != "" {
 					findings = append(findings, "taint="+flags)
 				}
@@ -148,6 +160,16 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope) []Persis
 					switch {
 					case err == nil && info.Mode().IsRegular():
 						filesRead++
+						if signer != nil {
+							if name, ok := signer(filepath.Join(tree, file)); ok {
+								if name != "" {
+									signerFieldAvailable = true
+									findings = append(findings, "磁盘签名者="+name)
+								} else if !unsignedTaint {
+									signerMissing = true
+								}
+							}
+						}
 					case err != nil && symlinkOutsideTree(tree, file):
 						r.add(50, "模块文件链接目标位于内核模块目录之外")
 					case err == nil || os.IsNotExist(err):
@@ -161,8 +183,16 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope) []Persis
 				}
 			}
 		}
-		if len(r.reasons) > 0 {
-			out = append(out, newPersist("内核模块", name, strings.Join(findings, "; "), path, r))
+		if len(r.reasons) > 0 || signerMissing {
+			findingsToEmit = append(findingsToEmit, moduleFinding{name, path, strings.Join(findings, "; "), r, signerMissing})
+		}
+	}
+	for _, finding := range findingsToEmit {
+		if finding.signerMissing && signerFieldAvailable {
+			finding.risk.add(20, "磁盘模块没有签名者元数据；不代表运行中的映像未经签名")
+		}
+		if len(finding.risk.reasons) > 0 {
+			out = append(out, newPersist("内核模块", finding.name, finding.detail, finding.path, finding.risk))
 		}
 	}
 	if sysErr == nil || procState == SourceRead {
@@ -172,6 +202,41 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope) []Persis
 		recordLinuxSnapshot(src, filepath.Join(tree, "**/*.ko*"), filesRead, false, filesDenied)
 	}
 	return out
+}
+
+func moduleSignerProbe(tree string, src SourceScope) func(string) (string, bool) {
+	if tree == "" {
+		return nil
+	}
+	config, _, _ := readLinuxSnapshot(filepath.Join("/boot", "config-"+filepath.Base(tree)), 1<<20)
+	param, state, _ := readLinuxSnapshot("/sys/module/module/parameters/sig_enforce", 32)
+	signingSupported := moduleSigningSupported(config, state == SourceRead, param)
+	const source = "modinfo -F signer"
+	bin, err := exec.LookPath("modinfo")
+	if err != nil {
+		src.MissingDep(source, "缺少 modinfo；仍检查运行模块的 taint")
+		return nil
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	count := 0
+	limited := false
+	return func(file string) (string, bool) {
+		if remaining := time.Until(deadline); remaining > 0 && count < 256 {
+			count++
+			body, state, detail := runLinuxSnapshotCommand(min(remaining, time.Second), bin, "-F", "signer", file)
+			if state != SourceRead {
+				src.Record(source+" "+file, state, 0, detail)
+				return "", false
+			}
+			src.Read(source+" "+file, 1, "")
+			return parseModuleSigner(body, signingSupported)
+		}
+		if !limited {
+			src.HitLimit(source, count, "磁盘模块签名元数据检查达到时间或数量上限")
+			limited = true
+		}
+		return "", false
+	}
 }
 
 func symlinkOutsideTree(tree, file string) bool {

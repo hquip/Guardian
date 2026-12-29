@@ -3,6 +3,7 @@
 package collector
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -47,10 +48,10 @@ func CollectReverseShell() []PersistenceItem {
 
 // CollectEbpf 枚举已加载的 eBPF 程序与 pinned 对象（现代内核级 rootkit/后门可能驻留其中）。
 func CollectEbpf() []PersistenceItem {
-	return collectEbpfSnapshot(runLinuxSnapshotCommand, "/sys/fs/bpf", SourceFor(DimPersistence, "eBPF"))
+	return collectEbpfSnapshot(runLinuxSnapshotCommand, "/sys/fs/bpf", "/proc", SourceFor(DimPersistence, "eBPF"))
 }
 
-func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot string, src SourceScope) []PersistenceItem {
+func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot, proc string, src SourceScope) []PersistenceItem {
 	const timeout = 5 * time.Second
 	source := "bpftool -j prog show"
 	body, state, detail := run(timeout, "bpftool", "-j", "prog", "show")
@@ -67,18 +68,54 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 		state, detail = SourceNotFound, "未发现已加载的 eBPF 程序"
 	}
 	src.Record(source, state, len(progs), detail)
+	owners := make(map[int]string)
+	read, limited, denied := 0, false, false
 	var out []PersistenceItem
 	for _, prog := range progs {
-		if baselineEbpfName(prog.Name) {
-			continue
-		}
 		var r riskAccumulator
-		r.add(10, "程序名称未匹配常见 eBPF 基线；名称仅用于筛查，需核实来源")
-		switch prog.Type {
-		case "kprobe", "kretprobe", "fentry", "fexit", "tracepoint", "raw_tracepoint", "raw_tracepoint_writable", "lsm", "xdp", "tracing":
-			r.add(25, "非基线 eBPF 程序使用高风险内核/网络挂钩")
+		if !baselineEbpfName(prog.Name) {
+			r.add(10, "程序名称未匹配常见 eBPF 基线；名称仅用于筛查，需核实来源")
+			switch prog.Type {
+			case "kprobe", "kretprobe", "fentry", "fexit", "tracepoint", "raw_tracepoint", "raw_tracepoint_writable", "lsm", "xdp", "tracing":
+				r.add(25, "非基线 eBPF 程序使用高风险内核/网络挂钩")
+			}
 		}
-		out = append(out, newPersist("eBPF", "程序 "+strconv.Itoa(prog.ID), prog.describe(), source, r))
+		seen := make(map[int]bool)
+		for _, owner := range prog.PIDs {
+			if owner.PID <= 0 || seen[owner.PID] {
+				continue
+			}
+			seen[owner.PID] = true
+			exe, cached := owners[owner.PID]
+			if !cached {
+				if len(owners) >= 4096 {
+					limited = true
+					continue
+				}
+				var err error
+				exe, err = os.Readlink(filepath.Join(proc, strconv.Itoa(owner.PID), "exe"))
+				if err == nil {
+					read++
+				} else if !os.IsNotExist(err) {
+					denied = true
+				}
+				owners[owner.PID] = exe
+			}
+			if reason := ebpfOwnerRisk(exe); reason != "" {
+				r.add(max(0, 45-r.score), fmt.Sprintf("持有进程 PID %d：%s (%s)", owner.PID, reason, exe))
+			}
+		}
+		if len(r.reasons) > 0 {
+			out = append(out, newPersist("eBPF", "程序 "+strconv.Itoa(prog.ID), prog.describe(), source, r))
+		}
+	}
+	if len(owners) > 0 || limited {
+		path := filepath.Join(proc, "<pid>/exe")
+		if read == 0 && !limited && !denied {
+			src.NotFound(path, "未读取到持有进程的可执行文件链接")
+		} else {
+			recordLinuxSnapshot(src, path, read, limited, denied)
+		}
 	}
 	return append(out, collectEbpfPins(pinRoot, src)...)
 }

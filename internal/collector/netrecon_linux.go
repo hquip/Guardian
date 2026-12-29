@@ -152,10 +152,14 @@ type procFDStatus struct {
 	limited, denied, filesLimited bool
 }
 
-func collectProcFDs(proc string, fileLimit int) (map[uint64]socketOwner, []NetReconItem, procFDStatus) {
-	owners := make(map[uint64]socketOwner)
-	var files []NetReconItem
-	var status procFDStatus
+func collectProcFDs(proc string, fileLimit int) (owners map[uint64]socketOwner, files []NetReconItem, status procFDStatus) {
+	owners = make(map[uint64]socketOwner)
+	var ordinary []NetReconItem
+	defer func() {
+		available := fileLimit - len(files)
+		status.filesLimited = status.filesLimited || len(ordinary) > available
+		files = append(files, ordinary[:min(len(ordinary), available)]...)
+	}()
 	root, err := os.Open(proc)
 	if err != nil {
 		status.rootErr = err
@@ -207,7 +211,8 @@ func collectProcFDs(proc string, fileLimit int) (map[uint64]socketOwner, []NetRe
 				return owners, files, status
 			}
 			scannedFDs++
-			link, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			path := filepath.Join(fdDir, fd.Name())
+			link, err := os.Readlink(path)
 			if err != nil {
 				status.denied = status.denied || !os.IsNotExist(err)
 				continue
@@ -219,18 +224,36 @@ func collectProcFDs(proc string, fileLimit int) (map[uint64]socketOwner, []NetRe
 				}
 				continue
 			}
-			if reason, level := openFileRisk(link); reason != "" {
-				if len(files) >= fileLimit {
-					status.filesLimited = true
+			if skipOpenFile(link) {
+				continue
+			}
+			reason, level := openFileRisk(link)
+			bucket := &files
+			if reason == "" {
+				info, err := os.Stat(path)
+				if err != nil {
+					status.denied = status.denied || !os.IsNotExist(err)
 					continue
 				}
-				info := "PID " + e.Name()
-				if name := processName(); name != "" {
-					info += " (" + name + ")"
+				if !info.Mode().IsRegular() {
+					continue
 				}
-				info += " fd " + fd.Name()
-				files = append(files, NetReconItem{Kind: "OpenFile", Value: link, Detail: info, RiskLevel: level, RiskReasons: []string{reason}})
+				bucket = &ordinary
 			}
+			if len(*bucket) >= fileLimit {
+				status.filesLimited = true
+				continue
+			}
+			detail := "PID " + e.Name()
+			if name := processName(); name != "" {
+				detail += " (" + name + ")"
+			}
+			detail += " fd " + fd.Name()
+			item := NetReconItem{Kind: "OpenFile", Value: link, Detail: detail, RiskLevel: level}
+			if reason != "" {
+				item.RiskReasons = []string{reason}
+			}
+			*bucket = append(*bucket, item)
 		}
 	}
 	return owners, files, status

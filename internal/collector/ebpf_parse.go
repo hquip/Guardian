@@ -99,6 +99,18 @@ func baselineEbpfName(name string) bool {
 	return false
 }
 
+func ebpfOwnerRisk(exe string) string {
+	if strings.HasSuffix(exe, " (deleted)") {
+		return "可执行文件已删除"
+	}
+	for _, prefix := range []string{"/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/home/", "/root/", "/run/user/"} {
+		if strings.HasPrefix(exe, prefix) {
+			return "从临时或用户目录执行"
+		}
+	}
+	return ""
+}
+
 func (p ebpfProgram) describe() string {
 	info := fmt.Sprintf("id=%d type=%s name=%q tag=%q", p.ID, p.Type, p.Name, p.Tag)
 	if p.UID != nil {

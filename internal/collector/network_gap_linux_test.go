@@ -46,6 +46,31 @@ func TestCollectProcFDs(t *testing.T) {
 	}
 }
 
+func TestCollectProcFDsIncludesRegularFilesAfterRisk(t *testing.T) {
+	root := t.TempDir()
+	writeLinuxGapFixture(t, root, "proc/42/comm", "demo\n")
+	writeLinuxGapFixture(t, root, "normal", "example")
+	proc := filepath.Join(root, "proc")
+	dir := filepath.Join(proc, "42", "fd")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Relative links in this fixture let stat exercise regular files without using real host paths.
+	for i, target := range []string{"../../../normal", "../../../normal", "../../..", "/etc/shadow", "/dev/null", "anon_inode:[eventfd]", "pipe:[1]", "socket:[2]", "/dev/pts/0", "/dev/tty1", "vanished"} {
+		if err := os.Symlink(target, filepath.Join(dir, strconv.Itoa(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, files, status := collectProcFDs(proc, 2)
+	if len(files) != 2 || files[0].Value != "/etc/shadow" || files[1].Value != "../../../normal" || files[1].RiskLevel != RiskInfo || !status.filesLimited {
+		t.Fatalf("files=%+v status=%+v", files, status)
+	}
+	_, files, status = collectProcFDs(proc, 20)
+	if len(files) != 3 || status.filesLimited || status.denied {
+		t.Fatalf("files=%+v status=%+v", files, status)
+	}
+}
+
 func TestCollectFirewallSnapshots(t *testing.T) {
 	tracker := NewSourceTracker()
 	run := func(_ time.Duration, cmd string, _ ...string) (string, SourceState, string) {

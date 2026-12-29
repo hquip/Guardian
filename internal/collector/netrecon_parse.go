@@ -118,6 +118,19 @@ func routeNetItem(route routeEntry) NetReconItem {
 	return it
 }
 
+func skipOpenFile(target string) bool {
+	target = strings.TrimSuffix(target, " (deleted)")
+	if target == "/dev/null" {
+		return true
+	}
+	for _, prefix := range []string{"anon_inode:", "pipe:", "socket:", "/dev/pts/", "/dev/tty"} {
+		if strings.HasPrefix(target, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func openFileRisk(target string) (reason string, level RiskLevel) {
 	if strings.HasPrefix(target, "/memfd:") || strings.HasPrefix(target, "memfd:") {
 		return "memfd 匿名内存文件", RiskLow
