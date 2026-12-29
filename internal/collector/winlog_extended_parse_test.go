@@ -68,15 +68,18 @@ func TestScoreWinExtEventsChannels(t *testing.T) {
 	}
 }
 
-func TestWinExtLSMRequiresRemoteAddress(t *testing.T) {
+func TestWinExtLSMAddressFiltering(t *testing.T) {
 	for id := 21; id <= 25; id++ {
 		for _, address := range []string{"LOCAL", " local ", "", " \t", "192.0.2.1", "2001:db8::1"} {
 			out := scoreWinExtEvents([]winExtEvent{{Channel: winExtLSM, ID: id, Data: map[string]string{"Address": address}}})
-			remote := address == "192.0.2.1" || address == "2001:db8::1"
-			if (len(out) == 1) != remote {
-				t.Errorf("event %d with address %q: got %#v, want RDP finding %t", id, address, out, remote)
+			want := address == "192.0.2.1" || address == "2001:db8::1" || (id == 23 && strings.TrimSpace(address) == "")
+			if (len(out) == 1) != want {
+				t.Errorf("event %d with address %q: got %#v, want RDP finding %t", id, address, out, want)
 			}
 		}
+	}
+	if out := scoreWinExtEvents([]winExtEvent{{Channel: winExtLSM, ID: 23}}); len(out) != 1 {
+		t.Fatalf("logoff without Address: got %#v, want one RDP finding", out)
 	}
 }
 

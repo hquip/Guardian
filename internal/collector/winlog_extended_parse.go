@@ -151,7 +151,7 @@ func winExtEventFinding(e winExtEvent) winExtFinding {
 	d := e.Data
 	switch e.Channel {
 	case winExtLSM:
-		if address := strings.TrimSpace(d["Address"]); address == "" || strings.EqualFold(address, "LOCAL") {
+		if address := strings.TrimSpace(d["Address"]); strings.EqualFold(address, "LOCAL") || (address == "" && e.ID != 23) {
 			return winExtFinding{}
 		}
 	case "Security":
