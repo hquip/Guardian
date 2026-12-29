@@ -142,7 +142,7 @@ func (r kubeRole) dangerous() bool {
 		}
 		if anyKubeValue(rule.Resources, "*") && anyKubeValue(rule.Verbs, "*") ||
 			anyKubeValue(rule.Resources, "secrets", "*") && anyKubeValue(rule.Verbs, "get", "list", "watch", "*") ||
-			anyKubeValue(rule.Resources, "pods/exec", "pods/attach", "*") && anyKubeValue(rule.Verbs, "create", "get", "*") ||
+			anyKubeValue(rule.Resources, "pods/exec", "pods/attach", "*/exec", "*/attach", "*") && anyKubeValue(rule.Verbs, "create", "get", "*") ||
 			anyKubeValue(rule.Resources, "rolebindings", "clusterrolebindings", "mutatingwebhookconfigurations", "validatingwebhookconfigurations", "*") &&
 				anyKubeValue(rule.Verbs, "create", "update", "patch", "*") {
 			return true
