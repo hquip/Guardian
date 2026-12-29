@@ -2,12 +2,14 @@ package collector
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -200,22 +202,171 @@ func (d *dbCheck) mysqlRuntime() {
 	} else {
 		args = append(args, "--protocol=SOCKET", "--host=localhost")
 	}
-	drop := []string{"MYSQL_", "MARIADB_"}
+	query := func(source, sql string) (string, bool) {
+		return d.cli(source, mysqlClients, append(args, "--execute="+sql), []string{"MYSQL_", "MARIADB_"})
+	}
+	const udfSource = "mysql CLI: mysql.func"
+	limit := strconv.Itoa(dbInventoryLimit + 1)
+	if output, ok := query(udfSource, "SELECT HEX(name), HEX(dl) FROM mysql.func ORDER BY name LIMIT "+limit); ok {
+		d.inventory(udfSource, output, dbInventoryLimit, func(row string) bool {
+			name, library, _ := strings.Cut(row, "\t")
+			name, nameOK := dbHexText(name)
+			library, libraryOK := dbHexText(library)
+			if !nameOK || !libraryOK || name == "" || library == "" {
+				return false
+			}
+			d.finding(udfSource, "mysql.func", "注册的可加载 UDF："+dbDisplay(name)+" → "+dbDisplay(library), 55)
+			return true
+		})
+	}
 	queries := []struct {
 		source, query, reason string
 		score                 int
 	}{
-		{"mysql.func", "SELECT COUNT(*) FROM mysql.func", "存在注册的可加载 UDF，需核验库来源", 55},
 		{"information_schema.EVENTS", "SELECT COUNT(*) FROM information_schema.EVENTS WHERE LOWER(EVENT_DEFINITION) REGEXP '[s]ys_exec|[s]ys_eval|outfile|dumpfile|load_file|grant[[:space:]]+all'", "事件定义命中高风险操作关键词，需核验实际语义", 60},
 		{"information_schema.TRIGGERS", "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE LOWER(ACTION_STATEMENT) REGEXP '[s]ys_exec|[s]ys_eval|outfile|dumpfile|load_file|grant[[:space:]]+all'", "触发器定义命中高风险操作关键词，需核验实际语义", 60},
-		{"mysql.user", "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')", "存在不限制客户端主机的高权限用户", 55},
 	}
 	for _, q := range queries {
 		source := "mysql CLI: " + q.source
-		output, ok := d.cli(source, mysqlClients, append(args, "--execute="+q.query), drop)
+		output, ok := query(source, q.query)
 		if !ok {
 			continue
 		}
 		d.countFinding(source, q.source, q.reason, q.score, output)
+	}
+	const userSource = "mysql CLI: mysql.user"
+	const users = "SELECT HEX(CONCAT(User, '@', Host)), Super_priv, File_priv, Grant_priv FROM mysql.user " +
+		"WHERE LOWER(Host) NOT IN ('localhost','::1') AND Host NOT REGEXP '^127([.][0-9]{1,3}){3}$' " +
+		"AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')"
+	if lockFilter, ok := d.mysqlAccountLockFilter(query); ok {
+		if output, ok := query(userSource, users+lockFilter+" ORDER BY User, Host LIMIT "+limit); ok {
+			d.inventory(userSource, output, dbInventoryLimit, func(row string) bool {
+				fields := strings.Split(row, "\t")
+				if len(fields) != 4 {
+					return false
+				}
+				account, ok := dbHexText(fields[0])
+				if !ok || account == "" {
+					return false
+				}
+				var privileges []string
+				for i, value := range fields[1:] {
+					switch value {
+					case "Y":
+						privileges = append(privileges, []string{"SUPER", "FILE", "GRANT"}[i])
+					case "N":
+					default:
+						return false
+					}
+				}
+				if len(privileges) == 0 {
+					return false
+				}
+				d.finding(userSource, "mysql.user", "可从非本机连接的高权限账号："+dbDisplay(account)+"（"+strings.Join(privileges, ", ")+"）", 55)
+				return true
+			})
+		}
+	}
+	const settings = "mysql CLI: secure_file_priv / log_output"
+	// MariaDB 用 NULL 表示未配置目录；MySQL 用 NULL 禁止相关文件操作。
+	const runtimeSettings = "SELECT CASE WHEN @@secure_file_priv IS NULL AND VERSION() LIKE '%MariaDB%' " +
+		"THEN '' ELSE COALESCE(HEX(@@secure_file_priv),'NULL') END, @@log_output"
+	if output, ok := query(settings, runtimeSettings); ok {
+		filePriv, logOutput, valid := strings.Cut(strings.TrimRight(output, "\r\n"), "\t")
+		if _, ok := dbHexText(filePriv); !valid || (!ok && filePriv != "NULL") || logOutput == "" {
+			d.src.NoPermission(settings, "数据库客户端返回了无法识别的运行时设置")
+			return
+		}
+		d.src.Read(settings, 2, "")
+		if filePriv == "" {
+			d.finding(settings, "secure_file_priv 为空", "运行时未通过 secure_file_priv 限制服务端文件读写目录", 50)
+		}
+		for option := range strings.SplitSeq(logOutput, ",") {
+			if strings.EqualFold(strings.TrimSpace(option), "TABLE") {
+				d.mysqlTableLogs(query)
+				break
+			}
+		}
+	}
+}
+
+func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, bool)) (string, bool) {
+	const source = "mysql CLI: account lock metadata"
+	const sql = "SELECT CASE " +
+		"WHEN EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='account_locked') THEN 'column' " +
+		"WHEN VERSION() LIKE '%MariaDB%' AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='global_priv') THEN 'mariadb' " +
+		"ELSE 'unavailable' END"
+	output, ok := query(source, sql)
+	if !ok {
+		return "", false
+	}
+	switch strings.TrimSpace(output) {
+	case "column":
+		d.src.Read(source, 1, "")
+		return " AND account_locked <> 'Y'", true
+	case "mariadb":
+		d.src.Read(source, 1, "")
+		return " AND NOT EXISTS (SELECT 1 FROM mysql.global_priv g WHERE g.User = mysql.user.User AND g.Host = mysql.user.Host " +
+			"AND JSON_UNQUOTE(JSON_EXTRACT(g.Priv, '$.account_locked')) = 'true')", true
+	case "unavailable":
+		d.src.Read(source, 0, "当前版本未提供账号锁定字段")
+		return "", true
+	default:
+		d.src.NoPermission(source, "数据库客户端返回了无法识别的账号锁定元数据")
+		return "", false
+	}
+}
+
+const mysqlTableLogLimit = 200
+
+var mysqlTableLogSignals = []struct {
+	pattern, name string
+	score         int
+}{
+	{"into[[:space:]]+out[f]ile", "INTO OUTFILE", 50},
+	{"into[[:space:]]+dump[f]ile", "INTO DUMPFILE", 60},
+	{"create[[:space:]]+(aggregate[[:space:]]+)?func[t]ion[^;]{0,500}son[a]me", "CREATE FUNCTION … SONAME", 70},
+	{"lo[a]d_file[[:space:]]*[(]", "LOAD_FILE", 40},
+	{"[s]ys_(eval|exec)", "sys_eval/sys_exec", 70},
+	{"grant[[:space:]]+a[l]l", "GRANT ALL", 40},
+	{"create[[:space:]]+(definer[[:space:]]*=[[:space:]]*[^[:space:]]+[[:space:]]+)?e[v]ent", "CREATE EVENT", 35},
+	{"create[[:space:]]+(definer[[:space:]]*=[[:space:]]*[^[:space:]]+[[:space:]]+)?tr[i]gger", "CREATE TRIGGER", 35},
+}
+
+func (d *dbCheck) mysqlTableLogs(query func(string, string) (string, bool)) {
+	var columns strings.Builder
+	columns.WriteString("SELECT COUNT(*)")
+	for _, sig := range mysqlTableLogSignals {
+		fmt.Fprintf(&columns, ", COALESCE(SUM(LOWER(stmt) REGEXP '%s'),0)", sig.pattern)
+	}
+	for _, table := range []struct{ name, column string }{
+		{"mysql.general_log", "argument"}, {"mysql.slow_log", "sql_text"},
+	} {
+		source := "mysql CLI: " + table.name
+		// 将匹配留在服务端，不把可能含凭据的 SQL 文本带入取证报告。
+		sql := fmt.Sprintf("%s FROM (SELECT CONVERT(%s USING utf8mb4) AS stmt FROM %s LIMIT %d) AS sample",
+			columns.String(), table.column, table.name, mysqlTableLogLimit)
+		output, ok := query(source, sql)
+		if !ok {
+			continue
+		}
+		fields := strings.Split(strings.TrimRight(output, "\r\n"), "\t")
+		counts := make([]int, len(fields))
+		valid := len(fields) == 1+len(mysqlTableLogSignals)
+		for i, field := range fields {
+			count, err := strconv.Atoi(field)
+			counts[i] = count
+			valid = valid && err == nil && count >= 0 && count <= counts[0] && count <= mysqlTableLogLimit
+		}
+		if !valid {
+			d.src.NoPermission(source, "数据库客户端返回了无法识别的日志统计")
+			continue
+		}
+		d.src.Read(source, counts[0], "抽查最多 200 条日志记录（不保证时间顺序）")
+		for i, sig := range mysqlTableLogSignals {
+			if n := counts[i+1]; n > 0 {
+				d.finding(source, sig.name, fmt.Sprintf("表日志存在相关操作记录（%d 条），需核验上下文", n), sig.score)
+			}
+		}
 	}
 }

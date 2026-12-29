@@ -28,6 +28,7 @@ func (d *dbCheck) redisFiles(patterns []string) {
 			continue
 		}
 		var cfg redisDBConfig
+		var modules []string
 		for _, line := range strings.Split(text, "\n") {
 			key, value, _ := strings.Cut(strings.ReplaceAll(strings.TrimSpace(line), "\t", " "), " ")
 			value = dbSetting(value)
@@ -62,8 +63,26 @@ func (d *dbCheck) redisFiles(patterns []string) {
 					d.finding(path, "配置了上游复制", "存在复制目标，需核验主节点是否为已授权实例", 35)
 				}
 			case "loadmodule":
-				d.redisModule(path, value)
+				if parts := redisModuleFile.FindStringSubmatch(value); parts != nil {
+					if len(modules) == dbInventoryLimit {
+						d.src.HitLimit(path+" / loadmodule", len(modules), "达到 Redis 模块条目上限")
+						continue
+					}
+					modules = append(modules, parts[1]+parts[2]+parts[3])
+				}
 			}
+		}
+		dir := dbLogPath(filepath.Dir(path), cfg.dir)
+		if dir == "" {
+			dir = filepath.Dir(path)
+		}
+		if !filepath.IsAbs(dir) {
+			if absolute, err := filepath.Abs(dir); err == nil {
+				dir = absolute
+			}
+		}
+		for _, module := range modules {
+			d.redisModule(path, module, dir)
 		}
 		d.redisSettings(path, cfg, 0)
 	}
@@ -117,20 +136,28 @@ func (d *dbCheck) redisSettings(source string, cfg redisDBConfig, major int) {
 
 var redisModuleFile = regexp.MustCompile(`(?i)^\s*(?:"([^"]+\.(?:so|dll))"|'([^']+\.(?:so|dll))'|(\S+\.(?:so|dll)))(?:\s|$)`)
 
-func (d *dbCheck) redisModule(source, directive string) {
-	parts := redisModuleFile.FindStringSubmatch(directive)
-	if parts == nil {
-		return
+func (d *dbCheck) redisModule(source, module, dir string) {
+	path := module
+	var detail string
+	var suspicious bool
+	if strings.EqualFold(filepath.Ext(path), ".so") || strings.EqualFold(filepath.Ext(path), ".dll") {
+		if !filepath.IsAbs(path) && filepath.VolumeName(path) == "" && !strings.HasPrefix(filepath.ToSlash(path), "/") &&
+			filepath.IsAbs(dir) && !dbNonlocalPath(dir) {
+			path = filepath.Join(dir, path)
+		}
+		detail, suspicious = d.inspectLibrary(path, true)
 	}
-	path := dbSlashPath(parts[1] + parts[2] + parts[3])
-	if strings.Contains(path, "/tmp/") || strings.Contains(path, "/dev/shm/") ||
-		strings.Contains(path, "/var/tmp/") || strings.Contains(path, "/temp/") ||
-		strings.Contains(filepath.Base(path), "system") || strings.Contains(filepath.Base(path), "evil") ||
-		strings.Contains(filepath.Base(path), "exp.") || strings.Contains(filepath.Base(path), "cmd") {
-		d.finding(source, "可疑 MODULE", "加载模块的库位于临时目录或命中可疑命名特征", 70)
-	} else {
-		d.finding(source, "已加载 MODULE", "存在外部模块库，需核验其来源和用途", 25)
+	base := filepath.Base(dbSlashPath(module))
+	name, score := "已加载 MODULE", 25
+	if suspicious || dbSuspiciousLibraryPath(path) || strings.Contains(base, "system") ||
+		strings.Contains(base, "evil") || strings.Contains(base, "exp.") || strings.Contains(base, "cmd") {
+		name, score = "可疑 MODULE", 70
 	}
+	reason := "外部模块库：" + dbDisplay(path) + "，需核验来源和用途"
+	if detail != "" {
+		reason += "；" + detail
+	}
+	d.finding(source, name, reason, score)
 }
 
 func (d *dbCheck) redisRuntime() {
@@ -203,12 +230,17 @@ func (d *dbCheck) redisRuntime() {
 			d.src.NoPermission(source, "客户端返回了无法识别的模块列表")
 			return
 		}
-		d.src.Read(source, len(modules), "")
+		if len(modules) > dbInventoryLimit {
+			d.src.HitLimit(source, dbInventoryLimit, "达到 Redis 模块条目上限")
+			modules = modules[:dbInventoryLimit]
+		} else {
+			d.src.Read(source, len(modules), "")
+		}
 		for _, info := range modules {
 			if info.Path != "" {
-				d.redisModule(source, `"`+info.Path+`"`)
+				d.redisModule(source, info.Path, cfg.dir)
 			} else if info.Name != "" {
-				d.redisModule(source, info.Name+".so")
+				d.redisModule(source, info.Name, "")
 			}
 		}
 	}
