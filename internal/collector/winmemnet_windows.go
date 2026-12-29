@@ -151,10 +151,14 @@ $rows=@($raw | Select-Object -First 1000 | ForEach-Object {
   @{LocalAddress=[string]$_.LocalAddress;LocalPort=[int]$_.LocalPort;OwningProcess=$owner;ProcessName=[string]$p.ProcessName;ProcessPath=[string]$p.Path}
 })
 `, 20*time.Second)
-	routeRows, _ := runWinEvidencePS[WinRouteRow](routes, "Get-NetRoute IPv4", `
-$raw=@(Get-NetRoute -AddressFamily IPv4 | Select-Object -First 1001)
-if($raw.Count -gt 1000){ $state='limit'; $detail='IPv4 路由数量达到上限' }
-$rows=@($raw | Select-Object -First 1000 DestinationPrefix,NextHop,InterfaceAlias,RouteMetric)
+	routeRows, _ := runWinEvidencePS[WinRouteRow](routes, "Get-NetRoute IPv4/IPv6", `
+$counts=@{ IPv4=0; IPv6=0 }
+$rows=@(Get-NetRoute | ForEach-Object {
+  $family=if($_.DestinationPrefix -like '*:*'){ 'IPv6' }else{ 'IPv4' }
+  $counts[$family]++
+  if($counts[$family] -le 1000){ $_ | Select-Object DestinationPrefix,NextHop,InterfaceAlias,RouteMetric }
+  else { $state='limit'; $detail='IPv4/IPv6 路由数量达到每个地址族的上限' }
+})
 `, 20*time.Second)
 
 	sessions, ok := runWinEvidencePS[WinSMBSessionRow](smb, "Get-SmbSession", `

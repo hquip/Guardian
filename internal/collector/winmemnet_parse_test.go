@@ -85,6 +85,30 @@ func TestParseWinRoutes(t *testing.T) {
 	}
 }
 
+func TestParseWinRoutesIPv6(t *testing.T) {
+	rows := []WinRouteRow{
+		{"0.0.0.0/0", "192.168.1.1", "Ethernet", 10},
+		{"::/0", "fe80::1", "Ethernet", 10},
+	}
+	got := ParseWinRoutes(rows)
+	if len(got) != 2 || got[0].RiskLevel != RiskInfo || got[1].RiskLevel != RiskInfo {
+		t.Fatalf("one default gateway per family should be ordinary: %+v", got)
+	}
+	rows = append(rows,
+		WinRouteRow{"::/0", "fe80::1", "Wi-Fi", 20},
+		WinRouteRow{"::/0", "2001:db8::1", "Ethernet", 30},
+		WinRouteRow{"fd00::/8", "::", "WireGuard Tunnel", 5},
+		WinRouteRow{"fe80::/64", "::", "Ethernet", 5},
+		WinRouteRow{"::/0", "192.168.1.1", "Ethernet", 5},
+	)
+	got = ParseWinRoutes(rows)
+	if len(got) != 6 || got[0].RiskLevel != RiskInfo ||
+		got[1].RiskLevel != RiskLow || got[2].RiskLevel != RiskLow || got[3].RiskLevel != RiskLow ||
+		len(got[3].RiskReasons) != 2 || got[4].RiskLevel != RiskLow || got[5].RiskLevel != RiskInfo {
+		t.Fatalf("unexpected IPv6 route findings: %+v", got)
+	}
+}
+
 func TestParseWinSMB(t *testing.T) {
 	got := ParseWinSMBSessions([]WinSMBSessionRow{
 		{`\\203.0.113.40`, `EXAMPLE\Administrator`, 2},
