@@ -96,6 +96,44 @@ func TestCloudPostureHuaweiMultiport(t *testing.T) {
 	}
 }
 
+func TestCloudPostureIngressPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name, snapshot string
+		want           int
+	}{
+		{"aliyun higher priority deny", `{"Permissions":{"Permission":[
+			{"Policy":"Accept","Priority":20,"IpProtocol":"TCP","PortRange":"22/22","SourceCidrIp":"0.0.0.0/0"},
+			{"Policy":"Drop","Priority":10,"IpProtocol":"TCP","PortRange":"20/23","SourceCidrIp":"0.0.0.0/0"}
+		]}}`, 0},
+		{"aliyun lower priority deny", `{"Permissions":{"Permission":[
+			{"Policy":"Drop","Priority":20,"IpProtocol":"TCP","PortRange":"22/22","SourceCidrIp":"0.0.0.0/0"},
+			{"Policy":"Accept","Priority":10,"IpProtocol":"TCP","PortRange":"22/22","SourceCidrIp":"0.0.0.0/0"}
+		]}}`, 1},
+		{"tencent index order", `{"SecurityGroupPolicySet":{"Ingress":[
+			{"Action":"ACCEPT","PolicyIndex":1,"Protocol":"TCP","Port":"22","CidrBlock":"0.0.0.0/0"},
+			{"Action":"DROP","PolicyIndex":0,"Protocol":"ALL","Port":"ALL","CidrBlock":"0.0.0.0/0"}
+		]}}`, 0},
+		{"tencent slice order", `{"SecurityGroupPolicySet":{"Ingress":[
+			{"Action":"DROP","Protocol":"TCP","Port":"22","CidrBlock":"0.0.0.0/0"},
+			{"Action":"ACCEPT","Protocol":"TCP","Port":"22","CidrBlock":"0.0.0.0/0"}
+		]}}`, 0},
+		{"huawei denies only matching family, port and protocol", `{"security_group_rules":[
+			{"action":"deny","priority":1,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"},
+			{"action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"},
+			{"action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"0.0.0.0/0"},
+			{"action":"allow","priority":10,"protocol":"udp","multiport":"22","remote_ip_prefix":"::/0"},
+			{"action":"allow","priority":10,"protocol":"tcp","multiport":"3389","remote_ip_prefix":"::/0"}
+		]}`, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, status := importPostureTest(t, tc.snapshot)
+			if len(items) != tc.want || status.Status != SourceRead {
+				t.Fatalf("got %d findings and status %s; want %d findings and SourceRead", len(items), status.Status, tc.want)
+			}
+		})
+	}
+}
+
 func TestCloudPostureEmptyMalformedAndFindingLimit(t *testing.T) {
 	items, source := importPostureTest(t, `{"SecurityGroups":[],"Buckets":[]}`)
 	if len(items) != 0 || source.Status != SourceRead {

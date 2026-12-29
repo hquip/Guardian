@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -91,79 +92,171 @@ func (r *cloudAuditResult) readPosture(o cloudAuditObject) bool {
 }
 
 func (r *cloudAuditResult) readPostureIngress(raw json.RawMessage, channel, group string) {
-	r.postureObjects(raw, func(rule cloudAuditObject) {
+	var rules []cloudAuditObject
+	if json.Unmarshal(raw, &rules) != nil {
+		r.invalid = true
+		return
+	}
+	type ingressRule struct {
+		rule     cloudAuditObject
+		priority int
+		ordered  bool
+		deny     bool
+	}
+	ordered := make([]ingressRule, 0, len(rules))
+	for i, rule := range rules {
+		priority, err := strconv.Atoi(rule.text("Priority"))
+		hasOrder := channel != "AWS VPC" && err == nil && priority >= 0
+		if channel == "Tencent VPC" {
+			hasOrder = true
+			if index, err := strconv.Atoi(rule.text("PolicyIndex")); err == nil && index >= 0 {
+				priority = index
+			} else {
+				priority = i
+			}
+		}
+		action := strings.ToLower(rule.text("Action", "Policy"))
+		ordered = append(ordered, ingressRule{rule, priority, hasOrder, action == "drop" || action == "deny" || action == "reject"})
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.ordered != b.ordered {
+			return a.ordered
+		}
+		if a.priority == b.priority {
+			return channel == "Aliyun ECS" && a.ordered && a.deny && !b.deny
+		}
+		return a.priority < b.priority
+	})
+	var deniedAny uint8
+	denied := make(map[int]uint8)
+	for _, entry := range ordered {
+		if !r.countRecord() {
+			return
+		}
+		rule := entry.rule
+		if rule == nil {
+			r.invalid = true
+			continue
+		}
 		switch strings.ToLower(rule.text("Direction")) {
 		case "egress", "out", "outbound":
-			return
+			continue
 		}
-		switch strings.ToLower(rule.text("Action", "Policy")) {
-		case "drop", "deny", "reject":
-			return
+		mask := cloudPostureTraffic(rule)
+		if mask == 0 {
+			continue
 		}
-		if !cloudPostureWorld(rule) {
-			return
+		spans := cloudPosturePorts(rule)
+		if entry.deny {
+			if entry.ordered && len(spans) != 0 {
+				deniedAny |= mask
+				for _, port := range cloudPostureSensitivePorts {
+					if cloudPostureHasPort(spans, port) {
+						denied[port] |= mask
+					}
+				}
+			}
+			continue
 		}
-		ports := cloudPosturePorts(rule)
+		var ports string
+		for _, span := range spans {
+			if span[0] <= 1 && span[1] == 65535 && (!entry.ordered || mask&^deniedAny != 0) {
+				ports = "全部端口"
+				break
+			}
+		}
 		if ports == "" {
-			return
+			for _, port := range cloudPostureSensitivePorts {
+				if cloudPostureHasPort(spans, port) && (!entry.ordered || mask&^denied[port] != 0) {
+					ports = "敏感端口 " + strconv.Itoa(port)
+					break
+				}
+			}
+		}
+		if ports == "" {
+			continue
 		}
 		id := group
 		if id == "" {
 			id = rule.text("SecurityGroupId")
 		}
 		r.addFinding(cloudPostureFinding(channel, "安全组配置暴露", id, "安全组入站规则允许全球地址访问"+ports, 85))
-	})
+	}
 }
 
-func cloudPostureWorld(rule cloudAuditObject) bool {
-	public := func(value string) bool {
-		prefix, err := netip.ParsePrefix(value)
-		return err == nil && prefix.Bits() == 0
-	}
-	if public(rule.text("SourceCidrIp")) || public(rule.text("Ipv6SourceCidrIp")) ||
-		public(rule.text("CidrBlock")) || public(rule.text("Ipv6CidrBlock")) || public(rule.text("RemoteIpPrefix")) {
-		return true
-	}
-	for _, key := range []string{"IpRanges", "Ipv6Ranges"} {
-		var ranges []cloudAuditObject
-		if json.Unmarshal(rule.field(key), &ranges) == nil {
-			for _, cidr := range ranges {
-				if public(cidr.text("CidrIp", "CidrIpv6")) {
-					return true
-				}
-			}
+var cloudPostureSensitivePorts = [...]int{22, 1433, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 11211, 27017}
+
+func cloudPostureHasPort(spans [][2]int, port int) bool {
+	for _, span := range spans {
+		if span[0] <= port && port <= span[1] {
+			return true
 		}
 	}
 	return false
 }
 
-func cloudPosturePorts(rule cloudAuditObject) string {
+func cloudPostureTraffic(rule cloudAuditObject) uint8 {
+	var protocols uint8
+	switch strings.ToLower(rule.text("IpProtocol", "Protocol")) {
+	case "tcp", "6":
+		protocols = 1
+	case "udp", "17":
+		protocols = 2
+	case "-1", "all", "any", "tcp_udp":
+		protocols = 3
+	case "":
+		if rule.field("RemoteIpPrefix") != nil {
+			protocols = 3
+		}
+	}
+	var mask uint8
+	add := func(value string) {
+		prefix, err := netip.ParsePrefix(value)
+		if err == nil && prefix.Bits() == 0 {
+			if prefix.Addr().Is4() {
+				mask |= protocols
+			} else {
+				mask |= protocols << 2
+			}
+		}
+	}
+	for _, key := range []string{"SourceCidrIp", "Ipv6SourceCidrIp", "CidrBlock", "Ipv6CidrBlock", "RemoteIpPrefix"} {
+		add(rule.text(key))
+	}
+	for _, key := range []string{"IpRanges", "Ipv6Ranges"} {
+		var ranges []cloudAuditObject
+		if json.Unmarshal(rule.field(key), &ranges) == nil {
+			for _, cidr := range ranges {
+				add(cidr.text("CidrIp", "CidrIpv6"))
+			}
+		}
+	}
+	return mask
+}
+
+func cloudPosturePorts(rule cloudAuditObject) [][2]int {
+	all := [][2]int{{0, 65535}}
 	protocol := strings.ToLower(rule.text("IpProtocol", "Protocol"))
 	switch protocol {
 	case "-1", "all", "any":
-		return "全部端口"
-	case "tcp", "udp", "6", "17", "tcp_udp":
-	case "":
-		if rule.field("RemoteIpPrefix") != nil {
-			return "全部端口"
-		}
-	default:
-		return ""
+		return all
 	}
 	port := rule.text("Multiport", "PortRange", "Port")
 	if port == "" {
 		first, last := rule.text("FromPort", "PortRangeMin"), rule.text("ToPort", "PortRangeMax")
 		if first == "" || last == "" {
 			if first == "" && last == "" && rule.field("RemoteIpPrefix") != nil {
-				return "全部端口"
+				return all
 			}
-			return ""
+			return nil
 		}
 		port = first + "/" + last
 	}
 	if strings.EqualFold(port, "all") || port == "-1/-1" {
-		return "全部端口"
+		return all
 	}
+	var spans [][2]int
 	for _, span := range strings.Split(port, ",") {
 		first, last, paired := strings.Cut(strings.TrimSpace(span), "/")
 		if !paired {
@@ -177,16 +270,9 @@ func cloudPosturePorts(rule cloudAuditObject) string {
 		if errLo != nil || errHi != nil || lo < 0 || hi > 65535 || hi < lo {
 			continue
 		}
-		if lo <= 1 && hi == 65535 {
-			return "全部端口"
-		}
-		for _, sensitive := range []int{22, 1433, 2375, 2376, 3306, 3389, 5432, 5900, 6379, 6443, 9200, 11211, 27017} {
-			if lo <= sensitive && sensitive <= hi {
-				return "敏感端口 " + strconv.Itoa(sensitive)
-			}
-		}
+		spans = append(spans, [2]int{lo, hi})
 	}
-	return ""
+	return spans
 }
 
 func (r *cloudAuditResult) readPostureBucket(o cloudAuditObject) {
