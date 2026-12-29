@@ -3,9 +3,12 @@
 package collector
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // CollectContainers 容器取证（并入「自启/持久化」维度）：docker.sock 暴露、特权容器、危险挂载/命名空间共享。
@@ -44,7 +47,30 @@ func CollectContainers() []PersistenceItem {
 		return out
 	}
 
-	ids := strings.Fields(runCmd("docker", "ps", "-q"))
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "docker", "ps", "-q")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg == "" {
+			errMsg = err.Error()
+		}
+		low := strings.ToLower(errMsg)
+		switch {
+		case ctx.Err() != nil:
+			src.HitLimit("docker ps", 0, "docker ps 执行超时")
+		case strings.Contains(low, "permission denied") || strings.Contains(low, "access denied"):
+			src.NoPermission("docker ps", "无权限访问 Docker daemon："+errMsg)
+		default:
+			src.MissingDep("docker ps", "无法通过 docker CLI 查询容器："+errMsg)
+		}
+		return out
+	}
+
+	ids := strings.Fields(stdout.String())
 	src.Read("docker ps", len(ids), "")
 	for _, id := range ids {
 		insp := strings.TrimSpace(runCmd("docker", "inspect", "-f",
