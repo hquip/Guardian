@@ -175,12 +175,12 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, partHiddenProcs, 1, CollectHiddenProcs)...)
 		persist = append(persist, runPart(tr, dim, partRootkit, 1, CollectRootkitExtra)...)
-		kernelModules = runPart(tr, dim, "内核模块基线", 1, CollectKernelModuleNames)
+		kernelModules = runPart(tr, dim, kernelBaselinePart, 1, CollectKernelModuleNames)
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, CollectDefenseEvasion)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, CollectBrowserExt)...)
-		forensics := runPart(tr, dim, "服务端取证补全", slowPartMult,
+		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
 			func() forensicsPersistSnapshot { return CollectForensicsPersist(opt.TimelineDays) }) // SSH/提权/计划任务/无文件
 		persist = append(persist, forensics.findings...)
 		ebpfInventory = forensics.ebpfInventory

@@ -17,7 +17,7 @@ import (
 )
 
 func CollectKernelModuleNames() []string {
-	return collectKernelModuleNames("/proc/modules", SourceFor(DimPersistence, "内核模块基线"))
+	return collectKernelModuleNames("/proc/modules", SourceFor(DimPersistence, kernelBaselinePart))
 }
 
 func collectKernelModuleNames(path string, src SourceScope) []string {
