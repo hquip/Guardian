@@ -282,10 +282,10 @@ func CollectWebAccessLog(days int) []WebLogItem {
 			roots = append(roots, middlewareRoot{directory: p})
 		}
 	}
-	return collectWebAccessLog(days, dedupPaths(d.accessLogs, weblogPaths()), roots, scope)
+	return collectWebAccessLog(days, dedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots)
 }
 
-func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope SourceScope) []WebLogItem {
+func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope SourceScope, bindings map[string][]middlewareRoot) []WebLogItem {
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
 	days = effectiveDays(days, 0)
@@ -297,13 +297,23 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	roots = existingMiddlewareRoots(roots)
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
-	type request struct{ ip, uri string }
-	type sighting struct{ log, time string }
-	requests := map[request]sighting{}
-	hits := map[string]int{}
+	type route struct{ log, uri string }
+	type request struct {
+		ip string
+		route
+	}
+	requests := map[request]string{}
+	hits := map[route]int{}
+	fileRoots := map[string][]middlewareRoot{}
 	uriLimit := false
 
 	for _, fp := range files {
+		bound, ok := bindings[webLogPathKey(fp)]
+		if ok && len(bound) > 0 {
+			fileRoots[fp] = existingMiddlewareRoots(bound)
+		} else {
+			fileRoots[fp] = roots
+		}
 		rc, err := openWebLog(fp)
 		if err != nil {
 			recordWebLogError(scope, fp, 0, err)
@@ -349,13 +359,13 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.ua = ua
 			}
 			a.paths[path] = true
-			if status == "200" && len(roots) > 0 {
+			if status == "200" && len(fileRoots[fp]) > 0 {
 				if uri := webDiskURI(path); uri != "" {
-					k := request{ip, uri}
+					k := request{ip, route{fp, uri}}
 					if _, seen := requests[k]; seen || len(requests) < webURIMaxClients {
-						requests[k] = sighting{fp, tm}
-						if hits[uri] < 3 {
-							hits[uri]++
+						requests[k] = tm
+						if hits[k.route] < 3 {
+							hits[k.route]++
 						}
 					} else {
 						uriLimit = true
@@ -395,27 +405,27 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	if uriLimit {
 		scope.HitLimit("日志-磁盘交叉比对", len(requests), "来源与 URI 组合数达到上限")
 	}
-	missing := map[string]bool{}
-	for uri, n := range hits {
-		if n >= 3 && missingWebURI(uri, roots) {
-			missing[uri] = true
+	missing := map[route]bool{}
+	for key, n := range hits {
+		if n >= 3 && missingWebURI(key.uri, fileRoots[key.log]) {
+			missing[key] = true
 		}
 	}
-	samples := map[string]string{}
-	for req, seen := range requests {
+	samples := map[string]route{}
+	for req, tm := range requests {
 		picked := samples[req.ip]
-		if missing[req.uri] && (picked == "" || webDiskRisk(req.uri) > webDiskRisk(picked) ||
-			(webDiskRisk(req.uri) == webDiskRisk(picked) && req.uri < picked)) {
-			samples[req.ip] = req.uri
+		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
+			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri && req.log < picked.log))) {
+			samples[req.ip] = req.route
 			a := aggs[req.ip]
-			a.suspPath, a.lastTime, source[req.ip] = req.uri, seen.time, seen.log
+			a.suspPath, a.lastTime, source[req.ip] = req.uri, tm, req.log
 		}
 	}
 
 	var out []WebLogItem
 	for ip, a := range aggs {
 		var r riskAccumulator
-		if uri := samples[ip]; uri != "" {
+		if uri := samples[ip].uri; uri != "" {
 			r.add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
 		}
 		if a.scanner {

@@ -187,14 +187,7 @@ func selectWebLogFiles(paths []string, max int, cutoff time.Time, scope SourceSc
 	seen := make(map[string]bool)
 	allMissing := true
 	for _, p := range dedupPaths(paths) {
-		resolved := p
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			resolved = real
-		}
-		if abs, err := filepath.Abs(resolved); err == nil {
-			resolved = abs
-		}
-		key := pathKey(resolved)
+		key := webLogPathKey(p)
 		if seen[key] {
 			continue
 		}
@@ -217,6 +210,16 @@ func selectWebLogFiles(paths []string, max int, cutoff time.Time, scope SourceSc
 		scope.HitLimit(source, max, "候选日志文件共 "+itoa(len(eligible))+" 个，仅解析其中 "+itoa(max)+" 个")
 	}
 	return pickRecentLogs(eligible, max)
+}
+
+func webLogPathKey(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return pathKey(path)
 }
 
 func recordWebLogError(scope SourceScope, path string, count int, err error) {

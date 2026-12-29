@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,7 +44,7 @@ func TestWebAccessLogCorrelatesRepeatedScriptHitsWithDisk(t *testing.T) {
 	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: config}}, SourceScope{})
 	tracker := NewSourceTracker()
 	scope := tracker.Scope(DimWebLog, partAccessLog)
-	got := collectWebAccessLog(7, dedupPaths(d.accessLogs, []string{missing, broken}), d.roots, scope)
+	got := collectWebAccessLog(7, dedupPaths(d.accessLogs, []string{missing, broken}), d.roots, scope, d.AccessLogRoots)
 	if len(got) != 4 {
 		t.Fatalf("expected 4 client findings, got %+v", got)
 	}
@@ -56,7 +57,7 @@ func TestWebAccessLogCorrelatesRepeatedScriptHitsWithDisk(t *testing.T) {
 	if got[2].SamplePath != "/unmapped.html" || got[3].SamplePath != "/unmapped" || got[2].RiskLevel != RiskMedium || got[3].RiskLevel != RiskMedium {
 		t.Errorf("expected medium-risk non-script findings: %+v", got[2:])
 	}
-	if items := collectWebAccessLog(7, d.accessLogs, nil, SourceScope{}); len(items) != 0 {
+	if items := collectWebAccessLog(7, d.accessLogs, nil, SourceScope{}, nil); len(items) != 0 {
 		t.Errorf("reported disk absence without any roots: %+v", items)
 	}
 	assertMiddlewareLogStatuses(t, tracker, map[string]SourceState{fp: SourceRead, missing: SourceNotFound, broken: SourceHitLimit})
@@ -93,6 +94,72 @@ func TestCollectWebServerLogsFiltersFileAndLineDates(t *testing.T) {
 	}
 	if empty := collectWebServerLogs(2, middlewareDiscovery{}, nil, nil, SourceScope{}); len(empty) != 0 {
 		t.Errorf("expected no events without logs: %+v", empty)
+	}
+}
+
+func TestCollectWebAccessLogUsesSiteRootsAndPerLogCounts(t *testing.T) {
+	for _, tc := range []struct{ kind, config, contents string }{
+		{"nginx", "nginx.conf", `
+			http { server { root one; access_log one.log; include common.conf; }
+			       server { root two; access_log two.log; include common.conf; } }
+		`},
+		{"apache", "httpd.conf", `
+			<VirtualHost *:80>
+				DocumentRoot one
+				CustomLog one.log combined
+			</VirtualHost>
+			<VirtualHost *:80>
+				DocumentRoot two
+				CustomLog two.log combined
+			</VirtualHost>
+		`},
+		{"tomcat", "server.xml", `
+			<Server><Service><Engine>
+			 <Host appBase="one"><Valve className="org.apache.catalina.valves.AccessLogValve" directory="." prefix="one" suffix=".log"/></Host>
+			 <Host appBase="two"><Valve className="org.apache.catalina.valves.AccessLogValve" directory="." prefix="two" suffix=".log"/></Host>
+			</Engine></Service></Server>
+		`},
+		{"iis", "applicationHost.config", `
+			<configuration><system.applicationHost><sites>
+			 <siteDefaults><logFile directory="."/></siteDefaults>
+			 <site id="1"><application path="/"><virtualDirectory path="/" physicalPath="one"/></application></site>
+			 <site id="2"><application path="/"><virtualDirectory path="/" physicalPath="two"/></application></site>
+			</sites></system.applicationHost></configuration>
+		`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := middlewareFixture(t, dir, tc.config, tc.contents)
+			middlewareFixture(t, dir, "one/index.jsp", "")
+			middlewareFixture(t, dir, "two/site.jsp", "")
+			middlewareFixture(t, dir, "common.conf", "location /assets/ { alias assets; }")
+			line := func(ip, uri string) string {
+				return fmt.Sprintf("%s - - [01/Jan/2026:00:00:00 +0000] \"GET %s HTTP/1.1\" 200 12\n", ip, uri)
+			}
+			one, two := "one.log", "two.log"
+			if tc.kind == "iis" {
+				one, two = "W3SVC1/u_ex.log", "W3SVC2/u_ex.log"
+			}
+			first := middlewareFixture(t, dir, one,
+				strings.Repeat(line("192.0.2.1", "/site.jsp"), 3)+strings.Repeat(line("192.0.2.3", "/split.jsp"), 2))
+			second := middlewareFixture(t, dir, two,
+				strings.Repeat(line("192.0.2.2", "/site.jsp"), 3)+strings.Repeat(line("192.0.2.3", "/split.jsp"), 2))
+			d := discoverMiddleware([]middlewareConfig{{kind: tc.kind, path: cfg}}, SourceScope{})
+			if tc.kind == "nginx" {
+				for _, log := range []string{first, second} {
+					if !slices.Contains(d.AccessLogRoots[webLogPathKey(log)], middlewareRoot{filepath.Join(dir, "assets"), "/assets"}) {
+						t.Errorf("shared include roots missing from %s: %v", log, d.AccessLogRoots)
+					}
+				}
+			}
+			got := collectWebAccessLog(0, d.accessLogs, d.roots, SourceScope{}, d.AccessLogRoots)
+			if len(got) != 1 || got[0].ClientIP != "192.0.2.1" || got[0].Source != first || got[0].SamplePath != "/site.jsp" {
+				t.Fatalf("expected only the first site's missing path: %+v", got)
+			}
+			if got := collectWebAccessLog(0, []string{first, second}, d.roots, SourceScope{}, nil); len(got) != 0 {
+				t.Fatalf("unbound files should use shared roots but must not pool counts: %+v", got)
+			}
+		})
 	}
 }
 

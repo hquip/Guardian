@@ -30,6 +30,7 @@ type middlewareDirective struct {
 
 type middlewareDiscovery struct {
 	roots                             []middlewareRoot
+	AccessLogRoots                    map[string][]middlewareRoot
 	accessLogs, errorLogs, tomcatLogs []string
 	ConfigFiles                       []string
 	routingConfigs                    []string
@@ -77,6 +78,7 @@ func defaultMiddlewareConfigs() []middlewareConfig {
 
 func discoverMiddleware(configs []middlewareConfig, scope SourceScope) middlewareDiscovery {
 	r := middlewareReader{seen: make(map[string]bool), scope: scope}
+	r.AccessLogRoots = make(map[string][]middlewareRoot)
 	for _, c := range configs {
 		c.path, _ = filepath.Abs(c.path)
 		dir := filepath.Dir(c.path)
@@ -96,7 +98,10 @@ func discoverMiddleware(configs []middlewareConfig, scope SourceScope) middlewar
 		switch c.kind {
 		case "nginx", "apache":
 			base := c.base
-			r.readWebConfig(c, dir, &base, "")
+			site := new(middlewareSite)
+			walk := webConfigWalk{active: make(map[string]bool), seenSites: make(map[webConfigVisit]bool), data: make(map[string][]byte)}
+			r.readWebConfig(c, dir, &base, "", site, &walk)
+			r.bindWebSites(site, nil, nil)
 		case "tomcat":
 			r.readTomcat(c, dir)
 		case "iis":
@@ -119,6 +124,14 @@ func discoverMiddleware(configs []middlewareConfig, scope SourceScope) middlewar
 		}
 	}
 	r.accessLogs = expandLogGlobs(r.accessLogs)
+	expanded := make(map[string][]middlewareRoot)
+	for pattern, roots := range r.AccessLogRoots {
+		for _, p := range expandLogGlobs([]string{pattern}) {
+			key := webLogPathKey(p)
+			expanded[key] = append(expanded[key], roots...)
+		}
+	}
+	r.AccessLogRoots = expanded
 	r.errorLogs = expandLogGlobs(r.errorLogs)
 	r.tomcatLogs = expandLogGlobs(r.tomcatLogs)
 	return r.middlewareDiscovery
@@ -265,18 +278,83 @@ func configWords(s string, separators string, yield func([]string, byte)) error 
 	return nil
 }
 
-func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string, base *string, mount string) {
-	r.readConfig(c.path, func(data []byte) error {
+type middlewareSite struct {
+	roots []middlewareRoot
+	logs  []string
+	sites []*middlewareSite
+}
+
+type webConfigVisit struct {
+	path, mount string
+	site        *middlewareSite
+}
+
+type webConfigWalk struct {
+	active    map[string]bool
+	seenSites map[webConfigVisit]bool
+	data      map[string][]byte
+}
+
+func (r *middlewareReader) bindAccessLog(p string, roots []middlewareRoot) {
+	if p != "" {
+		r.AccessLogRoots[p] = append(r.AccessLogRoots[p], roots...)
+	}
+}
+
+func (r *middlewareReader) bindWebSites(site *middlewareSite, defaults []middlewareRoot, parentLogs []string) {
+	roots := append([]middlewareRoot(nil), site.roots...)
+	hasDocRoot := false
+	for _, root := range roots {
+		if root.mount == "" {
+			hasDocRoot = true
+		}
+	}
+	if !hasDocRoot {
+		roots = append(roots, defaults...)
+	}
+	logs := site.logs
+	if len(logs) == 0 {
+		logs = parentLogs
+	}
+	for _, p := range logs {
+		r.bindAccessLog(p, roots)
+	}
+	for _, child := range site.sites {
+		r.bindWebSites(child, roots, logs)
+	}
+}
+
+func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string, base *string, mount string, site *middlewareSite, walk *webConfigWalk) {
+	key := webLogPathKey(c.path)
+	visit := webConfigVisit{key, mount, site}
+	if walk.active[key] || walk.seenSites[visit] {
+		return
+	}
+	if len(walk.seenSites) >= middlewareMaxConfigs {
+		r.scope.HitLimit(partMiddlewareAudit, len(walk.seenSites), "配置引用扫描达到上限")
+		return
+	}
+	walk.seenSites[visit] = true
+	walk.active[key] = true
+	defer delete(walk.active, key)
+	parse := func(data []byte) error {
 		nginx := c.kind == "nginx"
 		separators := "\n"
 		if nginx {
 			separators = ";{}"
 		}
 		stack := []string{mount}
+		sites := []*middlewareSite{site}
 		return configWords(string(data), separators, func(words []string, end byte) {
 			mount := stack[len(stack)-1]
+			site := sites[len(sites)-1]
 			switch end {
 			case '{':
+				if len(words) == 1 && words[0] == "server" {
+					child := new(middlewareSite)
+					site.sites = append(site.sites, child)
+					site = child
+				}
 				if len(words) >= 2 && words[0] == "location" {
 					p := words[len(words)-1]
 					mount = "-"
@@ -285,17 +363,33 @@ func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string
 					}
 				}
 				stack = append(stack, mount)
+				sites = append(sites, site)
 				return
 			case '}':
 				if len(stack) > 1 {
 					stack = stack[:len(stack)-1]
+					sites = sites[:len(sites)-1]
 				}
+				return
+			}
+			if len(words) == 0 {
+				return
+			}
+			name := strings.ToLower(words[0])
+			if !nginx && name == "<virtualhost" {
+				child := new(middlewareSite)
+				site.sites = append(site.sites, child)
+				sites = append(sites, child)
+				return
+			}
+			if !nginx && name == "</virtualhost>" && len(sites) > 1 {
+				sites = sites[:len(sites)-1]
 				return
 			}
 			if len(words) < 2 {
 				return
 			}
-			name, value := strings.ToLower(words[0]), words[1]
+			value := words[1]
 			if !nginx && strings.HasPrefix(c.path, "/etc/apache2/") {
 				value = strings.NewReplacer("${APACHE_LOG_DIR}", "/var/log/apache2", "${APACHE_RUN_DIR}", "/run/apache2").Replace(value)
 			}
@@ -317,18 +411,32 @@ func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string
 							continue
 						}
 					}
-					r.readWebConfig(middlewareConfig{c.kind, p, *base}, nginxConfDir, base, mount)
+					r.readWebConfig(middlewareConfig{c.kind, p, *base}, nginxConfDir, base, mount, site, walk)
 				}
 			case "root", "documentroot":
-				r.root(*base, value, "")
+				start := len(r.roots)
+				if nginx && mount != "" {
+					if strings.HasPrefix(mount, "/") {
+						if path := middlewarePath(*base, value); path != "" {
+							r.root(path, strings.TrimPrefix(mount, "/"), mount)
+						}
+					}
+				} else {
+					r.root(*base, value, "")
+				}
+				site.roots = append(site.roots, r.roots[start:]...)
 			case "alias":
+				start := len(r.roots)
 				if nginx && strings.HasPrefix(mount, "/") {
 					r.root(*base, value, mount)
 				} else if !nginx && len(words) >= 3 {
 					r.root(*base, words[2], value)
 				}
+				site.roots = append(site.roots, r.roots[start:]...)
 			case "access_log", "customlog":
-				r.accessLogs = append(r.accessLogs, middlewareLogPath(*base, value))
+				p := middlewareLogPath(*base, value)
+				r.accessLogs = append(r.accessLogs, p)
+				site.logs = append(site.logs, p)
 			case "error_log", "errorlog":
 				r.errorLogs = append(r.errorLogs, middlewareLogPath(*base, value))
 			case "loadmodule", "load_module":
@@ -339,6 +447,16 @@ func (r *middlewareReader) readWebConfig(c middlewareConfig, nginxConfDir string
 				r.directive(c, name, value)
 			}
 		})
+	}
+	if data, ok := walk.data[key]; ok {
+		if err := parse(data); err != nil {
+			r.scope.HitLimit(c.path, 0, "配置未完整解析")
+		}
+		return
+	}
+	r.readConfig(c.path, func(data []byte) error {
+		walk.data[key] = data
+		return parse(data)
 	})
 }
 
@@ -437,7 +555,7 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 		if err := xml.Unmarshal(data, &server); err != nil {
 			return err
 		}
-		valves := func(list []tomcatValve) {
+		valves := func(list []tomcatValve, roots []middlewareRoot) {
 			for _, v := range list {
 				if v.Class != "" {
 					r.directive(c, "Valve", v.Class)
@@ -453,14 +571,17 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 						if prefix == "" {
 							prefix = "access_log"
 						}
-						r.accessLogs = append(r.accessLogs, filepath.Join(logDir, prefix+"*"+v.Suffix))
+						p := filepath.Join(logDir, prefix+"*"+v.Suffix)
+						r.accessLogs = append(r.accessLogs, p)
+						r.bindAccessLog(p, roots)
 					}
 				}
 			}
 		}
 		for _, service := range server.Services {
-			valves(service.Engine.Valves)
+			engineStart := len(r.roots)
 			for _, host := range service.Engine.Hosts {
+				hostStart := len(r.roots)
 				base := host.Base
 				if base == "" {
 					base = "webapps"
@@ -469,16 +590,27 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 				if base != "" {
 					r.root(c.base, base, "")
 					r.root(base, "ROOT", "")
+					for _, p := range expandLogGlobs([]string{filepath.Join(base, "*", "WEB-INF", "web.xml")}) {
+						r.readTomcatWebXML(middlewareConfig{c.kind, p, c.base}, true)
+					}
 				}
 				for _, ctx := range host.Contexts {
+					ctxStart := len(r.roots)
 					doc := tomcatPath(c.base, ctx.Doc)
 					if base != "" || filepath.IsAbs(doc) {
 						r.root(base, doc, ctx.Path)
+						if p := middlewarePath(base, doc); p != "" && !strings.EqualFold(filepath.Ext(p), ".war") {
+							web := filepath.Join(p, "WEB-INF", "web.xml")
+							if _, err := os.Stat(web); !errors.Is(err, os.ErrNotExist) {
+								r.readTomcatWebXML(middlewareConfig{c.kind, web, c.base}, true)
+							}
+						}
 					}
-					valves(ctx.Valves)
+					valves(ctx.Valves, r.roots[ctxStart:])
 				}
-				valves(host.Valves)
+				valves(host.Valves, r.roots[hostStart:])
 			}
+			valves(service.Engine.Valves, r.roots[engineStart:])
 		}
 		logDirs := []string{filepath.Join(c.base, "logs")}
 		if filepath.Dir(dir) == "/etc" {
@@ -544,16 +676,44 @@ type iisLogFile struct {
 	Enabled   string `xml:"enabled,attr"`
 }
 
+func (l iisLogFile) withDefaults(defaults iisLogFile) iisLogFile {
+	if l.Directory == "" {
+		l.Directory = defaults.Directory
+	}
+	if l.Enabled == "" {
+		l.Enabled = defaults.Enabled
+	}
+	return l
+}
+
+type iisWebServer struct {
+	Modules []struct {
+		Image string `xml:"image,attr"`
+	} `xml:"globalModules>add"`
+	Filters []struct {
+		Path string `xml:"path,attr"`
+	} `xml:"isapiFilters>filter"`
+	Restrictions []struct {
+		Path    string `xml:"path,attr"`
+		Allowed string `xml:"allowed,attr"`
+	} `xml:"security>isapiCgiRestriction>add"`
+	Handlers []struct {
+		Processor string `xml:"scriptProcessor,attr"`
+	} `xml:"handlers>add"`
+}
+
 func (r *middlewareReader) readIIS(c middlewareConfig) {
 	r.readConfig(c.path, func(data []byte) error {
 		var config struct {
 			XMLName xml.Name `xml:"configuration"`
 			Sites   struct {
-				DefaultLog iisLogFile `xml:"siteDefaults>logFile"`
-				Sites      []struct {
-					ID   string     `xml:"id,attr"`
-					Log  iisLogFile `xml:"logFile"`
-					Apps []struct {
+				DefaultLog   iisLogFile `xml:"siteDefaults>logFile"`
+				DefaultTrace iisLogFile `xml:"siteDefaults>traceFailedRequestsLogging"`
+				Sites        []struct {
+					ID    string     `xml:"id,attr"`
+					Log   iisLogFile `xml:"logFile"`
+					Trace iisLogFile `xml:"traceFailedRequestsLogging"`
+					Apps  []struct {
 						Path string `xml:"path,attr"`
 						Dirs []struct {
 							Path     string `xml:"path,attr"`
@@ -562,59 +722,80 @@ func (r *middlewareReader) readIIS(c middlewareConfig) {
 					} `xml:"application"`
 				} `xml:"site"`
 			} `xml:"system.applicationHost>sites"`
-			Modules []struct {
-				Image string `xml:"image,attr"`
-			} `xml:"system.webServer>globalModules>add"`
-			Filters []struct {
-				Path string `xml:"path,attr"`
-			} `xml:"system.webServer>isapiFilters>filter"`
+			WebServer iisWebServer `xml:"system.webServer"`
 			Locations []struct {
-				Filters []struct {
-					Path string `xml:"path,attr"`
-				} `xml:"system.webServer>isapiFilters>filter"`
+				WebServer iisWebServer `xml:"system.webServer"`
 			} `xml:"location"`
 		}
 		if err := xml.Unmarshal(data, &config); err != nil {
 			return err
 		}
 		for _, site := range config.Sites.Sites {
+			start := len(r.roots)
 			for _, a := range site.Apps {
 				for _, v := range a.Dirs {
 					r.root(c.base, iisPath(v.Physical), strings.TrimSuffix(a.Path, "/")+v.Path)
 				}
 			}
-			log := site.Log
-			if log.Directory == "" {
-				log.Directory = config.Sites.DefaultLog.Directory
-			}
-			if log.Enabled == "" {
-				log.Enabled = config.Sites.DefaultLog.Enabled
-			}
+			log := site.Log.withDefaults(config.Sites.DefaultLog)
 			if log.Directory != "" && !strings.EqualFold(log.Enabled, "false") {
 				if d := middlewarePath(c.base, iisPath(log.Directory)); d != "" {
-					r.accessLogs = append(r.accessLogs, filepath.Join(d, "W3SVC"+site.ID, "*.log"), filepath.Join(d, "*.log"))
+					p := filepath.Join(d, "W3SVC"+site.ID, "*.log")
+					r.accessLogs = append(r.accessLogs, p, filepath.Join(d, "*.log"))
+					r.bindAccessLog(p, r.roots[start:])
+				}
+			}
+			trace := site.Trace.withDefaults(config.Sites.DefaultTrace)
+			if !strings.EqualFold(trace.Enabled, "false") {
+				if d := middlewarePath(c.base, iisPath(trace.Directory)); d != "" {
+					for _, root := range []string{filepath.Join(d, "W3SVC"+site.ID), d} {
+						r.errorLogs = append(r.errorLogs, filepath.Join(root, "*.xml"), filepath.Join(root, "*.log"))
+					}
 				}
 			}
 		}
-		for _, m := range config.Modules {
-			r.directive(c, "globalModules", iisPath(m.Image))
-		}
-		for _, m := range config.Filters {
-			r.directive(c, "isapiFilters", iisPath(m.Path))
-		}
+		r.readIISWebServer(c, config.WebServer)
 		for _, loc := range config.Locations {
-			for _, m := range loc.Filters {
-				r.directive(c, "isapiFilters", iisPath(m.Path))
-			}
+			r.readIISWebServer(c, loc.WebServer)
 		}
 		return nil
 	})
 }
 
+func (r *middlewareReader) readIISWebServer(c middlewareConfig, web iisWebServer) {
+	for _, m := range web.Modules {
+		r.directive(c, "globalModules", iisPath(m.Image))
+	}
+	for _, f := range web.Filters {
+		r.directive(c, "isapiFilters", iisPath(f.Path))
+	}
+	for _, rule := range web.Restrictions {
+		if rule.Allowed == "" || strings.EqualFold(rule.Allowed, "true") {
+			r.directive(c, "isapiCgiRestriction", iisPath(rule.Path))
+		}
+	}
+	for _, h := range web.Handlers {
+		module, _, _ := strings.Cut(h.Processor, "|")
+		r.directive(c, "handlers scriptProcessor", iisPath(strings.Trim(strings.TrimSpace(module), "\"")))
+	}
+}
+
 func iisPath(value string) string {
 	parts := strings.Split(value, "%")
 	for i := 1; i+1 < len(parts); i += 2 {
-		if v, ok := os.LookupEnv(parts[i]); ok && v != "" {
+		v := os.Getenv(parts[i])
+		if v == "" {
+			switch strings.ToLower(parts[i]) {
+			case "systemdrive":
+				v = os.Getenv("SystemDrive")
+			case "systemroot", "windir":
+				v = os.Getenv("SystemRoot")
+				if v == "" {
+					v = os.Getenv("windir")
+				}
+			}
+		}
+		if v != "" {
 			parts[i] = v
 			parts[i-1] += parts[i] + parts[i+1]
 			parts[i], parts[i+1] = "", ""

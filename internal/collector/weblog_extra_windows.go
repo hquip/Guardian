@@ -2,6 +2,12 @@
 
 package collector
 
+import (
+	"path/filepath"
+
+	"golang.org/x/sys/windows/registry"
+)
+
 // 本文件只负责「去哪里找日志」，判据（特征表、评分、上限）都在跨平台的 weblogx_parse.go。
 //
 // 这一维度原先在 Windows 上是 `return nil`，注释写的是「中间件 error 日志解析为 Linux
@@ -79,9 +85,29 @@ var winAbsErrLogPatterns = []string{
 func CollectWebServerLogs(days int) []EventLogItem {
 	scope := SourceFor(DimLogAudit, partWebSrvLog)
 	return collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{}),
-		expandLogGlobs(dedupPaths(winAbsErrLogPatterns, perDrivePatterns(winErrLogPatterns))),
+		expandLogGlobs(dedupPaths(winHTTPErrorLogPatterns(), winAbsErrLogPatterns, perDrivePatterns(winErrLogPatterns))),
 		expandLogGlobs(perDrivePatterns(winMiddlewareLogPatterns)),
 		scope)
+}
+
+func winHTTPErrorLogPatterns() []string {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\HTTP\Parameters`, registry.QUERY_VALUE)
+	if err != nil {
+		return nil
+	}
+	defer key.Close()
+	dir, _, err := key.GetStringValue("ErrorLoggingDir")
+	if err != nil {
+		return nil
+	}
+	return httpErrorLogPatterns(iisPath(dir))
+}
+
+func httpErrorLogPatterns(dir string) []string {
+	if !filepath.IsAbs(dir) {
+		return nil
+	}
+	return []string{filepath.Join(dir, "HTTPERR", "httperr*.log"), filepath.Join(dir, "httperr*.log")}
 }
 
 // perDrivePatterns 给每条相对模式补上盘符前缀，展开成逐盘的完整模式。
