@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -90,6 +91,53 @@ func TestCorrelationsRequireQualifiedFailureBurst(t *testing.T) {
 			}}
 			if got := CollectCorrelations(r); len(got) != tt.want {
 				t.Fatalf("got %v, want %d correlations", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBruteForceLoginCreationChain(t *testing.T) {
+	start := time.Date(2026, 8, 20, 3, 0, 0, 0, time.UTC)
+	f := failureTimes{}
+	id := eventLoginIdentity("Failed password for root from 203.0.113.9 port 22")
+	for i := 0; i < minBruteFailures; i++ {
+		f.add(id, start.Add(time.Duration(i)*time.Minute))
+	}
+	for _, tt := range []struct {
+		name, login, created string
+		createOffset         time.Duration
+		want                 bool
+	}{
+		{"matched", "root @ 203.0.113.9", "new user: name=operator, addr=203.0.113.9", 6 * time.Minute, true},
+		{"creation IP unavailable", "root @ 203.0.113.9", "new user: name=operator", 6 * time.Minute, true},
+		{"wrong login IP", "root @ 203.0.113.10", "new user: name=operator", 6 * time.Minute, false},
+		{"wrong creation IP", "root @ 203.0.113.9", "new user: name=operator, addr=203.0.113.10", 6 * time.Minute, false},
+		{"wrong login account", "guest @ 203.0.113.9", "new user: name=operator", 6 * time.Minute, false},
+		{"login IP unavailable", "root @ (本地/控制台)", "new user: name=operator", 6 * time.Minute, false},
+		{"creation before login", "root @ 203.0.113.9", "new user: name=operator", 4*time.Minute + 30*time.Second, false},
+		{"creation outside burst window", "root @ 203.0.113.9", "new user: name=operator", correlationWindow + 5*time.Minute, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			loginTime := start.Add(5 * time.Minute).Format(time.RFC3339)
+			scan := &ScanResult{EventLogs: []EventLogItem{
+				{Time: start.Add(tt.createOffset).Format(time.RFC3339), Channel: "auth.log", Category: "新建用户", Detail: tt.created},
+				{Time: loginTime, Channel: "wtmp", Category: "登录成功会话", Detail: tt.login},
+				{Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
+			}}
+			found := false
+			for _, e := range CollectCorrelations(scan) {
+				if e.Category != "研判:爆破成功并新建后门账号" {
+					continue
+				}
+				found = true
+				if e.RiskScore != 90 || !strings.Contains(e.Detail, "203.0.113.9") ||
+					!strings.Contains(e.Detail, `"root"`) || !strings.Contains(e.Detail, loginTime) ||
+					!strings.Contains(e.Detail, tt.created) {
+					t.Fatalf("incomplete chain: %+v", e)
+				}
+			}
+			if found != tt.want {
+				t.Fatalf("chain present = %v, want %v", found, tt.want)
 			}
 		})
 	}
