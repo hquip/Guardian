@@ -67,7 +67,7 @@ func TestScanSystemdRoots(t *testing.T) {
 	}
 }
 
-func TestVendorServiceCapKeepsRiskAndTimers(t *testing.T) {
+func TestVendorServiceInventoryKeepsAllReadServicesAndTimers(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 101; i++ {
 		path := filepath.Join(dir, strconv.Itoa(i)+".service")
@@ -81,15 +81,15 @@ func TestVendorServiceCapKeepsRiskAndTimers(t *testing.T) {
 	writeLinuxGapFixture(t, dir, "z.timer", "[Timer]\nOnCalendar=daily")
 	tracker := NewSourceTracker()
 	items := scanSystemdRoots([]systemdRoot{{path: dir, vendor: true}}, tracker.Scope(DimPersistence, "systemd"))
-	if len(items) != 101 || items[0].Name != "z.timer" || items[1].Name != "z.service" || items[1].RiskScore == 0 || items[2].Name != "zz.service" || items[2].RiskScore != 0 {
+	if len(items) != 104 || items[0].Name != "z.timer" || items[1].Name != "z.service" || items[1].RiskScore == 0 || items[2].Name != "zz.service" || items[2].RiskScore != 0 {
 		t.Fatalf("unexpected vendor output (%d items): %.3v", len(items), items)
 	}
-	if got := tracker.List(); len(got) != 1 || got[0].Status != SourceHitLimit {
+	if got := tracker.List(); len(got) != 1 || got[0].Status != SourceRead || got[0].Count != 104 {
 		t.Fatalf("status: %+v", got)
 	}
 }
 
-func TestVendorServiceCapCountsDistinctTargets(t *testing.T) {
+func TestVendorServiceInventoryCountsDistinctTargets(t *testing.T) {
 	dir := t.TempDir()
 	for i := 0; i < 100; i++ {
 		writeLinuxGapFixture(t, dir, strconv.Itoa(i)+".service", "[Service]\nExecStart=/usr/bin/true")

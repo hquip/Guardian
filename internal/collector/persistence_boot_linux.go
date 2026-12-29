@@ -152,7 +152,6 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			}
 			return services[i].direct && !services[j].direct
 		})
-		const vendorServiceLimit = 100
 		seenTargets := make(map[string]bool)
 		for _, unit := range services {
 			if seenTargets[unit.target] {
@@ -160,11 +159,7 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 				continue
 			}
 			seenTargets[unit.target] = true
-			if len(seenTargets) <= vendorServiceLimit {
-				out = append(out, unit.items...)
-			} else {
-				limited = true
-			}
+			out = append(out, unit.items...)
 		}
 		recordLinuxSnapshot(src, root.path, count, limited, denied)
 	}
