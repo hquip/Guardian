@@ -238,7 +238,8 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 chain:
 	for _, login := range chainLogins {
 		for _, creation := range creations {
-			if !creation.at.After(login.at) || creation.at.Sub(login.at) > correlationWindow ||
+			sameWholeSecond := login.at.Nanosecond() == 0 && creation.at.Equal(login.at)
+			if (!sameWholeSecond && !creation.at.After(login.at)) || creation.at.Sub(login.at) > correlationWindow ||
 				creation.at.Sub(login.burst.last) > correlationWindow ||
 				(creation.ip.IsValid() && creation.ip != login.burst.identity.ip) {
 				continue

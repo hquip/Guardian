@@ -78,8 +78,8 @@ func TestCorrelationsRequireQualifiedFailureBurst(t *testing.T) {
 		want int
 	}{
 		{"before fifth failure", qualified.Add(-time.Second), 0},
-		{"at fifth failure", qualified, 2},
-		{"after fifth failure", qualified.Add(time.Second), 2},
+		{"at fifth failure", qualified, 3},
+		{"after fifth failure", qualified.Add(time.Second), 3},
 		{"past last failure window", qualified.Add(time.Minute + correlationWindow + time.Second), 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -109,6 +109,7 @@ func TestBruteForceLoginCreationChain(t *testing.T) {
 		want                 bool
 	}{
 		{"matched", "root @ 203.0.113.9", "new user: name=operator, addr=203.0.113.9", 6 * time.Minute, true},
+		{"same-second creation", "root @ 203.0.113.9", "new user: name=operator, addr=203.0.113.9", 5 * time.Minute, true},
 		{"creation IP unavailable", "root @ 203.0.113.9", "new user: name=operator", 6 * time.Minute, true},
 		{"wrong login IP", "root @ 203.0.113.10", "new user: name=operator", 6 * time.Minute, false},
 		{"wrong creation IP", "root @ 203.0.113.9", "new user: name=operator, addr=203.0.113.10", 6 * time.Minute, false},
