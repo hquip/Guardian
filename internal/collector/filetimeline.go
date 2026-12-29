@@ -312,7 +312,8 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 		// 降权后，真正高危的落地（恶意命名 / 伪装文档图片扩展名 / 挖矿 / Web 目录脚本）仍由其它信号顶上。
 		r.add(25, "位于临时目录（落地载荷高发区）")
 	}
-	if isScript && isWebPath(lpath) {
+	webScript := isScript && isWebPath(lpath)
+	if webScript {
 		r.add(45, "Web 目录近期出现脚本，疑似 Webshell 落地")
 	}
 	if stdBin {
@@ -387,6 +388,13 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 		item.SHA256 = sha256File(path, hashCache)
 	}
 	item.RiskLevel, item.RiskScore, item.RiskReasons = r.result()
+	// 解包和构建产物也会叠加弱信号；时间线保留证据与可信排序，但高危须有更明确的指标。
+	clearTimestampAnomaly := epochLike(times.Mod) || times.Mod.After(now.Add(timestompClockSkew)) ||
+		(plausible(times.Mod) && plausible(times.Change) && times.Mod.Sub(times.Change) > timestompInverseGap)
+	if runtime.GOOS == "linux" && item.RiskLevel == RiskHigh && !disguise && !webScript && !minerHit && !clearTimestampAnomaly {
+		item.RiskScore = psRiskHighMin - 1
+		item.RiskLevel = levelFromScore(item.RiskScore)
+	}
 	return item, true
 }
 

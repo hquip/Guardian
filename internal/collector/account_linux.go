@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // interactiveShells 可交互登录 shell（出现在系统/服务账号上通常可疑）。
@@ -143,17 +142,12 @@ func CollectAccounts() []AccountItem {
 		// SSH 免密公钥
 		a.SSHKeys, a.SSHKeyInfo = sshKeysFor(ra.home)
 
-		// home 目录变更时间（近似账号创建/活动时间）
-		recent := false
+		// home 目录变更时间不等同于账号创建时间。
 		if fi, err := os.Stat(ra.home); err == nil {
-			mt := fi.ModTime()
-			a.LastChange = mt.Format("2006-01-02 15:04")
-			if time.Since(mt) <= 7*24*time.Hour {
-				recent = true
-			}
+			a.LastChange = fi.ModTime().Format("2006-01-02 15:04")
 		}
 
-		scoreAccount(&a, uidCount, nopw, recent)
+		scoreAccount(&a, uidCount, nopw)
 		out = append(out, a)
 	}
 
@@ -166,7 +160,7 @@ func CollectAccounts() []AccountItem {
 	return out
 }
 
-func scoreAccount(a *AccountItem, uidCount map[int]int, nopw, recent bool) {
+func scoreAccount(a *AccountItem, uidCount map[int]int, nopw bool) {
 	var r riskAccumulator
 
 	if a.UID == 0 && a.Username != "root" {
@@ -202,10 +196,6 @@ func scoreAccount(a *AccountItem, uidCount map[int]int, nopw, recent bool) {
 		if a.UID == 0 || a.Username == "root" {
 			r.add(15, "root 账号配置了 SSH 免密公钥，风险更高")
 		}
-	}
-
-	if recent && a.UID >= 1000 {
-		r.add(20, "home 目录近 7 天创建/变更（"+a.LastChange+"），疑似新建账号")
 	}
 
 	a.RiskLevel, a.RiskScore, a.RiskReasons = r.result()
