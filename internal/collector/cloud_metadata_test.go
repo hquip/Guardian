@@ -49,7 +49,7 @@ func TestCloudMetadataWebAccessLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := []string{path, path + ".missing"}
-	items := collectWebAccessLogs(files, 0)
+	items := collectWebAccessLog(0, files, nil, SourceScope{})
 	if len(items) != 3 {
 		t.Fatalf("got %d web findings, want 3", len(items))
 	}
@@ -61,7 +61,7 @@ func TestCloudMetadataWebAccessLog(t *testing.T) {
 	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
 		t.Fatal("raw metadata request leaked")
 	}
-	if got := collectWebAccessLogs(nil, 0); len(got) != 0 {
+	if got := collectWebAccessLog(0, nil, nil, SourceScope{}); len(got) != 0 {
 		t.Fatalf("empty input generated findings: %v", got)
 	}
 }
@@ -76,7 +76,7 @@ func TestCloudMetadataWebLogChecksUpstreamBehindFrontend(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	items := collectWebAccessLogs([]string{path}, 0)
+	items := collectWebAccessLog(0, []string{path}, nil, SourceScope{})
 	want := map[string]string{"192.0.2.1": "169.254.169.254", "192.0.2.2": "metadata.google.internal"}
 	if len(items) != len(want) {
 		t.Fatalf("expected two metadata upstream findings, got %d", len(items))

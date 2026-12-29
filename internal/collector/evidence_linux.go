@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -20,8 +21,22 @@ import (
 	"guardian/internal/buildinfo"
 )
 
+const (
+	evidenceMaxLogSize    = 50 << 20
+	evidenceMaxPerLogKind = 12
+)
+
+type evidenceTarget struct {
+	path     string
+	maxBytes int64
+}
+
+func (t evidenceTarget) accepts(fi os.FileInfo) bool {
+	return fi.Mode().IsRegular() && (t.maxBytes == 0 || fi.Size() <= t.maxBytes)
+}
+
 // evidenceTargets 证据采集的关键文件（日志、账号、SSH、持久化配置、shell 历史）。
-func evidenceTargets(scope SourceScope) []string {
+func evidenceTargets(scope SourceScope) []evidenceTarget {
 	t := []string{
 		"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers",
 		"/etc/crontab", "/etc/rc.local", "/etc/ld.so.preload", "/etc/hosts", "/etc/resolv.conf",
@@ -52,7 +67,77 @@ func evidenceTargets(scope SourceScope) []string {
 		t = append(t, filepath.Join(home, ".bash_history"), filepath.Join(home, ".zsh_history"),
 			filepath.Join(home, ".ssh", "authorized_keys"), filepath.Join(home, ".ssh", "known_hosts"))
 	}
-	return t
+	return mergeEvidenceTargets(t, middlewareEvidenceTargets(discoverMiddleware(defaultMiddlewareConfigs(), scope)))
+}
+
+func mergeEvidenceTargets(baseline []string, middleware []evidenceTarget) []evidenceTarget {
+	var out []evidenceTarget
+	seen := make(map[string]bool)
+	add := func(t evidenceTarget) {
+		if t.path != "" && !seen[pathKey(t.path)] {
+			seen[pathKey(t.path)] = true
+			out = append(out, t)
+		}
+	}
+	for _, p := range baseline {
+		add(evidenceTarget{path: p})
+	}
+	for _, t := range middleware {
+		add(t)
+	}
+	return out
+}
+
+func middlewareEvidenceTargets(d middlewareDiscovery) []evidenceTarget {
+	var findingConfigs []string
+	for _, item := range auditMiddleware(d) {
+		findingConfigs = append(findingConfigs, item.Location)
+	}
+	var keyConfigs, otherConfigs []string
+	for _, p := range d.ConfigFiles {
+		switch filepath.Base(p) {
+		case "nginx.conf", "apache2.conf", "httpd.conf", "server.xml", "tomcat-users.xml", "web.xml", "logging.properties",
+			"applicationHost.config", "php.ini", "php-fpm.conf":
+			keyConfigs = append(keyConfigs, p)
+		default:
+			otherConfigs = append(otherConfigs, p)
+		}
+	}
+	configs := dedupPaths(findingConfigs, d.routingConfigs, keyConfigs, otherConfigs)
+	var selectedConfigs []string
+	for _, p := range configs {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			selectedConfigs = append(selectedConfigs, p)
+			if len(selectedConfigs) == evidenceMaxPerLogKind {
+				break
+			}
+		}
+	}
+	var logs []evidenceTarget
+	for _, paths := range [][]string{d.accessLogs, d.errorLogs, d.tomcatLogs} {
+		logs = append(logs, recentMiddlewareEvidenceLogs(paths)...)
+	}
+	return mergeEvidenceTargets(selectedConfigs, logs)
+}
+
+func recentMiddlewareEvidenceLogs(paths []string) []evidenceTarget {
+	type entry struct {
+		target evidenceTarget
+		mod    time.Time
+	}
+	var eligible []entry
+	for _, p := range dedupPaths(paths) {
+		t := evidenceTarget{path: p, maxBytes: evidenceMaxLogSize}
+		if fi, err := os.Stat(p); err == nil && t.accepts(fi) {
+			eligible = append(eligible, entry{t, fi.ModTime()})
+		}
+	}
+	sort.SliceStable(eligible, func(i, j int) bool { return eligible[i].mod.After(eligible[j].mod) })
+	var out []evidenceTarget
+	for _, e := range eligible[:min(len(eligible), evidenceMaxPerLogKind)] {
+		out = append(out, e.target)
+	}
+	return out
 }
 
 func evidenceReadDir(path string, scope SourceScope) []os.DirEntry {
@@ -83,6 +168,7 @@ func openEvidenceFile(path string) (*os.File, error) {
 
 type evidenceArchive struct {
 	tar      *tar.Writer
+	output   os.FileInfo
 	scope    SourceScope
 	manifest strings.Builder
 	count    int
@@ -121,6 +207,9 @@ func (a *evidenceArchive) file(path string, limit int64) (int64, error) {
 	info, err := f.Stat()
 	if err != nil {
 		collectionFileError(a.scope, path, err)
+		return 0, nil
+	}
+	if a.output != nil && os.SameFile(info, a.output) {
 		return 0, nil
 	}
 	limit = min(limit, evidenceMaxArchive-a.bytes)
@@ -236,6 +325,13 @@ func CollectEvidence(outPath string) (string, error) {
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return "", err
+	}
+	target, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
 	gz := gzip.NewWriter(f)
 	defer gz.Close()
 	tw := tar.NewWriter(gz)
@@ -244,7 +340,7 @@ func CollectEvidence(outPath string) (string, error) {
 	host := CollectHost()
 	tracker := NewSourceTracker()
 	scope := tracker.Scope("证据留存", "证据包")
-	a := evidenceArchive{tar: tw, scope: scope}
+	a := evidenceArchive{tar: tw, output: target, scope: scope}
 	// 采集工具版本写进清单：证据包会脱离本机流转（归档、送检、交付甲方），落地之后
 	// 「这份包是什么工具、哪个版本、按什么范围采的」只能靠清单自证。
 	a.manifest.WriteString("Guardian 证据包\n采集工具: Guardian " + buildinfo.Short() + "\n")
@@ -262,13 +358,12 @@ func CollectEvidence(outPath string) (string, error) {
 		}
 	}
 
-	seen := map[string]bool{}
-	for _, p := range append(auditLogPaths(auditDir, scope), evidenceTargets(scope)...) {
-		if p == "" || seen[p] {
-			continue
+	for _, src := range mergeEvidenceTargets(auditLogPaths(auditDir, scope), evidenceTargets(scope)) {
+		limit := int64(evidenceMaxFile)
+		if src.maxBytes > 0 {
+			limit = min(limit, src.maxBytes)
 		}
-		seen[p] = true
-		if _, err := a.file(p, evidenceMaxFile); err != nil {
+		if _, err := a.file(src.path, limit); err != nil {
 			return "", err
 		}
 	}
