@@ -118,13 +118,14 @@ func (r *cloudAuditResult) readPostureIngress(raw json.RawMessage, channel, grou
 		action := strings.ToLower(rule.text("Action", "Policy"))
 		ordered = append(ordered, ingressRule{rule, priority, hasOrder, action == "drop" || action == "deny" || action == "reject"})
 	}
+	denyWinsTies := channel == "Aliyun ECS" || channel == "Huawei VPC"
 	sort.SliceStable(ordered, func(i, j int) bool {
 		a, b := ordered[i], ordered[j]
 		if a.ordered != b.ordered {
 			return a.ordered
 		}
 		if a.priority == b.priority {
-			return channel == "Aliyun ECS" && a.ordered && a.deny && !b.deny
+			return denyWinsTies && a.ordered && a.deny && !b.deny
 		}
 		return a.priority < b.priority
 	})

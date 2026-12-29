@@ -198,6 +198,26 @@ func TestCloudPostureHuaweiDeniesStayInSecurityGroup(t *testing.T) {
 	}
 }
 
+func TestCloudPostureHuaweiDenyWinsPriorityTies(t *testing.T) {
+	allow := `{"security_group_id":"sg-huawei","action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"}`
+	deny := `{"security_group_id":"sg-huawei","action":"deny","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"}`
+	for _, tc := range []struct {
+		name, rules string
+		want        int
+	}{
+		{"allow exported first", allow + "," + deny, 0},
+		{"deny exported first", deny + "," + allow, 0},
+		{"lower priority deny", strings.Replace(deny, `"priority":10`, `"priority":11`, 1) + "," + allow, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, status := importPostureTest(t, `{"security_group_rules":[`+tc.rules+`]}`)
+			if len(items) != tc.want || status.Status != SourceRead {
+				t.Fatalf("got %d findings and status %s; want %d findings and SourceRead", len(items), status.Status, tc.want)
+			}
+		})
+	}
+}
+
 func TestCloudPostureEmptyMalformedAndFindingLimit(t *testing.T) {
 	items, source := importPostureTest(t, `{"SecurityGroups":[],"Buckets":[]}`)
 	if len(items) != 0 || source.Status != SourceRead {
