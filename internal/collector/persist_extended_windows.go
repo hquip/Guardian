@@ -253,13 +253,18 @@ $results=@(
             $k=Get-Item -LiteralPath ($hives[$owner.User]+'\'+$key)
             $value=[string]$k.GetValue('Startup',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             if(-not [string]::IsNullOrWhiteSpace($value)){
-                $path=$value -ireplace '%USERPROFILE%', ($owner.Value.Replace('$','$$'))
+                $path=($value -ireplace '%USERPROFILE%', ($owner.Value.Replace('$','$$'))).Trim()
+                if($path -match '^[\\/]{2}'){
+                    RegRow 'userstartup' 'User Shell Folders\Startup' $path $k.Name $owner.User
+                    return
+                }
                 if(-not [IO.Path]::IsPathRooted($path)){ throw 'Startup redirect is not an absolute path' }
                 RegRow 'startup-setting' 'Startup' ([IO.Path]::GetFullPath($path)) $k.Name $owner.User
             }
         }
         $redirect
         foreach($setting in $redirect.Rows){
+            if($setting.Kind -ne 'startup-setting'){ continue }
             $path=$setting.Value
             if($path.TrimEnd('\','/') -eq [IO.Path]::GetFullPath($dir).TrimEnd('\','/')){ continue }
             ReadSource $path { FolderRead $path 'startup' $owner.User }

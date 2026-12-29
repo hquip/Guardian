@@ -69,6 +69,17 @@ func TestScoreWinPersistRecords(t *testing.T) {
 	}
 }
 
+func TestWinPersistNetworkStartupRedirect(t *testing.T) {
+	for _, target := range []string{`\\server\share\Startup`, "//server/share/Startup"} {
+		row := winPersistRecord{Kind: "userstartup", Name: `User Shell Folders\Startup`, Value: target, User: "S-1-5-21-10", Location: "HKU registry"}
+		out := scoreWinPersistRecords([]winPersistRecord{row}, nil, false)
+		if len(out) != 1 || out[0].Command != target || out[0].RiskLevel != RiskMedium ||
+			out[0].Name != row.User+`\`+row.Name || out[0].Location != row.Location {
+			t.Errorf("network redirect %q not surfaced: %#v", target, out)
+		}
+	}
+}
+
 func TestWinPersistAutostartIdentity(t *testing.T) {
 	rows := []winPersistRecord{
 		{Kind: "run", Name: "Updater", Value: "updater.exe", User: "S-1-5-21-10"},

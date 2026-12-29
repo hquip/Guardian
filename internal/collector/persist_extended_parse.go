@@ -152,7 +152,7 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 					risk.add(20, "排除常见可写目录中的进程")
 				}
 			}
-		case "run", "startup", "shell", "userinit", "screensaver", "logon-script":
+		case "run", "startup", "userstartup", "shell", "userinit", "screensaver", "logon-script":
 			cat, risk = scoreWinUserPersistence(row)
 		default:
 			continue
@@ -166,7 +166,7 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 
 func winPersistItemName(row winPersistRecord) string {
 	switch row.Kind {
-	case "run", "startup", "autorun", "shell", "userinit", "screensaver", "logon-script":
+	case "run", "startup", "userstartup", "autorun", "shell", "userinit", "screensaver", "logon-script":
 		if row.User != "" {
 			prefix := row.User + `\`
 			if len(row.Name) < len(prefix) || !strings.EqualFold(row.Name[:len(prefix)], prefix) {
@@ -207,6 +207,9 @@ func scoreWinUserPersistence(row winPersistRecord) (string, riskAccumulator) {
 		risk.add(55, "配置了 UserInitMprLogonScript")
 	case "run", "startup":
 		risk.add(15, "用户配置了自启项")
+	case "userstartup":
+		cat = "网络启动目录重定向"
+		risk.add(55, "用户启动目录指向网络路径，未访问目标")
 	}
 	if _, n, _ := risk.result(); n > 0 {
 		item := newPersistItem(cat, row.Name, row.Value, row.Location, row.User)
