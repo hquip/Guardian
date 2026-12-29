@@ -2,6 +2,8 @@
 // 进程、网络连接、自启/持久化项，并对每一项做可疑度启发式评分。
 package collector
 
+import "time"
+
 // RiskLevel 风险等级（前端按它着色）。
 type RiskLevel string
 
@@ -87,6 +89,7 @@ type EventLogItem struct {
 	RiskScore     int       `json:"riskScore"`
 	RiskReasons   []string  `json:"riskReasons"`
 	loginFailures []correlationFailure
+	winFailures   []time.Time
 }
 
 // FileTimelineItem 最近创建/修改的可疑「落地」文件（文件时间线取证）。

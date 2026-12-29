@@ -149,6 +149,26 @@ func TestCollectCorrelationsWindowsKeepsInWindowLogon(t *testing.T) {
 		}
 	}
 }
+func TestWindowsLogonMatchesBurstBeforeSuccessDespiteLaterFailure(t *testing.T) {
+	failure := EventLogItem{
+		Channel: "Security", EventID: 4625, RiskScore: 50,
+		Time: "2026-01-01 09:07:00", Detail: "登录账号=user",
+	}
+	for _, stamp := range []string{"08:55:00", "08:56:00", "08:57:00", "08:58:00", "08:59:00", "09:07:00"} {
+		failure.winFailures = append(failure.winFailures, winLogonTime("2026-01-01 "+stamp))
+	}
+	success := EventLogItem{Channel: "Security", EventID: 4624, Time: "2026-01-01 09:00:00", Detail: "登录账号=user"}
+	if first, _, score := corrLogonPair([]EventLogItem{failure}, []EventLogItem{success}); score != 80 || first.Time != "2026-01-01 08:59:00" {
+		t.Fatalf("want the preceding burst at 08:59 with score 80, got %s / %d", first.Time, score)
+	}
+	for _, stamp := range []string{"08:58:00", "09:30:00"} {
+		success.Time = "2026-01-01 " + stamp
+		if _, _, score := corrLogonPair([]EventLogItem{failure}, []EventLogItem{success}); score != 0 {
+			t.Fatalf("unexpected score %d without five failures in the window before %s", score, stamp)
+		}
+	}
+}
+
 func TestLoginCorrelations(t *testing.T) {
 	for _, tt := range []struct {
 		name, failed, success, created, at string

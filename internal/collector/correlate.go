@@ -271,11 +271,16 @@ func winLogonIdentity(detail string) (account string, ip netip.Addr) {
 	return account, ip
 }
 
+const winLogonTimeLayout = "2006-01-02 15:04:05"
+
+func winLogonTime(stamp string) time.Time {
+	t, _ := time.Parse(winLogonTimeLayout, stamp)
+	return t
+}
+
 func corrEventDelay(a, b EventLogItem, window time.Duration) (possible, known bool) {
-	const layout = "2006-01-02 15:04:05"
-	start, x := time.Parse(layout, a.Time)
-	end, y := time.Parse(layout, b.Time)
-	if x != nil || y != nil {
+	start, end := winLogonTime(a.Time), winLogonTime(b.Time)
+	if start.IsZero() || end.IsZero() {
 		return true, false
 	}
 	delta := end.Sub(start)
@@ -292,7 +297,17 @@ func corrLogonPair(failures, successes []EventLogItem) (EventLogItem, EventLogIt
 	best := 0
 	for _, success := range successes {
 		suser, sip := winLogonIdentity(success.Detail)
+		at := winLogonTime(success.Time)
 		for _, failure := range failures {
+			if len(failure.winFailures) > 0 && !at.IsZero() {
+				end := sort.Search(len(failure.winFailures), func(i int) bool {
+					return failure.winFailures[i].After(at)
+				})
+				if end < minBruteFailures || at.Sub(failure.winFailures[end-minBruteFailures]) > 30*time.Minute {
+					continue
+				}
+				failure.Time = failure.winFailures[end-1].Format(winLogonTimeLayout)
+			}
 			possible, timed := corrEventDelay(failure, success, 30*time.Minute)
 			if !possible {
 				continue

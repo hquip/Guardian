@@ -45,3 +45,21 @@ func TestCollectEventLogsNoFindings(t *testing.T) {
 		t.Fatalf("want a non-nil empty slice, got %#v", items)
 	}
 }
+
+func TestCollectEventLogsCorrelatesBurstBeforeSuccessfulLogin(t *testing.T) {
+	data := map[string]string{"TargetUserName": "user", "IpAddress": "192.0.2.10", "LogonType": "3"}
+	raw := make([]rawWinEvent, 0, 7)
+	for i, stamp := range []string{"09:07:00", "09:00:00", "08:59:00", "08:58:00", "08:57:00", "08:56:00", "08:55:00"} {
+		id := 4625
+		if i == 1 {
+			id = 4624
+		}
+		raw = append(raw, rawWinEvent{ID: id, Channel: "Security", Data: data, Time: "2026-01-01 " + stamp})
+	}
+	empty := func() []EventLogItem { return nil }
+	items := collectEventLogs(raw, empty, empty, empty, func(int) (EventLogItem, bool) { return EventLogItem{}, false })
+	alerts := CollectCorrelations(&ScanResult{Host: HostInfo{OS: "windows"}, EventLogs: items})
+	if len(alerts) != 1 || alerts[0].RiskLevel != RiskHigh {
+		t.Fatalf("expected one high-confidence correlation, got %+v", alerts)
+	}
+}
