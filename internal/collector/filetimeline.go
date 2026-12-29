@@ -166,9 +166,16 @@ func CollectFileTimeline(days int) []FileTimelineItem {
 	}
 
 	out = append(out, CollectConfigTimeline(days)...) // 敏感配置文件变更时间线（红队改账号/SSH/sudo/PAM 的取证）
+	return rankAndCapTimeline(out, days)
+}
+
+func rankAndCapTimeline(out []FileTimelineItem, days int) []FileTimelineItem {
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
+		}
+		if left, right := max(out[i].evidenceScore, out[i].RiskScore), max(out[j].evidenceScore, out[j].RiskScore); left != right {
+			return left > right
 		}
 		return out[i].ModUnix > out[j].ModUnix
 	})
@@ -392,6 +399,7 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	clearTimestampAnomaly := epochLike(times.Mod) || times.Mod.After(now.Add(timestompClockSkew)) ||
 		(plausible(times.Mod) && plausible(times.Change) && times.Mod.Sub(times.Change) > timestompInverseGap)
 	if runtime.GOOS == "linux" && item.RiskLevel == RiskHigh && !disguise && !webScript && !minerHit && !clearTimestampAnomaly {
+		item.evidenceScore = item.RiskScore
 		item.RiskScore = psRiskHighMin - 1
 		item.RiskLevel = levelFromScore(item.RiskScore)
 	}

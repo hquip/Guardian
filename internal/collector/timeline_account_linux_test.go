@@ -57,3 +57,41 @@ func TestLinuxAccountHomeChangeDoesNotImplyAccountCreation(t *testing.T) {
 		t.Fatalf("unexpected UID 0 account should be high risk: %+v", a)
 	}
 }
+
+func TestLinuxTimelineCapRetainsStrongerDemotedEvidence(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	makeItem := func(name string, mod time.Time) FileTimelineItem {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("\x7fELF fixture"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item, ok := scoreTimelineFile(path, info, now, now.AddDate(0, 0, -timelineRecentDays), map[string]string{})
+		if !ok {
+			t.Fatalf("missing timeline evidence for %s", name)
+		}
+		return item
+	}
+	newer := makeItem("compile.out", now)
+	older := makeItem("runtime.so", now.AddDate(0, -3, 0))
+	high := makeItem("runtime.png", now)
+	if newer.RiskLevel != RiskMedium || older.RiskLevel != RiskMedium || high.RiskLevel != RiskHigh {
+		t.Fatalf("unexpected pre-sort levels: %s, %s, %s", newer.RiskLevel, older.RiskLevel, high.RiskLevel)
+	}
+	items := make([]FileTimelineItem, timelineMaxItems)
+	for i := range items {
+		items[i] = newer
+	}
+	got := rankAndCapTimeline(append(items, older, high), timelineRecentDays)
+	if len(got) != timelineMaxItems+1 || got[1].Name != high.Name || got[2].Name != older.Name {
+		t.Fatalf("expected high-risk and older stronger evidence at the start of the capped timeline")
+	}
+}

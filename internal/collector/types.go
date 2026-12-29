@@ -116,6 +116,8 @@ type FileTimelineItem struct {
 	RiskLevel   RiskLevel `json:"riskLevel"`
 	RiskScore   int       `json:"riskScore"`
 	RiskReasons []string  `json:"riskReasons"`
+
+	evidenceScore int
 }
 
 // WebLogItem Web 访问日志(access.log)分析出的一个可疑来源/行为：扫描器探测、目录爆破、
