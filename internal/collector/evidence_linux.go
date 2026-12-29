@@ -7,17 +7,21 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"guardian/internal/buildinfo"
 )
 
 // evidenceTargets 证据采集的关键文件（日志、账号、SSH、持久化配置、shell 历史）。
-func evidenceTargets() []string {
+func evidenceTargets(scope SourceScope) []string {
 	t := []string{
 		"/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/sudoers",
 		"/etc/crontab", "/etc/rc.local", "/etc/ld.so.preload", "/etc/hosts", "/etc/resolv.conf",
@@ -32,13 +36,192 @@ func evidenceTargets() []string {
 		"/etc/sudoers.d", "/etc/ssh/sshd_config.d", "/etc/update-motd.d", "/etc/pam.d",
 	}
 	for _, d := range dirs {
-		t = append(t, globFiles(d)...)
+		for _, e := range evidenceReadDir(d, scope) {
+			if !e.IsDir() {
+				t = append(t, filepath.Join(d, e.Name()))
+			}
+		}
 	}
-	for _, home := range homeDirs() {
+	homes := []string{"/root"}
+	for _, e := range evidenceReadDir("/home", scope) {
+		if e.IsDir() {
+			homes = append(homes, filepath.Join("/home", e.Name()))
+		}
+	}
+	for _, home := range homes {
 		t = append(t, filepath.Join(home, ".bash_history"), filepath.Join(home, ".zsh_history"),
 			filepath.Join(home, ".ssh", "authorized_keys"), filepath.Join(home, ".ssh", "known_hosts"))
 	}
 	return t
+}
+
+func evidenceReadDir(path string, scope SourceScope) []os.DirEntry {
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		collectionFileError(scope, path, err)
+	} else {
+		scope.Read(path, len(entries), "已枚举目录")
+	}
+	return entries
+}
+
+func openEvidenceFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("不是普通文件")
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+type evidenceArchive struct {
+	tar      *tar.Writer
+	scope    SourceScope
+	manifest strings.Builder
+	count    int
+	bytes    int64
+}
+
+const evidenceMaxFile = 64 << 20
+const evidenceMaxArchive = 512 << 20
+
+func (a *evidenceArchive) write(name string, data []byte, mtime time.Time) error {
+	if err := a.tar.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(data)), ModTime: mtime}); err != nil {
+		return err
+	}
+	_, err := a.tar.Write(data)
+	return err
+}
+
+func (a *evidenceArchive) store(path string, data []byte, mtime time.Time) error {
+	if err := a.write("evidence"+path, data, mtime); err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	fmt.Fprintf(&a.manifest, "%s  %s\n", hex.EncodeToString(sum[:]), path)
+	a.count++
+	a.bytes += int64(len(data))
+	return nil
+}
+
+func (a *evidenceArchive) file(path string, limit int64) (int64, error) {
+	f, err := openEvidenceFile(path)
+	if err != nil {
+		collectionFileError(a.scope, path, err)
+		return 0, nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		collectionFileError(a.scope, path, err)
+		return 0, nil
+	}
+	limit = min(limit, evidenceMaxArchive-a.bytes)
+	if limit <= 0 || info.Size() > limit {
+		a.scope.HitLimit(path, 0, fmt.Sprintf("文件或归档剩余字节上限: %d；未归档（保留完整文件）", limit))
+		return 0, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		collectionFileError(a.scope, path, err)
+		return 0, nil
+	}
+	if int64(len(data)) > limit || int64(len(data)) < info.Size() {
+		a.scope.HitLimit(path, 0, "文件超过读取上限或在采集中截断；未归档")
+		return 0, nil
+	}
+	if err := a.store(path, data, info.ModTime()); err != nil {
+		return 0, err
+	}
+	a.scope.Read(path, len(data), "字节")
+	return int64(len(data)), nil
+}
+
+func (a *evidenceArchive) journals(root string, budget *int64, count *int) error {
+	found := false
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			collectionFileError(a.scope, path, err)
+			return nil
+		}
+		if d.IsDir() {
+			a.scope.Read(path, 0, "已访问目录")
+			return nil
+		}
+		if !strings.HasSuffix(path, ".journal") {
+			return nil
+		}
+		found = true
+		if *count >= 32 || *budget <= 0 {
+			a.scope.HitLimit(path, 0, "journal 文件数或总字节数上限")
+			return nil
+		}
+		*count = *count + 1
+		n, err := a.file(path, min(evidenceMaxFile, *budget))
+		*budget -= n
+		return err
+	})
+	if !found {
+		a.scope.NotFound(filepath.Join(root, "**/*.journal"), "没有发现 .journal 文件（另见目录读取状态）")
+	}
+	return err
+}
+
+func (a *evidenceArchive) snapshots() error {
+	now := time.Now()
+	processes := collectLinuxCommand(a.scope, "ps", 8<<20, "ps", "-ww", "-eo", "pid,ppid,user,uid,gid,lstart,stat,comm,args")
+	if err := a.store("/snapshots/processes.txt", processes, now); err != nil {
+		return err
+	}
+
+	var network strings.Builder
+	for _, command := range [][]string{
+		{"ss", "-H", "-a", "-n", "-p", "-e"},
+		{"ip", "-4", "route", "show", "table", "all"},
+		{"ip", "-6", "route", "show", "table", "all"},
+		{"ip", "neigh", "show"},
+		{"nft", "list", "ruleset"},
+		{"iptables-save"},
+		{"ip6tables-save"},
+	} {
+		source := strings.Join(command, " ")
+		fmt.Fprintf(&network, "=== %s ===\n", source)
+		network.Write(collectLinuxCommand(a.scope, source, 4<<20, command[0], command[1:]...))
+		network.WriteByte('\n')
+	}
+	if err := a.store("/snapshots/network.txt", []byte(network.String()), now); err != nil {
+		return err
+	}
+	for _, name := range []string{"tcp", "tcp6", "udp", "udp6", "raw", "raw6", "unix", "route", "ipv6_route", "arp"} {
+		if _, err := a.file(filepath.Join("/proc/net", name), 8<<20); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *evidenceArchive) finish(statuses []SourceStatus) error {
+	data, err := json.MarshalIndent(statuses, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := a.store("/SOURCES.json", data, time.Now()); err != nil {
+		return err
+	}
+	a.manifest.WriteString("\n未完整读取/缺失来源清单（完整状态见 evidence/SOURCES.json）\n")
+	for _, s := range statuses {
+		if s.Status != SourceRead {
+			fmt.Fprintf(&a.manifest, "%s  %q  %q\n", s.Status, s.Source, s.Detail)
+		}
+	}
+	return a.write("evidence/MANIFEST.txt", []byte(a.manifest.String()), time.Now())
 }
 
 // CollectEvidence 把关键取证文件打包为 tar.gz 并生成 SHA256 清单(MANIFEST.txt)，
@@ -47,10 +230,11 @@ func CollectEvidence(outPath string) (string, error) {
 	if outPath == "" {
 		outPath = "guardian-evidence-" + time.Now().Format("20060102-150405") + ".tar.gz"
 	}
-	f, err := os.Create(outPath)
+	f, err := os.CreateTemp(filepath.Dir(outPath), ".guardian-evidence-*")
 	if err != nil {
 		return "", err
 	}
+	defer os.Remove(f.Name())
 	defer f.Close()
 	gz := gzip.NewWriter(f)
 	defer gz.Close()
@@ -58,43 +242,51 @@ func CollectEvidence(outPath string) (string, error) {
 	defer tw.Close()
 
 	host := CollectHost()
-	var manifest strings.Builder
+	tracker := NewSourceTracker()
+	scope := tracker.Scope("证据留存", "证据包")
+	a := evidenceArchive{tar: tw, scope: scope}
 	// 采集工具版本写进清单：证据包会脱离本机流转（归档、送检、交付甲方），落地之后
 	// 「这份包是什么工具、哪个版本、按什么范围采的」只能靠清单自证。
-	manifest.WriteString("Guardian 证据包\n采集工具: Guardian " + buildinfo.Short() + "\n")
-	manifest.WriteString("采集时间: " + time.Now().Format(time.RFC3339) + "\n")
-	manifest.WriteString(fmt.Sprintf("主机: %s  系统: %s %s (%s)\n\n", host.Hostname, host.Platform, host.PlatformVer, host.KernelArch))
-	manifest.WriteString("SHA256（每个文件的完整性哈希）  路径\n")
+	a.manifest.WriteString("Guardian 证据包\n采集工具: Guardian " + buildinfo.Short() + "\n")
+	a.manifest.WriteString("采集时间: " + time.Now().Format(time.RFC3339) + "\n")
+	fmt.Fprintf(&a.manifest, "主机: %s  系统: %s %s (%s)\n\n", host.Hostname, host.Platform, host.PlatformVer, host.KernelArch)
+	a.manifest.WriteString("SHA256（每个文件的完整性哈希）  路径\n")
+
+	if err := a.snapshots(); err != nil {
+		return "", err
+	}
+	budget, journalCount := int64(256<<20), 0
+	for _, root := range []string{"/var/log/journal", "/run/log/journal"} {
+		if err := a.journals(root, &budget, &journalCount); err != nil {
+			return "", err
+		}
+	}
 
 	seen := map[string]bool{}
-	count := 0
-	for _, p := range evidenceTargets() {
+	for _, p := range append(auditLogPaths(auditDir, scope), evidenceTargets(scope)...) {
 		if p == "" || seen[p] {
 			continue
 		}
 		seen[p] = true
-		fi, err := os.Stat(p)
-		if err != nil || fi.IsDir() {
-			continue
+		if _, err := a.file(p, evidenceMaxFile); err != nil {
+			return "", err
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		sum := sha256.Sum256(data)
-		if err := tw.WriteHeader(&tar.Header{Name: "evidence" + p, Mode: 0o600, Size: int64(len(data)), ModTime: fi.ModTime()}); err != nil {
-			continue
-		}
-		if _, err := tw.Write(data); err != nil {
-			continue
-		}
-		manifest.WriteString(hex.EncodeToString(sum[:]) + "  " + p + "\n")
-		count++
 	}
-
-	mb := []byte(manifest.String())
-	if err := tw.WriteHeader(&tar.Header{Name: "evidence/MANIFEST.txt", Mode: 0o600, Size: int64(len(mb)), ModTime: time.Now()}); err == nil {
-		_, _ = tw.Write(mb)
+	count := a.count
+	if err := a.finish(tracker.List()); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("%s（已固定 %d 个证据文件 + MANIFEST.txt）", outPath, count), nil
+	if err := tw.Close(); err != nil {
+		return "", err
+	}
+	if err := gz.Close(); err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(f.Name(), outPath); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s（已固定 %d 个证据文件 + MANIFEST.txt + SOURCES.json）", outPath, count), nil
 }

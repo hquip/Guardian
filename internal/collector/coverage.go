@@ -108,8 +108,8 @@ var coverageDims = []coverageDim{
 	{name: "规则引擎", plats: []string{platAll}},
 	{
 		name:  "程序执行痕迹",
-		plats: []string{"windows"},
-		note:  "Prefetch/UserAssist 为 Windows 专有产物，Linux 无对应机制；该平台的执行证据由「命令历史」与 auditd/journal 日志覆盖",
+		plats: []string{"windows", "linux"},
+		note:  "Windows 采集 Prefetch/UserAssist 等；Linux 采集 auditd、临时目录可执行文件、运行进程、journal 与进程记账",
 	},
 	{name: "网络现场快照", plats: []string{"windows", "linux"}},
 	{name: "攻击时间线", plats: []string{platAll}},

@@ -28,6 +28,7 @@ type utmpEntry struct {
 	user string
 	line string
 	host string
+	addr string
 	tv   time.Time
 }
 
@@ -57,10 +58,29 @@ func parseUtmp(path string) []utmpEntry {
 			line: utmpStr(rec[8:40]),
 			user: utmpStr(rec[44:76]),
 			host: utmpStr(rec[76:332]),
+			addr: utmpAddress(rec[348:364]),
 			tv:   t,
 		})
 	}
 	return out
+}
+
+func utmpAddress(raw []byte) string {
+	var zero [net.IPv6len]byte
+	if bytes.Equal(raw, zero[:]) {
+		return ""
+	}
+	if bytes.Equal(raw[4:], zero[4:]) {
+		return net.IP(raw[:4]).String()
+	}
+	return net.IP(raw).String()
+}
+
+func (e utmpEntry) source() string {
+	if e.addr != "" {
+		return e.addr
+	}
+	return e.host
 }
 
 // loginIsPublicIP 判断来源是否为公网 IP（内网/环回/链路本地/非 IP 主机名均视为非公网）。
@@ -168,7 +188,7 @@ func analyzeWtmp(cutoff time.Time) []EventLogItem {
 			if e.typ != utUserProcess || e.tv.IsZero() || e.tv.Before(cutoff) || e.user == "" {
 				continue
 			}
-			src := e.host
+			src := e.source()
 			if src == "" {
 				src = "(本地/控制台)"
 			}
@@ -217,20 +237,25 @@ func analyzeWtmp(cutoff time.Time) []EventLogItem {
 // analyzeBtmp 还原失败登录（lastb）：按来源 IP 聚合 TopN，定位爆破来源。
 func analyzeBtmp(cutoff time.Time) []EventLogItem {
 	ipAgg := map[string]*ipStat{}
+	bySource := map[string]failureTimes{}
 	total := 0
 	for _, f := range []string{"/var/log/btmp", "/var/log/btmp.1"} {
 		for _, e := range parseUtmp(f) {
 			if e.tv.IsZero() || e.tv.Before(cutoff) {
 				continue
 			}
-			if e.user == "" && e.host == "" {
+			if e.user == "" && e.source() == "" {
 				continue
 			}
 			total++
-			src := e.host
+			src := e.source()
 			if src == "" {
 				src = "(未知来源)"
 			}
+			if bySource[src] == nil {
+				bySource[src] = failureTimes{}
+			}
+			bySource[src].add(loginIdentity{correlationIP(src), e.user}, e.tv)
 			a := ipAgg[src]
 			if a == nil {
 				a = &ipStat{users: map[string]bool{}}
@@ -282,6 +307,7 @@ func analyzeBtmp(cutoff time.Time) []EventLogItem {
 			r.add(10, "公网来源")
 		}
 		it := EventLogItem{Time: fmtTime(e.st.last), Channel: "btmp", Category: "失败登录来源(爆破)", Detail: e.ip + " 失败 " + strconv.Itoa(e.st.count) + " 次"}
+		it.loginFailures = bySource[e.ip].bursts()
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
 	}

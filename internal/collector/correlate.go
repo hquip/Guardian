@@ -3,9 +3,146 @@ package collector
 import (
 	"fmt"
 	"net/netip"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
+
+const (
+	correlationWindow = 24 * time.Hour
+	minBruteFailures  = 5
+)
+
+type loginIdentity struct {
+	ip   netip.Addr
+	user string
+}
+
+type correlationFailure struct {
+	identity               loginIdentity
+	first, qualified, last time.Time
+}
+
+type failureTimes map[loginIdentity][]time.Time
+
+func (f failureTimes) add(id loginIdentity, at time.Time) {
+	if !at.IsZero() && (id.ip.IsValid() || id.user != "") {
+		f[id] = append(f[id], at)
+	}
+}
+
+func (f failureTimes) bursts() []correlationFailure {
+	out := []correlationFailure{}
+	for id, times := range f {
+		sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+		for start, at := range times {
+			end := start + minBruteFailures - 1
+			if end >= len(times) {
+				break
+			}
+			if times[end].Sub(at) > correlationWindow {
+				continue
+			}
+			if len(out) > 0 {
+				prev := &out[len(out)-1]
+				if prev.identity == id && !at.After(prev.last) && times[end].Sub(prev.first) <= correlationWindow {
+					prev.last = times[end]
+					continue
+				}
+			}
+			out = append(out, correlationFailure{id, at, times[end], times[end]})
+		}
+	}
+	return out
+}
+
+var (
+	sshIdentity      = regexp.MustCompile(`(?i)(?:Failed \S+|Accepted \S+) for (?:invalid user )?(\S+) from (\S+)|Invalid user (\S+) from (\S+)`)
+	correlationField = regexp.MustCompile(`(?:^|[\s,])(?i:addr|rhost|ip|acct|ruser|user|actor|name)=("[^"]*"|[^\s,]+)`)
+)
+
+func correlationIP(raw string) netip.Addr {
+	ip, err := netip.ParseAddr(strings.Trim(raw, `[](),"'`))
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ip.Unmap().WithZone("")
+}
+
+func eventLoginIdentity(detail string) loginIdentity {
+	var id loginIdentity
+	if m := sshIdentity.FindStringSubmatch(detail); m != nil {
+		if m[1] != "" {
+			return loginIdentity{correlationIP(m[2]), m[1]}
+		}
+		return loginIdentity{correlationIP(m[4]), m[3]}
+	}
+	detail = strings.TrimSpace(detail)
+	if user, rest, ok := strings.Cut(detail, " @ "); ok {
+		fields := strings.Fields(rest)
+		if len(fields) > 0 {
+			id.ip = correlationIP(fields[0])
+		}
+		id.user = user
+		return id
+	}
+	for _, match := range correlationField.FindAllStringSubmatch(detail, -1) {
+		key, _, _ := strings.Cut(strings.TrimLeft(match[0], " ,\t"), "=")
+		value := strings.Trim(match[1], `"'`)
+		switch strings.ToLower(key) {
+		case "addr", "rhost", "ip":
+			if ip := correlationIP(value); ip.IsValid() {
+				id.ip = ip
+			}
+		case "actor", "acct", "ruser", "user", "name":
+			if value != "" && value != "?" && (id.user == "" || key == "actor") {
+				id.user = value
+			}
+		}
+	}
+	fields := strings.Fields(detail)
+	if !id.ip.IsValid() && len(fields) > 0 {
+		id.ip = correlationIP(fields[0])
+		if id.ip.IsValid() && id.user == "" && len(fields) > 1 && fields[1] != "失败" && fields[1] != "成功登录" {
+			id.user = fields[1]
+		}
+	}
+	return id
+}
+
+func correlationTime(event EventLogItem) time.Time {
+	for _, value := range []string{strings.TrimSpace(event.Time), strings.TrimSpace(event.Detail)} {
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02 15:04"} {
+			candidate := value
+			if layout == time.RFC3339Nano {
+				candidate, _, _ = strings.Cut(candidate, " ")
+			} else if len(candidate) > len(layout) {
+				candidate = candidate[:len(layout)]
+			}
+			if at, err := time.ParseInLocation(layout, candidate, time.Local); err == nil {
+				return at
+			}
+		}
+	}
+	return time.Time{}
+}
+
+func (b correlationFailure) matches(id loginIdentity, at time.Time, accountCreation bool) bool {
+	if at.IsZero() || at.Before(b.qualified) || at.Sub(b.last) > correlationWindow {
+		return false
+	}
+	if accountCreation {
+		return !b.identity.ip.IsValid() || !id.ip.IsValid() || b.identity.ip == id.ip
+	}
+	if b.identity.ip.IsValid() && id.ip.IsValid() {
+		return b.identity.ip == id.ip && (b.identity.user == "" || id.user == "" || b.identity.user == id.user)
+	}
+	if b.identity.user != "" && id.user != "" {
+		return b.identity.user == id.user
+	}
+	return false
+}
 
 // CollectCorrelations 内置检测规则引擎（Sigma 式多条件关联）：跨「日志/登录会话/持久化/进程」维度
 // 关联已采集痕迹，产出高置信度的攻击研判结论（区别于单点告警，直接给出"是否被入侵"的判断）。
@@ -14,21 +151,17 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		return nil
 	}
 	var out []EventLogItem
-	brute, newUser := false, false
-	bruteSrc := ""
-	var pubSuccess []string
+	var brute []correlationFailure
 	for _, e := range r.EventLogs {
-		switch {
-		case e.Channel == "btmp":
-			brute = true
-			if bruteSrc == "" {
-				bruteSrc = corrFirstField(e.Detail)
-			}
-		case e.Channel == "wtmp" && e.Category == "登录成功会话" && strings.Contains(strings.Join(e.RiskReasons, ""), "公网"):
-			pubSuccess = append(pubSuccess, e.Detail)
+		if e.loginFailures != nil {
+			brute = append(brute, e.loginFailures...)
+			continue
 		}
-		if e.Category == "新建用户" {
-			newUser = true
+		if e.Channel == "btmp" || ((e.Channel == "auth.log" || e.Channel == "journald") && strings.Contains(e.Category, "爆破")) {
+			id, at := eventLoginIdentity(e.Detail), correlationTime(e)
+			if !at.IsZero() && (id.ip.IsValid() || id.user != "") {
+				brute = append(brute, correlationFailure{id, at, at, at})
+			}
 		}
 	}
 
@@ -40,14 +173,37 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		out = append(out, it)
 	}
 
-	if brute && len(pubSuccess) > 0 {
-		add(80, "研判:疑似爆破成功入侵",
-			"成功登录样本: "+strings.Join(corrFirstN(pubSuccess, 3), "; "),
-			"检出 SSH 暴力破解且存在公网 IP 成功登录，疑似爆破成功——重点核实这些成功登录是否本人")
+	var success, created []string
+	for _, e := range r.EventLogs {
+		newUser := e.Category == "新建用户" && (e.Channel == "auth.log" || e.Channel == "journald" || e.Channel == "auditd")
+		login := (e.Channel == "wtmp" && e.Category == "登录成功会话") ||
+			((e.Channel == "auth.log" || e.Channel == "journald") && e.Category == "SSH 登录成功")
+		if !newUser && !login {
+			continue
+		}
+		id, at := eventLoginIdentity(e.Detail), correlationTime(e)
+		for _, attempt := range brute {
+			if !attempt.matches(id, at, newUser) {
+				continue
+			}
+			sample := at.Format(time.RFC3339) + " " + e.Detail
+			if login && len(success) < 3 {
+				success = append(success, sample)
+			}
+			if newUser && len(created) < 3 {
+				created = append(created, sample)
+			}
+			break
+		}
 	}
-	if brute && newUser {
-		add(75, "研判:疑似后门账号", "爆破来源 "+bruteSrc,
-			"暴力破解期间出现新建用户，疑似攻击者建立后门账号")
+	if len(success) > 0 {
+		add(80, "研判:疑似爆破成功入侵",
+			"成功登录样本: "+strings.Join(success, "; "),
+			"爆破与成功登录的来源 IP 或账号吻合，且在 24 小时内——核实是否为本人登录")
+	}
+	if len(created) > 0 {
+		add(75, "研判:疑似后门账号", "新建用户样本: "+strings.Join(created, "; "),
+			"爆破后 24 小时内出现新建用户，且可比较的来源 IP 一致——核实账号创建者和用途")
 	}
 	for _, p := range r.Persistence {
 		if p.Category == "反弹shell" {

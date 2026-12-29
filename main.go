@@ -71,6 +71,7 @@ func main() {
 	tlCSV := flag.String("timeline-csv", "", "把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）")
 	recoverOut := flag.String("recover", "", "生成 AI 快速恢复与溯源报告 HTML（基于扫描结果给出隔离、恢复、根因和验证步骤）")
 	recoverDir := flag.String("recover-dir", "", "生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量主机运行表")
+	recoverBaseline := flag.String("recover-baseline", "", "用干净基线文件复核 Linux 恢复后的主机；与 -recover-dir 一起使用时写入恢复计划")
 	recoverExec := flag.String("recover-exec", "", "执行恢复阶段（当前支持 contain；需 -recover-confirm "+recovery.ConfirmToken+"）")
 	recoverConfirm := flag.String("recover-confirm", "", "恢复执行确认令牌；防止误操作")
 	recoverProvider := flag.String("recover-provider", "auto", "备份/快照提供方：auto|wbadmin|vss|restic|borg|rsync|timeshift|snapper|veeam|vmware|hyperv|proxmox|cloud")
@@ -214,6 +215,7 @@ func main() {
 			Provider:      *recoverProvider,
 			BackupSource:  *backupSource,
 			RestoreTarget: *restoreTarget,
+			BaselinePath:  *recoverBaseline,
 			GuardianPath:  os.Args[0],
 			WorkDir:       *recoverDir,
 			HostsFile:     *hostsFile,
@@ -228,6 +230,27 @@ func main() {
 			GuardianPath:  os.Args[0],
 			HostsFile:     *hostsFile,
 		}, *recoverConfirm)
+		return
+	case *recoverBaseline != "":
+		if runtime.GOOS != "linux" || strings.TrimSpace(*skip) != "" {
+			fmt.Fprintln(os.Stderr, "恢复基线复核需要在 Linux 恢复目标上完整扫描，不支持 -skip")
+			os.Exit(1)
+		}
+		baseline, err := recovery.LoadBaseline(*recoverBaseline)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "读取恢复基线失败:", err)
+			os.Exit(1)
+		}
+		verification := recovery.VerifyBaseline(baseline, scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip))
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(verification); err != nil {
+			fmt.Fprintln(os.Stderr, "输出恢复基线复核失败:", err)
+			os.Exit(1)
+		}
+		if !verification.Passed {
+			os.Exit(2)
+		}
 		return
 	case *aiOut != "":
 		writeAIReport(scan(), ai.Config{

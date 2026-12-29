@@ -255,9 +255,9 @@ func TestApplyTimelineRescanRerunsCorrelations(t *testing.T) {
 	// 构造一组能触发「爆破 + 公网成功登录」关联的日志。
 	fresh := TimelineRescan{
 		EventLogs: []EventLogItem{
-			{Channel: "btmp", Category: "登录失败", Detail: "203.0.113.9 root 1200 次"},
+			{Time: "2026-08-20 02:00:00", Channel: "btmp", Category: "登录失败", Detail: "203.0.113.9 root 1200 次"},
 			{
-				Channel: "wtmp", Category: "登录成功会话",
+				Time: "2026-08-20 03:11:00", Channel: "wtmp", Category: "登录成功会话",
 				Detail:      "203.0.113.9 root 2026-08-20 03:11",
 				RiskReasons: []string{"来自公网 IP 的登录成功"},
 			},

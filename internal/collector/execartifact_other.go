@@ -1,6 +1,6 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package collector
 
-// CollectExecArtifacts 程序执行痕迹(Prefetch/UserAssist)目前仅 Windows 实现，其它平台返回空。
+// CollectExecArtifacts 在未实现执行痕迹采集的平台返回空。
 func CollectExecArtifacts() []ExecArtifactItem { return nil }

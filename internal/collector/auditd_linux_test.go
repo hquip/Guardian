@@ -1,0 +1,172 @@
+//go:build linux
+
+package collector
+
+import (
+	"compress/gzip"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAuditRotationMergeAndCutoff(t *testing.T) {
+	dir := t.TempDir()
+	current := "type=EXECVE msg=audit(1700000000.125:44): argc=3 a0=\"sh\" a1=\"-c\" a2=6563686f206f6b\n" +
+		"type=USER_AUTH msg=audit(1700000001.0:45): pid=9 msg='acct=\"root\" addr=192.0.2.1 res=failed'\n"
+	if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte(current), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(dir, "audit.log.1.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := gzip.NewWriter(f)
+	_, err = g.Write([]byte("type=SYSCALL msg=audit(1700000000.125:44): exe=\"/bin/sh\" uid=0 auid=1000 comm=\"sh\" pid=7 ppid=6\n" +
+		"type=CWD msg=audit(1700000000.125:44): cwd=\"/tmp\"\n" +
+		"type=PATH msg=audit(1700000000.125:44): item=0 name=\"/bin/sh\"\n" +
+		"type=EXECVE msg=audit(1699800000.0:43): argc=1 a0=\"old\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSourceTracker()
+	scope := tr.Scope(DimLogAudit, partSysLog)
+	got := readAuditEvents(dir, time.Unix(1700000002, 0).AddDate(0, 0, -1), scope)
+	if len(got) != 2 || got[1].at.UnixNano() != time.Unix(1700000000, 125000000).UnixNano() {
+		t.Fatalf("unexpected events: %+v", got)
+	}
+	for _, want := range []string{`cmd=sh -c "echo ok"`, `exe="/bin/sh"`, "uid=0", "auid=1000", "pid=7", "ppid=6", `cwd="/tmp"`, `path="/bin/sh"`} {
+		if !strings.Contains(got[1].detail(), want) {
+			t.Errorf("missing %q: %s", want, got[1].detail())
+		}
+	}
+	if findings := auditLogFindings(got, scope); len(findings) != 1 || findings[0].Category != "认证失败" {
+		t.Fatalf("unexpected findings: %+v", findings)
+	}
+	if all := readAuditEvents(dir, time.Time{}, scope); len(all) != 3 {
+		t.Fatalf("no cutoff: %d", len(all))
+	}
+	if exec := auditExecArtifacts(got, scope); len(exec) != 1 || exec[0].Name != "/bin/sh" {
+		t.Fatalf("exec: %+v", exec)
+	}
+}
+
+func TestAuditMissingAndCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	broken := filepath.Join(dir, "audit.log.1.gz")
+	if err := os.WriteFile(broken, []byte("bad gzip"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSourceTracker()
+	if got := readAuditEvents(dir, time.Time{}, tr.Scope(DimLogAudit, partSysLog)); len(got) != 0 {
+		t.Fatal(got)
+	}
+	states := map[string]SourceState{}
+	for _, status := range tr.List() {
+		states[status.Source] = status.Status
+	}
+	if states[broken] != SourceHitLimit || states[filepath.Join(dir, "audit.log")] != SourceNotFound {
+		t.Fatal(states)
+	}
+}
+
+func TestAuditFileByteLimitKeepsNewestCompleteLines(t *testing.T) {
+	for _, tt := range []struct {
+		name, contents string
+		budget         int64
+		want           []string
+		limited        bool
+	}{
+		{"inside line", strings.Repeat("x", 70<<10) + "\nnew\nnewest", 68 << 10, []string{"new\n", "newest"}, true},
+		{"at boundary", "old\nnew\nnewest\n", 11, []string{"new\n", "newest\n"}, true},
+		{"exact file length", "new\nnewest\n", 11, []string{"new\n", "newest\n"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			if err := os.WriteFile(path, []byte(tt.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			n, bytes, limited, err := readAuditFile(path, tt.budget, func(line string) bool {
+				lines = append(lines, line)
+				return true
+			})
+			if err != nil || n != len(tt.want) || bytes != tt.budget || limited != tt.limited || !slices.Equal(lines, tt.want) {
+				t.Fatalf("n=%d bytes=%d limited=%v err=%v lines=%q", n, bytes, limited, err, lines)
+			}
+		})
+	}
+}
+
+func TestAuditEventLimitKeepsNewestEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	var current strings.Builder
+	for serial := 1; serial <= auditMaxEvents+2; serial++ {
+		fmt.Fprintf(&current, "type=EXECVE msg=audit(1700000000.000:%d): argc=1 a0=\"sh\"\n", serial)
+	}
+	if err := os.WriteFile(path, []byte(current.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotated := fmt.Sprintf("type=EXECVE msg=audit(1699999999.000:999999): argc=1 a0=\"old\"\n"+
+		"type=SYSCALL msg=audit(1700000000.000:%d): pid=5 exe=\"/bin/sh\"\n", auditMaxEvents+2)
+	if err := os.WriteFile(path+".1", []byte(rotated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSourceTracker()
+	got := readAuditEvents(dir, time.Time{}, tr.Scope(DimLogAudit, partSysLog))
+	if len(got) != auditMaxEvents || got[0].serial != auditMaxEvents+2 || got[len(got)-1].serial != 3 || got[0].metadata["pid"] != "5" {
+		t.Fatalf("retained %d events; expected newest serials 3 through %d with merged metadata", len(got), auditMaxEvents+2)
+	}
+	for _, status := range tr.List() {
+		if status.Source == path && status.Status == SourceHitLimit {
+			return
+		}
+	}
+	t.Fatalf("event limit not recorded: %+v", tr.List())
+}
+
+func TestAuditFindingTimePreservesTimelineInstant(t *testing.T) {
+	at := time.Date(2026, 8, 20, 3, 0, 0, 0, time.FixedZone("UTC+08", 8*60*60))
+	event := &auditEvent{id: "audit(1787166000.000:1)", at: at}
+	event.addRecord("EXECVE", `type=EXECVE msg=audit(1787166000.000:1): argc=2 a0="curl" a1="https://example.invalid"`)
+	findings := auditLogFindings([]*auditEvent{event}, SourceScope{})
+	if len(findings) != 1 || findings[0].Time != "2026-08-20T03:00:00+08:00" {
+		t.Fatalf("unexpected findings: %+v", findings)
+	}
+	timeline := BuildTimeline(&ScanResult{EventLogs: findings})
+	if len(timeline) != 1 || timeline[0].Unix != at.Unix() {
+		t.Fatalf("timeline = %+v, want Unix time %d", timeline, at.Unix())
+	}
+}
+
+func TestEnrichedAuditAuthenticationResult(t *testing.T) {
+	for _, tt := range []struct {
+		result string
+		want   int
+	}{
+		{"failed", 1},
+		{"success", 0},
+		{"", 0},
+	} {
+		t.Run(tt.result, func(t *testing.T) {
+			event := &auditEvent{at: time.Unix(1798535756, 297000000)}
+			line := `type=USER_AUTH msg=audit(1798535756.297:218): pid=22502 uid=1000 msg='op=PAM:authentication acct="root" exe="/usr/bin/su" res=` +
+				tt.result + "'\x1d" + `UID="ubuntu" AUID="unset"`
+			event.addRecord("USER_AUTH", line)
+			findings := auditLogFindings([]*auditEvent{event}, SourceScope{})
+			if len(findings) != tt.want || (tt.want != 0 && findings[0].Category != "认证失败") {
+				t.Fatalf("result %q produced findings: %+v", event.user["res"], findings)
+			}
+		})
+	}
+}
