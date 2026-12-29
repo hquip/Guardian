@@ -143,11 +143,103 @@ func TestADTriageFindings(t *testing.T) {
 	}
 }
 
+func TestADGPOFindings(t *testing.T) {
+	const domain = "DC=example,DC=test"
+	const base = ",CN=Policies,CN=System," + domain
+	const gpo1 = "CN={11111111-1111-1111-1111-111111111111}" + base
+	const gpo2 = "CN={22222222-2222-2222-2222-222222222222}" + base
+	const missing = "CN={33333333-3333-3333-3333-333333333333}" + base
+	const foreign = "CN={44444444-4444-4444-4444-444444444444},CN=Policies,CN=System,DC=foreign,DC=test"
+	link := func(dn, flags string) string { return "[LDAP://" + dn + ";" + flags + "]" }
+	writer := adACE{SID: "S-1-5-11", Rights: 0x40000, Allow: true}
+	snap := adSnapshot{
+		DomainDN: domain,
+		Sources:  []adSource{{Key: "gpos", State: "read"}},
+		GPOs: []adGPO{
+			{Name: "Domain-linked", DN: gpo1, ACL: []adACE{writer, writer}},
+			{Name: "DC-linked", DN: gpo2, ACL: []adACE{writer}, ChangedUnix: adTestNow.Unix()},
+			{Name: "Default administrators", ACL: []adACE{{SID: adTestDomain + "-512", Rights: 0x40000, Allow: true}}},
+			{Name: "Read-only and denied", ACL: []adACE{{SID: "S-1-5-11", Rights: 0x10, Allow: true}, {SID: "S-1-5-11", Rights: 0x20}}},
+		},
+		GPLinks: []adGPLink{
+			{DN: domain, Links: link(strings.ToLower(gpo1), "2") + link(missing, "0") + link(foreign, "0")},
+			{DN: "OU=Domain Controllers," + domain, Links: link(gpo2, "0")},
+		},
+	}
+	verify := func(want map[string]RiskLevel) {
+		t.Helper()
+		got := make(map[string]RiskLevel)
+		items := adTestFindings(t, snap)
+		for _, item := range items {
+			key := item.Name
+			if strings.Contains(item.RiskReasons[0], "最近") {
+				key += " recent"
+			}
+			got[key] = item.RiskLevel
+		}
+		if !reflect.DeepEqual(got, want) || len(items) != len(want) {
+			t.Fatalf("GPO findings = %+v; want %v", items, want)
+		}
+	}
+	verify(map[string]RiskLevel{"Domain-linked": RiskHigh, "DC-linked": RiskHigh, "DC-linked recent": RiskMedium, "悬空 GPO 链接": RiskMedium})
+	snap.Sources[0].State = "limited"
+	snap.GPLinks[1].Links = link(gpo2, "1")
+	verify(map[string]RiskLevel{"Domain-linked": RiskHigh, "DC-linked": RiskMedium})
+}
+
+func TestADCSWritePermissionsAndIISAuthentication(t *testing.T) {
+	writer := adACE{SID: adTestDomain + "-513", Rights: 0x20, Allow: true}
+	allow := adTestPtr(true)
+	deny := adTestPtr(false)
+	const http = "http://ca.example.test/certsrv"
+	const https = "https://ca.example.test/certsrv"
+	snap := adSnapshot{
+		Templates: []adTemplate{
+			{Name: "Writable template", ACL: []adACE{writer, writer}},
+			{Name: "Only administrators", ACL: []adACE{{SID: adTestDomain + "-512", Rights: 0x40000, Allow: true}}},
+		},
+		Services: []adEnrollmentService{
+			{Name: "Writable CA object", DNSHostName: "remote.example.test", ACL: []adACE{writer}},
+			{Name: "HTTP no EPA", Endpoints: []string{http}, LocalIIS: true, WindowsAuthEnabled: allow, ExtendedProtection: "None"},
+			{Name: "HTTP EPA accepted", Endpoints: []string{http}, LocalIIS: true, WindowsAuthEnabled: allow, ExtendedProtection: "Accept"},
+			{Name: "HTTP EPA required", Endpoints: []string{http}, LocalIIS: true, WindowsAuthEnabled: allow, ExtendedProtection: "Require"},
+			{Name: "HTTP auth disabled", Endpoints: []string{http}, LocalIIS: true, WindowsAuthEnabled: deny},
+			{Name: "HTTP auth unknown", Endpoints: []string{http}, LocalIIS: true},
+			{Name: "HTTPS no EPA", Endpoints: []string{https}, LocalIIS: true, WindowsAuthEnabled: allow},
+			{Name: "HTTPS auth unknown", Endpoints: []string{https}, LocalIIS: true},
+			{Name: "HTTPS EPA required", Endpoints: []string{https}, LocalIIS: true, WindowsAuthEnabled: allow, ExtendedProtection: "Require"},
+		},
+	}
+	want := map[string]string{
+		"Writable template": "ESC4", "Writable CA object": "remote.example.test",
+		"HTTP no EPA": "未配置扩展保护", "HTTP auth unknown": "Windows 身份验证状态未知",
+		"HTTP EPA accepted": "扩展保护未强制执行", "HTTPS no EPA": "HTTPS",
+	}
+	for _, item := range adTestFindings(t, snap) {
+		reason, ok := want[item.Name]
+		if !ok || !strings.Contains(item.RiskReasons[0], reason) {
+			t.Errorf("unexpected finding: %+v", item)
+		}
+		delete(want, item.Name)
+		risk := RiskHigh
+		if item.Name == "HTTPS no EPA" {
+			risk = RiskMedium
+		}
+		if item.RiskLevel != risk {
+			t.Errorf("%q risk = %q, want %q", item.Name, item.RiskLevel, risk)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing findings: %v", want)
+	}
+}
+
 func TestADTriageSourceTracker(t *testing.T) {
 	scopes := map[string]string{
 		"host": adHost, "directory": adDirectory, "groups": adGroups, "krbtgt": adKrbtgt,
 		"holder": adHolder, "domainACL": adDomainACL, "dsrm": adDSRM, "trusts": adTrusts,
 		"sysvol": adSYSVOL, "templates": adTemplates, "services": adServices, "editFlags": adEditFlags, "web": adWeb,
+		"gpos": adGPOs, "gpLinks": adGPLinks,
 	}
 	snap := adSnapshot{DC: adTestPtr(true), Accounts: []adAccount{{DN: "user", SIDHistory: true}}}
 	want := make(map[string]SourceState)
@@ -193,8 +285,8 @@ func TestADTriageEmptyAndInvalidSnapshots(t *testing.T) {
 		{`{"DC":false,"Accounts":[{"SIDHistory":true}]}`, 1, SourceNotFound},
 		{`{"DC":false,"Sources":[{"Key":"host","State":"absent"}]}`, 1, SourceNotFound},
 		{`{"Sources":[{"Key":"host","State":"denied"}]}`, 1, SourceNoPermission},
-		{`{"DC":true,"Sources":[{"Key":"host","State":"read"}]}`, 13, SourceRead},
-		{`{"DC":true,"Sources":[{"Key":"host","State":"unexpected"}]}`, 13, SourceMissingDep},
+		{`{"DC":true,"Sources":[{"Key":"host","State":"read"}]}`, 15, SourceRead},
+		{`{"DC":true,"Sources":[{"Key":"host","State":"unexpected"}]}`, 15, SourceMissingDep},
 		{`{"DC":`, 1, SourceMissingDep},
 		{`null`, 1, SourceMissingDep},
 		{"", 1, SourceMissingDep},

@@ -3,6 +3,8 @@ package collector
 import (
 	"encoding/json"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -17,6 +19,8 @@ const (
 	adTrusts    = "LDAP 域信任"
 	adDSRM      = "DSRM 注册表"
 	adSYSVOL    = "SYSVOL/GPO"
+	adGPOs      = "AD GPO 对象与权限"
+	adGPLinks   = "AD GPO 链接"
 	adTemplates = "ADCS 证书模板"
 	adServices  = "ADCS 注册服务"
 	adEditFlags = "ADCS EditFlags 注册表"
@@ -38,6 +42,8 @@ type adSnapshot struct {
 	DSRM      *int
 	Trusts    []adTrust
 	Policies  []adPolicy
+	GPOs      []adGPO
+	GPLinks   []adGPLink
 	Templates []adTemplate
 	Services  []adEnrollmentService
 	CAs       []adCA
@@ -83,6 +89,16 @@ type adPolicy struct {
 	ModifiedUnix                  int64
 }
 
+type adGPO struct {
+	Name, DN, SYSVOL string
+	ChangedUnix      int64
+	ACL              []adACE
+}
+
+type adGPLink struct {
+	DN, Links string
+}
+
 type adTemplate struct {
 	Name, DN                               string
 	NameFlags, EnrollmentFlags, Signatures uint32
@@ -91,8 +107,13 @@ type adTemplate struct {
 }
 
 type adEnrollmentService struct {
-	Name, DN  string
-	Endpoints []string
+	Name, DN, DNSHostName string
+	CertificateTemplates  []string
+	ACL                   []adACE
+	Endpoints             []string
+	LocalIIS              bool
+	WindowsAuthEnabled    *bool
+	ExtendedProtection    string
 }
 
 type adCA struct {
@@ -118,12 +139,14 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 			"host": adHost, "directory": adDirectory, "groups": adGroups, "krbtgt": adKrbtgt,
 			"holder": adHolder, "domainACL": adDomainACL, "dsrm": adDSRM, "trusts": adTrusts,
 			"sysvol": adSYSVOL, "templates": adTemplates, "services": adServices, "editFlags": adEditFlags, "web": adWeb,
+			"gpos": adGPOs, "gpLinks": adGPLinks,
 		}
 	}
 	states := map[string]SourceState{
 		"read": SourceRead, "absent": SourceNotFound, "denied": SourceNoPermission,
 		"limited": SourceHitLimit, "unavailable": SourceMissingDep,
 	}
+	gpoInventoryRead := false
 	for _, source := range snap.Sources {
 		if name, ok := expected[source.Key]; ok {
 			if state, ok := states[source.State]; ok {
@@ -131,6 +154,9 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 					source.Detail = "本机非域控制器，跳过域控专项排查"
 				}
 				record(name, state, source.Count, source.Detail)
+				if source.Key == "gpos" {
+					gpoInventoryRead = state == SourceRead
+				}
 				delete(expected, source.Key)
 			}
 		}
@@ -208,7 +234,7 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 		}
 	}
 	for _, ace := range snap.Holder {
-		if ace.Allow && ace.Rights&(0x40000000|0x10000000|0x40000|0x80000|0x20) != 0 &&
+		if adWriteACE(ace) &&
 			!adDefaultACL(ace.SID, snap.DomainSID, snap.ForestSID, false) {
 			add("AdminSDHolder", "AdminSDHolder ACL", snap.HolderDN, ace.SID, 65, "非默认主体的 ACE 授予目录对象写入或权限修改权")
 		}
@@ -257,10 +283,14 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 			add("SYSVOL/GPO", name, p.Path, "", score, reason)
 		}
 	}
+	items = append(items, adGPOFindings(snap, gpoInventoryRead, now)...)
 	for _, template := range snap.Templates {
 		if template.NameFlags&1 != 0 && template.EnrollmentFlags&2 == 0 && template.Signatures == 0 &&
 			adClientAuth(template.EKU) && adLowPrivilegeEnroll(template.ACL, snap.DomainSID, snap.ForestSID) {
 			add("ADCS", template.Name, template.DN, "", 65, "ESC1 配置特征：允许低权限主体注册客户端认证证书并自定义主题，无审批或授权签名")
+		}
+		for _, sid := range adLowPrivilegeWriters(template.ACL, snap.DomainSID, snap.ForestSID) {
+			add("ADCS", template.Name, template.DN, sid, 65, "ESC4 配置特征：低权限主体的 ACE 授予证书模板写入或权限修改权")
 		}
 	}
 	for _, ca := range snap.CAs {
@@ -269,14 +299,124 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 		}
 	}
 	for _, service := range snap.Services {
+		for _, sid := range adLowPrivilegeWriters(service.ACL, snap.DomainSID, snap.ForestSID) {
+			reason := "低权限主体的 ACE 授予 CA 目录注册对象写入或权限修改权（不等同于 CA 服务管理权限）"
+			if service.DNSHostName != "" {
+				reason += "；CA 主机：" + service.DNSHostName
+			}
+			add("ADCS", service.Name, service.DN, sid, 65, reason)
+		}
+		if service.WindowsAuthEnabled != nil && !*service.WindowsAuthEnabled {
+			continue
+		}
+		var httpsHost string
+		hasHTTP := false
+		epa := strings.ToLower(strings.TrimSpace(service.ExtendedProtection))
+		epaMissing := epa == "" || epa == "none"
 		for _, endpoint := range service.Endpoints {
 			u, err := url.Parse(endpoint)
-			if err == nil && strings.EqualFold(u.Scheme, "http") && u.Hostname() != "" {
-				add("ADCS", service.Name, service.DN, "", 65, "ESC8 配置特征：目录公布 HTTP 注册端点（"+u.Host+"）；需核对认证及扩展保护")
+			if err != nil || u.Hostname() == "" {
+				continue
 			}
+			switch strings.ToLower(u.Scheme) {
+			case "https":
+				httpsHost = u.Host
+			case "http":
+				hasHTTP = true
+				if !service.LocalIIS {
+					add("ADCS", service.Name, service.DN, "", 65, "ESC8 配置特征：目录公布 HTTP 注册端点（"+u.Host+"）；未验证服务器认证及扩展保护")
+					continue
+				}
+				if epa == "require" {
+					continue
+				}
+				reason := "ESC8 配置特征：IIS HTTP 注册端点（" + u.Host + "）；扩展保护未强制执行"
+				if epaMissing {
+					reason = "ESC8 配置特征：IIS HTTP 注册端点（" + u.Host + "）；未配置扩展保护（EPA）"
+				}
+				if service.WindowsAuthEnabled == nil {
+					reason += "；Windows 身份验证状态未知"
+				}
+				add("ADCS", service.Name, service.DN, "", 65, reason)
+			}
+		}
+		if service.LocalIIS && !hasHTTP && httpsHost != "" && service.WindowsAuthEnabled != nil && *service.WindowsAuthEnabled && epaMissing {
+			add("ADCS", service.Name, service.DN, "", 35, "IIS HTTPS 注册端点（"+httpsHost+"）启用了 Windows 身份验证，但未配置扩展保护（EPA）")
 		}
 	}
 	return items, statuses
+}
+
+var adLinkPattern = regexp.MustCompile(`(?i)\[LDAP://(CN=\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\},CN=Policies,CN=System,[^;\]]+);([0-9]+)\]`)
+
+func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []PersistenceItem {
+	var items []PersistenceItem
+	add := func(name, location, principal string, score int, reason string) {
+		items = append(items, bump(newPersistItem("域控安全/SYSVOL/GPO", name, "", location, principal), score, reason))
+	}
+	domain := strings.ToLower(snap.DomainDN)
+	localSuffix := ",cn=policies,cn=system," + domain
+	known := make(map[string]bool, len(snap.GPOs))
+	for _, gpo := range snap.GPOs {
+		known[strings.ToLower(gpo.DN)] = true
+	}
+	criticalLinks := make(map[string][]string)
+	for _, link := range snap.GPLinks {
+		scope := strings.ToLower(link.DN)
+		for _, match := range adLinkPattern.FindAllStringSubmatch(link.Links, -1) {
+			target := strings.ToLower(match[1])
+			if domain == "" || !strings.HasSuffix(target, localSuffix) {
+				continue
+			}
+			if !known[target] && inventoryRead {
+				add("悬空 GPO 链接", link.DN, "", 35, "链接目标在本域已读取的 GPO 清单中不存在："+match[1])
+			}
+			flags, err := strconv.ParseUint(match[2], 10, 32)
+			if err == nil && flags&1 == 0 && (scope == domain || scope == "ou=domain controllers,"+domain) {
+				criticalLinks[target] = append(criticalLinks[target], link.DN)
+			}
+		}
+	}
+	for _, gpo := range snap.GPOs {
+		writers := make(map[string]bool)
+		critical := criticalLinks[strings.ToLower(gpo.DN)]
+		reason := "非默认主体的 ACE 授予 GPO 目录对象写入或权限修改权"
+		score := 35
+		if len(critical) != 0 {
+			score = 65
+			reason += "；生效链接范围：" + strings.Join(critical, "、")
+		}
+		for _, ace := range gpo.ACL {
+			if adWriteACE(ace) && !writers[ace.SID] && !adDefaultACL(ace.SID, snap.DomainSID, snap.ForestSID, false) && ace.SID != "S-1-3-0" {
+				add(gpo.Name, gpo.DN, ace.SID, score, reason)
+				writers[ace.SID] = true
+			}
+		}
+		age := now.Sub(time.Unix(gpo.ChangedUnix, 0))
+		if len(critical) != 0 && gpo.ChangedUnix > 0 && age >= 0 && age <= 30*24*time.Hour {
+			add(gpo.Name, gpo.DN, "", 35, "链接到域根或域控制器 OU 的 GPO 目录对象在最近 30 天内修改；核对变更记录")
+		}
+	}
+	return items
+}
+
+func adWriteACE(ace adACE) bool {
+	return ace.Allow && ace.Rights&(0x40000000|0x10000000|0x40000|0x80000|0x20) != 0
+}
+
+func adLowPrivilegeWriters(acl []adACE, domain, forest string) []string {
+	var writers []string
+	seen := make(map[string]bool)
+	for _, ace := range acl {
+		if !adWriteACE(ace) || seen[ace.SID] {
+			continue
+		}
+		if ace.SID == "S-1-1-0" || ace.SID == "S-1-5-11" || adSID(ace.SID, domain, "513") || adSID(ace.SID, forest, "513") {
+			writers = append(writers, ace.SID)
+			seen[ace.SID] = true
+		}
+	}
+	return writers
 }
 
 func collectADSnapshot(src SourceScope, data []byte, now time.Time) []PersistenceItem {
