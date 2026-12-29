@@ -1,0 +1,61 @@
+//go:build linux
+
+package collector
+
+import (
+	"os"
+	"strings"
+)
+
+// CollectContainers 容器取证（并入「自启/持久化」维度）：docker.sock 暴露、特权容器、危险挂载/命名空间共享。
+func CollectContainers() []PersistenceItem {
+	var out []PersistenceItem
+	for _, sock := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
+		fi, err := os.Stat(sock)
+		if err != nil {
+			continue
+		}
+		mode := fi.Mode().Perm()
+		var r riskAccumulator
+		r.add(8, "存在 docker.sock（容器运行时控制面，能控它≈宿主 root）")
+		if mode&0o006 != 0 {
+			r.add(55, "docker.sock 对 other 可读写（任意用户可控 docker = 直接 root 提权）")
+		} else if mode&0o060 != 0 {
+			r.add(18, "docker.sock 对 group 可读写（该组成员可控 docker 提权，核实组成员）")
+		}
+		out = append(out, newPersist("容器", "docker.sock", mode.String(), sock, r))
+		break
+	}
+
+	for _, id := range strings.Fields(runCmd("docker", "ps", "-q")) {
+		insp := strings.TrimSpace(runCmd("docker", "inspect", "-f",
+			"{{.Name}}|{{.Config.Image}}|{{.HostConfig.Privileged}}|{{.HostConfig.PidMode}}|{{.HostConfig.NetworkMode}}|{{range .HostConfig.Binds}}{{.}},{{end}}", id))
+		if insp == "" {
+			continue
+		}
+		f := strings.Split(insp, "|")
+		if len(f) < 6 {
+			continue
+		}
+		name, image, priv, pidm, netm, binds := f[0], f[1], f[2], f[3], f[4], f[5]
+		var r riskAccumulator
+		if priv == "true" {
+			r.add(50, "特权容器(--privileged)，可直接逃逸到宿主 root")
+		}
+		if pidm == "host" {
+			r.add(30, "共享宿主 PID 命名空间(--pid=host)")
+		}
+		if netm == "host" {
+			r.add(15, "共享宿主网络(--net=host)")
+		}
+		lb := strings.ToLower(binds)
+		if strings.Contains(lb, ":/host") || strings.Contains(binds, "/:/") || strings.Contains(lb, "docker.sock") || strings.HasPrefix(binds, "/:") {
+			r.add(45, "挂载宿主敏感路径(/ 或 docker.sock)，容器逃逸面: "+binds)
+		}
+		if len(r.reasons) == 0 {
+			continue
+		}
+		out = append(out, newPersist("容器", strings.TrimPrefix(name, "/"), image+" priv="+priv+" pid="+pidm+" net="+netm, "docker", r))
+	}
+	return out
+}

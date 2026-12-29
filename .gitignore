@@ -1,0 +1,26 @@
+# 构建产物与临时目录
+/bin/
+build/
+dist/
+*.test
+*.out
+coverage.txt
+
+# 根目录常见编译输出（不忽略 go:embed 所需的 internal/collector/clragent/publish/clrscan.exe）
+/guardian
+/guardian.exe
+/guardian-*
+
+# 调试/临时文件
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.env
+.env.*
+
+# 前端/IDE
+node_modules/
+frontend/dist/
+.idea/
+.vscode/
