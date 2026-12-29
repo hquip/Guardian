@@ -310,16 +310,20 @@ func collectUSNJournal() []ExecArtifactItem {
 	if n == 56 {
 		inputSize = 40
 	}
-	// Start at FirstUsn (a record boundary); Windows does not guarantee arbitrary USNs are seekable.
-	buf := make([]byte, 128<<10)
+	start := recentUSNStart(first, end)
+	buf := make([]byte, winUSNReadBuffer)
 	deadline := time.Now().Add(15 * time.Second)
-	for current, bytesRead := first, 0; current < end; {
-		if bytesRead >= 8<<20 || time.Now().After(deadline) {
+	for current, bytesRead := start, 0; current < end; {
+		if bytesRead >= winUSNReadBudget || time.Now().After(deadline) {
 			limit = "达到 USN 日志的读取时间/字节上限"
 			break
 		}
 		winLE.PutUint64(in[:], current)
 		if err := windows.DeviceIoControl(handle, readUSN, &in[0], inputSize, &buf[0], uint32(len(buf)), &n, nil); err != nil {
+			if current == start && start != first && errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+				start, current = first, first
+				continue
+			}
 			recordWinArtifactError(src, path, err)
 			return out
 		}
@@ -339,6 +343,8 @@ func collectUSNJournal() []ExecArtifactItem {
 	}
 	if limit != "" {
 		src.HitLimit(path, count, limit)
+	} else if start > first {
+		src.HitLimit(path, count, "达到 USN 日志的读取字节上限，仅采集最近的记录")
 	} else {
 		src.Read(path, count, "NTFS USN v2/v3 记录")
 	}

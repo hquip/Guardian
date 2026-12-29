@@ -282,6 +282,20 @@ func TestUSN(t *testing.T) {
 	}
 }
 
+func TestUSNRecentStart(t *testing.T) {
+	const first = 6000
+	for _, next := range []uint64{0, first, first + winUSNReadBudget} {
+		if got := recentUSNStart(first, next); got != first {
+			t.Fatalf("short journal ending at %d: start = %d, want %d", next, got, first)
+		}
+	}
+	const next = 64<<20 + 1
+	start := recentUSNStart(first, next)
+	if start <= first || start >= next || next-start > winUSNReadBudget || start%4096 != 0 {
+		t.Fatalf("long journal ending at %d: start = %d, want an aligned offset within the recent read budget", next, start)
+	}
+}
+
 func TestMFT(t *testing.T) {
 	record := make([]byte, 1024)
 	copy(record, "FILE")

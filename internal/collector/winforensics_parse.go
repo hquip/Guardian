@@ -731,6 +731,22 @@ func usnItem(name, reason, stamp string, mask uint32) (ExecArtifactItem, bool) {
 	return it, it.RiskLevel != RiskInfo
 }
 
+const (
+	winUSNReadBudget = 8 << 20
+	winUSNReadBuffer = 128 << 10
+)
+
+func recentUSNStart(first, next uint64) uint64 {
+	if next <= first || next-first <= winUSNReadBudget {
+		return first
+	}
+	// NTFS journal records do not span 4 KiB blocks. Leave room for the
+	// continuation USNs returned at the start of each read buffer.
+	const block = 4096
+	start := next - (winUSNReadBudget - winUSNReadBuffer)
+	return (start + block - 1) &^ (block - 1)
+}
+
 func parseUSNRecords(data []byte) (items []ExecArtifactItem, count int, valid bool) {
 	for len(data) != 0 {
 		if len(data) < 8 {
