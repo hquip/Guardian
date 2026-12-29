@@ -119,7 +119,7 @@ func TestJVMScanMissingDependency(t *testing.T) {
 	t.Cleanup(func() { jvmAttachOn.Store(wasEnabled) })
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimMemShell, "JVM Attach")
-	hits, note := jvmAttachScan(src, 42, "")
+	hits, note := jvmAttachScan(src, 42)
 	if len(hits) != 0 {
 		t.Fatalf("unexpected attach results without a JDK: %v", hits)
 	}
@@ -139,7 +139,7 @@ func TestJVMScanRetransformOptIn(t *testing.T) {
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimMemShell, "JVM Attach")
 	SetJVMRetransform(true)
-	if hits, note := jvmAttachScan(src, 42, ""); len(hits) != 0 || note != "未检查字节码篡改（-jvm-attach 未开启）" || len(tracker.List()) != 0 {
+	if hits, note := jvmAttachScan(src, 42); len(hits) != 0 || note != "未检查字节码篡改（-jvm-attach 未开启）" || len(tracker.List()) != 0 {
 		t.Fatalf("retransformation alone must not start Attach: %v / %q", hits, note)
 	}
 	if runtime.GOOS == "windows" {
@@ -180,7 +180,7 @@ esac
 			t.Setenv("GUARDIAN_TEST_RETRANSFORM", tc.mode)
 			t.Setenv("GUARDIAN_TEST_ATTACH_RESULT", tc.data)
 			tracker := NewSourceTracker()
-			hits, note := jvmAttachScan(tracker.Scope(DimMemShell, "JVM Attach"), 42, "")
+			hits, note := jvmAttachScan(tracker.Scope(DimMemShell, "JVM Attach"), int32(os.Getpid()))
 			if len(hits) != tc.hits || note != tc.note {
 				t.Fatalf("Attach returned %v / %q", hits, note)
 			}

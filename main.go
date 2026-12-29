@@ -241,7 +241,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "读取恢复基线失败:", err)
 			os.Exit(1)
 		}
-		verification := recovery.VerifyBaseline(baseline, scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *skip))
+		verification := recovery.VerifyBaseline(baseline, scan())
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(verification); err != nil {

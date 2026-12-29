@@ -359,7 +359,7 @@ func matchText(s Set, text string) string {
 	}
 	low := strings.ToLower(text)
 	for ip := range s.IPs {
-		if containsIP(low, strings.ToLower(ip)) {
+		if collector.ContainsIP(low, strings.ToLower(ip)) {
 			return "IP " + ip
 		}
 	}
@@ -374,35 +374,6 @@ func matchText(s Set, text string) string {
 		}
 	}
 	return ""
-}
-
-func containsIP(text, ip string) bool {
-	if ip == "" {
-		return false
-	}
-	v6 := strings.Contains(ip, ":")
-	ipChar := func(c byte) bool {
-		if c >= '0' && c <= '9' {
-			return true
-		}
-		if v6 {
-			return c == ':' || c >= 'a' && c <= 'f'
-		}
-		return c == '.'
-	}
-	for start := 0; start < len(text); {
-		i := strings.Index(text[start:], ip)
-		if i < 0 {
-			return false
-		}
-		i += start
-		end := i + len(ip)
-		if (i == 0 || !ipChar(text[i-1])) && (end == len(text) || !ipChar(text[end])) {
-			return true
-		}
-		start = i + 1
-	}
-	return false
 }
 
 func shortHash(h string) string {

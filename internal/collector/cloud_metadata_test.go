@@ -126,7 +126,7 @@ func TestCloudMetadataHistoryMatchesHiddenText(t *testing.T) {
 			t.Fatal("missing match against hidden metadata command")
 		}
 	}
-	for _, indicator := range []string{"", "no-match"} {
+	for _, indicator := range []string{"", "no-match", "69.254.169.254"} {
 		if items[0].HiddenCommandContains(indicator) {
 			t.Fatal("unexpected match against hidden metadata command")
 		}

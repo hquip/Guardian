@@ -2,6 +2,7 @@ package collector
 
 import (
 	"bufio"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -171,6 +172,36 @@ func (c CmdHistoryItem) HiddenCommandContains(indicator string) bool {
 	return c.matchHiddenCommand != nil && indicator != "" && c.matchHiddenCommand(strings.ToLower(indicator))
 }
 
+// ContainsIP matches a whole address in normalized text.
+func ContainsIP(text, ip string) bool {
+	if ip == "" {
+		return false
+	}
+	v6 := strings.Contains(ip, ":")
+	ipChar := func(c byte) bool {
+		if c >= '0' && c <= '9' {
+			return true
+		}
+		if v6 {
+			return c == ':' || c >= 'a' && c <= 'f'
+		}
+		return c == '.'
+	}
+	for start := 0; start < len(text); {
+		i := strings.Index(text[start:], ip)
+		if i < 0 {
+			return false
+		}
+		i += start
+		end := i + len(ip)
+		if (i == 0 || !ipChar(text[i-1])) && (end == len(text) || !ipChar(text[end])) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+
 func collectCmdHistory(paths []string) []CmdHistoryItem {
 	src := SourceFor(DimCmdHistory, "命令历史")
 	var out []CmdHistoryItem
@@ -235,7 +266,12 @@ collect:
 			var matchHidden func(string) bool
 			if command != line {
 				hidden := strings.ToLower(line)
-				matchHidden = func(indicator string) bool { return strings.Contains(hidden, indicator) }
+				matchHidden = func(indicator string) bool {
+					if _, err := netip.ParseAddr(indicator); err == nil {
+						return ContainsIP(hidden, indicator)
+					}
+					return strings.Contains(hidden, indicator)
+				}
 			}
 			out = append(out, CmdHistoryItem{
 				User:               user,
