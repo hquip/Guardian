@@ -16,6 +16,7 @@ func CollectPersistence() []PersistenceItem {
 	items = append(items, collectLdPreload()...)
 	items = append(items, collectCron()...)
 	items = append(items, collectSystemd()...)
+	items = append(items, collectSysV()...)
 	items = append(items, collectRcLocal()...)
 	items = append(items, collectProfiles()...)
 	items = append(items, collectSuid()...)
@@ -98,32 +99,6 @@ func collectCron() []PersistenceItem {
 		for _, f := range globFiles(dir) {
 			out = append(out, newPersistItem("cron", filepath.Base(f), f, dir, "system"))
 		}
-	}
-	return out
-}
-
-func collectSystemd() []PersistenceItem {
-	var out []PersistenceItem
-	for _, dir := range []string{"/etc/systemd/system", "/run/systemd/system"} {
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() {
-				return nil
-			}
-			ext := strings.ToLower(filepath.Ext(path))
-			if ext != ".service" && ext != ".timer" {
-				return nil
-			}
-			for _, line := range readLines(path) {
-				t := strings.TrimSpace(line)
-				if strings.HasPrefix(t, "ExecStart") {
-					if i := strings.Index(t, "="); i >= 0 {
-						cmd := strings.TrimSpace(t[i+1:])
-						out = append(out, newPersistItem("systemd", filepath.Base(path), cmd, path, ""))
-					}
-				}
-			}
-			return nil
-		})
 	}
 	return out
 }

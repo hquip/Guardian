@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // CollectSSHForensics 对 SSH 服务做应急取证（红队最爱改 sshd 留后门），结果并入「自启/持久化」维度：
@@ -22,17 +23,10 @@ func CollectSSHForensics(days int) []PersistenceItem {
 	days = normDays(days)
 	var out []PersistenceItem
 	out = append(out, auditSSHDConfig()...)
+	out = append(out, auditSSHEffective(out)...)
 	out = append(out, sshConfigFileTimes(days)...)
 	out = append(out, sshUserArtifacts(days)...)
 	return out
-}
-
-// sshKV 把一行 SSH 配置拆成 key/value（兼容 "Key value" 与 "Key=value"）。
-func sshKV(line string) (key, val string) {
-	if i := strings.IndexAny(line, " \t="); i >= 0 {
-		return strings.TrimSpace(line[:i]), strings.TrimSpace(strings.TrimLeft(line[i:], " \t="))
-	}
-	return line, ""
 }
 
 // auditSSHDConfig 审计 sshd_config 及其 .d 片段里的危险配置项。
@@ -47,70 +41,113 @@ func auditSSHDConfig() []PersistenceItem {
 				continue
 			}
 			key, val := sshKV(line)
-			var r riskAccumulator
-			switch strings.ToLower(key) {
-			case "permitrootlogin":
-				switch strings.ToLower(val) {
-				case "yes":
-					r.add(45, "PermitRootLogin yes：允许 root 直接 SSH 登录（爆破/后门高风险）")
-				case "prohibit-password", "without-password":
-					r.add(15, "PermitRootLogin "+val+"：允许 root 免密(公钥)登录，核实授权公钥来源")
-				}
-			case "permitemptypasswords":
-				if strings.EqualFold(val, "yes") {
-					r.add(70, "PermitEmptyPasswords yes：允许空口令登录（严重后门特征）")
-				}
-			case "passwordauthentication":
-				if strings.EqualFold(val, "yes") {
-					r.add(10, "PasswordAuthentication yes：开放密码认证，易遭爆破")
-				}
-			case "authorizedkeysfile":
-				if val != "" && !strings.Contains(strings.ToLower(val), ".ssh/authorized_keys") {
-					r.add(45, "AuthorizedKeysFile 指向非标准路径："+val+"（万能公钥后门嫌疑）")
-				}
-			case "authorizedkeyscommand":
-				if val != "" && !strings.EqualFold(val, "none") {
-					r.add(40, "AuthorizedKeysCommand 动态下发公钥："+val+"（核实是否后门脚本）")
-				}
-			case "forcecommand":
-				if val != "" && !strings.EqualFold(val, "none") {
-					r.add(35, "ForceCommand 强制执行："+val+"（可能为后门/隧道命令）")
-				}
-			case "permittunnel":
-				if val != "" && !strings.EqualFold(val, "no") {
-					r.add(25, "PermitTunnel "+val+"：允许 SSH 隧道（数据外带/横向）")
-				}
-			case "allowtcpforwarding":
-				if strings.EqualFold(val, "yes") || strings.EqualFold(val, "all") {
-					r.add(15, "AllowTcpForwarding 开启：可端口转发(隧道/横向)")
-				}
-			case "gatewayports":
-				if strings.EqualFold(val, "yes") || strings.EqualFold(val, "clientspecified") {
-					r.add(20, "GatewayPorts "+val+"：转发端口暴露到非本地（可被外部利用）")
-				}
-			case "usepam":
-				if strings.EqualFold(val, "no") {
-					r.add(25, "UsePAM no：绕过 PAM 认证链（可能配合弱认证/PAM 后门）")
-				}
-			case "port":
-				if val != "" && val != "22" {
-					r.add(10, "SSH 监听非标准端口 "+val+"（留意是否隐藏服务/改端口规避）")
-				}
-			case "allowusers", "allowgroups":
-				r.add(5, key+" "+val+"：登录白名单，核实是否含可疑/克隆账号")
-			case "subsystem":
-				if val != "" && !strings.Contains(strings.ToLower(val), "sftp") {
-					r.add(20, "Subsystem 非标准："+val+"（核实是否后门子系统）")
-				}
-			case "match":
-				r.add(10, "Match 条件块："+val+"（条件化配置，核实是否定向后门）")
-			}
-			if len(r.reasons) > 0 {
+			if r := sshConfigRisk(key, val); len(r.reasons) > 0 {
 				out = append(out, newPersist("SSH配置审计", key, line, path, r))
 			}
 		}
 	}
 	return out
+}
+
+func auditSSHEffective(static []PersistenceItem) []PersistenceItem {
+	const source = "sshd -T"
+	src := SourceFor(DimPersistence, "SSH生效配置")
+	body, state, detail := runLinuxSnapshotCommand(5*time.Second, "sshd", "-T")
+	settings := parseSSHDEffectiveConfig(body)
+	if state == SourceRead && len(settings) == 0 {
+		state, detail = SourceNotFound, "未返回 SSH 生效配置"
+	}
+	src.Record(source, state, len(settings), detail)
+	return effectiveSSHFindings(settings, static)
+}
+
+func effectiveSSHFindings(settings []sshEffectiveSetting, static []PersistenceItem) []PersistenceItem {
+	type settingKey struct{ key, value string }
+	identity := func(key, value string) settingKey {
+		key = strings.ToLower(key)
+		switch key {
+		case "permitrootlogin", "permitemptypasswords", "passwordauthentication", "permittunnel",
+			"allowtcpforwarding", "gatewayports", "usepam":
+			value = strings.ToLower(value)
+		}
+		return settingKey{key, value}
+	}
+	seen := make(map[settingKey]bool)
+	for _, item := range static {
+		key, value := sshKV(item.Command)
+		seen[identity(key, value)] = true
+	}
+	var out []PersistenceItem
+	for _, setting := range settings {
+		id := identity(setting.key, setting.value)
+		if !seen[id] {
+			out = append(out, newPersist("SSH配置审计", setting.key, setting.key+" "+setting.value, "sshd -T", sshConfigRisk(setting.key, setting.value)))
+			seen[id] = true
+		}
+	}
+	return out
+}
+
+func sshConfigRisk(key, val string) riskAccumulator {
+	var r riskAccumulator
+	switch strings.ToLower(key) {
+	case "permitrootlogin":
+		switch strings.ToLower(val) {
+		case "yes":
+			r.add(45, "PermitRootLogin yes：允许 root 直接 SSH 登录（爆破/后门高风险）")
+		case "prohibit-password", "without-password":
+			r.add(15, "PermitRootLogin "+val+"：允许 root 免密(公钥)登录，核实授权公钥来源")
+		}
+	case "permitemptypasswords":
+		if strings.EqualFold(val, "yes") {
+			r.add(70, "PermitEmptyPasswords yes：允许空口令登录（严重后门特征）")
+		}
+	case "passwordauthentication":
+		if strings.EqualFold(val, "yes") {
+			r.add(10, "PasswordAuthentication yes：开放密码认证，易遭爆破")
+		}
+	case "authorizedkeysfile":
+		if nonstandardSSHKeyFiles(val) {
+			r.add(45, "AuthorizedKeysFile 指向非标准路径："+val+"（万能公钥后门嫌疑）")
+		}
+	case "authorizedkeyscommand":
+		if val != "" && !strings.EqualFold(val, "none") {
+			r.add(40, "AuthorizedKeysCommand 动态下发公钥："+val+"（核实是否后门脚本）")
+		}
+	case "forcecommand":
+		if val != "" && !strings.EqualFold(val, "none") {
+			r.add(35, "ForceCommand 强制执行："+val+"（可能为后门/隧道命令）")
+		}
+	case "permittunnel":
+		if val != "" && !strings.EqualFold(val, "no") {
+			r.add(25, "PermitTunnel "+val+"：允许 SSH 隧道（数据外带/横向）")
+		}
+	case "allowtcpforwarding":
+		if strings.EqualFold(val, "yes") || strings.EqualFold(val, "all") {
+			r.add(15, "AllowTcpForwarding 开启：可端口转发(隧道/横向)")
+		}
+	case "gatewayports":
+		if strings.EqualFold(val, "yes") || strings.EqualFold(val, "clientspecified") {
+			r.add(20, "GatewayPorts "+val+"：转发端口暴露到非本地（可被外部利用）")
+		}
+	case "usepam":
+		if strings.EqualFold(val, "no") {
+			r.add(25, "UsePAM no：绕过 PAM 认证链（可能配合弱认证/PAM 后门）")
+		}
+	case "port":
+		if val != "" && val != "22" {
+			r.add(10, "SSH 监听非标准端口 "+val+"（留意是否隐藏服务/改端口规避）")
+		}
+	case "allowusers", "allowgroups":
+		r.add(5, key+" "+val+"：登录白名单，核实是否含可疑/克隆账号")
+	case "subsystem":
+		if nonstandardSSHSubsystem(val) {
+			r.add(20, "Subsystem 非标准："+val+"（核实是否后门子系统）")
+		}
+	case "match":
+		r.add(10, "Match 条件块："+val+"（条件化配置，核实是否定向后门）")
+	}
+	return r
 }
 
 // sshConfigFileTimes 报告 SSH 关键文件的改动时间（红队改 sshd 做后门的直接时间证据）。

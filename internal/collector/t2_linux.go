@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // CollectReverseShell 实时检测反弹 shell：shell 进程的 stdin/stdout/stderr 指向 socket。
@@ -46,33 +47,72 @@ func CollectReverseShell() []PersistenceItem {
 
 // CollectEbpf 枚举已加载的 eBPF 程序与 pinned 对象（现代内核级 rootkit/后门可能驻留其中）。
 func CollectEbpf() []PersistenceItem {
-	txt := runCmd("bpftool", "prog", "show")
-	var out []PersistenceItem
-	if strings.TrimSpace(txt) != "" {
-		count, suspicious := 0, 0
-		for _, l := range strings.Split(txt, "\n") {
-			low := strings.ToLower(l)
-			if strings.Contains(low, " type ") {
-				count++
-			}
-			if strings.Contains(low, "kprobe") || strings.Contains(low, "tracepoint") ||
-				strings.Contains(low, "lsm") || strings.Contains(low, "xdp") || strings.Contains(low, "tracing") {
-				suspicious++
-			}
-		}
-		if count > 0 {
-			var r riskAccumulator
-			r.add(10, "系统加载了 "+strconv.Itoa(count)+" 个 eBPF 程序")
-			if suspicious > 0 {
-				r.add(25, strconv.Itoa(suspicious)+" 个为 kprobe/tracepoint/lsm/xdp/tracing（可 hook 内核/网络，核实是否监控软件，警惕 eBPF 后门）")
-			}
-			out = append(out, newPersist("eBPF", "bpftool prog", strconv.Itoa(count)+" 个程序", "/sys/fs/bpf", r))
+	return collectEbpfSnapshot(runLinuxSnapshotCommand, "/sys/fs/bpf", SourceFor(DimPersistence, "eBPF"))
+}
+
+func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot string, src SourceScope) []PersistenceItem {
+	const timeout = 5 * time.Second
+	source := "bpftool -j prog show"
+	body, state, detail := run(timeout, "bpftool", "-j", "prog", "show")
+	progs, jsonErr := parseEbpfJSON(body)
+	if (state == SourceRead && jsonErr != nil) || state == SourceNoPermission || (state == SourceHitLimit && body != "") {
+		source = "bpftool prog show"
+		body, state, detail = run(timeout, "bpftool", "prog", "show")
+		progs = parseEbpfText(body)
+		if state == SourceRead && strings.TrimSpace(body) != "" && len(progs) == 0 {
+			state, detail = SourceNoPermission, "无法读取有效的 bpftool 程序列表"
 		}
 	}
-	if entries, err := os.ReadDir("/sys/fs/bpf"); err == nil && len(entries) > 0 {
+	if state == SourceRead && len(progs) == 0 {
+		state, detail = SourceNotFound, "未发现已加载的 eBPF 程序"
+	}
+	src.Record(source, state, len(progs), detail)
+	var out []PersistenceItem
+	for _, prog := range progs {
+		if baselineEbpfName(prog.Name) {
+			continue
+		}
 		var r riskAccumulator
-		r.add(20, "/sys/fs/bpf 存在 "+strconv.Itoa(len(entries))+" 个 pinned eBPF 对象（持久化驻留，核实来源）")
-		out = append(out, newPersist("eBPF", "pinned 对象", strconv.Itoa(len(entries))+" 个", "/sys/fs/bpf", r))
+		r.add(10, "程序名称未匹配常见 eBPF 基线；名称仅用于筛查，需核实来源")
+		switch prog.Type {
+		case "kprobe", "kretprobe", "fentry", "fexit", "tracepoint", "raw_tracepoint", "raw_tracepoint_writable", "lsm", "xdp", "tracing":
+			r.add(25, "非基线 eBPF 程序使用高风险内核/网络挂钩")
+		}
+		out = append(out, newPersist("eBPF", "程序 "+strconv.Itoa(prog.ID), prog.describe(), source, r))
+	}
+	return append(out, collectEbpfPins(pinRoot, src)...)
+}
+
+func collectEbpfPins(root string, src SourceScope) []PersistenceItem {
+	var out []PersistenceItem
+	visited := 0
+	limited, denied, missing := false, false, false
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			if path == root && os.IsNotExist(err) {
+				missing = true
+			} else {
+				denied = true
+			}
+			return nil
+		}
+		visited++
+		if visited > 4096 || len(out) >= 256 {
+			limited = true
+			return filepath.SkipAll
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		var r riskAccumulator
+		r.add(20, "发现 pinned eBPF 对象，核实持久化来源")
+		out = append(out, newPersist("eBPF", "pinned 对象", path, path, r))
+		return nil
+	})
+	if missing {
+		src.NotFound(root, "未找到 BPF 文件系统路径")
+	} else {
+		recordLinuxSnapshot(src, root, len(out), limited, denied)
 	}
 	return out
 }

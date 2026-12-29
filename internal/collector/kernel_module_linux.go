@@ -1,0 +1,188 @@
+package collector
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+func kernelModuleTree() string {
+	var uts syscall.Utsname
+	if syscall.Uname(&uts) != nil {
+		return ""
+	}
+	var release []byte
+	for _, c := range uts.Release {
+		if c == 0 {
+			break
+		}
+		release = append(release, byte(c))
+	}
+	return filepath.Join("/lib/modules", string(release))
+}
+
+func auditKernelModules(proc, sysModules, tree string, src SourceScope) []PersistenceItem {
+	const limit = 4 << 20
+	procPath := filepath.Join(proc, "modules")
+	txt, procState, detail := readLinuxSnapshot(procPath, limit)
+	modules := parseProcModules(txt)
+	src.Record(procPath, procState, len(modules), detail)
+
+	sys := make(map[string]string)
+	entries, sysErr := os.ReadDir(sysModules)
+	sysOK := sysErr == nil
+	if sysOK {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			p := filepath.Join(sysModules, entry.Name(), "initstate")
+			body, state, _ := readLinuxSnapshot(p, 256)
+			switch state {
+			case SourceRead:
+				sys[entry.Name()] = strings.TrimSpace(body)
+			case SourceNotFound:
+				// Built-in modules do not have initstate.
+			default:
+				sysOK = false
+			}
+		}
+		recordLinuxSnapshot(src, sysModules, len(sys), false, !sysOK)
+	} else {
+		src.RecordFileErr(sysModules, sysErr, "")
+	}
+
+	depPath := filepath.Join(tree, "modules.dep")
+	var dep map[string]string
+	depOK := false
+	if tree == "" {
+		src.MissingDep("/lib/modules/<release>/modules.dep", "无法取得运行内核版本")
+	} else {
+		body, state, detail := readLinuxSnapshot(depPath, limit)
+		dep = parseModulesDep(body)
+		src.Record(depPath, state, len(dep), detail)
+		depOK = state == SourceRead
+	}
+	var root *os.Root
+	if depOK {
+		var err error
+		root, err = os.OpenRoot(tree)
+		if err != nil {
+			src.RecordFileErr(tree, err, "")
+		} else {
+			defer root.Close()
+		}
+	}
+
+	var out []PersistenceItem
+	taintPath := filepath.Join(proc, "sys/kernel/tainted")
+	taintBody, taintState, detail := readLinuxSnapshot(taintPath, 256)
+	globalTaint, taintErr := strconv.ParseUint(strings.TrimSpace(taintBody), 10, 64)
+	if taintState == SourceRead && taintErr != nil {
+		taintState, detail = SourceNoPermission, "无法读取有效的内核污染位掩码"
+	}
+	src.Record(taintPath, taintState, 0, detail)
+	if taintState == SourceRead && globalTaint != 0 {
+		var r riskAccumulator
+		r.add(5, "内核污染位掩码非零；该标记可在模块卸载后保留")
+		if globalTaint&(1<<1|1<<12|1<<13) != 0 {
+			r.add(25, "内核曾加载强制加载、树外或未签名模块")
+		}
+		out = append(out, newPersist("内核模块", "内核污染状态", strings.TrimSpace(taintBody), taintPath, r))
+	}
+
+	names := make([]string, 0, len(modules)+len(sys))
+	for name := range modules {
+		names = append(names, name)
+	}
+	for _, entry := range entries {
+		if _, present := modules[entry.Name()]; entry.IsDir() && !present {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	taintRead, taintDenied, filesRead, filesDenied := 0, false, 0, false
+	for _, name := range names {
+		if !filepath.IsLocal(name) || filepath.Base(name) != name {
+			continue
+		}
+		live, inProc := modules[name]
+		init, inSys := sys[name]
+		var r riskAccumulator
+		path := filepath.Join(sysModules, name)
+		if hit, ok := matchAny(strings.ToLower(name), knownRootkitModules); ok {
+			r.add(90, "命中已知内核级 Rootkit 模块特征: "+hit)
+		}
+		if (live && sysOK && !inSys) || (init == "live" && procState == SourceRead && !inProc) {
+			r.add(60, "/proc/modules 与 /sys/module/initstate 不一致，核实隐藏模块或采集期间加载/卸载")
+		}
+		var findings []string
+		if inProc || inSys {
+			body, state, _ := readLinuxSnapshot(filepath.Join(path, "taint"), 256)
+			taintDenied = taintDenied || (state != SourceRead && state != SourceNotFound)
+			if state == SourceRead {
+				taintRead++
+				flags := strings.TrimSpace(body)
+				if flags != "" {
+					findings = append(findings, "taint="+flags)
+				}
+				for _, taint := range []struct{ flag, label string }{{"O", "树外"}, {"E", "未签名"}, {"F", "强制加载"}} {
+					if strings.Contains(flags, taint.flag) {
+						r.add(20, "模块标记为"+taint.label+" ("+taint.flag+")")
+					}
+				}
+			}
+			if depOK {
+				file, found := dep[name]
+				switch {
+				case !found:
+					r.add(25, "运行中的模块未列入该内核的 modules.dep")
+				case !filepath.IsLocal(file):
+					r.add(50, "模块文件路径位于内核模块目录之外")
+				case root != nil:
+					info, err := root.Stat(file)
+					switch {
+					case err == nil && info.Mode().IsRegular():
+						filesRead++
+					case err != nil && symlinkOutsideTree(tree, file):
+						r.add(50, "模块文件链接目标位于内核模块目录之外")
+					case err == nil || os.IsNotExist(err):
+						r.add(35, "modules.dep 对应文件缺失或不是常规文件")
+					default:
+						filesDenied = true
+					}
+				}
+				if found {
+					findings = append(findings, file)
+				}
+			}
+		}
+		if len(r.reasons) > 0 {
+			out = append(out, newPersist("内核模块", name, strings.Join(findings, "; "), path, r))
+		}
+	}
+	if sysErr == nil || procState == SourceRead {
+		recordLinuxSnapshot(src, filepath.Join(sysModules, "*/taint"), taintRead, false, taintDenied)
+	}
+	if root != nil {
+		recordLinuxSnapshot(src, filepath.Join(tree, "**/*.ko*"), filesRead, false, filesDenied)
+	}
+	return out
+}
+
+func symlinkOutsideTree(tree, file string) bool {
+	base, err := filepath.EvalSymlinks(tree)
+	if err != nil {
+		return false
+	}
+	target, err := filepath.EvalSymlinks(filepath.Join(base, file))
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(base, target)
+	return err == nil && !fs.ValidPath(filepath.ToSlash(rel))
+}

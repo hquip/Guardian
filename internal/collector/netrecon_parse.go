@@ -1,10 +1,135 @@
 package collector
 
 import (
+	"encoding/binary"
+	"encoding/hex"
 	"net"
+	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 )
+
+type routeEntry struct {
+	destination netip.Prefix
+	gateway     netip.Addr
+	device      string
+	metric      uint64
+	flags       uint64
+}
+
+func parseProcNetRoute(body string) []routeEntry {
+	var out []routeEntry
+	for _, line := range strings.Split(body, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			continue
+		}
+		dst, dstOK := routeIPv4(f[1])
+		gateway, gwOK := routeIPv4(f[2])
+		mask, maskOK := routeIPv4(f[7])
+		flags, flagsErr := strconv.ParseUint(f[3], 16, 32)
+		metric, metricErr := strconv.ParseUint(f[6], 10, 32)
+		if !dstOK || !gwOK || !maskOK || flagsErr != nil || metricErr != nil {
+			continue
+		}
+		prefix, bits := net.IPMask(mask.AsSlice()).Size()
+		if bits != 32 {
+			continue
+		}
+		out = append(out, routeEntry{netip.PrefixFrom(dst, prefix).Masked(), gateway, f[0], metric, flags})
+	}
+	return out
+}
+
+func routeIPv4(s string) (netip.Addr, bool) {
+	n, err := strconv.ParseUint(s, 16, 32)
+	if err != nil || len(s) != 8 {
+		return netip.Addr{}, false
+	}
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], uint32(n))
+	return netip.AddrFrom4(b), true
+}
+
+func parseProcNetIPv6Route(body string) []routeEntry {
+	var out []routeEntry
+	for _, line := range strings.Split(body, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 10 {
+			continue
+		}
+		dst, dstOK := routeIPv6(f[0])
+		gateway, gwOK := routeIPv6(f[4])
+		prefix, prefixErr := strconv.ParseUint(f[1], 16, 8)
+		metric, metricErr := strconv.ParseUint(f[5], 16, 32)
+		flags, flagsErr := strconv.ParseUint(f[8], 16, 32)
+		if !dstOK || !gwOK || prefixErr != nil || prefix > 128 || metricErr != nil || flagsErr != nil {
+			continue
+		}
+		out = append(out, routeEntry{netip.PrefixFrom(dst, int(prefix)).Masked(), gateway, f[9], metric, flags})
+	}
+	return out
+}
+
+func routeIPv6(s string) (netip.Addr, bool) {
+	var b [16]byte
+	if len(s) != hex.EncodedLen(len(b)) {
+		return netip.Addr{}, false
+	}
+	_, err := hex.Decode(b[:], []byte(s))
+	return netip.AddrFrom16(b), err == nil
+}
+
+func routeNetItem(route routeEntry) NetReconItem {
+	gateway := "on-link"
+	if !route.gateway.IsUnspecified() {
+		gateway = route.gateway.String()
+	}
+	detail := "via " + gateway + " dev " + route.device + " metric " + strconv.FormatUint(route.metric, 10) + " flags 0x" + strconv.FormatUint(route.flags, 16)
+	if route.destination.Bits() == 0 && route.flags&0x201 == 1 {
+		detail += "（默认路由）"
+	}
+	it := NetReconItem{Kind: "Route", Value: route.destination.String(), Detail: detail, RiskLevel: RiskInfo}
+	var hits []string
+	for ip := range silverFoxIPs {
+		addr, err := netip.ParseAddr(ip)
+		if err == nil && (addr == route.gateway || (route.destination.Bits() > 0 && route.destination.Contains(addr))) {
+			hits = append(hits, ip)
+		}
+	}
+	if len(hits) > 0 {
+		sort.Strings(hits)
+		it.RiskLevel = RiskHigh
+		it.RiskReasons = []string{silverFoxTag + "：路由目的网段或网关匹配已知 C2 IP: " + strings.Join(hits, ", ")}
+	}
+	return it
+}
+
+func openFileRisk(target string) (reason string, level RiskLevel) {
+	if strings.HasPrefix(target, "/memfd:") || strings.HasPrefix(target, "memfd:") {
+		return "memfd 匿名内存文件", RiskLow
+	}
+	if !strings.HasPrefix(target, "/") {
+		return "", RiskInfo
+	}
+	if strings.HasSuffix(target, " (deleted)") {
+		return "文件已删除但进程仍持有", RiskLow
+	}
+	for _, prefix := range []string{"/tmp/", "/var/tmp/", "/dev/shm/"} {
+		if strings.HasPrefix(target, prefix) {
+			return "临时目录中的打开文件", RiskLow
+		}
+	}
+	switch target {
+	case "/etc/shadow", "/etc/passwd", "/etc/sudoers":
+		return "打开了敏感系统文件，核实进程用途", RiskInfo
+	}
+	if strings.HasPrefix(target, "/etc/ssh/") || strings.HasPrefix(target, "/etc/sudoers.d/") || strings.Contains(target, "/.ssh/") {
+		return "打开了敏感配置或 SSH 文件，核实进程用途", RiskInfo
+	}
+	return "", RiskInfo
+}
 
 // 本文件只放 /proc/net/* 的纯解析逻辑，不带平台标签、不碰文件系统。
 // 拆出来的理由和 buildinfo.parseVCS 一样：解析结果的正确性靠样本数据验证最扎实，
