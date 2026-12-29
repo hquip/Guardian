@@ -90,3 +90,29 @@ func TestCollectCorrelationsWindowsSingleFailedLogon(t *testing.T) {
 		t.Fatalf("one failed login must not be treated as brute force: %+v", got)
 	}
 }
+
+func TestCollectCorrelationsWindowsKeepsInWindowLogon(t *testing.T) {
+	failure := EventLogItem{Channel: "Security", EventID: 4625, Time: "2026-01-01 09:00:00", RiskScore: 50,
+		Detail: "来源IP=203.0.113.4；来源 203.0.113.4 共 5 次登录失败"}
+	for _, category := range []string{"网络登录成功", "RDP 远程登录"} {
+		earlier := EventLogItem{Channel: "Security", EventID: 4624, Time: "2026-01-01 09:05:00",
+			Category: category, Detail: "登录账号=user；来源IP=203.0.113.4；success"}
+		later := earlier
+		later.Time = "2026-01-01 10:00:00"
+		events := []EventLogItem{failure}
+		if category == "RDP 远程登录" {
+			events = append(events, later)
+		}
+		got := relatedWindowsLogons(events, []EventLogItem{later, earlier})
+		if len(got) != 1 || got[0].Time != earlier.Time {
+			t.Fatalf("%s: expected in-window login, got %+v", category, got)
+		}
+		r := ScanResult{Host: HostInfo{OS: "windows"}, EventLogs: append(events, got...)}
+		if alerts := CollectCorrelations(&r); len(alerts) != 1 || alerts[0].RiskLevel != RiskHigh {
+			t.Fatalf("%s: expected a high-confidence correlation, got %+v", category, alerts)
+		}
+		if duplicates := relatedWindowsLogons(r.EventLogs, []EventLogItem{earlier}); len(duplicates) != 0 {
+			t.Fatalf("%s: duplicated an already-reported login: %+v", category, duplicates)
+		}
+	}
+}

@@ -126,6 +126,11 @@ func corrEventDelay(a, b EventLogItem, window time.Duration) (possible, known bo
 	return delta >= 0 && delta <= window, true
 }
 
+func corrWindowsBruteForce(e EventLogItem) bool {
+	return e.EventID == 4625 && e.RiskScore >= 40 ||
+		e.EventID != 4625 && corrEventHas(e.Category, "爆破") && e.RiskScore >= psRiskMediumMin
+}
+
 func corrLogonPair(failures, successes []EventLogItem) (EventLogItem, EventLogItem, int) {
 	var first, second EventLogItem
 	best := 0
@@ -153,6 +158,44 @@ func corrLogonPair(failures, successes []EventLogItem) (EventLogItem, EventLogIt
 	return first, second, best
 }
 
+func relatedWindowsLogons(events, candidates []EventLogItem) []EventLogItem {
+	type logonKey struct{ category, account, ip string }
+	key := func(e EventLogItem) logonKey {
+		account, ip := winLogonIdentity(e.Detail)
+		return logonKey{e.Category, account, ip.String()}
+	}
+	var failures []EventLogItem
+	reported := map[logonKey]string{}
+	for _, e := range events {
+		if corrWindowsBruteForce(e) {
+			failures = append(failures, e)
+		}
+		if e.EventID == 4624 {
+			reported[key(e)] = e.Time
+		}
+	}
+	var related []EventLogItem
+	seen := map[logonKey]bool{}
+	for _, e := range candidates {
+		k := key(e)
+		if seen[k] {
+			continue
+		}
+		if _, _, score := corrLogonPair(failures, []EventLogItem{e}); score < psRiskHighMin {
+			continue
+		}
+		seen[k] = true
+		if stamp, ok := reported[k]; ok && stamp == e.Time {
+			continue
+		}
+		related = append(related, e)
+		if len(related) == 20 {
+			break
+		}
+	}
+	return related
+}
+
 func corrSample(s string) string {
 	if runes := []rune(s); len(runes) > 180 {
 		return string(runes[:180]) + "…"
@@ -171,8 +214,7 @@ func collectWindowsCorrelations(r *ScanResult, add func(int, string, string, str
 			continue
 		}
 		switch {
-		case e.EventID == 4625 && e.RiskScore >= 40 ||
-			e.EventID != 4625 && corrEventHas(e.Category, "爆破") && e.RiskScore >= psRiskMediumMin:
+		case corrWindowsBruteForce(e):
 			failures = append(failures, e)
 		case e.EventID == 4624 || corrEventHas(e.Category, "登录成功"):
 			successes = append(successes, e)

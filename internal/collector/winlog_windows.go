@@ -83,7 +83,7 @@ func CollectEventLogs(days int) []EventLogItem {
 	}
 
 	// 4625 登录失败：聚合为一条，按次数判定爆破强度。
-	var relatedNetworkLogons []EventLogItem
+	var logonCandidates []EventLogItem
 	if fails := byID[4625]; len(fails) > 0 {
 		cnt := len(fails)
 		var r riskAccumulator
@@ -153,27 +153,27 @@ func CollectEventLogs(days int) []EventLogItem {
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
 			out = append(out, it)
 		}
-		seen := map[string]bool{}
 		for _, e := range byID[4624] {
 			acct, ip := wlData(e, "TargetUserName"), wlData(e, "IpAddress")
-			if wlData(e, "LogonType") != "3" || wlMachineAcct(acct) {
+			if wlMachineAcct(acct) {
 				continue
 			}
 			addr, err := netip.ParseAddr(ip)
 			if err != nil || addr.IsLoopback() || addr.IsUnspecified() || byIP[ip] == 0 && byAcct[strings.ToLower(acct)] == 0 {
 				continue
 			}
-			key := strings.ToLower(acct) + "|" + ip
-			if seen[key] {
+			var category string
+			switch wlData(e, "LogonType") {
+			case "3":
+				category = "网络登录成功"
+			case "10":
+				category = "RDP 远程登录"
+			default:
 				continue
 			}
-			seen[key] = true
-			it := wlItem(e, "网络登录成功", 0, "与失败登录共享来源或账户的网络登录样本（4624 类型 3）")
+			it := wlItem(e, category, 0, "与失败登录共享来源或账户的登录样本（4624）")
 			it.Detail = winLogonDetail(acct, ip, it.Detail)
-			relatedNetworkLogons = append(relatedNetworkLogons, it)
-			if len(relatedNetworkLogons) == 20 {
-				break
-			}
+			logonCandidates = append(logonCandidates, it)
 		}
 	}
 
@@ -205,7 +205,7 @@ func CollectEventLogs(days int) []EventLogItem {
 		return out[i].Time > out[j].Time
 	})
 	out = applyEventLogCap(out, eventLogMaxWindows)
-	out = append(out, relatedNetworkLogons...)
+	out = append(out, relatedWindowsLogons(out, logonCandidates)...)
 	// 注册表取证产物在上面的条数上限之外追加。
 	// 这类证据条目数量有限（不像事件日志能有几万条），混进去参与排序截断会被
 	// 爆破日志之类的高分噪声挤掉——而「U 盘在事发时间点插过」恰恰是量最小、
