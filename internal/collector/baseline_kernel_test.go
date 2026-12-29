@@ -223,7 +223,6 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	}
 	linux := CaptureBaseline(&ScanResult{
 		Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), Coverage: baselinePersistenceCoverage(), KernelModules: []string{"overlay"},
-		Accounts: r.Accounts,
 	})
 	mixed := CompareBaselines(saved, linux)
 	if len(mixed.Added)+len(mixed.Removed) != 0 || len(mixed.Uncompared) != 3 || mixed.Uncompared[0].Baseline.State != "不适用" {

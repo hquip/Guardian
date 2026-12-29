@@ -264,6 +264,9 @@ func TestAuditAccountCreationAttribution(t *testing.T) {
 	if len(got) != 1 || got[0].Category != "新建用户" {
 		t.Fatalf("unexpected findings: %+v", got)
 	}
+	if at, ok := parseFlexTime(got[0].Time); !ok || !at.Equal(time.Unix(1700000000, 125_000_000)) {
+		t.Fatalf("audit finding lost its timestamp precision: %q", got[0].Time)
+	}
 	creator := accountCreator(got[0].Detail)
 	if creator.auid != "1000" || creator.ip.String() != "203.0.113.9" || creator.actor != "" {
 		t.Fatalf("incorrect audit attribution: %+v", creator)
@@ -295,5 +298,22 @@ func TestAuditAddUserOperations(t *testing.T) {
 				t.Fatalf("unexpected findings: %+v", got)
 			}
 		})
+	}
+}
+
+func TestSortLinuxEventLogsPreservesFractionalOrder(t *testing.T) {
+	for _, offset := range []string{"Z", "+08:00"} {
+		whole := "2026-08-20T03:00:00" + offset
+		fraction := "2026-08-20T03:00:00.125" + offset
+		events := []EventLogItem{
+			{Time: whole, RiskScore: 40},
+			{Time: fraction, RiskScore: 40},
+			{Time: "", RiskScore: 40},
+			{Time: whole, RiskScore: 90},
+		}
+		sortLinuxEventLogs(events)
+		if events[0].RiskScore != 90 || events[1].Time != fraction || events[2].Time != whole || events[3].Time != "" {
+			t.Fatalf("unexpected event order: %+v", events)
+		}
 	}
 }

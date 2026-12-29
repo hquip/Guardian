@@ -21,12 +21,7 @@ func CollectEventLogs(days int) []EventLogItem {
 	out = append(out, CollectLoginSessions(days)...)
 	out = append(out, CollectAuditLog(days)...)
 	out = append(out, CollectJournalAuth(days)...)
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].RiskScore != out[j].RiskScore {
-			return out[i].RiskScore > out[j].RiskScore
-		}
-		return out[i].Time > out[j].Time
-	})
+	sortLinuxEventLogs(out)
 	out = applyEventLogCap(out, eventLogMaxLinux)
 
 	// 以下两项在上面的条数上限之外追加，与 Windows 侧 CollectEventLogs 的处理一致。
@@ -45,6 +40,20 @@ func CollectEventLogs(days int) []EventLogItem {
 		return []EventLogItem{}
 	}
 	return out
+}
+
+func sortLinuxEventLogs(events []EventLogItem) {
+	sort.SliceStable(events, func(i, j int) bool {
+		a, b := events[i], events[j]
+		if a.RiskScore != b.RiskScore {
+			return a.RiskScore > b.RiskScore
+		}
+		at, bt := correlationTime(EventLogItem{Time: a.Time}), correlationTime(EventLogItem{Time: b.Time})
+		if at.IsZero() && bt.IsZero() {
+			return a.Time > b.Time
+		}
+		return at.After(bt)
+	})
 }
 
 // collectAuthLog 解析 SSH/sudo 认证日志：登录成功、登录失败（聚合判爆破）、sudo 提权、新建用户。
