@@ -47,7 +47,7 @@ func CollectContainers() []PersistenceItem {
 		return out
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "docker", "ps", "-q")
 	var stdout, stderr bytes.Buffer
