@@ -193,6 +193,7 @@ func TestMiddlewareEvidencePrioritizesConfigWithFindingsOrRouting(t *testing.T) 
 	php := middlewareFixture(t, dir, "conf.d/prepend.ini", "auto_prepend_file = /srv/fixture.php")
 	d := discoverMiddleware([]middlewareConfig{{kind: "nginx", path: nginx}, {kind: "php", path: php}}, SourceScope{})
 	got := middlewareEvidenceTargets(d)
+	got = slices.DeleteFunc(got, func(target evidenceTarget) bool { return target.skip != "" })
 	if len(got) != evidenceMaxPerLogKind || !slices.Equal(got[:3], []evidenceTarget{{path: php}, {path: site}, {path: nginx}}) {
 		t.Errorf("active configs must survive the evidence cap: %v", got)
 	}
