@@ -30,6 +30,11 @@ type runtimeSources struct {
 
 func (s runtimeSources) path(p string) string { return filepath.Join(s.root, p) }
 
+func (s runtimeSources) withPart(part string) runtimeSources {
+	s.src.part = part
+	return s
+}
+
 func (s runtimeSources) fileError(name string, err error) {
 	if !s.src.RecordFileErr(name, err, "") {
 		s.src.NoPermission(name, "无法读取取证源: "+err.Error())

@@ -48,6 +48,32 @@ func checkRuntimeStatus(t *testing.T, tr *SourceTracker, name string, state Sour
 	t.Errorf("%s missing status %v; got %+v", name, state, tr.List())
 }
 
+func TestContainerOverlappingSourcesKeepDistinctProbeStatuses(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	runtimeTestFile(t, s.root, "/proc/1/comm", "init\n", 0o644)
+	s.collectContainers()
+	want := map[string]map[string]SourceState{
+		"/proc":                      {"容器宿主机取证": SourceRead, "Kubernetes 审计": SourceRead},
+		"/etc/kubernetes/manifests":  {"服务端取证补全": SourceNotFound, "Kubernetes 审计": SourceNotFound},
+		"/var/lib/docker/containers": {"服务端取证补全": SourceNotFound, "容器关联宿主持久化": SourceNotFound},
+	}
+	for _, status := range tr.List() {
+		parts, ok := want[status.Source]
+		if !ok {
+			continue
+		}
+		if parts[status.Part] != status.Status || status.Dimension != DimPersistence {
+			t.Errorf("unexpected or duplicate status: %+v", status)
+		}
+		delete(parts, status.Part)
+	}
+	for path, parts := range want {
+		if len(parts) != 0 {
+			t.Errorf("%s missing statuses: %v", path, parts)
+		}
+	}
+}
+
 func TestContainerRuntimeSourceStatuses(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	s.file("/missing", 4, func([]byte) (int, error) { t.Fatal("missing source parsed"); return 0, nil })

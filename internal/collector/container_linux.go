@@ -21,14 +21,18 @@ import (
 const containerCategory = "容器"
 
 func CollectContainers() []PersistenceItem {
-	src := SourceFor(DimPersistence, "服务端取证补全")
-	s := runtimeSources{src: src}
+	return (runtimeSources{src: SourceFor(DimPersistence, "服务端取证补全")}).collectContainers()
+}
+
+func (s runtimeSources) collectContainers() []PersistenceItem {
 	layers := s.dockerOverlayMounts()
 	checks := []func() []PersistenceItem{
 		s.collectDocker, func() []PersistenceItem { return s.collectDockerOverlay(layers) }, s.collectCRI,
-		func() []PersistenceItem { return s.collectHostContainerArtifacts(layers) },
-		s.collectHostContainerPersistence,
-		s.collectStaticPods, s.collectKubernetesAPI, s.collectKubernetesAudit,
+		func() []PersistenceItem {
+			return s.withPart("容器宿主机取证").collectHostContainerArtifacts(layers)
+		},
+		s.withPart("容器关联宿主持久化").collectHostContainerPersistence,
+		s.collectStaticPods, s.collectKubernetesAPI, s.withPart("Kubernetes 审计").collectKubernetesAudit,
 	}
 	results := make([]chan []PersistenceItem, len(checks))
 	for i, check := range checks {
@@ -543,7 +547,7 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 	if len(listeners) == 0 {
 		return out
 	}
-	owners := s.dockerListenerOwners(targets)
+	owners := s.withPart("Docker TCP 监听归属").dockerListenerOwners(targets)
 	probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for _, l := range listeners {
