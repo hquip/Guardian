@@ -4,8 +4,10 @@ package collector
 
 import (
 	"compress/gzip"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,4 +77,60 @@ func TestAuditMissingAndCorrupt(t *testing.T) {
 	if states[broken] != SourceHitLimit || states[filepath.Join(dir, "audit.log")] != SourceNotFound {
 		t.Fatal(states)
 	}
+}
+
+func TestAuditFileByteLimitKeepsNewestCompleteLines(t *testing.T) {
+	for _, tt := range []struct {
+		name, contents string
+		budget         int64
+		want           []string
+		limited        bool
+	}{
+		{"inside line", strings.Repeat("x", 70<<10) + "\nnew\nnewest", 68 << 10, []string{"new\n", "newest"}, true},
+		{"at boundary", "old\nnew\nnewest\n", 11, []string{"new\n", "newest\n"}, true},
+		{"exact file length", "new\nnewest\n", 11, []string{"new\n", "newest\n"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.log")
+			if err := os.WriteFile(path, []byte(tt.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var lines []string
+			n, bytes, limited, err := readAuditFile(path, tt.budget, func(line string) bool {
+				lines = append(lines, line)
+				return true
+			})
+			if err != nil || n != len(tt.want) || bytes != tt.budget || limited != tt.limited || !slices.Equal(lines, tt.want) {
+				t.Fatalf("n=%d bytes=%d limited=%v err=%v lines=%q", n, bytes, limited, err, lines)
+			}
+		})
+	}
+}
+
+func TestAuditEventLimitKeepsNewestEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	var current strings.Builder
+	for serial := 1; serial <= auditMaxEvents+2; serial++ {
+		fmt.Fprintf(&current, "type=EXECVE msg=audit(1700000000.000:%d): argc=1 a0=\"sh\"\n", serial)
+	}
+	if err := os.WriteFile(path, []byte(current.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rotated := fmt.Sprintf("type=EXECVE msg=audit(1699999999.000:999999): argc=1 a0=\"old\"\n"+
+		"type=SYSCALL msg=audit(1700000000.000:%d): pid=5 exe=\"/bin/sh\"\n", auditMaxEvents+2)
+	if err := os.WriteFile(path+".1", []byte(rotated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSourceTracker()
+	got := readAuditEvents(dir, time.Time{}, tr.Scope(DimLogAudit, partSysLog))
+	if len(got) != auditMaxEvents || got[0].serial != auditMaxEvents+2 || got[len(got)-1].serial != 3 || got[0].metadata["pid"] != "5" {
+		t.Fatalf("retained %d events; expected newest serials 3 through %d with merged metadata", len(got), auditMaxEvents+2)
+	}
+	for _, status := range tr.List() {
+		if status.Source == path && status.Status == SourceHitLimit {
+			return
+		}
+	}
+	t.Fatalf("event limit not recorded: %+v", tr.List())
 }

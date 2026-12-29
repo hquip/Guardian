@@ -5,6 +5,7 @@ package collector
 import (
 	"bufio"
 	"compress/gzip"
+	"container/heap"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 )
 
 const auditDir = "/var/log/audit"
+const auditMaxEvents = 40000
 
 var (
 	auditID    = regexp.MustCompile(`audit\(([0-9]+)(?:\.([0-9]{1,9}))?:([0-9]+)\)`)
@@ -28,11 +30,36 @@ var (
 type auditEvent struct {
 	id                   string
 	at                   time.Time
+	serial               uint64
 	metadata, user       map[string]string
 	args                 map[int]map[int]string
 	paths                map[int]string
 	cwd, title, userType string
 	exec                 bool
+}
+
+func (e *auditEvent) newerThan(other *auditEvent) bool {
+	if !e.at.Equal(other.at) {
+		return e.at.After(other.at)
+	}
+	if e.serial != other.serial {
+		return e.serial > other.serial
+	}
+	return e.id < other.id
+}
+
+type auditEventHeap []*auditEvent
+
+func (h auditEventHeap) Len() int           { return len(h) }
+func (h auditEventHeap) Less(i, j int) bool { return h[j].newerThan(h[i]) }
+func (h auditEventHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *auditEventHeap) Push(e any)        { *h = append(*h, e.(*auditEvent)) }
+func (h *auditEventHeap) Pop() any {
+	n := len(*h) - 1
+	e := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	return e
 }
 
 func collectionFileError(scope SourceScope, path string, err error) {
@@ -75,14 +102,16 @@ func auditLogPaths(dir string, scope SourceScope) []string {
 }
 
 func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEvent {
-	const maxFiles, maxBytes, maxTotalBytes, maxEvents = 32, 32 << 20, 128 << 20, 40000
+	const maxFiles, maxBytes, maxTotalBytes = 32, 32 << 20, 128 << 20
 	events := map[string]*auditEvent{}
+	var newest auditEventHeap
 	remaining := int64(maxTotalBytes)
 	for i, path := range auditLogPaths(dir, scope) {
 		if i >= maxFiles || remaining == 0 {
 			scope.HitLimit(path, 0, "审计日志文件数或总解压字节数上限")
 			continue
 		}
+		eventLimit := false
 		n, used, limited, err := readAuditFile(path, min(maxBytes, remaining), func(line string) bool {
 			var host string
 			if !strings.HasPrefix(line, "type=") {
@@ -114,10 +143,24 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 			key := host + id[0]
 			e := events[key]
 			if e == nil {
-				if len(events) >= maxEvents {
-					return false
+				serial, err := strconv.ParseUint(id[3], 10, 64)
+				if err != nil {
+					return true
 				}
-				e = &auditEvent{id: key, at: at}
+				candidate := auditEvent{id: key, at: at, serial: serial}
+				if len(newest) == auditMaxEvents {
+					eventLimit = true
+					if !candidate.newerThan(newest[0]) {
+						return true
+					}
+					delete(events, newest[0].id)
+					e = &candidate
+					newest[0] = e
+					heap.Fix(&newest, 0)
+				} else {
+					e = &candidate
+					heap.Push(&newest, e)
+				}
 				events[key] = e
 			}
 			e.addRecord(recordType, line)
@@ -127,25 +170,16 @@ func readAuditEvents(dir string, cutoff time.Time, scope SourceScope) []*auditEv
 		switch {
 		case err != nil:
 			collectionFileError(scope, path, err)
-		case limited:
-			scope.HitLimit(path, n, "审计日志解压字节数或事件数上限")
+		case limited || eventLimit:
+			scope.HitLimit(path, n, "审计日志字节数、单行长度或事件数上限")
 		case n == 0:
 			scope.Read(path, 0, "日志为空")
 		default:
 			scope.Read(path, n, "")
 		}
 	}
-	out := make([]*auditEvent, 0, len(events))
-	for _, e := range events {
-		out = append(out, e)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].at.Equal(out[j].at) {
-			return out[i].id < out[j].id
-		}
-		return out[i].at.After(out[j].at)
-	})
-	return out
+	sort.Slice(newest, func(i, j int) bool { return newest[i].newerThan(newest[j]) })
+	return newest
 }
 
 func readAuditFile(path string, maxBytes int64, consume func(string) bool) (int, int64, bool, error) {
@@ -155,33 +189,54 @@ func readAuditFile(path string, maxBytes int64, consume func(string) bool) (int,
 	}
 	defer f.Close()
 	var r io.Reader = f
-	if strings.HasSuffix(path, ".gz") {
+	compressed := strings.HasSuffix(path, ".gz")
+	truncated, discardLine := false, false
+	if compressed {
 		gz, err := gzip.NewReader(f)
 		if err != nil {
 			return 0, 0, false, err
 		}
 		defer gz.Close()
 		r = gz
+	} else {
+		info, err := f.Stat()
+		if err != nil {
+			return 0, 0, false, err
+		}
+		size := info.Size()
+		offset := max(int64(0), size-maxBytes)
+		if offset > 0 {
+			var preceding [1]byte
+			if _, err := f.ReadAt(preceding[:], offset-1); err != nil {
+				return 0, 0, false, err
+			}
+			truncated = true
+			discardLine = preceding[0] != '\n'
+		}
+		r = io.NewSectionReader(f, offset, size-offset)
 	}
 	limited := &io.LimitedReader{R: r, N: maxBytes}
 	lines := bufio.NewReaderSize(limited, 64<<10)
 	n := 0
 	for {
 		line, err := lines.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			truncated, discardLine = true, true
+			continue
+		}
 		if err != nil && err != io.EOF {
-			if err == bufio.ErrBufferFull {
-				return n, maxBytes - limited.N, true, nil
-			}
 			return n, maxBytes - limited.N, false, err
 		}
-		if len(line) > 0 && (err == nil || limited.N > 0) {
+		byteLimit := compressed && limited.N == 0
+		if len(line) > 0 && !discardLine && (err == nil || !byteLimit) {
 			n++
 			if !consume(string(line)) {
 				return n, maxBytes - limited.N, true, nil
 			}
 		}
+		discardLine = false
 		if err == io.EOF {
-			return n, maxBytes - limited.N, limited.N == 0, nil
+			return n, maxBytes - limited.N, truncated || byteLimit, nil
 		}
 	}
 }
