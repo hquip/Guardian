@@ -134,7 +134,7 @@ DEALLOCATE databases;`
 	}
 	d.inventory(source, strings.Join(rows, "\n"), dbInventoryLimit, func(row string) bool {
 		fields := strings.Fields(row)
-		if len(fields) != 4 || fields[0] != "A" || (fields[3] != "EXTERNAL_ACCESS" && fields[3] != "UNSAFE") {
+		if len(fields) != 4 || fields[0] != "A" || (fields[3] != "EXTERNAL_ACCESS" && fields[3] != "UNSAFE_ACCESS" && fields[3] != "UNSAFE") {
 			return false
 		}
 		db, dbOK := dbUTF16HexText(fields[1])

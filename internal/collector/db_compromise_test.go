@@ -714,7 +714,7 @@ func TestDBMSSQLCrossDatabaseAssemblies(t *testing.T) {
 	dbCLIStub(t, "sqlcmd", `case "$*" in
 *"sys.databases WHERE state = 0"*"QUOTENAME(@db)"*"permission_set IN (2,3)"*)
   if [ "$GUARDIAN_DB_EMPTY" = 1 ]; then exit 0; fi
-  printf 'A 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\n';;
+  printf 'A 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\n';;
 *) exit 1;;
 esac`)
 	const source = "sqlcmd: CLR Assemblies"
@@ -723,6 +723,7 @@ esac`)
 	dbAssertState(t, states, source+": b", SourceNoPermission)
 	dbAssertEvidence(t, items, source, "a.X (EXTERNAL_ACCESS)")
 	dbAssertEvidence(t, items, source, "c.Y (UNSAFE)")
+	dbAssertEvidence(t, items, source, "d.Z (UNSAFE_ACCESS)")
 	t.Setenv("GUARDIAN_DB_EMPTY", "1")
 	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
 	dbAssertState(t, states, source, SourceRead)
