@@ -69,10 +69,7 @@ func (d *dbCheck) mysqlFiles(configs, plugins, logs []string) {
 			dir = datadir
 		}
 		if value := cfg["plugin_dir"]; value != "" {
-			pluginBase := cfg["basedir"]
-			if pluginBase == "" {
-				pluginBase = basedir
-			}
+			pluginBase := basedir
 			if pluginBase == "" {
 				pluginBase = dir
 			}
@@ -110,7 +107,8 @@ var mysqlStandardPlugins = strings.Fields(`
 	authentication_kerberos_client authentication_ldap_sasl_client authentication_oci_client authentication_webauthn_client
 	auth_mysql_sha2 disks handlersocket locales mysql_clear_password password_reuse_check query_cache_info sha256_password type_mysql_json
 	ddl_rewriter locking_service rewrite_example rewriter
-	component_audit_api_message_emit component_keyring_file component_log_filter_dragnet component_log_sink_json
+	component_audit_api_message_emit component_keyring_file component_keyring_encrypted_file component_keyring_oci
+	component_log_filter_dragnet component_log_sink_json
 	component_log_sink_syseventlog component_mysqlbackup component_query_attributes component_reference_cache component_validate_password
 	client_ed25519 connection_control daemon_example debug_key_management dialog file_key_management
 	group_replication ha_archive ha_blackhole ha_connect ha_example ha_federated ha_federatedx ha_innodb

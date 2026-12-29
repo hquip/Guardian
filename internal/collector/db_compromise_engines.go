@@ -111,17 +111,20 @@ func collectPostgresCompromise(src SourceScope) []PersistenceItem {
 }
 
 func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
+	var configuredHBA []string
+	unusedHBA := make(map[string]bool)
 	for _, path := range d.paths(configs) {
 		text, ok := d.read(path, dbConfigLimit, false)
 		if !ok {
 			continue
 		}
 		cfg := dbKeyValues(text, false)
+		configDir := filepath.Dir(path)
 		dir := cfg["data_directory"]
 		if dir == "" {
-			dir = filepath.Dir(path)
+			dir = configDir
 		} else {
-			dir = dbLogPath(filepath.Dir(path), dir)
+			dir = dbLogPath(configDir, dir)
 		}
 		autoPath := filepath.Join(dir, "postgresql.auto.conf")
 		var auto map[string]string
@@ -138,9 +141,12 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			return path
 		}
 		if value := cfg["hba_file"]; value != "" {
-			hbas = append(hbas, dbLogPath(dir, value))
+			configuredHBA = append(configuredHBA, dbLogPath(dir, value))
 		} else {
-			hbas = append(hbas, filepath.Join(dir, "pg_hba.conf"))
+			configuredHBA = append(configuredHBA, filepath.Join(configDir, "pg_hba.conf"))
+			if configDir != dir {
+				unusedHBA[pgHBAPathKey(filepath.Join(dir, "pg_hba.conf"))] = true
+			}
 		}
 		if value := cfg["log_directory"]; value != "" {
 			logs = append(logs, filepath.Join(dbLogPath(dir, value), "*.log"), filepath.Join(dbLogPath(dir, value), "*.csv"))
@@ -161,7 +167,12 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			}
 		}
 	}
-	d.pgHBAFiles(hbas)
+	for _, path := range d.paths(hbas) {
+		if !unusedHBA[pgHBAPathKey(path)] {
+			configuredHBA = append(configuredHBA, path)
+		}
+	}
+	d.pgHBAFiles(configuredHBA)
 	d.logs(logs, pgLogSignals, pgAuthFailure)
 }
 
@@ -169,7 +180,17 @@ var pgHBAField = regexp.MustCompile(`(?:"(?:[^"]|"")*"|[^\s"#])+`)
 
 const pgHBAIncludeDepth = 10
 
-func (d *dbCheck) pgHBAFiles(patterns []string) {
+func pgHBAPathKey(path string) string {
+	if absolute, err := filepath.Abs(path); err == nil {
+		path = absolute
+	}
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+	return path
+}
+
+func (d *dbCheck) pgHBAFiles(paths []string) {
 	active, seen := make(map[string]bool), make(map[string]bool)
 	var walk func(path string, depth int)
 	walk = func(path string, depth int) {
@@ -178,16 +199,7 @@ func (d *dbCheck) pgHBAFiles(patterns []string) {
 			d.src.NoPermission("pg_hba.conf include", "不读取网络或设备路径")
 			return
 		}
-		key, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			key = path
-		}
-		if absolute, err := filepath.Abs(key); err == nil {
-			key = absolute
-		}
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
+		key := pgHBAPathKey(path)
 		if active[key] {
 			d.src.HitLimit(path+" (pg_hba include)", depth, "检测到 pg_hba.conf 循环引用")
 			return
@@ -216,7 +228,7 @@ func (d *dbCheck) pgHBAFiles(patterns []string) {
 			}
 		})
 	}
-	for _, path := range d.paths(patterns) {
+	for _, path := range paths {
 		walk(path, 0)
 	}
 }

@@ -89,6 +89,8 @@ func TestDBMySQL(t *testing.T) {
 	dbFixture(t, filepath.Join(plugins, "rewriter.so"), "")
 	dbFixture(t, filepath.Join(plugins, "type_mysql_json.so"), "")
 	dbFixture(t, filepath.Join(plugins, "component_keyring_file.so"), "")
+	dbFixture(t, filepath.Join(plugins, "component_keyring_encrypted_file.so"), "")
+	dbFixture(t, filepath.Join(plugins, "component_keyring_oci.so"), "")
 	unknownComponent := dbFixture(t, filepath.Join(plugins, "component_evil.so"), "")
 	config := dbFixture(t, filepath.Join(dir, "my.cnf"), "[client]\npassword="+dbFixtureSecret+
 		"\n[mysqld]\nsecure-file-priv=\"\" # unset\nbind-address=0.0.0.0\ndatadir="+dir+"\nplugin-dir="+plugins+
@@ -140,6 +142,26 @@ func TestDBMySQLRelativePluginDir(t *testing.T) {
 		if len(items) != 1 || items[0].Location != library {
 			t.Fatalf("basedir configured: %t; unexpected plugin findings: %+v", withBase, items)
 		}
+	}
+}
+
+func TestDBMySQLRelativePluginDirUsesFinalBase(t *testing.T) {
+	dir := t.TempDir()
+	originalBase, finalBase := t.TempDir(), t.TempDir()
+	for _, base := range []string{originalBase, finalBase} {
+		if err := os.Mkdir(filepath.Join(base, "plugins"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		dbFixture(t, filepath.Join(base, "plugins", "fixture_udf.so"), "")
+	}
+	config := dbFixture(t, filepath.Join(dir, "my.cnf"), "[mysqld]\ndatadir="+dir+"\nbasedir="+originalBase+"\nplugin_dir=plugins\n")
+	override := dbFixture(t, filepath.Join(dir, "override.cnf"), "[mysqld]\nbasedir="+finalBase+"\n")
+	items, statuses := dbCheckFixture(t, "MySQL", func(d *dbCheck) {
+		d.mysqlFiles([]string{config, override}, nil, nil)
+	})
+	dbAssertState(t, statuses, filepath.Join(finalBase, "plugins"), SourceRead)
+	if len(items) != 1 || items[0].Location != filepath.Join(finalBase, "plugins", "fixture_udf.so") {
+		t.Fatalf("expected only the final plugin directory: %+v", items)
 	}
 }
 
@@ -296,6 +318,51 @@ func TestDBPostgresHBAIncludes(t *testing.T) {
 	}
 	dbAssertState(t, statuses, filepath.Join(root, "absent.conf"), SourceNotFound)
 	dbAssertState(t, statuses, hba+" (pg_hba include)", SourceHitLimit)
+}
+
+func TestDBPostgresHBASymlinkUsesLogicalPath(t *testing.T) {
+	template := dbFixture(t, filepath.Join(t.TempDir(), "template.conf"), "include rules.conf\n")
+	leftDir, rightDir := t.TempDir(), t.TempDir()
+	left, right := filepath.Join(leftDir, "pg_hba.conf"), filepath.Join(rightDir, "pg_hba.conf")
+	for _, path := range []string{left, right} {
+		if err := os.Symlink(template, path); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink creation unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	leftRule := dbFixture(t, filepath.Join(leftDir, "rules.conf"), "local all all peer\n")
+	rightRule := dbFixture(t, filepath.Join(rightDir, "rules.conf"), "host all all 192.0.2.0/24 trust\n")
+	items, statuses := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgFiles(nil, []string{left, right}, nil)
+	})
+	for _, path := range []string{left, right, leftRule, rightRule} {
+		dbAssertState(t, statuses, path, SourceRead)
+	}
+	dbAssertFindings(t, items, "pg_hba.conf 远程 trust")
+	if len(items) != 1 || items[0].Location != rightRule {
+		t.Fatalf("unexpected findings from shared HBA template: %+v", items)
+	}
+}
+
+func TestDBPostgresHBADefaultUsesConfigDir(t *testing.T) {
+	configDir, dataDir := t.TempDir(), t.TempDir()
+	config := dbFixture(t, filepath.Join(configDir, "postgresql.conf"), "data_directory = '"+dataDir+"'\n")
+	actual := dbFixture(t, filepath.Join(configDir, "pg_hba.conf"), "local all all peer\n")
+	unused := dbFixture(t, filepath.Join(dataDir, "pg_hba.conf"), "host all all 0.0.0.0/0 trust\n")
+	items, statuses := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgFiles([]string{config}, []string{unused}, nil)
+	})
+	dbAssertState(t, statuses, actual, SourceRead)
+	for _, status := range statuses {
+		if status.Source == unused {
+			t.Fatalf("unused data-directory HBA copy was reported: %+v", status)
+		}
+	}
+	if len(items) != 0 {
+		t.Fatalf("unused HBA copy affected findings: %+v", items)
+	}
 }
 
 func TestDBMongo(t *testing.T) {
