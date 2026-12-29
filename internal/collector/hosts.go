@@ -19,6 +19,7 @@ var secUpdateDomains = []string{
 
 // CollectHostsTamper 检查 hosts 文件：屏蔽安全/更新域名、把域名重定向到公网 IP 等篡改迹象。
 func CollectHostsTamper() []PersistenceItem {
+	src := SourceFor(DimPersistence, "hosts 篡改")
 	path := "/etc/hosts"
 	if runtime.GOOS == "windows" {
 		root := os.Getenv("SystemRoot")
@@ -28,8 +29,18 @@ func CollectHostsTamper() []PersistenceItem {
 		path = filepath.Join(root, `System32\drivers\etc\hosts`)
 	}
 
+	if f, err := os.Open(path); err != nil {
+		if !src.RecordFileErr(path, err, "") {
+			src.NotFound(path, err.Error())
+		}
+		return nil
+	} else {
+		f.Close()
+	}
+
 	var out []PersistenceItem
-	for _, raw := range readTextLines(path) {
+	lines := readTextLines(path)
+	for _, raw := range lines {
 		line := raw
 		if i := strings.IndexByte(line, '#'); i >= 0 {
 			line = line[:i]
@@ -74,5 +85,6 @@ func CollectHostsTamper() []PersistenceItem {
 			out = append(out, item)
 		}
 	}
+	src.Read(path, len(lines), "")
 	return out
 }

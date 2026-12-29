@@ -101,6 +101,19 @@ esac
 	checkRuntimeStatus(t, tr, "docker events (24h)", SourceRead)
 }
 
+func TestCollectDockerOfflineWithoutCLI(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const config = "/var/lib/docker/containers/offline/hostconfig.json"
+	runtimeTestFile(t, s.root, config, `{"PidMode":"host"}`, 0o644)
+	out := s.collectDocker()
+	if len(out) != 1 || out[0].Location != config || out[0].RiskScore != 30 {
+		t.Fatalf("offline findings=%+v", out)
+	}
+	checkRuntimeStatus(t, tr, "docker ps -a -q", SourceNotFound)
+	checkRuntimeStatus(t, tr, "docker events (24h)", SourceNotFound)
+	checkRuntimeStatus(t, tr, config, SourceRead)
+}
+
 func TestCollectCRIRuntimeArtifacts(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	sock := filepath.Join(s.root, "/run/containerd/containerd.sock")

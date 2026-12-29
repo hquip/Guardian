@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -72,9 +73,11 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Second)
 	defer cancel()
 	var localHost []string
+	foundSocket := false
 	for _, socket := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
 		if item, ok := s.socket(socket); ok {
 			out = append(out, *item)
+			foundSocket = true
 			localHost = []string{"--host=unix://" + socket}
 			break
 		}
@@ -82,7 +85,12 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 	if localHost == nil {
 		localHost = []string{"--host=unix:///var/run/docker.sock"}
 	}
+	_, dockerLookupErr := exec.LookPath("docker")
 	docker := func(source string, args []string, parse func([]byte, bool) (int, bool, error)) {
+		if !foundSocket && errors.Is(dockerLookupErr, exec.ErrNotFound) {
+			s.src.NotFound(source, "未发现 docker.sock 且未安装 docker 命令")
+			return
+		}
 		s.command(ctx, source, "docker", append(append([]string(nil), localHost...), args...), parse)
 	}
 	known := make(map[string]bool)

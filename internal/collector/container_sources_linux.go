@@ -151,7 +151,7 @@ func (s runtimeSources) command(ctx context.Context, source, binary string, args
 	if err != nil {
 		msg := strings.ToLower(stderr.buf.String())
 		switch {
-		case errors.Is(err, os.ErrPermission), strings.Contains(msg, "permission denied"), strings.Contains(msg, "unauthorized"), strings.Contains(msg, "forbidden"), strings.Contains(msg, "provide credentials"):
+		case errors.Is(err, os.ErrPermission), strings.Contains(msg, "permission denied"), strings.Contains(msg, "access denied"), strings.Contains(msg, "unauthorized"), strings.Contains(msg, "forbidden"), strings.Contains(msg, "provide credentials"):
 			s.src.NoPermission(source, "命令或服务拒绝访问")
 		case strings.Contains(msg, "connection refused"), strings.Contains(msg, "cannot connect"), strings.Contains(msg, "no such file or directory"), strings.Contains(msg, "not found"):
 			s.src.NotFound(source, "运行时端点或对象不可用")
