@@ -47,6 +47,7 @@ func TestBaselineUnreadInventoryOnEitherSide(t *testing.T) {
 	} {
 		t.Run(tc.prefix+"/"+string(tc.state), func(t *testing.T) {
 			r := ScanResult{
+				Host:          HostInfo{OS: "linux"},
 				KernelModules: []string{"overlay"},
 				EbpfInventory: []string{"EBPF|xdp|demo|a1", "EBPF_PIN|/sys/fs/bpf/demo"},
 				Sources:       readableBaselineSources(),
@@ -82,11 +83,12 @@ func TestBaselineUnreadInventoryOnEitherSide(t *testing.T) {
 }
 
 func TestBaselineReadableEmptyInventoryDetectsDrift(t *testing.T) {
-	empty := ScanResult{Sources: readableBaselineSources()}
+	empty := ScanResult{Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources()}
 	empty.Sources[1].Source = "bpftool prog show"
 	empty.Sources[1].Status = SourceNotFound
 	empty.Sources[2].Status = SourceNotFound
 	current := ScanResult{
+		Host:          HostInfo{OS: "linux"},
 		KernelModules: []string{"overlay"},
 		EbpfInventory: []string{"EBPF|xdp|demo|a1", "EBPF_PIN|/sys/fs/bpf/demo"},
 		Sources:       readableBaselineSources(),
@@ -99,16 +101,17 @@ func TestBaselineReadableEmptyInventoryDetectsDrift(t *testing.T) {
 }
 
 func TestBaselineUnknownInventoryDoesNotSuppressLegacyDrift(t *testing.T) {
-	legacy := ParseBaseline("# an old baseline\nKMOD|partial\nPERSIST|eBPF|程序 7|legacy")
-	current := CaptureBaseline(&ScanResult{Sources: readableBaselineSources(), Accounts: []AccountItem{{Username: "new", UID: 12}}})
+	legacy := ParseBaseline("# an old baseline\nKMOD|partial\nPERSIST|eBPF|程序 7|legacy\nLISTEN|22")
+	current := CaptureBaseline(&ScanResult{Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), Accounts: []AccountItem{{Username: "new", UID: 12}}})
 	got := CompareBaselines(legacy, current)
-	if !slices.Equal(got.Added, []string{"ACCT|new|12|"}) || !slices.Equal(got.Removed, []string{"PERSIST|eBPF|程序 7|legacy"}) || len(got.Uncompared) != 3 {
+	if !slices.Equal(got.Added, []string{"ACCT|new|12|"}) || !slices.Equal(got.Removed, []string{"LISTEN|22"}) || len(got.Uncompared) != 3 {
 		t.Fatalf("legacy comparison: %+v", got)
 	}
 }
 
 func TestBaselineDoesNotTrustSourcesFromTimedOutCollector(t *testing.T) {
 	r := ScanResult{
+		Host:     HostInfo{OS: "linux"},
 		Sources:  readableBaselineSources(),
 		Timeouts: []TimedOutPart{{Dimension: DimPersistence, Part: serverForensicsPart}},
 	}
@@ -148,5 +151,94 @@ func TestBaselinePreservesLegacyEbpfFindings(t *testing.T) {
 	added, removed := DiffBaseline(legacy, BaselineFingerprints(&r))
 	if len(removed) != 0 || !slices.Equal(added, []string{"EBPF_PIN|/sys/fs/bpf/prog", "EBPF|xdp|odd|a1"}) {
 		t.Fatalf("legacy drift: +%q -%q", added, removed)
+	}
+}
+
+func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
+	r := ScanResult{Host: HostInfo{OS: "windows"}}
+	b := CaptureBaseline(&r)
+	lines := b.Lines()
+	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux}) {
+		t.Fatalf("Windows baseline reported Linux inventory status: %q", lines)
+	}
+	saved := ParseBaseline(strings.Join(lines, "\r\n"))
+	if len(saved.UnreadInventories()) != 0 {
+		t.Fatalf("parsed Windows baseline reported unread inventories: %+v", saved.UnreadInventories())
+	}
+	r.Accounts = []AccountItem{{Username: "new", UID: 12}}
+	got := CompareBaselines(saved, CaptureBaseline(&r))
+	if len(got.Uncompared)+len(got.Removed) != 0 || !slices.Equal(got.Added, []string{"ACCT|new|12|"}) {
+		t.Fatalf("Windows baseline comparison: %+v", got)
+	}
+	linux := CaptureBaseline(&ScanResult{
+		Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), KernelModules: []string{"overlay"},
+	})
+	mixed := CompareBaselines(saved, linux)
+	if len(mixed.Added)+len(mixed.Removed) != 0 || len(mixed.Uncompared) != 3 || mixed.Uncompared[0].Baseline.State != "不适用" {
+		t.Fatalf("cross-platform baseline comparison: %+v", mixed)
+	}
+}
+
+func TestBaselineUnreadEbpfSuppressesPersistenceDrift(t *testing.T) {
+	r := ScanResult{
+		Host:    HostInfo{OS: "linux"},
+		Sources: readableBaselineSources(),
+		Persistence: []PersistenceItem{
+			{Category: "eBPF", Name: "程序 7", Command: `id=7 type=xdp name="odd" tag="a1"`},
+			{Category: "eBPF", Name: "pinned 对象", Command: "/sys/fs/bpf/prog"},
+			{Category: "cron", Name: "job", Command: "true"},
+		},
+	}
+	readable := CaptureBaseline(&r)
+	if len(readable.Fingerprints) != 3 {
+		t.Fatalf("complete baseline lost persistence: %q", readable.Fingerprints)
+	}
+	for i, prefix := range []string{"EBPF", "EBPF_PIN"} {
+		t.Run(prefix, func(t *testing.T) {
+			partial := r
+			partial.Sources = readableBaselineSources()
+			partial.Sources[i+1].Status = SourceNoPermission
+			unread := CaptureBaseline(&partial)
+			if !slices.Equal(unread.Fingerprints, []string{"PERSIST|cron|job|true"}) {
+				t.Fatalf("partial baseline fingerprints: %q", unread.Fingerprints)
+			}
+			for _, pair := range [][2]BaselineSnapshot{{readable, unread}, {unread, readable}} {
+				saved := ParseBaseline(strings.Join(pair[0].Lines(), "\n"))
+				got := CompareBaselines(saved, pair[1])
+				if len(got.Added)+len(got.Removed) != 0 || len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != prefix {
+					t.Fatalf("partial baseline comparison: %+v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestBaselineFlaggedEbpfReloadDoesNotDrift(t *testing.T) {
+	const summary = "PERSIST|eBPF|程序清单|id=7 pids=20"
+	uid, gpl := 0, true
+	before := ebpfProgram{
+		ID: 7, Type: "xdp", Name: `odd "name"`, Tag: "a1", UID: &uid, GPLCompatible: &gpl,
+		PIDs: []ebpfPID{{PID: 20, Comm: "old process"}},
+	}
+	after := before
+	after.ID = 42
+	after.PIDs = []ebpfPID{{PID: 99, Comm: "new process"}, {PID: 100, Comm: "other"}}
+	fingerprints := func(p ebpfProgram, name string) []string {
+		return BaselineFingerprints(&ScanResult{Persistence: []PersistenceItem{
+			{Category: "eBPF", Name: name, Command: p.describe(), RiskScore: 35},
+			{Category: "eBPF", Name: "程序清单", Command: "id=7 pids=20"},
+		}})
+	}
+	old := fingerprints(before, "程序 7")
+	now := fingerprints(after, "程序 42")
+	if len(old) != 2 || !slices.Contains(old, summary) || !slices.Equal(old, now) {
+		t.Fatalf("reload changed fingerprints: old %q, now %q", old, now)
+	}
+	if added, removed := DiffBaseline(old, now); len(added)+len(removed) != 0 {
+		t.Fatalf("reload drift: +%q -%q", added, removed)
+	}
+	after.Tag = "b2"
+	if added, removed := DiffBaseline(old, fingerprints(after, "程序 42")); len(added) != 1 || len(removed) != 1 {
+		t.Fatalf("tag change drift: +%q -%q", added, removed)
 	}
 }

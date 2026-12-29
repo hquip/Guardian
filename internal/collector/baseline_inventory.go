@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -10,6 +11,7 @@ const (
 	serverForensicsPart  = "服务端取证补全"
 	baselineReadHeader   = "# GUARDIAN_READ|"
 	baselineUnreadHeader = "# GUARDIAN_UNREAD|"
+	baselineNonLinux     = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
 )
 
 var baselineInventories = [...]struct {
@@ -30,9 +32,17 @@ type BaselineInventoryIssue struct {
 type BaselineSnapshot struct {
 	Fingerprints []string
 	unread       map[string]BaselineInventoryIssue
+	nonLinux     bool
 }
 
 func CaptureBaseline(r *ScanResult) BaselineSnapshot {
+	hostOS := r.Host.OS
+	if hostOS == "" {
+		hostOS = runtime.GOOS
+	}
+	if hostOS != "linux" {
+		return BaselineSnapshot{Fingerprints: BaselineFingerprints(r), nonLinux: true}
+	}
 	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue)}
 	for _, inv := range baselineInventories {
 		issue := BaselineInventoryIssue{"未采集", "未记录此清单的采集状态"}
@@ -69,6 +79,9 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 }
 
 func (b BaselineSnapshot) Lines() []string {
+	if b.nonLinux {
+		return append([]string{baselineNonLinux}, b.Fingerprints...)
+	}
 	lines := make([]string, 0, len(baselineInventories)+len(b.Fingerprints))
 	for _, inv := range baselineInventories {
 		if issue, ok := b.unread[inv.prefix]; ok {
@@ -86,6 +99,8 @@ func ParseBaseline(data string) BaselineSnapshot {
 	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		switch {
+		case line == baselineNonLinux:
+			b.nonLinux = true
 		case strings.HasPrefix(line, baselineReadHeader):
 			read[strings.TrimPrefix(line, baselineReadHeader)] = true
 		case strings.HasPrefix(line, baselineUnreadHeader):
@@ -100,6 +115,10 @@ func ParseBaseline(data string) BaselineSnapshot {
 		case line != "" && !strings.HasPrefix(line, "#"):
 			b.Fingerprints = append(b.Fingerprints, line)
 		}
+	}
+	if b.nonLinux {
+		b.unread = nil
+		return b
 	}
 	for _, inv := range baselineInventories {
 		if _, ok := b.unread[inv.prefix]; !ok && !read[inv.prefix] {
@@ -133,7 +152,16 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	var result BaselineComparison
 	blocked := make(map[string]BaselineInventoryIssue)
 	for _, inv := range baselineInventories {
+		if saved.nonLinux && current.nonLinux {
+			break
+		}
 		old, now := saved.unread[inv.prefix], current.unread[inv.prefix]
+		if saved.nonLinux {
+			old = BaselineInventoryIssue{State: "不适用", Detail: "此清单仅适用于 Linux"}
+		}
+		if current.nonLinux {
+			now = BaselineInventoryIssue{State: "不适用", Detail: "此清单仅适用于 Linux"}
+		}
 		if old.State != "" || now.State != "" {
 			result.Uncompared = append(result.Uncompared, BaselineInventoryGap{inv.prefix, old, now})
 			blocked[inv.prefix] = BaselineInventoryIssue{}
@@ -148,7 +176,12 @@ func baselineComparable(fingerprints []string, blocked map[string]BaselineInvent
 		return fingerprints
 	}
 	out := make([]string, 0, len(fingerprints))
+	_, programsBlocked := blocked["EBPF"]
+	_, pinsBlocked := blocked["EBPF_PIN"]
 	for _, fp := range fingerprints {
+		if (programsBlocked || pinsBlocked) && strings.HasPrefix(fp, ebpfPersistencePrefix) {
+			continue
+		}
 		prefix, _, _ := strings.Cut(fp, "|")
 		if _, skip := blocked[prefix]; !skip {
 			out = append(out, fp)

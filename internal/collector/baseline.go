@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,7 +32,7 @@ func BaselineFingerprints(r *ScanResult) []string {
 		if skip[p.Category] {
 			continue
 		}
-		set["PERSIST|"+p.Category+"|"+p.Name+"|"+p.Command] = true
+		set[stableBaselineFingerprint("PERSIST|"+p.Category+"|"+p.Name+"|"+p.Command)] = true
 	}
 	for _, c := range r.Connections {
 		if strings.Contains(strings.ToUpper(c.Status), "LISTEN") {
@@ -48,26 +49,43 @@ func BaselineFingerprints(r *ScanResult) []string {
 
 var baselineField = strings.NewReplacer("%", "%25", "|", "%7C", "\r", "%0D", "\n", "%0A")
 
+const ebpfPersistencePrefix = "PERSIST|eBPF|"
+
+var ebpfProgramFingerprint = regexp.MustCompile(`^PERSIST\|eBPF\|程序 [0-9]+\|id=[0-9]+ (type=\S+ name="(?:[^"\\]|\\.)*" tag="(?:[^"\\]|\\.)*"(?: uid=-?[0-9]+)?(?: gpl=(?:true|false))?)(?: pids=(?s:.*))?$`)
+
+func stableBaselineFingerprint(fp string) string {
+	if strings.HasPrefix(fp, ebpfPersistencePrefix) {
+		if match := ebpfProgramFingerprint.FindStringSubmatch(fp); match != nil {
+			return ebpfPersistencePrefix + "程序|" + match[1]
+		}
+	}
+	return fp
+}
+
+func baselineFingerprintSet(lines []string) (ordered []string, set map[string]bool) {
+	set = make(map[string]bool, len(lines))
+	for _, line := range lines {
+		fp := stableBaselineFingerprint(line)
+		if fp != "" && !set[fp] {
+			set[fp] = true
+			ordered = append(ordered, fp)
+		}
+	}
+	return ordered, set
+}
+
 // DiffBaseline 比较基线与当前指纹：返回新增(added)与消失(removed)项。
 // 新增项尤其值得警惕——往往是入侵后多出来的账号/持久化/监听端口。
 func DiffBaseline(old, cur []string) (added, removed []string) {
-	om := map[string]bool{}
-	for _, s := range old {
-		if s != "" {
-			om[s] = true
-		}
-	}
-	cm := map[string]bool{}
-	for _, s := range cur {
-		cm[s] = true
-	}
+	old, om := baselineFingerprintSet(old)
+	cur, cm := baselineFingerprintSet(cur)
 	for _, s := range cur {
 		if !om[s] {
 			added = append(added, s)
 		}
 	}
 	for _, s := range old {
-		if s != "" && !cm[s] {
+		if !cm[s] {
 			removed = append(removed, s)
 		}
 	}
