@@ -143,6 +143,30 @@ func TestADTriageFindings(t *testing.T) {
 	}
 }
 
+func TestADAttributeSpecificWriteGrants(t *testing.T) {
+	const attribute = "ea1dddc4-60ff-416e-8cc0-17cee534bce7"
+	writer := adACE{SID: "S-1-5-11", Rights: 0x20, Allow: true, ObjectType: attribute}
+	denied := adACE{SID: "S-1-1-0", Rights: 0x20, ObjectType: attribute}
+	reader := adACE{SID: adTestDomain + "-513", Rights: 0x10, Allow: true, ObjectType: attribute}
+	acl := []adACE{writer, denied, reader}
+	snap := adSnapshot{
+		DomainSID: adTestDomain,
+		Holder:    acl,
+		GPOs:      []adGPO{{Name: "Writable GPO", ACL: acl}},
+		Templates: []adTemplate{{Name: "Writable template", ACL: acl}},
+	}
+	want := map[string]bool{"AdminSDHolder ACL": true, "Writable GPO": true, "Writable template": true}
+	for _, item := range adTestFindings(t, snap) {
+		if !want[item.Name] {
+			t.Errorf("unexpected finding: %+v", item)
+		}
+		delete(want, item.Name)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing findings: %v", want)
+	}
+}
+
 func TestADGPOFindings(t *testing.T) {
 	const domain = "DC=example,DC=test"
 	const base = ",CN=Policies,CN=System," + domain
