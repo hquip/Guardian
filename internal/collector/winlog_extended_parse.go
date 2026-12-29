@@ -150,6 +150,10 @@ func winExtSuspiciousCommand(command string) bool {
 func winExtEventFinding(e winExtEvent) winExtFinding {
 	d := e.Data
 	switch e.Channel {
+	case winExtLSM:
+		if address := strings.TrimSpace(d["Address"]); address == "" || strings.EqualFold(address, "LOCAL") {
+			return winExtFinding{}
+		}
 	case "Security":
 		switch e.ID {
 		case 4624:

@@ -40,7 +40,7 @@ func TestScoreWinExtEventsSecurity(t *testing.T) {
 func TestScoreWinExtEventsChannels(t *testing.T) {
 	for channel, records := range winExtFindings {
 		for id, want := range records {
-			items := scoreWinExtEvents([]winExtEvent{{Channel: channel, ID: id}})
+			items := scoreWinExtEvents([]winExtEvent{{Channel: channel, ID: id, Data: map[string]string{"Address": "192.0.2.1"}}})
 			if len(items) != 1 || items[0].Category != want.category || items[0].RiskScore != want.score {
 				t.Errorf("%s %d: got %#v", channel, id, items)
 			}
@@ -65,6 +65,18 @@ func TestScoreWinExtEventsChannels(t *testing.T) {
 	}
 	if len(scoreWinExtEvents(nil)) != 0 {
 		t.Fatal("empty input produced findings")
+	}
+}
+
+func TestWinExtLSMRequiresRemoteAddress(t *testing.T) {
+	for id := 21; id <= 25; id++ {
+		for _, address := range []string{"LOCAL", " local ", "", " \t", "192.0.2.1", "2001:db8::1"} {
+			out := scoreWinExtEvents([]winExtEvent{{Channel: winExtLSM, ID: id, Data: map[string]string{"Address": address}}})
+			remote := address == "192.0.2.1" || address == "2001:db8::1"
+			if (len(out) == 1) != remote {
+				t.Errorf("event %d with address %q: got %#v, want RDP finding %t", id, address, out, remote)
+			}
+		}
 	}
 }
 
