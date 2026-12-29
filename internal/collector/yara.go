@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"bytes"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -18,7 +19,16 @@ type ScanRule struct {
 	Strings   []string // 小写明文子串
 	Hexes     [][]byte // 字节序列
 	Regexps   []*regexp.Regexp
+	diskType  ruleDiskType
 }
+
+type ruleDiskType uint8
+
+const (
+	ruleDiskAny ruleDiskType = iota
+	ruleDiskBinary
+	ruleDiskScript
+)
 
 const (
 	ruleScanMaxFileSize = 4 * 1024 * 1024
@@ -45,7 +55,18 @@ func allRules() []ScanRule {
 	return append(out, extraRules...)
 }
 
-func builtinRules() []ScanRule { return parseRules(builtinRulesText) }
+func builtinRules() []ScanRule {
+	rules := parseRules(builtinRulesText)
+	for i := range rules {
+		switch rules[i].Name {
+		case "Mimikatz", "Meterpreter":
+			rules[i].diskType = ruleDiskBinary
+		case "Linux_Reverse_Shell":
+			rules[i].diskType = ruleDiskScript
+		}
+	}
+	return rules
+}
 
 // parseRules 解析简化规则格式（每条规则一个块）：
 //
@@ -209,6 +230,23 @@ func matchRule(content []byte, low string, r ScanRule) (int, []string) {
 	return hits, what
 }
 
+func matchDiskRule(content []byte, low, ext string, r ScanRule) (int, []string) {
+	if !ruleAppliesToExt(r, ext) {
+		return 0, nil
+	}
+	switch r.diskType {
+	case ruleDiskBinary:
+		if !bytes.HasPrefix(content, []byte("MZ")) && !bytes.HasPrefix(content, []byte("\x7fELF")) {
+			return 0, nil
+		}
+	case ruleDiskScript:
+		if !timelineScriptExt[ext] && !obfScriptExt[ext] && !bytes.HasPrefix(content, []byte("#!")) {
+			return 0, nil
+		}
+	}
+	return matchRule(content, low, r)
+}
+
 // CollectRuleHits 用规则集扫描落地目录中的脚本 / 可执行文件，命中阈值即上报。
 func CollectRuleHits(rules []ScanRule) []RuleHitItem {
 	if len(rules) == 0 {
@@ -249,10 +287,7 @@ func CollectRuleHits(rules []ScanRule) []RuleHitItem {
 			}
 			low := strings.ToLower(string(content))
 			for _, r := range rules {
-				if !ruleAppliesToExt(r, ext) {
-					continue
-				}
-				if h, what := matchRule(content, low, r); h >= r.Threshold {
+				if h, what := matchDiskRule(content, low, ext, r); h >= r.Threshold {
 					seen[path] = true
 					item := RuleHitItem{Rule: r.Name, Family: r.Family, Path: path, Matched: strings.Join(what, ", ")}
 					var ra riskAccumulator
