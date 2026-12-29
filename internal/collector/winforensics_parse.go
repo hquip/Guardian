@@ -904,6 +904,35 @@ func mftRecordFinding(info MFTRecordInfo) (ExecArtifactItem, bool) {
 	return it, it.RiskLevel != RiskInfo
 }
 
+type mftVolumeScan struct {
+	items   []ExecArtifactItem
+	live    map[uint64]int
+	scanned uint64
+}
+
+func (s *mftVolumeScan) addFinding(info MFTRecordInfo, sequence uint16) {
+	item, ok := mftRecordFinding(info)
+	if !ok {
+		return
+	}
+	item.Detail = fmt.Sprintf("FILE #%d；%s", s.scanned, item.Detail)
+	if info.InUse {
+		if s.live == nil {
+			s.live = make(map[uint64]int)
+		}
+		s.live[uint64(sequence)<<48|s.scanned] = len(s.items)
+	}
+	s.items = append(s.items, item)
+}
+
+func (s *mftVolumeScan) enrichFinding(index uint64, path string) bool {
+	pos, ok := s.live[index]
+	if ok {
+		s.items[pos].Detail = path + "；" + s.items[pos].Detail
+	}
+	return ok
+}
+
 type mftRun struct{ lcn, clusters int64 }
 
 func mftDataRuns(record []byte, totalClusters int64) []mftRun {

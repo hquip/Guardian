@@ -393,6 +393,35 @@ func TestMFT(t *testing.T) {
 	}
 }
 
+func TestMFTVolumeFindingEnrichment(t *testing.T) {
+	const path = `C:\Windows\Temp\sample.exe`
+	const sequence = 3
+	scan := mftVolumeScan{scanned: 42}
+	record, _ := testMFTRecord("sample.exe", 1)
+	info, ok := ParseMFTRecord(record)
+	if !ok || scan.enrichFinding(sequence<<48|42, path) {
+		t.Fatal("empty volume findings should not match a sampled path")
+	}
+	scan.addFinding(info, sequence)
+	if len(scan.items) != 1 {
+		t.Fatalf("expected one volume finding before enrichment: %+v", scan.items)
+	}
+	original := scan.items[0].Detail
+	if scan.enrichFinding((sequence+1)<<48|42, path) {
+		t.Fatal("a newer occupant of the same MFT slot must not enrich an older finding")
+	}
+	if !scan.enrichFinding(sequence<<48|42, path) || len(scan.items) != 1 ||
+		scan.items[0].Name != "sample.exe" || scan.items[0].Detail != path+"；"+original {
+		t.Fatalf("expected one finding with the full path and original evidence: %+v", scan.items)
+	}
+	info.InUse = false
+	scan.scanned++
+	scan.addFinding(info, sequence)
+	if scan.enrichFinding(sequence<<48|43, path) || len(scan.items) != 2 {
+		t.Fatalf("deleted record must not be associated with a live file path: %+v", scan.items)
+	}
+}
+
 func TestMFTDeletedRecords(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

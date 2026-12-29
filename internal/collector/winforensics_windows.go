@@ -367,16 +367,16 @@ func readMFTFileRecord(volume windows.Handle, index uint64, buf []byte) ([]byte,
 	return buf[12 : 12+winLE.Uint32(buf[8:])], nil
 }
 
-func collectMFTVolume(src SourceScope, path string, volume windows.Handle) ([]ExecArtifactItem, uint64) {
+func collectMFTVolume(src SourceScope, path string, volume windows.Handle) mftVolumeScan {
 	var data [96]byte
 	var n uint32
 	if err := windows.DeviceIoControl(volume, windows.FSCTL_GET_NTFS_VOLUME_DATA, nil, 0, &data[0], uint32(len(data)), &n, nil); err != nil {
 		recordWinArtifactError(src, path, err)
-		return nil, 0
+		return mftVolumeScan{}
 	}
 	if n < uint32(len(data)) {
 		src.HitLimit(path, 0, "NTFS 卷信息不完整")
-		return nil, 0
+		return mftVolumeScan{}
 	}
 	sector, cluster, record := int64(winLE.Uint32(data[40:])), int64(winLE.Uint32(data[44:])), int64(winLE.Uint32(data[48:]))
 	clusters, length, firstLCN := int64(winLE.Uint64(data[16:])), int64(winLE.Uint64(data[56:])), int64(winLE.Uint64(data[64:]))
@@ -384,17 +384,17 @@ func collectMFTVolume(src SourceScope, path string, volume windows.Handle) ([]Ex
 		record < sector || record > 64<<10 || record&(record-1) != 0 || clusters <= 0 || clusters > (1<<63-1)/cluster ||
 		length <= 0 || length > clusters*cluster || length%record != 0 {
 		src.HitLimit(path, 0, "NTFS 卷或 FILE 记录大小无效")
-		return nil, 0
+		return mftVolumeScan{}
 	}
 	base, err := readMFTFileRecord(volume, 0, make([]byte, record+16))
 	if err != nil {
 		recordWinArtifactError(src, path, err)
-		return nil, 0
+		return mftVolumeScan{}
 	}
 	runs := mftDataRuns(base, clusters)
 	if len(runs) == 0 || runs[0].lcn != firstLCN {
 		src.HitLimit(path, 0, "无法定位 $MFT 数据区")
-		return nil, 0
+		return mftVolumeScan{}
 	}
 	// FSCTL_GET_NTFS_FILE_RECORD skips free slots; read mapped clusters to examine deleted records.
 	const byteBudget = 64 << 20
@@ -404,8 +404,7 @@ func collectMFTVolume(src SourceScope, path string, volume windows.Handle) ([]Ex
 	skip := int64(-uintptr(unsafe.Pointer(&buf[0])) & (alignment - 1))
 	buf = buf[skip : skip+block]
 	var tail []byte
-	var out []ExecArtifactItem
-	var scanned uint64
+	var scan mftVolumeScan
 	left := min(length, byteBudget)
 	deadline := time.Now().Add(15 * time.Second)
 runsLoop:
@@ -416,17 +415,17 @@ runsLoop:
 			}
 			if _, err := windows.Seek(volume, offset, io.SeekStart); err != nil {
 				recordWinArtifactError(src, path, err)
-				return out, scanned
+				return scan
 			}
 			size := min(block, end-offset, (left+cluster-1)&^(cluster-1))
 			got, err := windows.Read(volume, buf[:size])
 			if err != nil {
 				recordWinArtifactError(src, path, err)
-				return out, scanned
+				return scan
 			}
 			if int64(got) != size {
-				src.HitLimit(path, int(scanned), "$MFT 数据区读取不完整")
-				return out, scanned
+				src.HitLimit(path, int(scan.scanned), "$MFT 数据区读取不完整")
+				return scan
 			}
 			consumed := min(left, size)
 			b := buf[:consumed]
@@ -435,12 +434,9 @@ runsLoop:
 			}
 			for int64(len(b)) >= record {
 				if info, ok := parseMFTRecord(b[:record], true); ok {
-					if it, ok := mftRecordFinding(info); ok {
-						it.Detail = fmt.Sprintf("FILE #%d；%s", scanned, it.Detail)
-						out = append(out, it)
-					}
+					scan.addFinding(info, winLE.Uint16(b[16:]))
 				}
-				scanned++
+				scan.scanned++
 				b = b[record:]
 			}
 			tail = append(tail[:0], b...)
@@ -448,12 +444,12 @@ runsLoop:
 			offset += size
 		}
 	}
-	if scanned < uint64(length/record) {
-		src.HitLimit(path, int(scanned), "$MFT 卷扫描达到读取或时间上限，或基础记录未映射全部数据区")
+	if scan.scanned < uint64(length/record) {
+		src.HitLimit(path, int(scan.scanned), "$MFT 卷扫描达到读取或时间上限，或基础记录未映射全部数据区")
 	} else {
-		src.Read(path, int(scanned), "$MFT 卷 FILE 记录槽位（包括空闲槽位）")
+		src.Read(path, int(scan.scanned), "$MFT 卷 FILE 记录槽位（包括空闲槽位）")
 	}
-	return out, scanned
+	return scan
 }
 
 func collectMFTCheck() []ExecArtifactItem {
@@ -465,13 +461,13 @@ func collectMFTCheck() []ExecArtifactItem {
 		return nil
 	}
 	defer windows.CloseHandle(volume)
-	out, scanned := collectMFTVolume(src, path, volume)
+	result := collectMFTVolume(src, path, volume)
 	buf := make([]byte, (64<<10)+16)
 	var volumeSerial uint32
 	root := windows.StringToUTF16(windowsForensicsDrive() + `\`)
 	if err := windows.GetVolumeInformation(&root[0], nil, 0, &volumeSerial, nil, nil, nil, 0); err != nil {
 		recordWinArtifactError(src, path, err)
-		return out
+		return result.items
 	}
 	seen := map[uint64]bool{}
 	scan := func(dir string) {
@@ -493,10 +489,16 @@ func collectMFTCheck() []ExecArtifactItem {
 				return 0, nil
 			}
 			index := uint64(meta.FileIndexHigh)<<32 | uint64(meta.FileIndexLow)
-			if index&mftFileIndexMask < scanned || seen[index] {
+			if seen[index] {
 				return 0, nil
 			}
 			seen[index] = true
+			if result.enrichFinding(index, path) {
+				return 1, nil
+			}
+			if index&mftFileIndexMask < result.scanned {
+				return 0, nil
+			}
 			raw, err := readMFTFileRecord(volume, index, buf)
 			if err != nil {
 				return 0, err
@@ -507,7 +509,7 @@ func collectMFTCheck() []ExecArtifactItem {
 			}
 			if it, ok := DetectMFTTimestomp(info); ok {
 				it.Detail = fmt.Sprintf("%s；%s", path, it.Detail)
-				out = append(out, it)
+				result.items = append(result.items, it)
 			}
 			return 1, nil
 		})
@@ -520,5 +522,5 @@ func collectMFTCheck() []ExecArtifactItem {
 			scan(filepath.Join(user, `AppData\Local\Temp`))
 		}
 	}
-	return out
+	return result.items
 }
