@@ -1,0 +1,353 @@
+package collector
+
+import (
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+)
+
+var mssqlLogSignals = []dbSignal{
+	dbSig(`\bxp_cmdshell\b`, "xp_cmdshell", 55),
+	dbSig(`\bclr enabled\b`, "CLR 安全配置变动", 40),
+	dbSig(`\bsp_oacreate\b|\bole automation procedures\b`, "OLE Automation", 50),
+	dbSig(`\b(?:sql\s*server\s*agent|sqlagent|job(?:\s+step)?)[^\n]{0,350}\b(?:cmdexec|powershell|xp_cmdshell|sp_oacreate)\b`, "SQL Agent 高风险作业", 60),
+}
+
+var mssqlAuthFailure = regexp.MustCompile(`(?im)^.*\blogin failed for user\b`)
+
+func collectMSSQLCompromise(src SourceScope) []PersistenceItem {
+	d := dbCheck{src: src, engine: "MSSQL"}
+	d.mssqlFiles(
+		dbPaths([]string{"/var/opt/mssql/mssql.conf", "/etc/mssql/mssql.conf"}, []string{"ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL/mssql.conf"}),
+		dbPaths([]string{"/var/opt/mssql/log/errorlog", "/var/opt/mssql/log/errorlog.[1-3]", "/var/opt/mssql/log/sqlagent.out"},
+			[]string{"ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL/Log/ERRORLOG", "ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL/Log/ERRORLOG.[1-3]", "ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL/Log/SQLAGENT.OUT"}),
+	)
+	d.mssqlRuntime()
+	return d.items
+}
+
+func (d *dbCheck) mssqlFiles(configs, logs []string) {
+	for _, path := range d.paths(configs) {
+		content, ok := d.read(path, dbConfigLimit, false)
+		if !ok {
+			continue
+		}
+		cfg := dbKeyValues(content, false)
+		if log := cfg["errorlogfile"]; log != "" {
+			logs = append(logs, dbLogPath(filepath.Dir(path), log))
+		}
+		if dbWildcard(cfg["ipaddress"]) {
+			d.finding(path, "监听全部地址", "配置显式允许监听全部网络接口，需核查访问控制", 30)
+		}
+		if mssqlAgentEnabled(content) {
+			d.finding(path, "启用 SQL Agent", "已启用作业代理，需核验作业定义及执行身份", 15)
+		}
+	}
+	d.logs(logs, mssqlLogSignals, mssqlAuthFailure)
+}
+
+func mssqlAgentEnabled(content string) bool {
+	agent := false
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") {
+			section, _, _ := strings.Cut(line[1:], "]")
+			agent = strings.EqualFold(section, "sqlagent")
+		}
+		if key, value, ok := strings.Cut(line, "="); agent && ok && strings.EqualFold(strings.TrimSpace(key), "enabled") {
+			return containsDBValue([]string{"true", "1"}, strings.ToLower(dbSetting(value)))
+		}
+	}
+	return false
+}
+
+func (d *dbCheck) mssqlRuntime() {
+	queries := []struct {
+		name, sql, reason string
+		score             int
+	}{
+		{"xp_cmdshell", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'xp_' + 'cmdshell' AND value_in_use = 1", "实例启用了操作系统命令执行功能", 65},
+		{"CLR", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'clr ' + 'enabled' AND value_in_use = 1", "实例启用了用户 CLR 代码执行", 40},
+		{"OLE Automation", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'Ole Automation ' + 'Procedures' AND value_in_use = 1", "实例启用了 OLE 自动化过程", 50},
+		{"CLR Assemblies", "SELECT COUNT(*) FROM sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (2,3)", "当前数据库存在 EXTERNAL_ACCESS 或 UNSAFE 用户程序集", 60},
+		{"SQL Agent Jobs", "SELECT COUNT(*) FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps s ON s.job_id = j.job_id WHERE s.subsystem IN ('Cmd'+'Exec','Power'+'Shell','Active'+'Scripting') OR LOWER(s.command) LIKE '%xp_'+'cmdshell%' OR LOWER(s.command) LIKE '%sp_'+'oacreate%'", "作业步骤存在命令执行子系统或高风险过程调用", 60},
+	}
+	for _, q := range queries {
+		source := "sqlcmd: " + q.name
+		args := []string{"-S", "tcp:127.0.0.1", "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + q.sql}
+		if output, ok := d.cli(source, []string{"sqlcmd"}, args, []string{"SQLCMD"}); ok {
+			d.countFinding(source, q.name, q.reason, q.score, output)
+		}
+	}
+}
+
+var pgLogSignals = []dbSignal{
+	dbSig(`\bcopy\b[^;]{0,500}\b(?:to|from)\s+program\b`, "COPY … PROGRAM", 65),
+	dbSig(`\blanguage\s+["']?c\b`, "C 语言函数", 50),
+	dbSig(`\blo_(?:import|export)\s*\(`, "大对象文件访问", 45),
+	dbSig(`\bpg_execute_server_program\b`, "涉及服务端程序执行角色", 55),
+}
+
+var pgAuthFailure = regexp.MustCompile(`(?im)^.*\b(?:password authentication failed|no pg_hba\.conf entry|authentication failed for user)\b`)
+var pgSuspiciousCommand = regexp.MustCompile(`(?i)(?:/(?:var/)?tmp/|/dev/shm/|\b(?:sh|bash|powershell|cmd\.exe|curl|wget|nc|python[23]?|perl)\b|[|;])`)
+
+func collectPostgresCompromise(src SourceScope) []PersistenceItem {
+	d := dbCheck{src: src, engine: "PostgreSQL"}
+	d.pgFiles(
+		append(dbEnvPaths("PGDATA", "postgresql.conf"), dbPaths([]string{"/etc/postgresql/*/*/postgresql.conf", "/var/lib/pgsql/data/postgresql.conf", "/var/lib/pgsql/*/data/postgresql.conf", "/var/lib/postgresql/*/*/postgresql.conf"},
+			[]string{"ProgramFiles/PostgreSQL/*/data/postgresql.conf"})...),
+		append(dbEnvPaths("PGDATA", "pg_hba.conf"), dbPaths([]string{"/etc/postgresql/*/*/pg_hba.conf", "/var/lib/pgsql/data/pg_hba.conf", "/var/lib/pgsql/*/data/pg_hba.conf", "/var/lib/postgresql/*/*/pg_hba.conf"},
+			[]string{"ProgramFiles/PostgreSQL/*/data/pg_hba.conf"})...),
+		append(dbEnvPaths("PGDATA", "log/*.log"), dbPaths([]string{"/var/log/postgresql/*.log", "/var/lib/pgsql/data/log/*.log", "/var/lib/pgsql/*/data/log/*.log"},
+			[]string{"ProgramFiles/PostgreSQL/*/data/log/*.log"})...),
+	)
+	d.pgRuntime()
+	return d.items
+}
+
+func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
+	for _, path := range d.paths(configs) {
+		text, ok := d.read(path, dbConfigLimit, false)
+		if !ok {
+			continue
+		}
+		cfg := dbKeyValues(text, false)
+		dir := cfg["data_directory"]
+		if dir == "" {
+			dir = filepath.Dir(path)
+		}
+		if value := cfg["hba_file"]; value != "" {
+			hbas = append(hbas, dbLogPath(dir, value))
+		}
+		if value := cfg["log_directory"]; value != "" {
+			logs = append(logs, filepath.Join(dbLogPath(dir, value), "*.log"), filepath.Join(dbLogPath(dir, value), "*.csv"))
+		}
+		if dbWildcard(cfg["listen_addresses"]) {
+			d.finding(path, "监听全部地址", "listen_addresses 允许监听全部网络接口", 30)
+		}
+		for _, library := range strings.Split(cfg["shared_preload_libraries"], ",") {
+			name := strings.Trim(strings.TrimSpace(library), `"'`)
+			if name != "" && !containsDBValue(strings.Fields("auto_explain pg_stat_statements pg_cron pg_hint_plan pg_prewarm pgaudit timescaledb citus"), name) {
+				d.finding(path, "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
+				break
+			}
+		}
+		for _, key := range []string{"archive_command", "restore_command"} {
+			if pgSuspiciousCommand.MatchString(cfg[key]) {
+				d.finding(path, "异常 "+key, "归档或恢复命令包含脚本执行、联网或临时目录特征", 45)
+			}
+		}
+	}
+	for _, path := range d.paths(hbas) {
+		if text, ok := d.read(path, dbConfigLimit, false); ok {
+			d.pgHBA(path, text)
+		}
+	}
+	d.logs(logs, pgLogSignals, pgAuthFailure)
+}
+
+var pgHBAField = regexp.MustCompile(`(?:"(?:[^"]|"")*"|[^\s"#])+`)
+
+func (d *dbCheck) pgHBA(path, text string) {
+	trust, broad := false, false
+	for _, line := range strings.Split(text, "\n") {
+		fields := pgHBAField.FindAllString(dbSetting(line), -1)
+		if len(fields) < 5 || !containsDBValue(strings.Fields("host hostssl hostnossl hostgssenc hostnogssenc"), fields[0]) {
+			continue
+		}
+		address, method := fields[3], fields[4]
+		network, err := netip.ParsePrefix(address)
+		open := address == "all" || err == nil && network.Bits() == 0
+		if len(fields) >= 6 {
+			_, ipErr := netip.ParseAddr(address)
+			if mask, maskErr := netip.ParseAddr(fields[4]); ipErr == nil && maskErr == nil {
+				open = mask.IsUnspecified()
+				method = fields[5]
+			}
+		}
+		trust = trust || method == "trust"
+		broad = broad || open && method != "reject"
+	}
+	if trust {
+		d.finding(path, "pg_hba.conf 远程 trust", "主机连接允许无需认证的 trust 模式", 70)
+	}
+	if broad {
+		d.finding(path, "pg_hba.conf 允许全部地址", "存在匹配全部客户端地址的允许规则，需核验规则顺序及访问边界", 40)
+	}
+}
+
+func (d *dbCheck) pgRuntime() {
+	queries := []struct {
+		name, sql, reason string
+		score             int
+	}{
+		{"C 语言函数", "SELECT COUNT(*) FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang JOIN pg_namespace n ON n.oid = p.pronamespace WHERE l.lanname = 'c' AND n.nspname NOT IN ('pg_catalog','information_schema') AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')", "当前数据库存在非内置且不属于扩展的 C 语言函数", 65},
+		{"非标准扩展", "SELECT COUNT(*) FROM pg_extension WHERE extname NOT IN ('plpgsql','pg_stat_statements','pgaudit','pgcrypto','uuid-ossp','hstore','postgis','citext','btree_gin','btree_gist','pg_trgm','unaccent','pg_cron')", "当前数据库存在未识别的扩展，需核验来源", 35},
+		{"超级用户", "SELECT COUNT(*) FROM pg_roles WHERE rolsuper AND rolcanlogin AND rolname <> 'postgres'", "除默认账号外存在具备登录权限的超级用户", 45},
+	}
+	for _, q := range queries {
+		source := "psql: " + q.name
+		args := []string{"-X", "-w", "-A", "-t", "-q", "-d", "postgres", "-c", q.sql}
+		if runtime.GOOS == "windows" {
+			args = append(args, "-h", "127.0.0.1")
+		}
+		if output, ok := d.cli(source, []string{"psql"}, args, []string{"PG"}); ok {
+			d.countFinding(source, q.name, q.reason, q.score, output)
+		}
+	}
+}
+
+var mongoLogSignals = []dbSignal{
+	dbSig(`\$where\b`, "$where", 35),
+	dbSig(`\$(?:eval|function)\b|["']eval["']\s*:`, "服务端 JavaScript", 45),
+	dbSig(`\bmapreduce\b`, "mapReduce", 30),
+}
+
+var mongoAuthFailure = regexp.MustCompile(`(?im)^.*\b(?:authentication failed|failed to authenticate|authenticationfailed|sasl authentication failed)\b`)
+
+func collectMongoCompromise(src SourceScope) []PersistenceItem {
+	d := dbCheck{src: src, engine: "MongoDB"}
+	d.mongoFiles(
+		dbPaths([]string{"/etc/mongod.conf", "/etc/mongodb.conf", "/usr/local/etc/mongod.conf"},
+			[]string{"ProgramFiles/MongoDB/Server/*/bin/mongod.cfg", "ProgramFiles/MongoDB/Server/*/bin/mongod.conf", "ProgramData/MongoDB/mongod.cfg"}),
+		dbPaths([]string{"/var/log/mongodb/mongod.log", "/var/log/mongodb/mongodb.log"},
+			[]string{"ProgramFiles/MongoDB/Server/*/log/mongod.log", "ProgramData/MongoDB/log/mongod.log"}),
+	)
+	return d.items
+}
+
+func (d *dbCheck) mongoFiles(configs, logs []string) {
+	for _, path := range d.paths(configs) {
+		text, ok := d.read(path, dbConfigLimit, false)
+		if !ok {
+			continue
+		}
+		cfg := mongoDBSettings(text)
+		if (dbWildcard(cfg["net.bindip"]) || strings.EqualFold(cfg["net.bindipall"], "true")) &&
+			!strings.EqualFold(cfg["security.authorization"], "enabled") && cfg["security.keyfile"] == "" &&
+			!strings.EqualFold(cfg["auth"], "true") {
+			d.finding(path, "疑似未授权暴露", "配置监听全部网络接口且未发现已启用的鉴权设置", 70)
+		}
+		if log := cfg["systemlog.path"]; log != "" {
+			logs = append(logs, dbLogPath(filepath.Dir(path), log))
+		}
+	}
+	d.logs(logs, mongoLogSignals, mongoAuthFailure)
+}
+
+func mongoDBSettings(text string) map[string]string {
+	cfg := make(map[string]string)
+	section := ""
+	for _, line := range strings.Split(strings.TrimPrefix(text, "\ufeff"), "\n") {
+		value := dbSetting(line)
+		if value == "" {
+			continue
+		}
+		if legacy := mongoLegacySetting(value); legacy != "" {
+			section = ""
+			_, v, _ := strings.Cut(value, "=")
+			cfg[legacy] = dbSetting(v)
+			continue
+		}
+		key, setting, ok := strings.Cut(value, ":")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		setting = dbSetting(setting)
+		if len(line) == len(strings.TrimLeft(line, " \t")) {
+			section = key
+			if flow := strings.TrimSpace(setting); strings.HasPrefix(flow, "{") && strings.HasSuffix(flow, "}") {
+				for _, field := range strings.Split(flow[1:len(flow)-1], ",") {
+					if k, v, ok := strings.Cut(field, ":"); ok {
+						cfg[section+"."+strings.ToLower(dbSetting(k))] = dbSetting(v)
+					}
+				}
+			}
+		} else if section != "" {
+			cfg[section+"."+key] = setting
+		}
+	}
+	return cfg
+}
+
+func mongoLegacySetting(line string) string {
+	key, _, ok := strings.Cut(line, "=")
+	if !ok {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "bind_ip":
+		return "net.bindip"
+	case "logpath":
+		return "systemlog.path"
+	case "auth":
+		return "auth"
+	default:
+		return ""
+	}
+}
+
+var oracleLogSignals = []dbSignal{
+	dbSig(`\bdbms_scheduler\b`, "DBMS_SCHEDULER", 40),
+	dbSig(`\butl_file\b`, "UTL_FILE", 40),
+	dbSig(`\butl_http\b`, "UTL_HTTP", 35),
+	dbSig(`\bdbms_java\b|\bjava\s+source\b`, "Oracle JVM 操作", 45),
+	dbSig(`\bgrant\s+dba\b`, "GRANT DBA", 55),
+}
+
+var oracleAuthFailure = regexp.MustCompile(`(?im)^.*\bora-01017\b`)
+var oracleAdminRestricted = regexp.MustCompile(`(?im)^\s*admin_restrictions(?:_[a-z0-9_$#.-]+)?\s*=\s*["']?off\b`)
+var oracleAdminEnabled = regexp.MustCompile(`(?im)^\s*admin_restrictions(?:_[a-z0-9_$#.-]+)?\s*=\s*["']?on\b`)
+var oracleExternalAuth = regexp.MustCompile(`(?im)^\s*sqlnet\.authentication_services\s*=\s*\([^)]*\b(all|nts)\b[^)]*\)`)
+var oracleLogDir = regexp.MustCompile(`(?im)^\s*(?:log_directory|audit_file_dest)(?:_[a-z0-9_$#.-]+)?\s*=\s*([^\r\n]+)`)
+
+func collectOracleCompromise(src SourceScope) []PersistenceItem {
+	d := dbCheck{src: src, engine: "Oracle"}
+	configs := dbPaths([]string{"/etc/oracle/listener.ora", "/etc/oracle/sqlnet.ora", "/opt/oracle/product/*/*/network/admin/*.ora", "/u01/app/oracle/product/*/*/network/admin/*.ora"},
+		[]string{"SystemDrive/app/*/product/*/*/network/admin/*.ora", "ProgramFiles/Oracle/*/network/admin/*.ora"})
+	logs := dbPaths([]string{"/opt/oracle/diag/rdbms/*/*/trace/alert*.log", "/opt/oracle/diag/tnslsnr/*/*/trace/*.log", "/opt/oracle/admin/*/adump/*.aud", "/u01/app/oracle/diag/rdbms/*/*/trace/alert*.log", "/u01/app/oracle/diag/tnslsnr/*/*/trace/*.log", "/u01/app/oracle/admin/*/adump/*.aud"},
+		[]string{"SystemDrive/app/*/diag/rdbms/*/*/trace/alert*.log", "SystemDrive/app/*/diag/tnslsnr/*/*/trace/*.log", "SystemDrive/app/*/admin/*/adump/*.aud"})
+	for _, hints := range []struct {
+		env     string
+		configs []string
+		logs    []string
+	}{
+		{"TNS_ADMIN", []string{"listener.ora", "sqlnet.ora"}, nil},
+		{"ORACLE_HOME", []string{"network/admin/listener.ora", "network/admin/sqlnet.ora"}, []string{"network/log/listener.log", "rdbms/audit/*.aud"}},
+		{"ORACLE_BASE", nil, []string{"diag/rdbms/*/*/trace/alert*.log", "diag/tnslsnr/*/*/trace/*.log", "admin/*/adump/*.aud"}},
+	} {
+		configs = append(configs, dbEnvPaths(hints.env, hints.configs...)...)
+		logs = append(logs, dbEnvPaths(hints.env, hints.logs...)...)
+	}
+	d.oracleFiles(configs, logs)
+	return d.items
+}
+
+func (d *dbCheck) oracleFiles(configs, logs []string) {
+	for _, path := range d.paths(configs) {
+		base := strings.ToLower(filepath.Base(path))
+		if base != "listener.ora" && base != "sqlnet.ora" {
+			continue
+		}
+		text, ok := d.read(path, dbConfigLimit, false)
+		if !ok {
+			continue
+		}
+		if base == "listener.ora" && (oracleAdminRestricted.MatchString(text) ||
+			strings.Contains(strings.ToUpper(text), "(DESCRIPTION") && !oracleAdminEnabled.MatchString(text)) {
+			d.finding(path, "监听器管理限制未开启", "未发现监听器启用 ADMIN_RESTRICTIONS，需核查运行时管理权限", 40)
+		}
+		if match := oracleExternalAuth.FindStringSubmatch(text); base == "sqlnet.ora" && match != nil {
+			d.finding(path, "启用外部认证服务", "SQLNET.AUTHENTICATION_SERVICES 允许外部认证，需核对配置是否符合预期", 25)
+		}
+		for _, match := range oracleLogDir.FindAllStringSubmatch(text, -1) {
+			if dir := dbSetting(match[1]); dir != "" {
+				logs = append(logs, filepath.Join(dbLogPath(filepath.Dir(path), dir), "*.log"), filepath.Join(dbLogPath(filepath.Dir(path), dir), "*.aud"))
+			}
+		}
+	}
+	d.logs(logs, oracleLogSignals, oracleAuthFailure)
+}

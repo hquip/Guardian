@@ -1,0 +1,272 @@
+package collector
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+const dbFixtureSecret = "fixture-private-password"
+
+func dbFixture(t *testing.T, path, contents string) string {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func dbCheckFixture(t *testing.T, name string, check func(*dbCheck)) ([]PersistenceItem, []SourceStatus) {
+	t.Helper()
+	tracker := NewSourceTracker()
+	var items []PersistenceItem
+	WithSourceTracker(tracker, func() {
+		d := dbCheck{src: SourceFor(DimPersistence, dbCompromisePart), engine: name}
+		check(&d)
+		items = d.items
+	})
+	status := tracker.List()
+	encoded, err := json.Marshal(struct {
+		Items  []PersistenceItem
+		Status []SourceStatus
+	}{items, status})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), dbFixtureSecret) {
+		t.Fatal("database collection exposed sensitive fixture data")
+	}
+	for _, s := range status {
+		if !s.Valid() || s.Part != dbCompromisePart || s.Dimension != DimPersistence {
+			t.Fatalf("incorrect source status: %+v", s)
+		}
+	}
+	return items, status
+}
+
+func dbAssertFindings(t *testing.T, items []PersistenceItem, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		var found bool
+		for _, item := range items {
+			if strings.HasSuffix(item.Name, " "+name) && item.RiskScore > 0 && item.Location != "" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing %q in %+v", name, items)
+		}
+	}
+}
+
+func dbAssertState(t *testing.T, statuses []SourceStatus, name string, state SourceState) {
+	t.Helper()
+	n := 0
+	for _, s := range statuses {
+		if s.Source == name {
+			if s.Status != state {
+				t.Errorf("source %q: got %q, want %q", name, s.Status, state)
+			}
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("source %q: got %d status records, want 1", name, n)
+	}
+}
+
+func TestDBMySQL(t *testing.T) {
+	dir := t.TempDir()
+	plugins := t.TempDir()
+	dbFixture(t, filepath.Join(plugins, "lib_mysqludf_sys.so"), "")
+	dbFixture(t, filepath.Join(plugins, "other.dll"), "")
+	dbFixture(t, filepath.Join(plugins, "semisync_source.so"), "")
+	config := dbFixture(t, filepath.Join(dir, "my.cnf"), "[client]\npassword="+dbFixtureSecret+
+		"\n[mysqld]\nsecure-file-priv=\"\" # unset\nbind-address=0.0.0.0\ndatadir="+dir+"\nplugin-dir="+plugins+
+		"\ngeneral-log=ON\ngeneral-log-file=general.log\nslow_query_log=1\nslow_query_log_file=queries.log\nlog-error=error.log\n")
+	general := dbFixture(t, filepath.Join(dir, "general.log"), "Query INTO OUTFILE \nQuery CREATE FUNCTION example RETURNS INTEGER\nSONAME 'example.so';\n"+
+		"Query CREATE EVENT\nQuery CREATE TRIGGER\nQuery GRANT ALL password "+dbFixtureSecret+"\n")
+	slow := dbFixture(t, filepath.Join(dir, "queries.log"), "Query INTO DUMPFILE\nQuery LOAD_FILE(example)\nQuery sys_exec(test)\n")
+	errlog := dbFixture(t, filepath.Join(dir, "error.log"), strings.Repeat("Access denied for user '"+dbFixtureSecret+"'\n", dbAuthThreshold))
+	items, statuses := dbCheckFixture(t, "MySQL", func(d *dbCheck) {
+		d.mysqlFiles([]string{config}, nil, nil)
+	})
+	dbAssertFindings(t, items, "secure_file_priv 为空", "监听全部地址", "可疑 UDF 库", "非标准插件库",
+		"INTO OUTFILE", "INTO DUMPFILE", "LOAD_FILE", "CREATE FUNCTION … SONAME", "sys_eval/sys_exec",
+		"CREATE EVENT", "CREATE TRIGGER", "GRANT ALL", "集中认证失败")
+	for _, path := range []string{config, plugins, general, slow, errlog} {
+		dbAssertState(t, statuses, path, SourceRead)
+	}
+	for _, item := range items {
+		if strings.Contains(item.Location, "semisync_source") {
+			t.Fatalf("standard plugin was flagged: %+v", item)
+		}
+	}
+}
+
+func TestDBRedis(t *testing.T) {
+	dir := t.TempDir()
+	risky := dbFixture(t, filepath.Join(dir, "redis.conf"), `bind 127.0.0.1 ::
+protected-mode no
+requirepass ""
+dir "/var/spool/cron"
+dbfilename root
+replicaof 192.0.2.1 6379
+loadmodule "/dev/shm/redis plugin.so" `+dbFixtureSecret)
+	acl := dbFixture(t, filepath.Join(dir, "users.acl"), "user default on >"+dbFixtureSecret+" ~* +@all\n")
+	safe := dbFixture(t, filepath.Join(dir, "safe.conf"), "bind 0.0.0.0\naclfile users.acl\n")
+	items, statuses := dbCheckFixture(t, "Redis", func(d *dbCheck) {
+		d.redisFiles([]string{risky, safe})
+	})
+	dbAssertFindings(t, items, "疑似未授权暴露", "异常持久化目录", "异常快照文件名", "配置了上游复制", "可疑 MODULE")
+	if len(items) != 5 {
+		t.Fatalf("expected only findings from risky config, got %+v", items)
+	}
+	dbAssertState(t, statuses, acl, SourceRead)
+}
+
+func TestDBMSSQL(t *testing.T) {
+	dir := t.TempDir()
+	config := dbFixture(t, filepath.Join(dir, "mssql.conf"),
+		"[network]\nipaddress=0.0.0.0\n[filelocation]\nerrorlogfile=ERRORLOG\n[sqlagent]\nenabled=true\n[other]\nenabled=false\n")
+	text := "xp_cmdshell\r\nclr enabled\r\nsp_OACreate\r\nSQL Server Agent job step CmdExec\r\n" +
+		strings.Repeat("Login failed for user "+dbFixtureSecret+"\r\n", dbAuthThreshold)
+	binary := []byte{0xff, 0xfe}
+	for _, unit := range utf16.Encode([]rune(text)) {
+		binary = append(binary, byte(unit), byte(unit>>8))
+	}
+	log := dbFixture(t, filepath.Join(dir, "ERRORLOG"), string(binary))
+	items, statuses := dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+		d.mssqlFiles([]string{config}, nil)
+	})
+	dbAssertFindings(t, items, "监听全部地址", "启用 SQL Agent", "xp_cmdshell", "CLR 安全配置变动", "OLE Automation", "SQL Agent 高风险作业", "集中认证失败")
+	dbAssertState(t, statuses, log, SourceRead)
+}
+
+func TestDBPostgres(t *testing.T) {
+	dir := t.TempDir()
+	config := dbFixture(t, filepath.Join(dir, "postgresql.conf"),
+		"listen_addresses = '*'\nshared_preload_libraries = 'pg_stat_statements, unidentified'\narchive_command = 'sh /tmp/file'\nrestore_command = 'curl example.test'\nhba_file = 'custom_hba'\n")
+	hba := dbFixture(t, filepath.Join(dir, "custom_hba"), "local all all trust\nhostssl \"db name\" all ::/0 trust\n")
+	log := dbFixture(t, filepath.Join(dir, "server.log"), "COPY a\n TO PROGRAM omitted\n"+
+		"LANGUAGE c\nlo_import(omitted)\nGRANT pg_execute_server_program TO test\n"+
+		strings.Repeat("password authentication failed: "+dbFixtureSecret+"\n", dbAuthThreshold))
+	items, statuses := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgFiles([]string{config}, nil, []string{log})
+	})
+	dbAssertFindings(t, items, "监听全部地址", "异常预加载库", "异常 archive_command", "异常 restore_command",
+		"pg_hba.conf 远程 trust", "pg_hba.conf 允许全部地址", "COPY … PROGRAM", "C 语言函数", "大对象文件访问", "涉及服务端程序执行角色", "集中认证失败")
+	for _, path := range []string{config, hba, log} {
+		dbAssertState(t, statuses, path, SourceRead)
+	}
+}
+
+func TestDBMongo(t *testing.T) {
+	dir := t.TempDir()
+	config := dbFixture(t, filepath.Join(dir, "mongod.conf"), "net:\n  bindIp: \"127.0.0.1,::\"\nsystemLog:\n  path: custom.log\n")
+	safe := dbFixture(t, filepath.Join(dir, "safe.conf"), "net: { bindIpAll: true }\nsecurity: { authorization: enabled }\n")
+	log := dbFixture(t, filepath.Join(dir, "custom.log"), "$where eval\nmapReduce\n{\"eval\":true}\n"+
+		strings.Repeat("Failed to authenticate "+dbFixtureSecret+"\n", dbAuthThreshold))
+	items, statuses := dbCheckFixture(t, "MongoDB", func(d *dbCheck) {
+		d.mongoFiles([]string{config, safe}, nil)
+	})
+	dbAssertFindings(t, items, "疑似未授权暴露", "$where", "mapReduce", "服务端 JavaScript", "集中认证失败")
+	if len(items) != 5 {
+		t.Fatalf("expected no findings from secure config: %+v", items)
+	}
+	dbAssertState(t, statuses, log, SourceRead)
+}
+
+func TestDBOracle(t *testing.T) {
+	dir := t.TempDir()
+	listener := dbFixture(t, filepath.Join(dir, "listener.ora"), "ADMIN_RESTRICTIONS_LISTENER = OFF\nLOG_DIRECTORY_LISTENER = "+dir+"\n")
+	sqlnet := dbFixture(t, filepath.Join(dir, "sqlnet.ora"), "SQLNET.AUTHENTICATION_SERVICES = (NTS)\n")
+	log := dbFixture(t, filepath.Join(dir, "audit.aud"), "DBMS_SCHEDULER\nUTL_FILE\nUTL_HTTP\nJAVA SOURCE\nGRANT DBA\n"+
+		strings.Repeat("ORA-01017 "+dbFixtureSecret+"\n", dbAuthThreshold))
+	items, statuses := dbCheckFixture(t, "Oracle", func(d *dbCheck) {
+		d.oracleFiles([]string{listener, sqlnet}, nil)
+	})
+	dbAssertFindings(t, items, "监听器管理限制未开启", "启用外部认证服务", "DBMS_SCHEDULER", "UTL_FILE", "UTL_HTTP", "Oracle JVM 操作", "GRANT DBA", "集中认证失败")
+	dbAssertState(t, statuses, log, SourceRead)
+}
+
+func TestDBSourceLimitsAndEmpty(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	empty := dbFixture(t, filepath.Join(dir, "empty.log"), "")
+	old := strings.Repeat("0", dbLogLimit+10)
+	log := dbFixture(t, filepath.Join(dir, "capped.log"), "GRANT ALL\n"+old+"\nINTO OUTFILE\n")
+	items, statuses := dbCheckFixture(t, "MySQL", func(d *dbCheck) {
+		d.logs([]string{missing, empty, dir, log}, mysqlLogSignals, mysqlAuthFailure)
+	})
+	dbAssertFindings(t, items, "INTO OUTFILE")
+	if len(items) != 1 {
+		t.Fatalf("expected only the finding from the bounded tail, got %+v", items)
+	}
+	dbAssertState(t, statuses, missing, SourceNotFound)
+	dbAssertState(t, statuses, empty, SourceRead)
+	dbAssertState(t, statuses, dir, SourceNoPermission)
+	dbAssertState(t, statuses, log, SourceHitLimit)
+	if dbAuthBurst(strings.Repeat("Access denied for user test\n"+strings.Repeat("ok\n", dbAuthWindow), dbAuthThreshold), mysqlAuthFailure) {
+		t.Fatal("isolated authentication failures were reported as a burst")
+	}
+}
+
+func TestDBRuntimeCLI(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture clients use POSIX shell scripts")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	_, states := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertState(t, states, "mysql CLI: mysql.func", SourceMissingDep)
+	clients := map[string]string{
+		"mysql": `case "$*" in
+*"mysql.func"*) printf '2\n' ;;
+*"TRIGGERS"*) printf '0\n' ;;
+*) printf 'ERROR Access denied for user ` + dbFixtureSecret + `\n' >&2; exit 1 ;;
+esac`,
+		"redis-cli": `case "$*" in
+*"CONFIG GET bind") printf 'bind\n0.0.0.0\n' ;;
+*"CONFIG GET protected-mode") printf 'protected-mode\nno\n' ;;
+*"CONFIG GET dir") printf 'dir\n/root/.ssh\n' ;;
+*"CONFIG GET dbfilename") printf 'dbfilename\nauthorized_keys\n' ;;
+*"CONFIG GET requirepass") printf 'requirepass\n` + dbFixtureSecret + `\n' ;;
+*"INFO replication") printf 'role:slave\r\nmaster_host:192.0.2.1\r\n' ;;
+*"MODULE LIST") printf '[["name","x","path","/tmp/sample.so","args",["` + dbFixtureSecret + `"]]]\n' ;;
+esac`,
+		"sqlcmd": "printf '1\\n'",
+		"psql":   "printf '1\\n'",
+	}
+	for name, body := range clients {
+		path := dbFixture(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+		if err := os.Chmod(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mysql, states := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertFindings(t, mysql, "mysql.func")
+	if len(mysql) != 1 {
+		t.Fatalf("expected one mysql metadata finding, got %+v", mysql)
+	}
+	dbAssertState(t, states, "mysql CLI: mysql.func", SourceRead)
+	dbAssertState(t, states, "mysql CLI: information_schema.EVENTS", SourceNoPermission)
+	dbAssertState(t, states, "mysql CLI: information_schema.TRIGGERS", SourceRead)
+	redis, states := dbCheckFixture(t, "Redis", (*dbCheck).redisRuntime)
+	dbAssertFindings(t, redis, "异常持久化目录", "异常快照文件名", "运行中实例存在上游复制", "可疑 MODULE")
+	if len(redis) != 4 {
+		t.Fatalf("the runtime password should suppress unauthenticated exposure: %+v", redis)
+	}
+	dbAssertState(t, states, "redis-cli: CONFIG GET requirepass", SourceRead)
+	mssql, states := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlRuntime)
+	dbAssertFindings(t, mssql, "xp_cmdshell", "CLR", "CLR Assemblies", "SQL Agent Jobs")
+	dbAssertState(t, states, "sqlcmd: SQL Agent Jobs", SourceRead)
+	pg, states := dbCheckFixture(t, "PostgreSQL", (*dbCheck).pgRuntime)
+	dbAssertFindings(t, pg, "C 语言函数", "非标准扩展", "超级用户")
+	dbAssertState(t, states, "psql: 超级用户", SourceRead)
+}
