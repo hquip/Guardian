@@ -24,19 +24,9 @@ var sudoPrivGroups = map[string]bool{"sudo": true, "wheel": true, "admin": true}
 // sudo 提权（组 / sudoers / NOPASSWD）、SSH 免密公钥（后门）、近期创建。
 func CollectAccounts() []AccountItem {
 	src := SourceFor(DimAccounts, "账号与登录")
-	if _, err := os.Stat("/etc/passwd"); err != nil {
-		if !src.RecordFileErr("/etc/passwd", err, "") {
-			src.NotFound("/etc/passwd", err.Error())
-		}
-		return []AccountItem{}
-	}
-	passwd := readLines("/etc/passwd")
-	if len(passwd) == 0 {
-		if _, err := os.Open("/etc/passwd"); err != nil {
-			src.RecordFileErr("/etc/passwd", err, "")
-		} else {
-			src.Read("/etc/passwd", 0, "文件为空")
-		}
+	passwd, err := scanTextLines("/etc/passwd")
+	if err != nil {
+		collectionFileError(src, "/etc/passwd", err)
 		return []AccountItem{}
 	}
 	src.Read("/etc/passwd", len(passwd), "")

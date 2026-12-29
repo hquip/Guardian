@@ -28,6 +28,50 @@ func readableBaselineSources() []SourceStatus {
 		{Dimension: DimPersistence, Part: kernelBaselinePart, Source: "/proc/modules", Status: SourceRead},
 		{Dimension: DimPersistence, Part: "eBPF", Source: "bpftool -j prog show", Status: SourceRead},
 		{Dimension: DimPersistence, Part: "eBPF", Source: "/sys/fs/bpf", Status: SourceRead},
+		{Dimension: DimAccounts, Source: "/etc/passwd", Status: SourceRead},
+		{Dimension: DimNetwork, Source: "网络连接表", Status: SourceRead},
+	}
+}
+
+func baselinePersistenceCoverage() []CoverageItem {
+	return []CoverageItem{{Dimension: DimPersistence, Status: coverageDone}}
+}
+
+func TestBaselineCoreInventorySourceGaps(t *testing.T) {
+	full := ScanResult{
+		Host: HostInfo{OS: "linux"}, Coverage: baselinePersistenceCoverage(), Sources: readableBaselineSources(),
+		Accounts: []AccountItem{{Username: "operator"}}, Connections: []Connection{{LocalPort: 22, Status: "LISTEN"}},
+		Persistence: []PersistenceItem{{Category: "cron", Name: "job", Command: "true"}},
+	}
+	for _, tc := range []struct {
+		prefix, dimension, source string
+		state                     SourceState
+	}{
+		{"ACCT", DimAccounts, "/etc/passwd", SourceNotFound},
+		{"PERSIST", DimPersistence, "/etc/cron.d", SourceNoPermission},
+		{"LISTEN", DimNetwork, "网络连接表", SourceHitLimit},
+	} {
+		t.Run(tc.prefix, func(t *testing.T) {
+			partial := full
+			partial.Sources = append(readableBaselineSources(), SourceStatus{
+				Dimension: tc.dimension, Source: tc.source, Status: tc.state,
+			})
+			readable, unread := CaptureBaseline(&full), CaptureBaseline(&partial)
+			for i, pair := range [][2]BaselineSnapshot{{unread, readable}, {readable, unread}, {unread, unread}} {
+				diff := CompareBaselines(ParseBaseline(strings.Join(pair[0].Lines(), "\n")), pair[1])
+				if len(diff.Added)+len(diff.Removed) != 0 || len(diff.Uncompared) != 1 ||
+					diff.Uncompared[0].Prefix != tc.prefix ||
+					(diff.Uncompared[0].Baseline.State == string(tc.state)) != (i != 1) ||
+					(diff.Uncompared[0].Current.State == string(tc.state)) != (i != 0) {
+					t.Fatalf("comparison: %+v", diff)
+				}
+			}
+		})
+	}
+	full.Coverage = append(full.Coverage, CoverageItem{Dimension: DimNetwork, Status: coverageSkipped})
+	if gaps := CaptureBaseline(&full).UnreadInventories(); len(gaps) != 1 || gaps[0].Prefix != "LISTEN" ||
+		gaps[0].Baseline.State != coverageSkipped {
+		t.Fatalf("skipped listener inventory: %+v", gaps)
 	}
 }
 
@@ -51,6 +95,7 @@ func TestBaselineUnreadInventoryOnEitherSide(t *testing.T) {
 				KernelModules: []string{"overlay"},
 				EbpfInventory: []string{"EBPF|xdp|demo|a1", "EBPF_PIN|/sys/fs/bpf/demo"},
 				Sources:       readableBaselineSources(),
+				Coverage:      baselinePersistenceCoverage(),
 			}
 			readable := CaptureBaseline(&r)
 			const detail = "failed | inventory\nexample"
@@ -83,7 +128,7 @@ func TestBaselineUnreadInventoryOnEitherSide(t *testing.T) {
 }
 
 func TestBaselineReadableEmptyInventoryDetectsDrift(t *testing.T) {
-	empty := ScanResult{Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources()}
+	empty := ScanResult{Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), Coverage: baselinePersistenceCoverage()}
 	empty.Sources[1].Source = "bpftool prog show"
 	empty.Sources[1].Status = SourceNotFound
 	empty.Sources[2].Status = SourceNotFound
@@ -92,6 +137,7 @@ func TestBaselineReadableEmptyInventoryDetectsDrift(t *testing.T) {
 		KernelModules: []string{"overlay"},
 		EbpfInventory: []string{"EBPF|xdp|demo|a1", "EBPF_PIN|/sys/fs/bpf/demo"},
 		Sources:       readableBaselineSources(),
+		Coverage:      baselinePersistenceCoverage(),
 	}
 	saved := ParseBaseline(strings.Join(CaptureBaseline(&empty).Lines(), "\r\n"))
 	got := CompareBaselines(saved, CaptureBaseline(&current))
@@ -100,11 +146,11 @@ func TestBaselineReadableEmptyInventoryDetectsDrift(t *testing.T) {
 	}
 }
 
-func TestBaselineUnknownInventoryDoesNotSuppressLegacyDrift(t *testing.T) {
+func TestBaselineLegacyFileDoesNotAssertReadability(t *testing.T) {
 	legacy := ParseBaseline("# an old baseline\nKMOD|partial\nPERSIST|eBPF|程序 7|legacy\nLISTEN|22")
-	current := CaptureBaseline(&ScanResult{Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), Accounts: []AccountItem{{Username: "new", UID: 12}}})
+	current := CaptureBaseline(&ScanResult{Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), Coverage: baselinePersistenceCoverage(), Accounts: []AccountItem{{Username: "new", UID: 12}}})
 	got := CompareBaselines(legacy, current)
-	if !slices.Equal(got.Added, []string{"ACCT|new|12|"}) || !slices.Equal(got.Removed, []string{"LISTEN|22"}) || len(got.Uncompared) != 3 {
+	if len(got.Added)+len(got.Removed) != 0 || len(got.Uncompared) != 6 {
 		t.Fatalf("legacy comparison: %+v", got)
 	}
 }
@@ -113,11 +159,13 @@ func TestBaselineDoesNotTrustSourcesFromTimedOutCollector(t *testing.T) {
 	r := ScanResult{
 		Host:     HostInfo{OS: "linux"},
 		Sources:  readableBaselineSources(),
+		Coverage: baselinePersistenceCoverage(),
 		Timeouts: []TimedOutPart{{Dimension: DimPersistence, Part: serverForensicsPart}},
 	}
 	r.Sources[0].Part = "内核模块"
 	got := CaptureBaseline(&r).UnreadInventories()
-	if len(got) != 3 || got[0].Baseline.State != "未采集" || !strings.Contains(got[1].Baseline.Detail, "超时") || !strings.Contains(got[2].Baseline.Detail, "超时") {
+	if len(got) != 4 || got[0].Prefix != "PERSIST" || got[1].Baseline.State != "未采集" ||
+		!strings.Contains(got[2].Baseline.Detail, "超时") || !strings.Contains(got[3].Baseline.Detail, "超时") {
 		t.Fatalf("unread inventories: %+v", got)
 	}
 }
@@ -155,10 +203,13 @@ func TestBaselinePreservesLegacyEbpfFindings(t *testing.T) {
 }
 
 func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
-	r := ScanResult{Host: HostInfo{OS: "windows"}}
+	r := ScanResult{Host: HostInfo{OS: "windows"}, Coverage: baselinePersistenceCoverage(), Sources: []SourceStatus{
+		{Dimension: DimAccounts, Source: "Get-LocalUser", Status: SourceRead},
+		{Dimension: DimNetwork, Source: "网络连接表", Status: SourceRead},
+	}}
 	b := CaptureBaseline(&r)
 	lines := b.Lines()
-	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux}) {
+	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux, baselineReadHeader + "ACCT", baselineReadHeader + "PERSIST", baselineReadHeader + "LISTEN"}) {
 		t.Fatalf("Windows baseline reported Linux inventory status: %q", lines)
 	}
 	saved := ParseBaseline(strings.Join(lines, "\r\n"))
@@ -171,7 +222,8 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 		t.Fatalf("Windows baseline comparison: %+v", got)
 	}
 	linux := CaptureBaseline(&ScanResult{
-		Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), KernelModules: []string{"overlay"},
+		Host: HostInfo{OS: "linux"}, Sources: readableBaselineSources(), Coverage: baselinePersistenceCoverage(), KernelModules: []string{"overlay"},
+		Accounts: r.Accounts,
 	})
 	mixed := CompareBaselines(saved, linux)
 	if len(mixed.Added)+len(mixed.Removed) != 0 || len(mixed.Uncompared) != 3 || mixed.Uncompared[0].Baseline.State != "不适用" {
@@ -181,8 +233,9 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 
 func TestBaselineUnreadEbpfSuppressesPersistenceDrift(t *testing.T) {
 	r := ScanResult{
-		Host:    HostInfo{OS: "linux"},
-		Sources: readableBaselineSources(),
+		Host:     HostInfo{OS: "linux"},
+		Sources:  readableBaselineSources(),
+		Coverage: baselinePersistenceCoverage(),
 		Persistence: []PersistenceItem{
 			{Category: "eBPF", Name: "程序 7", Command: `id=7 type=xdp name="odd" tag="a1"`},
 			{Category: "eBPF", Name: "pinned 对象", Command: "/sys/fs/bpf/prog"},

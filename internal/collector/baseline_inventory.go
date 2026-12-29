@@ -24,9 +24,15 @@ var baselineInventories = [...]struct {
 	{"EBPF_PIN", "eBPF", serverForensicsPart, []string{"/sys/fs/bpf"}, true},
 }
 
+var baselineDimensions = [...]struct{ prefix, dimension string }{
+	{"ACCT", DimAccounts},
+	{"PERSIST", DimPersistence},
+	{"LISTEN", DimNetwork},
+}
+
 type BaselineInventoryIssue struct {
-	State  string
-	Detail string
+	State  string `json:"state,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 type BaselineSnapshot struct {
@@ -40,11 +46,16 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
-	if hostOS != "linux" {
-		return BaselineSnapshot{Fingerprints: BaselineFingerprints(r), nonLinux: true}
+	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux"}
+	for _, inv := range baselineDimensions {
+		if issue := baselineDimensionIssue(r, hostOS, inv.dimension); issue.State != "" {
+			b.unread[inv.prefix] = issue
+		}
 	}
-	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue)}
 	for _, inv := range baselineInventories {
+		if b.nonLinux {
+			break
+		}
 		issue := BaselineInventoryIssue{"未采集", "未记录此清单的采集状态"}
 		for _, src := range r.Sources {
 			if src.Dimension != DimPersistence || src.Part != inv.sourcePart {
@@ -78,19 +89,75 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 	return b
 }
 
-func (b BaselineSnapshot) Lines() []string {
-	if b.nonLinux {
-		return append([]string{baselineNonLinux}, b.Fingerprints...)
+func baselineDimensionIssue(r *ScanResult, hostOS, dim string) BaselineInventoryIssue {
+	for _, timeout := range r.Timeouts {
+		if timeout.Dimension == dim && timeout.Part != kernelBaselinePart {
+			if timeout.Aborted {
+				return BaselineInventoryIssue{"未采集", "采集片段已中断，结果未返回"}
+			}
+			return BaselineInventoryIssue{"未采集", "采集片段超时，结果未返回"}
+		}
 	}
-	lines := make([]string, 0, len(baselineInventories)+len(b.Fingerprints))
+	executed := false
+	for _, coverage := range r.Coverage {
+		if coverage.Dimension == dim {
+			if !coverage.Ran() && coverage.Status != coverageTimeout {
+				return BaselineInventoryIssue{coverage.Status, coverage.Note}
+			}
+			executed = coverage.Ran() || coverage.Status == coverageTimeout
+			break
+		}
+	}
+	required := ""
+	switch dim {
+	case DimAccounts:
+		if hostOS == "linux" {
+			required = "/etc/passwd"
+		} else if hostOS == "windows" {
+			required = "Get-LocalUser"
+		}
+	case DimNetwork:
+		required = "网络连接表"
+	}
+	readRequired := false
+	for _, src := range r.Sources {
+		if src.Dimension != dim || (dim == DimPersistence && (src.Part == kernelBaselinePart || src.Part == "eBPF")) {
+			continue
+		}
+		if src.Incomplete() || (required != "" && src.Source == required && src.Status == SourceNotFound) {
+			return BaselineInventoryIssue{string(src.Status), src.Source + "：" + src.Detail}
+		}
+		if src.Source == required && src.Status == SourceRead {
+			readRequired = true
+		}
+	}
+	if required != "" && readRequired || required == "" && executed {
+		return BaselineInventoryIssue{}
+	}
+	return BaselineInventoryIssue{"未采集", "未记录此清单的采集状态"}
+}
+
+func (b BaselineSnapshot) Lines() []string {
+	lines := make([]string, 0, len(baselineInventories)+len(baselineDimensions)+len(b.Fingerprints))
+	if b.nonLinux {
+		lines = append(lines, baselineNonLinux)
+	}
+	for _, inv := range baselineDimensions {
+		lines = b.appendInventoryLine(lines, inv.prefix)
+	}
 	for _, inv := range baselineInventories {
-		if issue, ok := b.unread[inv.prefix]; ok {
-			lines = append(lines, baselineUnreadHeader+inv.prefix+"|"+issue.State+"|"+strconv.Quote(issue.Detail))
-		} else {
-			lines = append(lines, baselineReadHeader+inv.prefix)
+		if !b.nonLinux {
+			lines = b.appendInventoryLine(lines, inv.prefix)
 		}
 	}
 	return append(lines, b.Fingerprints...)
+}
+
+func (b BaselineSnapshot) appendInventoryLine(lines []string, prefix string) []string {
+	if issue, ok := b.unread[prefix]; ok {
+		return append(lines, baselineUnreadHeader+prefix+"|"+issue.State+"|"+strconv.Quote(issue.Detail))
+	}
+	return append(lines, baselineReadHeader+prefix)
 }
 
 func ParseBaseline(data string) BaselineSnapshot {
@@ -116,21 +183,26 @@ func ParseBaseline(data string) BaselineSnapshot {
 			b.Fingerprints = append(b.Fingerprints, line)
 		}
 	}
-	if b.nonLinux {
-		b.unread = nil
-		return b
+	markUnknown := func(prefix string) {
+		if _, ok := b.unread[prefix]; !ok && !read[prefix] {
+			b.unread[prefix] = BaselineInventoryIssue{"未知", "基线文件未记录此清单的读取状态，请重新采集可信基线"}
+		}
+	}
+	for _, inv := range baselineDimensions {
+		markUnknown(inv.prefix)
 	}
 	for _, inv := range baselineInventories {
-		if _, ok := b.unread[inv.prefix]; !ok && !read[inv.prefix] {
-			b.unread[inv.prefix] = BaselineInventoryIssue{"未知", "基线文件未记录此清单的读取状态，请重新采集可信基线"}
+		if !b.nonLinux {
+			markUnknown(inv.prefix)
 		}
 	}
 	return b
 }
 
 type BaselineInventoryGap struct {
-	Prefix            string
-	Baseline, Current BaselineInventoryIssue
+	Prefix   string                 `json:"prefix"`
+	Baseline BaselineInventoryIssue `json:"baseline"`
+	Current  BaselineInventoryIssue `json:"current"`
 }
 
 type BaselineComparison struct {
@@ -140,8 +212,13 @@ type BaselineComparison struct {
 
 func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 	var out []BaselineInventoryGap
-	for _, inv := range baselineInventories {
+	for _, inv := range baselineDimensions {
 		if issue, ok := b.unread[inv.prefix]; ok {
+			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
+		}
+	}
+	for _, inv := range baselineInventories {
+		if issue, ok := b.unread[inv.prefix]; ok && !b.nonLinux {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
 		}
 	}
@@ -151,6 +228,15 @@ func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	var result BaselineComparison
 	blocked := make(map[string]BaselineInventoryIssue)
+	addGap := func(prefix string, old, now BaselineInventoryIssue) {
+		if old.State != "" || now.State != "" {
+			result.Uncompared = append(result.Uncompared, BaselineInventoryGap{prefix, old, now})
+			blocked[prefix] = BaselineInventoryIssue{}
+		}
+	}
+	for _, inv := range baselineDimensions {
+		addGap(inv.prefix, saved.unread[inv.prefix], current.unread[inv.prefix])
+	}
 	for _, inv := range baselineInventories {
 		if saved.nonLinux && current.nonLinux {
 			break
@@ -162,10 +248,7 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 		if current.nonLinux {
 			now = BaselineInventoryIssue{State: "不适用", Detail: "此清单仅适用于 Linux"}
 		}
-		if old.State != "" || now.State != "" {
-			result.Uncompared = append(result.Uncompared, BaselineInventoryGap{inv.prefix, old, now})
-			blocked[inv.prefix] = BaselineInventoryIssue{}
-		}
+		addGap(inv.prefix, old, now)
 	}
 	result.Added, result.Removed = DiffBaseline(baselineComparable(saved.Fingerprints, blocked), baselineComparable(current.Fingerprints, blocked))
 	return result

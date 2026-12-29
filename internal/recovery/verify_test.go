@@ -12,12 +12,49 @@ import (
 
 func baselineReady(scan collector.ScanResult) collector.ScanResult {
 	scan.Host.OS = "linux"
+	scan.Coverage = []collector.CoverageItem{{Dimension: collector.DimPersistence, Status: "已执行"}}
 	scan.Sources = append(scan.Sources,
 		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "内核模块基线", Source: "/proc/modules", Status: collector.SourceRead},
 		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "eBPF", Source: "bpftool -j prog show", Status: collector.SourceRead},
 		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "eBPF", Source: "/sys/fs/bpf", Status: collector.SourceRead},
+		collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceRead},
+		collector.SourceStatus{Dimension: collector.DimNetwork, Source: "网络连接表", Status: collector.SourceRead},
 	)
 	return scan
+}
+
+func TestVerifyBaselineReportsUnreadInventoriesWithoutDrift(t *testing.T) {
+	empty := baselineReady(collector.ScanResult{})
+	for _, tc := range []struct{ prefix, dimension string }{
+		{"ACCT", collector.DimAccounts},
+		{"PERSIST", collector.DimPersistence},
+		{"LISTEN", collector.DimNetwork},
+	} {
+		t.Run(tc.prefix, func(t *testing.T) {
+			full := baselineReady(collector.ScanResult{})
+			switch tc.prefix {
+			case "ACCT":
+				full.Accounts = []collector.AccountItem{{Username: "new"}}
+			case "PERSIST":
+				full.Persistence = []collector.PersistenceItem{{Category: "cron", Name: "job", Command: "true"}}
+			case "LISTEN":
+				full.Connections = []collector.Connection{{LocalPort: 22, Status: "LISTEN"}}
+			}
+			emptyBaseline := collector.CaptureBaseline(&empty)
+			if got := VerifyBaseline(emptyBaseline, full); got.Passed || got.AddedCount != 1 || len(got.Uncompared) != 0 {
+				t.Fatalf("readable empty inventory must show an addition: %+v", got)
+			}
+			partial := baselineReady(collector.ScanResult{})
+			partial.Sources = append(partial.Sources, collector.SourceStatus{Dimension: tc.dimension, Source: "unreadable", Status: collector.SourceNoPermission})
+			for _, pair := range [][2]collector.ScanResult{{partial, full}, {full, partial}, {partial, partial}} {
+				saved := collector.ParseBaseline(strings.Join(collector.CaptureBaseline(&pair[0]).Lines(), "\n"))
+				got := VerifyBaseline(saved, pair[1])
+				if got.Passed || got.AddedCount != 0 || got.RemovedCount != 0 || len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != tc.prefix {
+					t.Fatalf("unread inventory incorrectly compared: %+v", got)
+				}
+			}
+		})
+	}
 }
 
 func TestVerifyBaseline(t *testing.T) {
