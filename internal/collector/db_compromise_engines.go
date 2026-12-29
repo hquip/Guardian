@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -74,16 +75,76 @@ func (d *dbCheck) mssqlRuntime() {
 		{"xp_cmdshell", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'xp_' + 'cmdshell' AND value_in_use = 1", "实例启用了操作系统命令执行功能", 65},
 		{"CLR", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'clr ' + 'enabled' AND value_in_use = 1", "实例启用了用户 CLR 代码执行", 40},
 		{"OLE Automation", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'Ole Automation ' + 'Procedures' AND value_in_use = 1", "实例启用了 OLE 自动化过程", 50},
-		{"CLR Assemblies", "SELECT COUNT(*) FROM sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (2,3)", "当前数据库存在 EXTERNAL_ACCESS 或 UNSAFE 用户程序集", 60},
 		{"SQL Agent Jobs", "SELECT COUNT(*) FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps s ON s.job_id = j.job_id WHERE s.subsystem IN ('Cmd'+'Exec','Power'+'Shell','Active'+'Scripting') OR LOWER(s.command) LIKE '%xp_'+'cmdshell%' OR LOWER(s.command) LIKE '%sp_'+'oacreate%'", "作业步骤存在命令执行子系统或高风险过程调用", 60},
 	}
 	for _, q := range queries {
 		source := "sqlcmd: " + q.name
-		args := []string{"-S", "tcp:127.0.0.1", "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-Q", "SET NOCOUNT ON; " + q.sql}
-		if output, ok := d.cli(source, []string{"sqlcmd"}, args, []string{"SQLCMD"}); ok {
+		if output, ok := d.sqlcmd(source, q.sql); ok {
 			d.countFinding(source, q.name, q.reason, q.score, output)
 		}
 	}
+	d.mssqlAssemblies()
+}
+
+func (d *dbCheck) sqlcmd(source, sql string) (string, bool) {
+	args := []string{"-S", "tcp:127.0.0.1", "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-w", "2048",
+		"-Q", "SET NOCOUNT ON; " + sql}
+	return d.cli(source, []string{"sqlcmd"}, args, []string{"SQLCMD"})
+}
+
+func (d *dbCheck) mssqlAssemblies() {
+	const source = "sqlcmd: CLR Assemblies"
+	sql := `
+DECLARE @db sysname, @sql nvarchar(max), @read int, @remaining int = ` + strconv.Itoa(dbInventoryLimit+1) + `;
+DECLARE databases CURSOR LOCAL FAST_FORWARD FOR SELECT name FROM sys.databases WHERE state = 0 ORDER BY name;
+OPEN databases;
+FETCH NEXT FROM databases INTO @db;
+WHILE @@FETCH_STATUS = 0 AND @remaining > 0
+BEGIN
+    BEGIN TRY
+        SET @sql = N'SELECT TOP (@remaining) ''A '' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2)
+               + '' '' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + '' '' + permission_set_desc
+            FROM ' + QUOTENAME(@db) +
+            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (2,3) ORDER BY name;
+            SET @read = @@ROWCOUNT;';
+        EXEC sys.sp_executesql @sql, N'@db sysname, @remaining int, @read int OUTPUT', @db, @remaining, @read OUTPUT;
+        SET @remaining = @remaining - @read;
+    END TRY
+    BEGIN CATCH
+        SELECT 'E ' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2);
+    END CATCH;
+    FETCH NEXT FROM databases INTO @db;
+END;
+CLOSE databases;
+DEALLOCATE databases;`
+	output, ok := d.sqlcmd(source, sql)
+	if !ok {
+		return
+	}
+	var rows []string
+	for row := range strings.SplitSeq(output, "\n") {
+		row = strings.TrimSpace(row)
+		if db, ok := strings.CutPrefix(row, "E "); ok {
+			if name, valid := dbUTF16HexText(db); valid {
+				d.src.NoPermission(source+": "+dbDisplay(name), "无法读取在线数据库的程序集")
+				continue
+			}
+		}
+		rows = append(rows, row)
+	}
+	d.inventory(source, strings.Join(rows, "\n"), dbInventoryLimit, func(row string) bool {
+		fields := strings.Fields(row)
+		if len(fields) != 4 || fields[0] != "A" || (fields[3] != "EXTERNAL_ACCESS" && fields[3] != "UNSAFE") {
+			return false
+		}
+		db, dbOK := dbUTF16HexText(fields[1])
+		assembly, assemblyOK := dbUTF16HexText(fields[2])
+		if !dbOK || !assemblyOK {
+			return false
+		}
+		d.finding(source, "CLR Assemblies", dbDisplay(db)+"."+dbDisplay(assembly)+" ("+fields[3]+")", 60)
+		return true
+	})
 }
 
 var pgLogSignals = []dbSignal{
@@ -154,12 +215,18 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 		if dbWildcard(cfg["listen_addresses"]) {
 			d.finding(sourceFor("listen_addresses"), "监听全部地址", "listen_addresses 允许监听全部网络接口", 30)
 		}
+		unknownPreload := false
 		for _, library := range strings.Split(cfg["shared_preload_libraries"], ",") {
 			name := strings.Trim(strings.TrimSpace(library), `"'`)
 			if name != "" && !containsDBValue(strings.Fields("auto_explain pg_stat_statements pg_cron pg_hint_plan pg_prewarm pgaudit timescaledb citus"), name) {
-				d.finding(sourceFor("shared_preload_libraries"), "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
-				break
+				unknownPreload = true
 			}
+			if filepath.IsAbs(name) {
+				d.pgLibrary(sourceFor("shared_preload_libraries"), name, "", "预加载库")
+			}
+		}
+		if unknownPreload {
+			d.finding(sourceFor("shared_preload_libraries"), "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
 		}
 		for _, key := range []string{"archive_command", "restore_command"} {
 			if pgSuspiciousCommand.MatchString(cfg[key]) {
@@ -299,24 +366,135 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 }
 
 func (d *dbCheck) pgRuntime() {
-	queries := []struct {
-		name, sql, reason string
-		score             int
-	}{
-		{"C 语言函数", "SELECT COUNT(*) FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang JOIN pg_namespace n ON n.oid = p.pronamespace WHERE l.lanname = 'c' AND n.nspname NOT IN ('pg_catalog','information_schema') AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')", "当前数据库存在非内置且不属于扩展的 C 语言函数", 65},
-		{"非标准扩展", "SELECT COUNT(*) FROM pg_extension WHERE extname NOT IN ('plpgsql','pg_stat_statements','pgaudit','pgcrypto','uuid-ossp','hstore','postgis','citext','btree_gin','btree_gist','pg_trgm','unaccent','pg_cron')", "当前数据库存在未识别的扩展，需核验来源", 35},
-		{"超级用户", "SELECT COUNT(*) FROM pg_roles WHERE rolsuper AND rolcanlogin AND rolname <> 'postgres'", "除默认账号外存在具备登录权限的超级用户", 45},
+	const dbSource = "psql: pg_database"
+	limit := strconv.Itoa(dbInventoryLimit + 1)
+	var databases []string
+	maintenance := "postgres"
+	listSQL := "SELECT encode(convert_to(datname,'UTF8'),'hex') FROM pg_catalog.pg_database WHERE NOT datistemplate AND datallowconn ORDER BY datname LIMIT " + limit
+	listSource := dbSource
+	output, ok := d.psql(listSource, maintenance, listSQL)
+	if !ok {
+		maintenance = "template1"
+		listSource += " / template1"
+		output, ok = d.psql(listSource, maintenance, listSQL)
 	}
-	for _, q := range queries {
-		source := "psql: " + q.name
-		args := []string{"-X", "-w", "-A", "-t", "-q", "-d", "postgres", "-c", q.sql}
+	if ok {
+		d.inventory(listSource, output, dbInventoryLimit, func(row string) bool {
+			name, ok := dbHexText(row)
+			if !ok || name == "" {
+				return false
+			}
+			databases = append(databases, name)
+			return true
+		})
+	}
+	const roles = "psql: 超级用户"
+	if output, ok := d.psql(roles, maintenance, "SELECT COUNT(*) FROM pg_catalog.pg_roles WHERE rolsuper AND rolcanlogin AND rolname <> 'postgres'"); ok {
+		d.countFinding(roles, "超级用户", "除默认账号外存在具备登录权限的超级用户", 45, output)
+	}
+	var pkglibdir string
+	libdirChecked := false
+	const knownExtensions = "('plpgsql','pg_stat_statements','pgaudit','pgcrypto','uuid-ossp','hstore','postgis','citext','btree_gin','btree_gist','pg_trgm','unaccent','pg_cron')"
+	for _, db := range databases {
+		prefix := "psql: db:" + dbDisplay(db)
+		source := prefix + " / C 语言函数"
+		sql := "SELECT encode(convert_to(n.nspname || '.' || p.proname,'UTF8'),'hex'), " +
+			"encode(convert_to(COALESCE(p.probin,''),'UTF8'),'hex') FROM pg_catalog.pg_proc p " +
+			"JOIN pg_catalog.pg_language l ON l.oid = p.prolang JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace " +
+			"WHERE l.lanname = 'c' AND p.oid >= 16384 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d " +
+			"JOIN pg_catalog.pg_extension e ON d.refobjid = e.oid WHERE d.classid = 'pg_catalog.pg_proc'::regclass " +
+			"AND d.refclassid = 'pg_catalog.pg_extension'::regclass AND d.objid = p.oid AND d.deptype = 'e' " +
+			"AND e.extname IN " + knownExtensions + ") ORDER BY n.nspname, p.proname, p.oid LIMIT " + limit
+		if output, ok := d.psql(source, db, sql); ok {
+			d.inventory(source, output, dbInventoryLimit, func(row string) bool {
+				function, library, found := strings.Cut(row, "\t")
+				function, functionOK := dbHexText(function)
+				library, libraryOK := dbHexText(library)
+				if !found || !functionOK || function == "" || !libraryOK {
+					return false
+				}
+				reason := "db:" + dbDisplay(db) + ":" + dbDisplay(function)
+				if library != "" {
+					reason += " → " + dbDisplay(library)
+				}
+				d.finding(source, "C 语言函数", reason, 65)
+				if library != "" && !filepath.IsAbs(library) && !libdirChecked {
+					libdirChecked = true
+					const libdirSource = "psql: PKGLIBDIR"
+					if value, ok := d.psql(libdirSource, db, "SELECT encode(convert_to(setting,'UTF8'),'hex') FROM pg_catalog.pg_config() WHERE name = 'PKGLIBDIR'"); ok {
+						if name, valid := dbHexText(strings.TrimSpace(value)); valid && filepath.IsAbs(name) && !dbNonlocalPath(name) {
+							pkglibdir = name
+							d.src.Read(libdirSource, 1, "")
+						} else {
+							d.src.NoPermission(libdirSource, "客户端未返回可读取的 PKGLIBDIR")
+						}
+					}
+				}
+				d.pgLibrary(source, library, pkglibdir, "C 语言函数库")
+				return true
+			})
+		}
+		source = prefix + " / 非标准扩展"
+		if output, ok := d.psql(source, db, "SELECT encode(convert_to(extname,'UTF8'),'hex') FROM pg_catalog.pg_extension WHERE extname NOT IN "+knownExtensions+" ORDER BY extname LIMIT "+limit); ok {
+			d.inventory(source, output, dbInventoryLimit, func(row string) bool {
+				name, ok := dbHexText(row)
+				if !ok || name == "" {
+					return false
+				}
+				d.finding(source, "非标准扩展", "db:"+dbDisplay(db)+":"+dbDisplay(name)+"，需核验来源", 35)
+				return true
+			})
+		}
+	}
+}
+
+func (d *dbCheck) psql(source, database, sql string) (string, bool) {
+	replacer := strings.NewReplacer(`\`, `\\`, "'", `\'`)
+	args := []string{"-X", "-w", "-A", "-t", "-q", "-F", "\t", "-d", "dbname='" + replacer.Replace(database) + "'", "-c", sql}
+	if runtime.GOOS == "windows" {
+		args = append(args, "-h", "127.0.0.1")
+	}
+	return d.cli(source, []string{"psql"}, args, []string{"PG"})
+}
+
+func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
+	if library == "" {
+		return
+	}
+	path := library
+	if !filepath.IsAbs(path) {
+		if pkglibdir == "" {
+			return
+		}
+		path = strings.TrimPrefix(path, "$libdir/")
+		if !filepath.IsLocal(path) {
+			return
+		}
+		path = filepath.Join(pkglibdir, path)
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case "":
 		if runtime.GOOS == "windows" {
-			args = append(args, "-h", "127.0.0.1")
+			path += ".dll"
+		} else {
+			path += ".so"
 		}
-		if output, ok := d.cli(source, []string{"psql"}, args, []string{"PG"}); ok {
-			d.countFinding(source, q.name, q.reason, q.score, output)
-		}
+	case ".so", ".dll":
+	default:
+		return
 	}
+	detail, suspicious := d.inspectLibrary(path, false)
+	score := 25
+	if suspicious || dbSuspiciousLibraryPath(path) {
+		score = 65
+	} else if detail == "" {
+		return
+	}
+	reason := dbDisplay(path)
+	if detail != "" {
+		reason += "；" + detail
+	}
+	d.finding(source, name, reason, score)
 }
 
 var mongoLogSignals = []dbSignal{

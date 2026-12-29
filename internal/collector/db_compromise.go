@@ -3,6 +3,8 @@ package collector
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -25,12 +29,14 @@ const (
 	dbCLILimit       = 64 << 10
 	dbAuthThreshold  = 10
 	dbAuthWindow     = 200
+	dbInventoryLimit = 32
 )
 
 type dbCheck struct {
-	src    SourceScope
-	engine string
-	items  []PersistenceItem
+	src       SourceScope
+	engine    string
+	items     []PersistenceItem
+	libraries map[string]dbLibraryEvidence
 }
 
 // CollectDatabaseCompromise 检查本地数据库配置、日志及可读的运行时元数据。
@@ -428,4 +434,50 @@ func (d *dbCheck) countFinding(source, name, reason string, score int, output st
 	if count > 0 {
 		d.finding(source, name, fmt.Sprintf("%s（%d 条）", reason, count), score)
 	}
+}
+
+func dbHexText(value string) (string, bool) {
+	b, err := hex.DecodeString(value)
+	return string(b), err == nil && utf8.Valid(b) && !bytes.ContainsRune(b, 0)
+}
+
+func dbUTF16HexText(value string) (string, bool) {
+	b, err := hex.DecodeString(value)
+	if err != nil || len(b) == 0 || len(b)%2 != 0 {
+		return "", false
+	}
+	code := make([]uint16, len(b)/2)
+	for i := range code {
+		code[i] = binary.LittleEndian.Uint16(b[2*i:])
+	}
+	return string(utf16.Decode(code)), true
+}
+
+func dbDisplay(value string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf) {
+			return '�'
+		}
+		return r
+	}, value)
+}
+
+func (d *dbCheck) inventory(source, output string, maxRows int, parse func(string) bool) {
+	count := 0
+	for row := range strings.SplitSeq(output, "\n") {
+		row = strings.TrimSuffix(row, "\r")
+		if row == "" {
+			continue
+		}
+		if count == maxRows {
+			d.src.HitLimit(source, count, "达到数据库元数据条目上限")
+			return
+		}
+		if !parse(row) {
+			d.src.NoPermission(source, "数据库客户端返回了无法识别的查询结果")
+			return
+		}
+		count++
+	}
+	d.src.Read(source, count, "")
 }

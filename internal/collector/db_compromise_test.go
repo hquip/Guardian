@@ -1,7 +1,9 @@
 package collector
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -453,7 +455,7 @@ func TestDBRuntimeCLI(t *testing.T) {
 	dbAssertState(t, states, "mysql CLI: mysql.func", SourceMissingDep)
 	clients := map[string]string{
 		"mysql": `case "$*" in
-*"mysql.func"*) printf '2\n' ;;
+*"mysql.func"*) printf '636865636B\t636865636B2E736F\n' ;;
 *"TRIGGERS"*) printf '%s\n' "${GUARDIAN_MYSQL_TEST_MARKERS:-0}" ;;
 *"EVENTS"*)
   if [ "$GUARDIAN_MYSQL_TEST_MARKERS" = 1 ]; then
@@ -472,8 +474,16 @@ esac`,
 *"INFO replication") printf 'role:slave\r\nmaster_host:192.0.2.1\r\n' ;;
 *"MODULE LIST") printf '[["name","x","path","/tmp/sample.so","args",["` + dbFixtureSecret + `"]]]\n' ;;
 esac`,
-		"sqlcmd": "printf '1\\n'",
-		"psql":   "printf '1\\n'",
+		"sqlcmd": `case "$*" in
+*"sys.assemblies"*) printf 'A 6100 5800 UNSAFE\n' ;;
+*) printf '1\n' ;;
+esac`,
+		"psql": `case "$*" in
+*"pg_database"*) printf '706f737467726573\n' ;;
+*"pg_proc"*) printf '7075626c69632e6578616d706c65\t\n' ;;
+*"pg_extension"*) printf '6578616d706c65\n' ;;
+*) printf '1\n' ;;
+esac`,
 	}
 	for name, body := range clients {
 		path := dbFixture(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
@@ -512,4 +522,192 @@ esac`,
 	pg, states := dbCheckFixture(t, "PostgreSQL", (*dbCheck).pgRuntime)
 	dbAssertFindings(t, pg, "C 语言函数", "非标准扩展", "超级用户")
 	dbAssertState(t, states, "psql: 超级用户", SourceRead)
+}
+
+func dbCLIStub(t *testing.T, name, body string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture clients use POSIX shell scripts")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	path := dbFixture(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func dbAssertEvidence(t *testing.T, items []PersistenceItem, source string, evidence ...string) {
+	t.Helper()
+	for _, item := range items {
+		if item.Location != source {
+			continue
+		}
+		reasons := strings.Join(item.RiskReasons, " ")
+		matches := true
+		for _, want := range evidence {
+			matches = matches && strings.Contains(reasons, want)
+		}
+		if matches {
+			return
+		}
+	}
+	t.Errorf("missing evidence %v at %q: %+v", evidence, source, items)
+}
+
+func TestDBMySQLRuntimeInventory(t *testing.T) {
+	dbCLIStub(t, "mysql", `case "$*" in
+*"HEX(name), HEX(dl)"*"LIMIT 33") printf '6578616d706c65\t6578616d706c652e736f\n' ;;
+*"CONCAT(User, '@', Host)"*"LIMIT 33") printf '6f70734025\tY\tN\tY\n' ;;
+*"@@secure_file_priv"*"@@log_output")
+  if [ "$GUARDIAN_DB_FILE_LOG" = 1 ]; then printf 'NULL\tFILE\n'; else printf '\tFILE,TABLE\n'; fi ;;
+*"mysql.general_log"*"ORDER BY event_time DESC LIMIT 200"*) printf '10\t1\t2\t3\t4\t5\t0\t0\t0\n' ;;
+*"mysql.slow_log"*"ORDER BY start_time DESC LIMIT 200"*)
+  if [ "$GUARDIAN_DB_DENY" = 1 ]; then printf 'ERROR denied\n' >&2; exit 1; fi
+  printf '0\t0\t0\t0\t0\t0\t0\t0\t0\n' ;;
+*) printf '0\n' ;;
+esac`)
+	const settings = "mysql CLI: secure_file_priv / log_output"
+	const general = "mysql CLI: mysql.general_log"
+	const slow = "mysql CLI: mysql.slow_log"
+	items, states := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertEvidence(t, items, "mysql CLI: mysql.func", "example → example.so")
+	dbAssertEvidence(t, items, "mysql CLI: mysql.user", "ops@%", "SUPER, GRANT")
+	dbAssertFindings(t, items, "secure_file_priv 为空", "INTO OUTFILE", "INTO DUMPFILE", "CREATE FUNCTION … SONAME", "LOAD_FILE", "sys_eval/sys_exec")
+	for _, source := range []string{settings, general, slow} {
+		dbAssertState(t, states, source, SourceRead)
+	}
+	for _, item := range items {
+		if item.Location == slow {
+			t.Errorf("unexpected finding for empty slow log: %+v", item)
+		}
+	}
+	t.Setenv("GUARDIAN_DB_DENY", "1")
+	_, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	dbAssertState(t, states, slow, SourceNoPermission)
+	t.Setenv("GUARDIAN_DB_FILE_LOG", "1")
+	items, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+	if len(items) != 2 {
+		t.Errorf("NULL on MySQL with FILE-only logging should add no settings or log findings: %+v", items)
+	}
+	dbAssertState(t, states, settings, SourceRead)
+	for _, status := range states {
+		if status.Source == general || status.Source == slow {
+			t.Errorf("unexpected query against a disabled table log: %+v", status)
+		}
+	}
+}
+
+func TestDBRedisModuleIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	content := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00RedisModule_CreateCommand\x00popen\x00system.exec\x00"
+	module := dbFixture(t, filepath.Join(dir, "sample module.so"), content)
+	config := dbFixture(t, filepath.Join(dir, "redis.conf"), "loadmodule \"sample module.so\" "+dbFixtureSecret+"\ndir \""+dir+"\"\n")
+	items, states := dbCheckFixture(t, "Redis", func(d *dbCheck) {
+		d.redisFiles([]string{config})
+	})
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	dbAssertEvidence(t, items, config, hash, "ELF", "RedisModule_CreateCommand", "popen", "system.exec")
+	dbAssertState(t, states, module, SourceRead)
+	t.Run("runtime", func(t *testing.T) {
+		response, err := json.Marshal([]redisModuleMetadata{{Name: "sample", Path: filepath.ToSlash(module)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbCLIStub(t, "redis-cli", "case \"$*\" in *\"MODULE LIST\") printf '%s\\n' '"+string(response)+"';; *) exit 1;; esac")
+		items, states := dbCheckFixture(t, "Redis", (*dbCheck).redisRuntime)
+		dbAssertEvidence(t, items, "redis-cli: MODULE LIST", hash, "popen")
+		dbAssertState(t, states, "redis-cli: MODULE LIST", SourceRead)
+	})
+}
+
+func TestDBLibraryBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	empty := dbFixture(t, filepath.Join(dir, "empty.so"), "")
+	large := dbFixture(t, filepath.Join(dir, "large.so"), "")
+	if err := os.Truncate(large, dbLibraryLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing.so")
+	pe := make([]byte, 100)
+	copy(pe, "MZ")
+	pe[60] = 64
+	copy(pe[64:], "PE\x00\x00")
+	windowsLib := dbFixture(t, filepath.Join(dir, "windows.dll"), string(pe))
+	items, states := dbCheckFixture(t, "Redis", func(d *dbCheck) {
+		for _, path := range []string{empty, large, missing, windowsLib} {
+			d.redisModule(path, path, "")
+		}
+	})
+	dbAssertState(t, states, empty, SourceRead)
+	dbAssertState(t, states, large, SourceHitLimit)
+	dbAssertState(t, states, missing, SourceNotFound)
+	dbAssertEvidence(t, items, empty, "无有效 ELF/PE 标识", fmt.Sprintf("%x", sha256.Sum256(nil)))
+	dbAssertEvidence(t, items, windowsLib, "格式：PE", fmt.Sprintf("%x", sha256.Sum256(pe)))
+}
+
+func TestDBMSSQLCrossDatabaseAssemblies(t *testing.T) {
+	dbCLIStub(t, "sqlcmd", `case "$*" in
+*"sys.databases WHERE state = 0"*"QUOTENAME(@db)"*"permission_set IN (2,3)"*)
+  if [ "$GUARDIAN_DB_EMPTY" = 1 ]; then exit 0; fi
+  printf 'A 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\n';;
+*) exit 1;;
+esac`)
+	const source = "sqlcmd: CLR Assemblies"
+	items, states := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
+	dbAssertState(t, states, source, SourceRead)
+	dbAssertState(t, states, source+": b", SourceNoPermission)
+	dbAssertEvidence(t, items, source, "a.X (EXTERNAL_ACCESS)")
+	dbAssertEvidence(t, items, source, "c.Y (UNSAFE)")
+	t.Setenv("GUARDIAN_DB_EMPTY", "1")
+	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
+	dbAssertState(t, states, source, SourceRead)
+	if len(items) != 0 {
+		t.Errorf("unexpected assembly findings in empty catalog: %+v", items)
+	}
+}
+
+func TestDBPostgresCrossDatabaseInventory(t *testing.T) {
+	dir := t.TempDir()
+	binary := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00execve\x00"
+	library := dbFixture(t, filepath.Join(dir, "example.so"), binary)
+	config := dbFixture(t, filepath.Join(dir, "postgresql.conf"), "shared_preload_libraries = '"+filepath.ToSlash(library)+"'\n")
+	database := `a'\ b=postgresql://example.test`
+	argument := `dbname='a\'\\ b=postgresql://example.test'`
+	rows := fmt.Sprintf("%x\n%x\n%x\n", "empty", database, "abc")
+	for i := 3; i <= dbInventoryLimit; i++ {
+		rows += fmt.Sprintf("%x\n", fmt.Sprintf("database-%d", i))
+	}
+	script := fmt.Sprintf(`case "$*" in
+*"pg_database"*"LIMIT 33") printf '%%s' '%s' ;;
+*"pg_roles"*) printf '0\n' ;;
+*"PKGLIBDIR"*) printf '%x\n' ;;
+*) found=0
+   for arg in "$@"; do
+      if [ "$arg" = "%s" ]; then found=1; fi
+   done
+   case "$*" in
+   *"dbname='empty'"*) exit 0 ;;
+   *"dbname='abc'"*) exit 1 ;;
+   *"pg_proc"* ) [ "$found" = 1 ] && printf '7075626c69632e66\t246c69626469722f6578616d706c65\n' ;;
+   *"pg_extension"* ) [ "$found" = 1 ] && printf '657874\n' ;;
+   *) exit 1;;
+   esac ;;
+esac`, rows, dir, strings.ReplaceAll(argument, `\`, `\\`))
+	dbCLIStub(t, "psql", script)
+	items, states := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgFiles([]string{config}, nil, nil)
+		d.pgRuntime()
+	})
+	source := "psql: db:" + database
+	dbAssertState(t, states, "psql: pg_database", SourceHitLimit)
+	dbAssertState(t, states, "psql: PKGLIBDIR", SourceRead)
+	dbAssertState(t, states, "psql: db:empty / C 语言函数", SourceRead)
+	dbAssertState(t, states, "psql: db:abc / 非标准扩展", SourceNoPermission)
+	dbAssertState(t, states, library, SourceRead)
+	dbAssertEvidence(t, items, source+" / 非标准扩展", database+":ext")
+	dbAssertEvidence(t, items, source+" / C 语言函数", database+":public.f", "$libdir/example")
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(binary)))
+	dbAssertEvidence(t, items, source+" / C 语言函数", hash, "execve")
+	dbAssertEvidence(t, items, config, hash, "execve")
 }
