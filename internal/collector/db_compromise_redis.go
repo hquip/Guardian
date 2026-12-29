@@ -179,31 +179,48 @@ func (d *dbCheck) redisRuntime() {
 	}
 	source = "redis-cli: MODULE LIST"
 	if output, ok := d.cli(source, names, []string{"-h", "127.0.0.1", "-p", "6379", "--json", "MODULE", "LIST"}, drop); ok {
-		var modules [][]json.RawMessage
+		var modules []json.RawMessage
 		if json.Unmarshal([]byte(output), &modules) != nil {
 			d.src.NoPermission(source, "客户端返回了无法识别的模块列表")
 			return
 		}
 		d.src.Read(source, len(modules), "")
 		for _, module := range modules {
-			var path, name string
-			for i := 0; i+1 < len(module); i += 2 {
-				var key string
-				if json.Unmarshal(module[i], &key) != nil {
-					continue
-				}
-				switch key {
-				case "name":
-					_ = json.Unmarshal(module[i+1], &name)
-				case "path":
-					_ = json.Unmarshal(module[i+1], &path)
-				}
-			}
-			if path != "" {
-				d.redisModule(source, `"`+path+`"`)
-			} else if name != "" {
-				d.redisModule(source, name+".so")
+			info := redisModuleInfo(module)
+			if info.Path != "" {
+				d.redisModule(source, `"`+info.Path+`"`)
+			} else if info.Name != "" {
+				d.redisModule(source, info.Name+".so")
 			}
 		}
 	}
+}
+
+type redisModuleMetadata struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+func redisModuleInfo(raw json.RawMessage) redisModuleMetadata {
+	var info redisModuleMetadata
+	if json.Unmarshal(raw, &info) == nil {
+		return info
+	}
+	var fields []json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return redisModuleMetadata{}
+	}
+	for i := 0; i+1 < len(fields); i += 2 {
+		var key string
+		if json.Unmarshal(fields[i], &key) != nil {
+			continue
+		}
+		switch key {
+		case "name":
+			_ = json.Unmarshal(fields[i+1], &info.Name)
+		case "path":
+			_ = json.Unmarshal(fields[i+1], &info.Path)
+		}
+	}
+	return info
 }

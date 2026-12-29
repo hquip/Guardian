@@ -130,6 +130,17 @@ loadmodule "/dev/shm/redis plugin.so" `+dbFixtureSecret)
 	dbAssertState(t, statuses, acl, SourceRead)
 }
 
+func TestDBRedisModuleResponseFormats(t *testing.T) {
+	for _, response := range []json.RawMessage{
+		json.RawMessage(`["name","sample","path","/tmp/module.so","args",["ignored"]]`),
+		json.RawMessage(`{"name":"sample","path":"/tmp/module.so","args":["ignored"]}`),
+	} {
+		if got := redisModuleInfo(response); got.Name != "sample" || got.Path != "/tmp/module.so" {
+			t.Errorf("invalid module metadata for %s: %+v", response, got)
+		}
+	}
+}
+
 func TestDBMSSQL(t *testing.T) {
 	dir := t.TempDir()
 	config := dbFixture(t, filepath.Join(dir, "mssql.conf"),
