@@ -30,6 +30,7 @@ type BaselineVerifyReport struct {
 	Removed           BaselineDrift            `json:"removed"`
 	RemainingHighRisk []BaselineFinding        `json:"remainingHighRisk"`
 	Timeouts          []collector.TimedOutPart `json:"timeouts,omitempty"`
+	IncompleteSources []collector.SourceStatus `json:"incompleteSources,omitempty"`
 	Summary           string                   `json:"summary"`
 }
 
@@ -71,8 +72,10 @@ func VerifyBaseline(clean []string, scan collector.ScanResult) BaselineVerifyRep
 		AddedCount: len(added), RemovedCount: len(removed),
 		RemainingHighRisk: baselineHighRisk(scan),
 		Timeouts:          scan.Timeouts,
+		IncompleteSources: scan.IncompleteSources(),
 	}
-	r.Passed = r.AddedCount == 0 && r.RemovedCount == 0 && len(r.RemainingHighRisk) == 0 && len(r.Timeouts) == 0
+	r.Passed = r.AddedCount == 0 && r.RemovedCount == 0 && len(r.RemainingHighRisk) == 0 &&
+		len(r.Timeouts) == 0 && len(r.IncompleteSources) == 0
 	status := "未通过"
 	if r.Passed {
 		status = "通过"
@@ -80,6 +83,9 @@ func VerifyBaseline(clean []string, scan collector.ScanResult) BaselineVerifyRep
 	r.Summary = fmt.Sprintf("恢复基线复核%s：新增 %d，消失 %d，剩余高危 %d", status, r.AddedCount, r.RemovedCount, len(r.RemainingHighRisk))
 	if len(r.Timeouts) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集片段超时或中止", len(r.Timeouts))
+	}
+	if len(r.IncompleteSources) > 0 {
+		r.Summary += fmt.Sprintf("，%d 个采集源未完整读取", len(r.IncompleteSources))
 	}
 	return r
 }

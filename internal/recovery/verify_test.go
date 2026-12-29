@@ -44,6 +44,22 @@ func TestVerifyBaseline(t *testing.T) {
 	}
 }
 
+func TestVerifyBaselineRejectsIncompleteSources(t *testing.T) {
+	denied := collector.SourceStatus{Dimension: "账号", Source: "/etc/shadow", Status: collector.SourceNoPermission}
+	scan := collector.ScanResult{Sources: []collector.SourceStatus{
+		{Source: "/etc/passwd", Status: collector.SourceRead},
+		{Source: "/var/log/audit", Status: collector.SourceNotFound},
+	}}
+	if got := VerifyBaseline(nil, scan); !got.Passed || len(got.IncompleteSources) != 0 {
+		t.Fatalf("available sources should pass: %+v", got)
+	}
+	scan.Sources = append(scan.Sources, denied)
+	if got := VerifyBaseline(nil, scan); got.Passed || len(got.IncompleteSources) != 1 ||
+		got.IncompleteSources[0] != denied || !strings.Contains(got.Summary, "1 个采集源未完整读取") {
+		t.Fatalf("denied source must block verification: %+v", got)
+	}
+}
+
 func TestLoadBaseline(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "clean.txt")
 	if _, err := LoadBaseline(path); err == nil {
