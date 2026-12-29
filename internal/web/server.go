@@ -36,6 +36,8 @@ import (
 type Server struct {
 	mu            sync.Mutex
 	scanMu        sync.Mutex // 串行化实际扫描：避免并发 ScanAll 互相争用（如同时 Get-WinEvent 读事件日志服务导致漏数据）
+	scanAll       func(collector.ScanOptions) collector.ScanResult
+	scanOptions   collector.ScanOptions
 	iocSet        ioc.Set
 	allowSet      ioc.Set
 	last          collector.ScanResult
@@ -54,18 +56,17 @@ type Server struct {
 	// 那次一结束，startScan 的循环立刻转下一轮，而下一轮开头的 resetAbort() 会把中断
 	// 状态抹掉——用户看到的是扫描停了半秒又从头开始，再点一次同样无效。
 	abortReq bool
-
-	cloudAuditPath string
 }
 
 // NewServer 创建一个 Web 服务实例。
-func NewServer() *Server { return &Server{} }
+func NewServer() *Server { return &Server{scanAll: collector.ScanAllWith} }
 
-// SetCloudAuditPath 指定离线云审计日志导入路径。
-func (s *Server) SetCloudAuditPath(path string) {
+// SetScanOptions 设置 Web 扫描使用的采集选项。
+func (s *Server) SetScanOptions(opt collector.ScanOptions) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.cloudAuditPath = path
+	s.scanOptions = opt
+	s.scanDays = opt.TimelineDays
 }
 
 // SetAuthToken 开启 Web 访问 token 校验。空 token 表示不启用校验。
@@ -438,12 +439,12 @@ func (s *Server) startScan() {
 			}
 			set := s.iocSet
 			allow := s.allowSet
-			days := s.scanDays
-			cloudAudit := s.cloudAuditPath
+			opt := s.scanOptions
+			opt.TimelineDays = s.scanDays
 			s.rescanPending = false
 			s.mu.Unlock()
 
-			res := collector.ScanAllWith(collector.ScanOptions{TimelineDays: days, CloudAuditPath: cloudAudit})
+			res := s.scanAll(opt)
 			if !set.Empty() {
 				ioc.Annotate(&res, set)
 			}
@@ -495,7 +496,8 @@ func (s *Server) startTimelineRescan(days int) {
 	base := s.last
 	set := s.iocSet
 	allow := s.allowSet
-	cloudAudit := s.cloudAuditPath
+	opt := s.scanOptions
+	opt.TimelineDays = days
 	s.mu.Unlock()
 
 	go func() {
@@ -517,7 +519,6 @@ func (s *Server) startTimelineRescan(days int) {
 		s.mu.Unlock()
 
 		res := base // 浅拷贝：仅替换按天数采集的那三个维度与派生字段，其余维度复用
-		opt := collector.ScanOptions{TimelineDays: days, CloudAuditPath: cloudAudit}
 		fresh := collector.RescanTimelineDims(opt)
 		// 仅对新采集的这几维做 IOC/白名单标注（避免重复标注已注解的其它维度）
 		if !set.Empty() || !allow.Empty() {
@@ -577,12 +578,12 @@ func (s *Server) ensureResult() collector.ScanResult {
 	}
 	set := s.iocSet
 	allow := s.allowSet
-	days := s.scanDays
-	cloudAudit := s.cloudAuditPath
+	opt := s.scanOptions
+	opt.TimelineDays = s.scanDays
 	s.scanning = true // 否则这段同步扫描期间 /api/status 会一直谎报空闲
 	s.mu.Unlock()
 
-	res := collector.ScanAllWith(collector.ScanOptions{TimelineDays: days, CloudAuditPath: cloudAudit})
+	res := s.scanAll(opt)
 	if !set.Empty() {
 		ioc.Annotate(&res, set)
 	}
@@ -638,8 +639,19 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	page.Scanning = scanning
 	page.Aborting = aborting
 	page.Days = scanDays
-	page.Msg = r.URL.Query().Get("msg")
-	page.Err = r.URL.Query().Get("err")
+	q := r.URL.Query()
+	page.Msg = q.Get("msg")
+	page.Err = q.Get("err")
+	options := make(url.Values)
+	for _, key := range []string{"aiModel", "provider", "backupSource", "restoreTarget"} {
+		if value := q.Get(key); value != "" {
+			options.Set(key, value)
+		}
+	}
+	options.Set("format", "ai")
+	page.AIReportHTML = "/report?" + options.Encode()
+	options.Set("format", "ai-json")
+	page.AIReportJSON = "/report?" + options.Encode()
 	if err := dashboardTmpl.Execute(w, page); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
@@ -956,8 +968,17 @@ func clientIP(r *http.Request) string {
 }
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(r.URL.Query().Get("format"))
+	switch format {
+	case "ai", "ai-html", "ai-json":
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "AI 报告仅接受 POST", http.StatusMethodNotAllowed)
+			return
+		}
+	}
 	res := s.ensureResult()
-	switch strings.ToLower(r.URL.Query().Get("format")) {
+	switch format {
 	case "json":
 		data, err := report.JSON(res)
 		if err != nil {
@@ -1059,13 +1080,6 @@ func recoveryOptionsFromRequest(r *http.Request) recovery.Options {
 func (s *Server) aiReport(r *http.Request, res collector.ScanResult) ai.Report {
 	q := r.URL.Query()
 	cfg := ai.ConfigFromEnv()
-	if v := q.Get("aiBaseURL"); v != "" {
-		cfg.BaseURL = v
-		cfg.Endpoint = ""
-	}
-	if v := q.Get("aiEndpoint"); v != "" {
-		cfg.Endpoint = v
-	}
 	if v := q.Get("aiModel"); v != "" {
 		cfg.Model = v
 	}
@@ -1095,6 +1109,9 @@ type highlight struct {
 }
 
 type pageData struct {
+	AIReportHTML string
+	AIReportJSON string
+
 	Res       collector.ScanResult
 	Generated string
 	IOC       ioc.Stats
@@ -1395,7 +1412,10 @@ const dashboardHTML = `<!DOCTYPE html>
     <a class="btn primary" href="/report?format=recovery">AI恢复报告</a>
     <a class="btn" href="/report?format=recovery-plan">恢复计划JSON</a>
     <a class="btn" href="/report?format=recovery-script">恢复脚本</a>
-    <a class="btn primary" href="/report?format=ai">AI专家报告</a>
+    <form method="post" action="{{.AIReportHTML}}" style="margin:0">
+      <button class="btn primary" type="submit">AI专家报告</button>
+      <button class="btn" type="submit" formaction="{{.AIReportJSON}}">AI报告JSON</button>
+    </form>
     <form method="post" action="/action/isolate" style="margin:0" onsubmit="return confirm('⚠ 确认【网络隔离】本机？\n将用防火墙阻断所有进出站流量（切断 C2 回连 / 横向 / 数据外传），但同时会断开本机的远程连接(含 RDP / 远程访问本页面)！\n请确保你有本地或控制台通道，再继续。')"><button class="btn danger" type="submit">⛔ 网络隔离</button></form>
     <form method="post" action="/action/unisolate" style="margin:0" onsubmit="return confirm('确认【解除隔离】、还原到隔离前的防火墙策略？')"><button class="btn" type="submit">✓ 解除隔离</button></form>
     <form method="post" action="/action/unban" style="margin:0;display:flex;gap:4px" onsubmit="return confirm('确认解除对该 IP 的防火墙封禁？')"><input name="ip" required placeholder="要解封的 IP" style="width:118px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:0 8px;font-size:12px"><button class="btn" type="submit">解封 IP</button></form>

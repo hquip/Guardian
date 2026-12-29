@@ -1,9 +1,49 @@
 package collector
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+type timelineTestFileInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (f timelineTestFileInfo) Mode() os.FileMode { return f.mode }
+
+func TestFileTimelineScoresOnlyRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.sh")
+	if err := os.WriteFile(path, []byte("sample"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cutoff := now.Add(-time.Hour)
+	if _, ok := scoreTimelineFile(path, info, now, cutoff, map[string]string{}); !ok {
+		t.Fatal("regular script was skipped")
+	}
+	for _, mode := range []os.FileMode{os.ModeNamedPipe, os.ModeSocket, os.ModeDevice, os.ModeSymlink} {
+		if _, ok := scoreTimelineFile(path, timelineTestFileInfo{info, mode}, now, cutoff, map[string]string{}); ok {
+			t.Errorf("unexpected timeline entry for non-regular mode %v", mode)
+		}
+	}
+	if head := readHead(path, 3); string(head) != "sam" {
+		t.Errorf("regular file head = %q, want sam", head)
+	}
+	for _, path := range []string{dir, filepath.Join(dir, "missing")} {
+		if head := readHead(path, 3); head != nil {
+			t.Errorf("head of %q = %q, want nil", path, head)
+		}
+	}
+}
 
 // TestTimelineTruncNoticeIsSelfDescribing 守截断声明的内容。
 //

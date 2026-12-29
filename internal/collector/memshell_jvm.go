@@ -72,8 +72,46 @@ func jvmAgentHit(arg, label string) string {
 	return fmt.Sprintf("%s %q（核验来源）", label, artifact)
 }
 
+func prepareJVMScanFiles() (jar, output string, err error) {
+	dir, err := os.MkdirTemp("", "guardian-jvm-*")
+	if err != nil {
+		return "", "", err
+	}
+	jar, err = createMemShellTempFile(dir, "agent-*.jar", jvmAgentJar)
+	if err == nil {
+		output, err = createMemShellTempFile(dir, "result-*.json", nil)
+	}
+	if err == nil {
+		err = os.Chmod(jar, 0o644)
+	}
+	if err == nil {
+		err = os.Chmod(dir, 0o711)
+	}
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", "", err
+	}
+	return jar, output, nil
+}
+
+func createMemShellTempFile(dir, pattern string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return f.Name(), nil
+}
+
 // jvmAttachScan 仅在 -jvm-attach 开启时执行，失败不影响主扫描。
-func jvmAttachScan(src SourceScope, pid int32, javaExe string) (hits []string, note string) {
+func jvmAttachScan(src SourceScope, pid int32) (hits []string, note string) {
 	if !jvmAttachOn.Load() {
 		return nil, "未检查字节码篡改（-jvm-attach 未开启）"
 	}
@@ -88,23 +126,21 @@ func jvmAttachScan(src SourceScope, pid int32, javaExe string) (hits []string, n
 		src.MissingDep(source, detail("内置检测 agent 缺失"))
 		return nil, note
 	}
-	java, tools := locateJavaTools(javaExe)
+	java, tools := locateJavaTools()
 	if java == "" {
 		src.MissingDep(source, detail("找不到 JDK java（JDK 8 需要 tools.jar，JDK 9+ 需要 jdk.attach）"))
 		return nil, note
 	}
-	dir, err := os.MkdirTemp("", "guardian-ms-")
+	jarPath, outPath, err := prepareJVMScanFiles()
 	if err != nil {
-		src.NoPermission(source, detail("无法创建 Attach 工作目录: "+err.Error()))
+		src.NoPermission(source, detail("无法创建 Attach 临时文件: "+err.Error()))
 		return nil, note
 	}
-	defer os.RemoveAll(dir)
-	jarPath := filepath.Join(dir, "agent.jar")
-	if err := os.WriteFile(jarPath, jvmAgentJar, 0o600); err != nil {
-		src.NoPermission(source, detail("无法写入检测 agent: "+err.Error()))
+	defer os.RemoveAll(filepath.Dir(jarPath))
+	if err := setJVMOutputOwner(pid, outPath); err != nil {
+		src.NoPermission(source, detail("无法设置 Attach 结果文件所有者: "+err.Error()))
 		return nil, note
 	}
-	outPath := filepath.Join(dir, "result.json")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -168,20 +204,58 @@ func jvmAttachScan(src SourceScope, pid int32, javaExe string) (hits []string, n
 	return hits, note
 }
 
-// locateJavaTools 定位可执行的 JDK；不执行仅由被扫描进程的路径指定的程序。
-func locateJavaTools(javaExe string) (java, tools string) {
-	for _, bin := range javaToolDirs(javaExe) {
-		j, err := exec.LookPath(filepath.Join(bin, javaName()))
-		if err != nil {
-			continue
+// locateJavaTools 只从 Guardian 的 JAVA_HOME 和 PATH 定位 JDK。
+func locateJavaTools() (java, tools string) {
+	if home := os.Getenv("JAVA_HOME"); filepath.IsAbs(home) {
+		if java, tools := javaToolsAt(filepath.Join(home, "bin", javaName()), home); java != "" {
+			return java, tools
 		}
-		home := filepath.Dir(bin)
-		t := filepath.Join(home, "lib", "tools.jar")
-		if fileExists(t) {
-			return j, t
+	}
+	if p, err := exec.LookPath(javaName()); err == nil && filepath.IsAbs(p) {
+		if java, tools := javaToolsAt(p, filepath.Dir(filepath.Dir(p))); java != "" {
+			return java, tools
 		}
-		if fileExists(filepath.Join(home, "jmods", "jdk.attach.jmod")) {
-			return j, ""
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return javaToolsAt(resolved, filepath.Dir(filepath.Dir(resolved)))
+		}
+	}
+	return "", ""
+}
+
+func javaToolsAt(java, home string) (string, string) {
+	if st, err := os.Stat(java); err != nil || !trustedJavaFile(st) {
+		return "", ""
+	}
+	tools := filepath.Join(home, "lib", "tools.jar")
+	if st, err := os.Stat(tools); err == nil {
+		if trustedJavaFile(st) {
+			return java, tools
+		}
+		return "", ""
+	} else if !os.IsNotExist(err) {
+		return "", ""
+	}
+	jmod := filepath.Join(home, "jmods", "jdk.attach.jmod")
+	if st, err := os.Stat(jmod); err == nil && trustedJavaFile(st) {
+		return java, ""
+	}
+	release := filepath.Join(home, "release")
+	if st, err := os.Stat(release); err == nil && trustedJavaFile(st) {
+		if data, err := os.ReadFile(release); err == nil {
+			for line := range strings.SplitSeq(string(data), "\n") {
+				modules, ok := strings.CutPrefix(strings.TrimSpace(line), `MODULES="`)
+				if !ok {
+					continue
+				}
+				modules, ok = strings.CutSuffix(modules, `"`)
+				if ok {
+					for _, module := range strings.Fields(modules) {
+						if module == "jdk.attach" {
+							return java, ""
+						}
+					}
+				}
+			}
 		}
 	}
 	return "", ""

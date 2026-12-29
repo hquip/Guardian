@@ -167,7 +167,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, pid int32, name, exe, cmdline string) {
+		go func(idx int, pid int32, name, cmdline string) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			rt := memRuntimeFor(name)
@@ -190,7 +190,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			var jvmNote string
 			if jvm {
 				signals = append(signals, jvmStartupHits(args)...)
-				att, jvmNote = jvmAttachScan(jvmSource, pid, exe)
+				att, jvmNote = jvmAttachScan(jvmSource, pid)
 			}
 			if isDotNetProc(name) {
 				clrHits, state, detail := clrScan(pid) // 仅 -clr-scan 开启时真正执行
@@ -200,7 +200,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 				}
 			}
 			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, dyn: d, coverage: coverage}
-		}(i, procs[i].PID, procs[i].Name, procs[i].Exe, procs[i].Cmdline)
+		}(i, procs[i].PID, procs[i].Name, procs[i].Cmdline)
 	}
 	wg.Wait()
 

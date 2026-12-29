@@ -99,7 +99,7 @@ guardian -ai-report ai-report.html     # 调用 AI 生成专家级溯源与恢�
 guardian -ai-report ai-report.json -ai-format json -ai-model gpt-5.4-mini
 guardian -ai-report ai.html -ai-base-url https://api.example.com -ai-key sk-... -ai-model gpt-5.5
 guardian -ai-report full.html -ai-include-sensitive  # 允许发送未脱敏路径/命令/主机名，生产慎用
-guardian -ioc ioc.txt         # 导入本地威胁情报后再比对（可与上述任意模式组合）
+guardian -ioc ioc.txt         # 在 Web 或一次性完整扫描中导入本地威胁情报
 guardian -feed <url>          # 从远程情报源 URL 拉取最新 IOC/银狐特征并载入
 guardian -allow allow.txt     # 导入白名单基线（路径/哈希/IP…），命中即降级为正常以压制误报
 guardian -skip weblog,filetimeline   # 跳过指定扫描维度（加速/聚焦），逗号分隔
@@ -107,7 +107,11 @@ guardian -serve -ioc silverfox-ioc-seed.txt   # 载入内置银狐 IOC 种子
 guardian -version             # 打印版本号、构建信息与运行平台
 ```
 
-可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity`。
+`-ioc` 适用于默认 Web 模式（`-serve`）和执行完整扫描的一次性模式，如 `-cli`、`-json`、`-table`、基线对比以及恢复或 AI 报告。`-watch`、`-yara-scan`、`-evidence`、`-dump-pid`、`-procgraph` 和 `-version` 不读取 `-ioc` 文件。
+
+`-evidence auto` 在 Linux 生成 `.tar.gz`，在 Windows 生成 `.zip`。
+
+`-skip` 同样适用于 Web 端的首次扫描和重扫。可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules`。
 
 JVM 内存马排查：`-jvm-attach` 向目标 JVM 加载 agent 以枚举可疑框架组件及其来源，默认不检查字节码篡改。**警告：重转换可能撤销一次性 `ClassFileTransformer` 在类加载时的修改，改变服务行为并破坏现场证据。** 仅在接受风险后才将 `-jvm-retransform` 与 `-jvm-attach` 同用。空结果不能排除字节码篡改，因为一次性转换器可能不会重新应用其修改。
 
@@ -136,7 +140,7 @@ export GUARDIAN_AI_ENDPOINT=https://api.openai.com/v1/responses
 
 默认只发送压缩后的证据摘要，并脱敏主机名、路径和长命令。需要完整现场细节时才使用 `-ai-include-sensitive` 或 Web 参数 `includeSensitive=1`。
 
-Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/allow` 导入白名单、`/feed` 拉取特征、`/report?format=html|json|ioc|recovery|recovery-plan|recovery-script|ai|ai-json` 导出、`/api/scan.json` 机读接口。
+Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/allow` 导入白名单、`/feed` 拉取特征、`/report?format=html|json|ioc|recovery|recovery-plan|recovery-script|ai|ai-json` 导出、`/api/scan.json` 机读接口。AI 专家报告导出（`/report?format=ai` 和 `/report?format=ai-json`）必须使用 `POST`；`GET` 返回 `405 Method Not Allowed`。
 
 ## 说明
 

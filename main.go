@@ -51,7 +51,7 @@ func main() {
 	cli := flag.Bool("cli", false, "在终端打印一次扫描摘要（不启动 Web 端）")
 	asJSON := flag.Bool("json", false, "输出完整 JSON 到 stdout（不启动 Web 端）")
 	out := flag.String("out", "", "将完整 JSON 写入指定文件（不启动 Web 端）")
-	iocFile := flag.String("ioc", "", "IOC 文件路径（哈希 / IP / 域名 / 关键词），命中即升为高危")
+	iocFile := flag.String("ioc", "", "完整扫描使用的 IOC 文件（哈希 / IP / 域名 / 关键词），命中升为高危；-watch、-yara-scan、-evidence 不读取")
 	feedURL := flag.String("feed", "", "从 URL 拉取最新 IOC/银狐特征（纯文本/JSON 自动识别）并载入")
 	tfKey := flag.String("threatfox-key", "", "ThreatFox Auth-Key(auth.abuse.ch 免费申请)：启动时自动拉取最新家族 IOC 并合并")
 	tfMalware := flag.String("threatfox-malware", "ValleyRAT", "ThreatFox 家族名(默认 ValleyRAT，可改 win.valley_rat/Winos 等)")
@@ -67,7 +67,7 @@ func main() {
 	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+collector.JVMRetransformWarning)
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
-	evidence := flag.String("evidence", "", "采集取证证据包到指定 tar.gz（传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
+	evidence := flag.String("evidence", "", "采集取证证据包（Linux: .tar.gz；Windows: .zip；传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
 	tlCSV := flag.String("timeline-csv", "", "把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）")
 	recoverOut := flag.String("recover", "", "生成 AI 快速恢复与溯源报告 HTML（基于扫描结果给出隔离、恢复、根因和验证步骤）")
 	recoverDir := flag.String("recover-dir", "", "生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量主机运行表")
@@ -285,7 +285,9 @@ func main() {
 
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
-	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, *cloudAudit, !*noOpen)
+	opt := parseSkip(*skip)
+	opt.CloudAuditPath = *cloudAudit
+	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, opt, !*noOpen)
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。
@@ -407,9 +409,9 @@ func parseSkip(skip string) collector.ScanOptions {
 }
 
 // runServe 启动纯 Go Web 端（阻塞），可预置 IOC / 白名单并自动打开浏览器。
-func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile, cloudAudit string, open bool) {
+func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt collector.ScanOptions, open bool) {
 	srv := web.NewServer()
-	srv.SetCloudAuditPath(cloudAudit)
+	srv.SetScanOptions(opt)
 	if set := loadIOCSet(iocFile, feedURL, tfKey, tfMalware); !set.Empty() {
 		srv.SetIOC(set)
 	}

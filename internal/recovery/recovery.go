@@ -205,8 +205,9 @@ func GenerateScript(plan Plan) ([]byte, string, error) {
 		tmpl = linuxScript
 	}
 	t, err := template.New("script").Funcs(template.FuncMap{
-		"quote": shellQuote,
-		"psq":   psQuote,
+		"quote":   shellQuote,
+		"psq":     psQuote,
+		"comment": scriptComment,
 	}).Parse(tmpl)
 	if err != nil {
 		return nil, "", err
@@ -536,7 +537,19 @@ func shellQuote(s string) string {
 }
 
 func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	return "'" + psSingleQuotes.Replace(s) + "'"
+}
+
+var psSingleQuotes = strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
+
+func scriptComment(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\r', '\n':
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func batchRunbook(plan Plan) string {
@@ -560,8 +573,8 @@ func batchRunbook(plan Plan) string {
 }
 
 const windowsScript = `# Guardian Windows Recovery Script
-# Generated: {{.Generated}}
-# Incident: {{.IncidentLevel}} / Confidence: {{.Confidence}}
+# Generated: {{comment .Generated}}
+# Incident: {{comment .IncidentLevel}} / Confidence: {{comment .Confidence}}
 # Confirm destructive steps manually before running.
 
 $ErrorActionPreference = "Stop"
@@ -577,12 +590,12 @@ if (Get-Command vssadmin -ErrorAction SilentlyContinue) { vssadmin list shadows 
 if (Get-Command wbadmin -ErrorAction SilentlyContinue) { wbadmin get versions | Out-File (Join-Path $WorkDir "wbadmin-versions.txt") }
 
 Write-Host "[2/6] Containment candidates"
-{{range .Actions}}{{if eq .Stage "contain"}}Write-Host " - {{.Name}} ({{.Mode}}): {{.Reason}}"
+{{range .Actions}}{{if eq .Stage "contain"}}Write-Host {{psq (printf " - %s (%s): %s" .Name .Mode .Reason)}}
 {{end}}{{end}}
 
 Write-Host "[3/6] Restore guidance"
-Write-Host "Recommended mode: {{.RestoreMode}}"
-Write-Host "Provider: {{.Provider}}"
+Write-Host {{psq (printf "Recommended mode: %s" .RestoreMode)}}
+Write-Host {{psq (printf "Provider: %s" .Provider)}}
 {{range .ProviderSteps}}Write-Host {{psq .}}
 {{end}}
 Write-Host "For wbadmin restore, choose a clean version from wbadmin-versions.txt, then run:"
@@ -598,15 +611,15 @@ Write-Host "Import guardian-ioc.txt to other hosts and verify no high-risk items
 
 const linuxScript = `#!/bin/sh
 # Guardian Linux Recovery Script
-# Generated: {{.Generated}}
-# Incident: {{.IncidentLevel}} / Confidence: {{.Confidence}}
+# Generated: {{comment .Generated}}
+# Incident: {{comment .IncidentLevel}} / Confidence: {{comment .Confidence}}
 # Confirm destructive steps manually before running.
 set -eu
 
 WORKDIR={{quote .WorkDir}}
 GUARDIAN={{quote .GuardianPath}}
-mkdir -p "$WORKDIR"
-chmod 700 "$WORKDIR"
+mkdir -p -- "$WORKDIR"
+chmod 700 -- "$WORKDIR"
 {{if .BaselinePath}}
 BASELINE={{quote .BaselinePath}}
 if [ "${1:-}" = verify ]; then
@@ -616,8 +629,8 @@ fi
 {{end}}
 
 echo "[0/6] Preserve evidence"
-$GUARDIAN -evidence auto || true
-$GUARDIAN -json > "$WORKDIR/guardian-scan.json" || true
+"$GUARDIAN" -evidence auto || true
+"$GUARDIAN" -json > "$WORKDIR/guardian-scan.json" || true
 journalctl --no-pager > "$WORKDIR/journalctl.txt" 2>/dev/null || true
 
 echo "[1/6] Inventory backup/snapshots"
@@ -627,13 +640,13 @@ command -v timeshift >/dev/null 2>&1 && timeshift --list > "$WORKDIR/timeshift-l
 command -v snapper >/dev/null 2>&1 && snapper list > "$WORKDIR/snapper-list.txt" || true
 
 echo "[2/6] Containment candidates"
-{{range .Actions}}{{if eq .Stage "contain"}}echo " - {{.Name}} ({{.Mode}}): {{.Reason}}"
+{{range .Actions}}{{if eq .Stage "contain"}}printf '%s\n' {{quote (printf " - %s (%s): %s" .Name .Mode .Reason)}}
 {{end}}{{end}}
 
 echo "[3/6] Restore guidance"
-echo "Recommended mode: {{.RestoreMode}}"
-echo "Provider: {{.Provider}}"
-{{range .ProviderSteps}}echo {{quote .}}
+printf '%s\n' {{quote (printf "Recommended mode: %s" .RestoreMode)}}
+printf '%s\n' {{quote (printf "Provider: %s" .Provider)}}
+{{range .ProviderSteps}}printf '%s\n' {{quote .}}
 {{end}}
 cat <<'EOF'
 Restic example:
@@ -659,7 +672,7 @@ echo "[5/6] Post-restore verification"
 echo 'After restoring and booting the target, rerun this script with the verify argument.'
 echo 'See guardian-baseline-verify.json in the work directory for drift and remaining high-risk findings.'
 {{else}}
-$GUARDIAN -json > "$WORKDIR/guardian-post-restore.json" || true
+"$GUARDIAN" -json > "$WORKDIR/guardian-post-restore.json" || true
 {{end}}
 echo "Import guardian-ioc.txt to other hosts and verify no high-risk items remain."
 `
