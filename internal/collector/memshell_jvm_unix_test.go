@@ -4,9 +4,24 @@ package collector
 
 import (
 	"os"
+	"runtime"
 	"syscall"
 	"testing"
 )
+
+func TestJVMTargetFileOwner(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("process credential lookup is tested on Linux and macOS")
+	}
+	pid := int32(os.Getpid())
+	uid, gid, err := jvmTargetFileOwner(pid)
+	if err != nil || uid != os.Geteuid() || gid != os.Getgid() {
+		t.Fatalf("JVM target owner = %d:%d, %v; want %d:%d", uid, gid, err, os.Geteuid(), os.Getgid())
+	}
+	if _, _, err := jvmTargetFileOwner(0); err == nil {
+		t.Fatal("invalid PID should fail credential lookup")
+	}
+}
 
 type javaTestFileInfo struct {
 	os.FileInfo

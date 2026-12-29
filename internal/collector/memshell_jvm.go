@@ -46,6 +46,12 @@ func prepareJVMScanFiles() (jar, output string, err error) {
 	if err == nil {
 		output, err = createMemShellTempFile(dir, "result-*.json", nil)
 	}
+	if err == nil {
+		err = os.Chmod(jar, 0o644)
+	}
+	if err == nil {
+		err = os.Chmod(dir, 0o711)
+	}
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return "", "", err
@@ -85,6 +91,9 @@ func jvmAttachScan(pid int32) []string {
 		return nil
 	}
 	defer os.RemoveAll(filepath.Dir(jarPath))
+	if err := setJVMOutputOwner(pid, outPath); err != nil {
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
