@@ -28,6 +28,7 @@ const (
 	ruleDiskAny ruleDiskType = iota
 	ruleDiskBinary
 	ruleDiskScript
+	ruleDiskBinaryOrJavaArchive
 )
 
 const (
@@ -59,8 +60,10 @@ func builtinRules() []ScanRule {
 	rules := parseRules(builtinRulesText)
 	for i := range rules {
 		switch rules[i].Name {
-		case "Mimikatz", "Meterpreter":
+		case "Mimikatz":
 			rules[i].diskType = ruleDiskBinary
+		case "Meterpreter":
+			rules[i].diskType = ruleDiskBinaryOrJavaArchive
 		case "Linux_Reverse_Shell":
 			rules[i].diskType = ruleDiskScript
 		}
@@ -235,8 +238,10 @@ func matchDiskRule(content []byte, low, ext string, r ScanRule) (int, []string) 
 		return 0, nil
 	}
 	switch r.diskType {
-	case ruleDiskBinary:
-		if !bytes.HasPrefix(content, []byte("MZ")) && !bytes.HasPrefix(content, []byte("\x7fELF")) {
+	case ruleDiskBinary, ruleDiskBinaryOrJavaArchive:
+		binary := bytes.HasPrefix(content, []byte("MZ")) || bytes.HasPrefix(content, []byte("\x7fELF"))
+		javaArchive := r.diskType == ruleDiskBinaryOrJavaArchive && ext == ".jar" && bytes.HasPrefix(content, []byte("PK\x03\x04"))
+		if !binary && !javaArchive {
 			return 0, nil
 		}
 	case ruleDiskScript:

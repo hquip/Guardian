@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"archive/zip"
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +17,28 @@ func TestContiFamilyMatchesTokenNotSubstring(t *testing.T) {
 	if hits := AnnotateFamilies(&res); hits != 1 || res.Persistence[2].RiskLevel != RiskHigh ||
 		res.Persistence[0].RiskLevel == RiskHigh || res.Persistence[1].RiskLevel == RiskHigh {
 		t.Fatalf("unexpected family findings: %d, %+v", hits, res.Persistence)
+	}
+}
+
+func TestDiskMeterpreterRuleAcceptsJavaArchive(t *testing.T) {
+	dir := t.TempDir()
+	var data bytes.Buffer
+	jar := zip.NewWriter(&data)
+	entry, err := jar.CreateHeader(&zip.FileHeader{Name: "fixture.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte("inert detector marker: meterpreter; other markers: mimikatz sekurlsa")); err != nil {
+		t.Fatal(err)
+	}
+	if err := jar.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "sample.jar"), data.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hits := YaraScanDir(dir); len(hits) != 1 || hits[0].Rule != "Meterpreter" || hits[0].RiskLevel != RiskHigh {
+		t.Fatalf("expected only the Meterpreter disk rule for the Java archive; got %+v", hits)
 	}
 }
 
