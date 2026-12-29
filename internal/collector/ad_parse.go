@@ -235,7 +235,8 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 	}
 	for _, ace := range snap.Holder {
 		if adWriteACE(ace) &&
-			!adDefaultACL(ace.SID, snap.DomainSID, snap.ForestSID, false) {
+			!adDefaultACL(ace.SID, snap.DomainSID, snap.ForestSID, false) &&
+			!adDefaultHolderACE(ace, snap.DomainSID) {
 			add("AdminSDHolder", "AdminSDHolder ACL", snap.HolderDN, ace.SID, 65, "非默认主体的 ACE 授予目录对象写入或权限修改权")
 		}
 	}
@@ -407,11 +408,17 @@ func adWriteACE(ace adACE) bool {
 }
 
 func adLowPrivilegeWriters(acl []adACE, domain, forest string) []string {
-	const descriptionAttribute = "bf967950-0de6-11d0-a285-00aa003049e2"
+	const (
+		descriptionAttribute = "bf967950-0de6-11d0-a285-00aa003049e2"
+		certEnrollRight      = "0e10c968-78fb-11d2-90d4-00c04f79dc55"
+		certAutoEnrollRight  = "a05b8cc2-17bc-4802-a710-e7c15ab866a2"
+	)
 	var writers []string
 	seen := make(map[string]bool)
 	for _, ace := range acl {
-		if strings.EqualFold(ace.ObjectType, descriptionAttribute) {
+		if strings.EqualFold(ace.ObjectType, descriptionAttribute) ||
+			strings.EqualFold(ace.ObjectType, certEnrollRight) ||
+			strings.EqualFold(ace.ObjectType, certAutoEnrollRight) {
 			ace.Rights &^= 0x20
 		}
 		if !adWriteACE(ace) || seen[ace.SID] {
@@ -455,7 +462,27 @@ func adDefaultMember(g adMembership, domain, forest string) bool {
 func adDefaultACL(sid, domain, forest string, replication bool) bool {
 	return sid == "S-1-5-18" || sid == "S-1-5-32-544" ||
 		adSID(sid, domain, "512") || adSID(sid, forest, "519") ||
-		(replication && (sid == "S-1-5-9" || adSID(sid, domain, "516") || adSID(sid, domain, "521")))
+		(replication && (sid == "S-1-5-9" || adSID(sid, forest, "498") || adSID(sid, domain, "516") || adSID(sid, domain, "521")))
+}
+
+func adDefaultHolderACE(ace adACE, domain string) bool {
+	if ace.Rights&(0x40000000|0x10000000|0x40000|0x80000) != 0 {
+		return false
+	}
+	obj := strings.ToLower(ace.ObjectType)
+	switch {
+	case adSID(ace.SID, domain, "517"):
+		return obj == "bf967a7f-0de6-11d0-a285-00aa003049e2"
+	case ace.SID == "S-1-5-32-561":
+		return obj == "6db69a1c-9422-11d1-aebd-0000f80367c1" ||
+			obj == "5805bc62-bdc9-4428-a5e2-856a0f4c185e"
+	case ace.SID == "S-1-5-10":
+		return obj == "91e647de-d96f-4b70-9557-d63ff4f3ccd8" ||
+			obj == "77b5b886-944a-11d1-aebd-0000f80367c1" ||
+			obj == "e45795b2-9455-11d1-aebd-0000f80367c1" ||
+			obj == "e45795b3-9455-11d1-aebd-0000f80367c1"
+	}
+	return false
 }
 
 const adAllObjectTypes = "00000000-0000-0000-0000-000000000000"

@@ -378,3 +378,52 @@ func TestADTriageEmptyAndInvalidSnapshots(t *testing.T) {
 		}
 	}
 }
+
+func TestADDefaultWindowsServerACLs(t *testing.T) {
+	const (
+		enroll     = "0e10c968-78fb-11d2-90d4-00c04f79dc55"
+		autoEnroll = "a05b8cc2-17bc-4802-a710-e7c15ab866a2"
+		replica    = "1131f6aa-9c07-11d1-f79f-00c04fc2dcd2"
+	)
+	snap := adSnapshot{
+		HolderDN: "CN=AdminSDHolder,CN=System,DC=corp,DC=lab",
+		DomainDN: "DC=corp,DC=lab",
+		Holder: []adACE{
+			{SID: adTestDomain + "-517", Allow: true, Rights: 0x30, ObjectType: "bf967a7f-0de6-11d0-a285-00aa003049e2"},
+			{SID: "S-1-5-32-561", Allow: true, Rights: 0x30, ObjectType: "6db69a1c-9422-11d1-aebd-0000f80367c1"},
+			{SID: "S-1-5-32-561", Allow: true, Rights: 0x30, ObjectType: "5805bc62-bdc9-4428-a5e2-856a0f4c185e"},
+			{SID: "S-1-5-10", Allow: true, Rights: 0x130, ObjectType: "91e647de-d96f-4b70-9557-d63ff4f3ccd8"},
+			// Broader or non-default rights for those same SIDs must still alert.
+			{SID: "S-1-5-10", Allow: true, Rights: 0x40000, ObjectType: "91e647de-d96f-4b70-9557-d63ff4f3ccd8"},
+			{SID: adTestDomain + "-517", Allow: true, Rights: 0x20},
+		},
+		DomainACL: []adACE{
+			{SID: adTestDomain + "-498", Allow: true, Rights: 0x100, ObjectType: replica},
+		},
+		Templates: []adTemplate{
+			{Name: "User", ACL: []adACE{
+				{SID: adTestDomain + "-513", Allow: true, Rights: 0x130, ObjectType: enroll},
+				{SID: adTestDomain + "-513", Allow: true, Rights: 0x130, ObjectType: autoEnroll},
+			}},
+			{Name: "Writable", ACL: []adACE{
+				{SID: adTestDomain + "-513", Allow: true, Rights: 0x40130, ObjectType: enroll},
+			}},
+		},
+	}
+	items := adTestFindings(t, snap)
+	if len(items) != 3 {
+		t.Fatalf("got %d findings, want 3: %+v", len(items), items)
+	}
+	got := map[string]int{}
+	for _, item := range items {
+		got[item.Name+":"+item.User]++
+	}
+	want := map[string]int{
+		"AdminSDHolder ACL:S-1-5-10":                 1,
+		"AdminSDHolder ACL:" + adTestDomain + "-517": 1,
+		"Writable:" + adTestDomain + "-513":          1,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("findings = %v; want %v", got, want)
+	}
+}

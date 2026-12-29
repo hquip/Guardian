@@ -72,11 +72,11 @@ function Get-ADACL($properties) {
     }
     foreach ($ace in $sd.DiscretionaryAcl) {
         if ($ace -isnot [Security.AccessControl.QualifiedAce] -or $ace.IsCallback -or
-            ($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -or
+            (([int]$ace.AceFlags) -band [int][Security.AccessControl.AceFlags]::InheritOnly) -or
             $ace.AceQualifier -notin ('AccessAllowed', 'AccessDenied')) { continue }
         $objectType = ''
         if ($ace -is [Security.AccessControl.ObjectAce] -and
-            ($ace.ObjectAceFlags -band [Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent)) {
+            (([int]$ace.ObjectAceFlags) -band [int][Security.AccessControl.ObjectAceFlags]::ObjectAceTypePresent)) {
             $objectType = $ace.ObjectAceType.ToString()
         }
         @{
