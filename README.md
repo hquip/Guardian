@@ -57,6 +57,49 @@ CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o bin/guardian-linux .
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/guardian.exe .
 ```
 
+`make build` 生成本机二进制；`make build-all GOARCH=amd64` 交叉编译 Linux、Windows 和 Darwin 到 `bin/`。
+可单独运行 `make build-linux GOARCH=arm64`、`make build-windows` 或 `make build-darwin`。
+`make test` 使用与 CI 一致的 UTC 时区，`make vet` 检查三个平台，`make fmt` 格式化 Go 文件，
+`make fmt-check` 只检查格式，`make clean` 移除以上构建产物。
+
+### 容器
+
+```bash
+docker build -t guardian .
+docker run --rm -p 127.0.0.1:8088:8088 guardian
+docker run --rm guardian -version
+```
+
+默认以非 root 用户启动 Web 界面。镜像内的扫描只看到容器可见且可读的资源，不能代替在宿主机运行 Guardian。
+容器不自带 JDK、.NET 运行时或各类可选采集命令。
+
+### 仓库中的二进制资源
+
+- `internal/collector/clragent/publish/` 中的 DLL、`clrscan.deps.json` 和 `clrscan.runtimeconfig.json` 是嵌入 Go 二进制的 .NET 8 辅助程序。
+  开启 `-clr-scan` 后，Guardian 解包这些文件，通过宿主的 `dotnet clrscan.dll` 启动辅助程序；
+  `clrscan.dll` 编自 `internal/collector/clragent/Program.cs`，其余 DLL 是项目文件声明的 NuGet 运行时依赖。
+  不需要原生 apphost（`clrscan.exe`）或调试符号（`clrscan.pdb`）。
+  用 .NET 8 SDK 从项目文件重新发布：
+
+  ```bash
+  dotnet publish internal/collector/clragent/clrscan.csproj -c Release --self-contained false \
+    -p:UseAppHost=false -p:DebugType=None -p:DebugSymbols=false \
+    -o internal/collector/clragent/publish
+  ```
+
+- `internal/collector/jvmagent/agent.jar` 是 JVM 现场扫描用的嵌入式 Java agent，源代码和入口清单与 JAR 同目录。
+  例如用 JDK 17 重建 Java 8 字节码的 JAR（Attach API 不在 `--release 8` 的 API 列表中）：
+
+  ```bash
+  classes="$(mktemp -d)"
+  javac -source 8 -target 8 -Xlint:-options -d "$classes" internal/collector/jvmagent/GuardianMemShellAgent.java
+  jar cfm internal/collector/jvmagent/agent.jar internal/collector/jvmagent/MANIFEST.MF -C "$classes" .
+  rm -rf "$classes"
+  ```
+
+- `internal/collector/testdata/` 的两个 SQLite 数据库是浏览器历史解析测试夹具，不嵌入发布二进制。
+  可用 `python3 internal/collector/testdata/gen_browser_fixtures.py` 重建。
+
 ### 打版本号
 
 发布用的二进制建议注入版本信息。取证产出（HTML 报告、扫描 JSON、证据包清单 `MANIFEST.txt`、
