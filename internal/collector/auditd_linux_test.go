@@ -134,3 +134,17 @@ func TestAuditEventLimitKeepsNewestEvents(t *testing.T) {
 	}
 	t.Fatalf("event limit not recorded: %+v", tr.List())
 }
+
+func TestAuditFindingTimePreservesTimelineInstant(t *testing.T) {
+	at := time.Date(2026, 8, 20, 3, 0, 0, 0, time.FixedZone("UTC+08", 8*60*60))
+	event := &auditEvent{id: "audit(1787166000.000:1)", at: at}
+	event.addRecord("EXECVE", `type=EXECVE msg=audit(1787166000.000:1): argc=2 a0="curl" a1="https://example.invalid"`)
+	findings := auditLogFindings([]*auditEvent{event}, SourceScope{})
+	if len(findings) != 1 || findings[0].Time != "2026-08-20T03:00:00+08:00" {
+		t.Fatalf("unexpected findings: %+v", findings)
+	}
+	timeline := BuildTimeline(&ScanResult{EventLogs: findings})
+	if len(timeline) != 1 || timeline[0].Unix != at.Unix() {
+		t.Fatalf("timeline = %+v, want Unix time %d", timeline, at.Unix())
+	}
+}

@@ -392,7 +392,7 @@ func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 			scope.HitLimit("auditd", len(out), fmt.Sprintf("高危事件展示上限: %d", len(out)))
 			break
 		}
-		it := EventLogItem{Time: fmtTime(e.at), Channel: "auditd", Category: cat, Detail: cleanLine(e.detail())}
+		it := EventLogItem{Time: e.at.Format(time.RFC3339), Channel: "auditd", Category: cat, Detail: cleanLine(e.detail())}
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
 	}
