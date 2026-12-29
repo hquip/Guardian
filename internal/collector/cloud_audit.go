@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,10 +49,14 @@ func CollectCloudAudit(path string, days int) []EventLogItem {
 	var out []EventLogItem
 	var files int
 	var clipped bool
-	walkErr := filepath.WalkDir(path, func(name string, d os.DirEntry, err error) error {
+	walkErr := fs.WalkDir(os.DirFS(path), ".", func(rel string, d fs.DirEntry, err error) error {
+		name := path
+		if rel != "." {
+			name = filepath.Join(path, filepath.FromSlash(rel))
+		}
 		if err != nil {
 			recordCloudFileError(scope, name, err, "无法遍历云审计目录")
-			if name == path {
+			if rel == "." {
 				return err
 			}
 			return nil

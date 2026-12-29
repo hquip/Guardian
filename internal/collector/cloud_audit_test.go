@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -238,6 +239,35 @@ func TestCloudAuditByteLimitKeepsCompleteRecords(t *testing.T) {
 				t.Fatalf("expected a bounded import with one finding, got %+v", statuses)
 			}
 		})
+	}
+}
+
+func TestCloudAuditFollowsRootDirectorySymlink(t *testing.T) {
+	target := t.TempDir()
+	putCloudAuditTestFile(t, target, "trail.json", `{"Records":[{"eventName":"CreateUser"}]}`)
+	link := filepath.Join(t.TempDir(), "audit-link")
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create a directory symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	st := NewSourceTracker()
+	WithSourceTracker(st, func() {
+		got := CollectCloudAudit(link, 0)
+		if len(got) != 1 || got[0].Category != "CreateUser" {
+			t.Fatalf("expected a finding from the linked directory, got %+v", got)
+		}
+	})
+	want := map[string]bool{link: true, filepath.Join(link, "trail.json"): true}
+	for _, status := range st.List() {
+		if !want[status.Source] || status.Status != SourceRead || status.Count != 1 {
+			t.Fatalf("unexpected directory or file status: %+v", status)
+		}
+		delete(want, status.Source)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing source statuses: %v", want)
 	}
 }
 
