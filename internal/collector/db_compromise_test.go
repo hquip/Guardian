@@ -86,6 +86,10 @@ func TestDBMySQL(t *testing.T) {
 	dbFixture(t, filepath.Join(plugins, "lib_mysqludf_sys.so"), "")
 	dbFixture(t, filepath.Join(plugins, "other.dll"), "")
 	dbFixture(t, filepath.Join(plugins, "semisync_source.so"), "")
+	dbFixture(t, filepath.Join(plugins, "rewriter.so"), "")
+	dbFixture(t, filepath.Join(plugins, "type_mysql_json.so"), "")
+	dbFixture(t, filepath.Join(plugins, "component_keyring_file.so"), "")
+	unknownComponent := dbFixture(t, filepath.Join(plugins, "component_evil.so"), "")
 	config := dbFixture(t, filepath.Join(dir, "my.cnf"), "[client]\npassword="+dbFixtureSecret+
 		"\n[mysqld]\nsecure-file-priv=\"\" # unset\nbind-address=0.0.0.0\ndatadir="+dir+"\nplugin-dir="+plugins+
 		"\ngeneral-log=ON\ngeneral-log-file=general.log\nslow_query_log=1\nslow_query_log_file=queries.log\nlog-error=error.log\n")
@@ -102,10 +106,14 @@ func TestDBMySQL(t *testing.T) {
 	for _, path := range []string{config, plugins, general, slow, errlog} {
 		dbAssertState(t, statuses, path, SourceRead)
 	}
+	pluginFindings := make(map[string]bool)
 	for _, item := range items {
-		if strings.Contains(item.Location, "semisync_source") {
-			t.Fatalf("standard plugin was flagged: %+v", item)
+		if filepath.Dir(item.Location) == plugins {
+			pluginFindings[item.Location] = true
 		}
+	}
+	if len(pluginFindings) != 3 || !pluginFindings[unknownComponent] {
+		t.Fatalf("unexpected plugin findings: %v", pluginFindings)
 	}
 }
 
