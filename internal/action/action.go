@@ -343,6 +343,23 @@ func DeleteScheduledTask(name string) error {
 // 也不必改动 INPUT/OUTPUT 的默认策略（改默认策略会覆盖用户原有的防火墙配置）。
 const isolateChain = "GUARDIAN-ISOLATE"
 
+const disableIPv6Path = "/proc/sys/net/ipv6/conf/all/disable_ipv6"
+
+const isolateRules = `set -e
+"$1" -N "$2" 2>/dev/null || true
+"$1" -F "$2"
+"$1" -A "$2" -i lo -j ACCEPT
+"$1" -A "$2" -o lo -j ACCEPT
+"$1" -A "$2" -j DROP
+"$1" -C INPUT -j "$2" 2>/dev/null || "$1" -I INPUT 1 -j "$2"
+"$1" -C OUTPUT -j "$2" 2>/dev/null || "$1" -I OUTPUT 1 -j "$2"`
+
+// while 循环是为了清掉历史版本重复隔离可能留下的多条跳转规则。
+const removeIsolationRules = `while "$1" -D INPUT -j "$2" 2>/dev/null; do :; done
+while "$1" -D OUTPUT -j "$2" 2>/dev/null; do :; done
+"$1" -F "$2" 2>/dev/null || true
+"$1" -X "$2" 2>/dev/null || true`
+
 // firewallBackup Windows 隔离前导出的完整防火墙策略，解除隔离时原样导入还原。
 func firewallBackup() string { return filepath.Join(stateDir(), "firewall-before-isolate.wfw") }
 
@@ -364,14 +381,7 @@ func IsolateHost() error {
 		}
 		return run("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound")
 	}
-	return runIsolationRules(`set -e
-"$1" -N "$2" 2>/dev/null || true
-"$1" -F "$2"
-"$1" -A "$2" -i lo -j ACCEPT
-"$1" -A "$2" -o lo -j ACCEPT
-"$1" -A "$2" -j DROP
-"$1" -C INPUT -j "$2" 2>/dev/null || "$1" -I INPUT 1 -j "$2"
-"$1" -C OUTPUT -j "$2" 2>/dev/null || "$1" -I OUTPUT 1 -j "$2"`)
+	return runIsolationRules(true, disableIPv6Path)
 }
 
 // UnisolateHost 解除主机隔离，回到隔离前的防火墙状态。
@@ -391,24 +401,36 @@ func UnisolateHost() error {
 		_ = os.Remove(backup)
 		return nil
 	}
-	// while 循环是为了清掉历史版本重复隔离可能留下的多条跳转规则。
-	return runIsolationRules(`while "$1" -D INPUT -j "$2" 2>/dev/null; do :; done
-while "$1" -D OUTPUT -j "$2" 2>/dev/null; do :; done
-"$1" -F "$2" 2>/dev/null || true
-"$1" -X "$2" 2>/dev/null || true`)
+	return runIsolationRules(false, disableIPv6Path)
 }
 
-func runIsolationRules(script string) error {
-	v4Err := run("sh", "-c", script, "guardian-isolate", "iptables", isolateChain)
-	if runtime.GOOS != "linux" {
+func runIsolationRules(isolate bool, disablePath string) error {
+	apply := func(script, tables string) error {
+		return run("sh", "-c", script, "guardian-isolate", tables, isolateChain)
+	}
+	script := removeIsolationRules
+	if isolate {
+		script = isolateRules
+	}
+	v4Err := apply(script, "iptables")
+	if runtime.GOOS != "linux" || (isolate && v4Err != nil) {
 		return v4Err
+	}
+	failIPv6 := func(err error) error {
+		if isolate {
+			return errors.Join(err, apply(removeIsolationRules, "iptables"))
+		}
+		return errors.Join(v4Err, err)
 	}
 	ip6tables, err := exec.LookPath("ip6tables")
 	if errors.Is(err, exec.ErrNotFound) {
-		return v4Err
+		if data, readErr := os.ReadFile(disablePath); readErr == nil && strings.TrimSpace(string(data)) == "1" {
+			return v4Err
+		}
+		return failIPv6(fmt.Errorf("IPv6 is not disabled and ip6tables was not found: %w", err))
 	}
 	if err != nil {
-		return errors.Join(v4Err, err)
+		return failIPv6(err)
 	}
 	probe := exec.Command(ip6tables, "-S")
 	probe.Env = append(os.Environ(), "LC_ALL=C")
@@ -418,9 +440,15 @@ func runIsolationRules(script string) error {
 		if strings.Contains(low, "address family not supported") || strings.Contains(low, "protocol not supported") {
 			return v4Err
 		}
-		return errors.Join(v4Err, fmt.Errorf("ip6tables -S: %w: %s", err, msg))
+		return failIPv6(fmt.Errorf("ip6tables -S: %w: %s", err, msg))
 	}
-	return errors.Join(v4Err, run("sh", "-c", script, "guardian-isolate", ip6tables, isolateChain))
+	if err := apply(script, ip6tables); err != nil {
+		if isolate {
+			err = errors.Join(err, apply(removeIsolationRules, ip6tables))
+		}
+		return failIPv6(err)
+	}
+	return v4Err
 }
 
 func run(name string, args ...string) error {
