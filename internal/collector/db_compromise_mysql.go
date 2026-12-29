@@ -213,33 +213,35 @@ func (d *dbCheck) mysqlRuntime() {
 	const userSource = "mysql CLI: mysql.user"
 	const users = "SELECT HEX(CONCAT(User, '@', Host)), Super_priv, File_priv, Grant_priv FROM mysql.user " +
 		"WHERE LOWER(Host) NOT IN ('localhost','::1') AND Host NOT REGEXP '^127([.][0-9]{1,3}){3}$' " +
-		"AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y') ORDER BY User, Host LIMIT "
-	if output, ok := query(userSource, users+limit); ok {
-		d.inventory(userSource, output, dbInventoryLimit, func(row string) bool {
-			fields := strings.Split(row, "\t")
-			if len(fields) != 4 {
-				return false
-			}
-			account, ok := dbHexText(fields[0])
-			if !ok || account == "" {
-				return false
-			}
-			var privileges []string
-			for i, value := range fields[1:] {
-				switch value {
-				case "Y":
-					privileges = append(privileges, []string{"SUPER", "FILE", "GRANT"}[i])
-				case "N":
-				default:
+		"AND (Super_priv = 'Y' OR File_priv = 'Y' OR Grant_priv = 'Y')"
+	if lockFilter, ok := d.mysqlAccountLockFilter(query); ok {
+		if output, ok := query(userSource, users+lockFilter+" ORDER BY User, Host LIMIT "+limit); ok {
+			d.inventory(userSource, output, dbInventoryLimit, func(row string) bool {
+				fields := strings.Split(row, "\t")
+				if len(fields) != 4 {
 					return false
 				}
-			}
-			if len(privileges) == 0 {
-				return false
-			}
-			d.finding(userSource, "mysql.user", "可从非本机连接的高权限账号："+dbDisplay(account)+"（"+strings.Join(privileges, ", ")+"）", 55)
-			return true
-		})
+				account, ok := dbHexText(fields[0])
+				if !ok || account == "" {
+					return false
+				}
+				var privileges []string
+				for i, value := range fields[1:] {
+					switch value {
+					case "Y":
+						privileges = append(privileges, []string{"SUPER", "FILE", "GRANT"}[i])
+					case "N":
+					default:
+						return false
+					}
+				}
+				if len(privileges) == 0 {
+					return false
+				}
+				d.finding(userSource, "mysql.user", "可从非本机连接的高权限账号："+dbDisplay(account)+"（"+strings.Join(privileges, ", ")+"）", 55)
+				return true
+			})
+		}
 	}
 	const settings = "mysql CLI: secure_file_priv / log_output"
 	// MariaDB 用 NULL 表示未配置目录；MySQL 用 NULL 禁止相关文件操作。
@@ -261,6 +263,33 @@ func (d *dbCheck) mysqlRuntime() {
 				break
 			}
 		}
+	}
+}
+
+func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, bool)) (string, bool) {
+	const source = "mysql CLI: account lock metadata"
+	const sql = "SELECT CASE " +
+		"WHEN EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='user' AND COLUMN_NAME='account_locked') THEN 'column' " +
+		"WHEN VERSION() LIKE '%MariaDB%' AND EXISTS (SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA='mysql' AND TABLE_NAME='global_priv') THEN 'mariadb' " +
+		"ELSE 'unavailable' END"
+	output, ok := query(source, sql)
+	if !ok {
+		return "", false
+	}
+	switch strings.TrimSpace(output) {
+	case "column":
+		d.src.Read(source, 1, "")
+		return " AND account_locked <> 'Y'", true
+	case "mariadb":
+		d.src.Read(source, 1, "")
+		return " AND NOT EXISTS (SELECT 1 FROM mysql.global_priv g WHERE g.User = mysql.user.User AND g.Host = mysql.user.Host " +
+			"AND JSON_UNQUOTE(JSON_EXTRACT(g.Priv, '$.account_locked')) = 'true')", true
+	case "unavailable":
+		d.src.Read(source, 0, "当前版本未提供账号锁定字段")
+		return "", true
+	default:
+		d.src.NoPermission(source, "数据库客户端返回了无法识别的账号锁定元数据")
+		return "", false
 	}
 }
 
@@ -286,13 +315,13 @@ func (d *dbCheck) mysqlTableLogs(query func(string, string) (string, bool)) {
 	for _, sig := range mysqlTableLogSignals {
 		fmt.Fprintf(&columns, ", COALESCE(SUM(LOWER(stmt) REGEXP '%s'),0)", sig.pattern)
 	}
-	for _, table := range []struct{ name, column, timestamp string }{
-		{"mysql.general_log", "argument", "event_time"}, {"mysql.slow_log", "sql_text", "start_time"},
+	for _, table := range []struct{ name, column string }{
+		{"mysql.general_log", "argument"}, {"mysql.slow_log", "sql_text"},
 	} {
 		source := "mysql CLI: " + table.name
 		// 将匹配留在服务端，不把可能含凭据的 SQL 文本带入取证报告。
-		sql := fmt.Sprintf("%s FROM (SELECT CONVERT(%s USING utf8mb4) AS stmt FROM %s ORDER BY %s DESC LIMIT %d) AS recent",
-			columns.String(), table.column, table.name, table.timestamp, mysqlTableLogLimit)
+		sql := fmt.Sprintf("%s FROM (SELECT CONVERT(%s USING utf8mb4) AS stmt FROM %s LIMIT %d) AS sample",
+			columns.String(), table.column, table.name, mysqlTableLogLimit)
 		output, ok := query(source, sql)
 		if !ok {
 			continue
@@ -309,7 +338,7 @@ func (d *dbCheck) mysqlTableLogs(query func(string, string) (string, bool)) {
 			d.src.NoPermission(source, "数据库客户端返回了无法识别的日志统计")
 			continue
 		}
-		d.src.Read(source, counts[0], "检查最近最多 200 条日志记录")
+		d.src.Read(source, counts[0], "抽查最多 200 条日志记录（不保证时间顺序）")
 		for i, sig := range mysqlTableLogSignals {
 			if n := counts[i+1]; n > 0 {
 				d.finding(source, sig.name, fmt.Sprintf("表日志存在相关操作记录（%d 条），需核验上下文", n), sig.score)

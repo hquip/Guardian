@@ -72,8 +72,17 @@ func (d *dbCheck) redisFiles(patterns []string) {
 				}
 			}
 		}
+		dir := dbLogPath(filepath.Dir(path), cfg.dir)
+		if dir == "" {
+			dir = filepath.Dir(path)
+		}
+		if !filepath.IsAbs(dir) {
+			if absolute, err := filepath.Abs(dir); err == nil {
+				dir = absolute
+			}
+		}
 		for _, module := range modules {
-			d.redisModule(path, module, cfg.dir)
+			d.redisModule(path, module, dir)
 		}
 		d.redisSettings(path, cfg, 0)
 	}
@@ -132,7 +141,8 @@ func (d *dbCheck) redisModule(source, module, dir string) {
 	var detail string
 	var suspicious bool
 	if strings.EqualFold(filepath.Ext(path), ".so") || strings.EqualFold(filepath.Ext(path), ".dll") {
-		if filepath.IsLocal(path) && filepath.IsAbs(dir) && !dbNonlocalPath(dir) {
+		if !filepath.IsAbs(path) && filepath.VolumeName(path) == "" && !strings.HasPrefix(filepath.ToSlash(path), "/") &&
+			filepath.IsAbs(dir) && !dbNonlocalPath(dir) {
 			path = filepath.Join(dir, path)
 		}
 		detail, suspicious = d.inspectLibrary(path, true)

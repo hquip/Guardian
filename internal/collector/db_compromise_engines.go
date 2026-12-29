@@ -473,15 +473,13 @@ func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
 		path = filepath.Join(pkglibdir, path)
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
-	case "":
+	case ".so", ".dll", ".dylib":
+	default:
 		if runtime.GOOS == "windows" {
 			path += ".dll"
 		} else {
 			path += ".so"
 		}
-	case ".so", ".dll":
-	default:
-		return
 	}
 	detail, suspicious := d.inspectLibrary(path, false)
 	score := 25

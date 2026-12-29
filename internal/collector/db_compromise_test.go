@@ -558,11 +558,13 @@ func dbAssertEvidence(t *testing.T, items []PersistenceItem, source string, evid
 func TestDBMySQLRuntimeInventory(t *testing.T) {
 	dbCLIStub(t, "mysql", `case "$*" in
 *"HEX(name), HEX(dl)"*"LIMIT 33") printf '6578616d706c65\t6578616d706c652e736f\n' ;;
-*"CONCAT(User, '@', Host)"*"LIMIT 33") printf '6f70734025\tY\tN\tY\n' ;;
+*"information_schema.COLUMNS"*"account_locked"*) printf 'column\n' ;;
+*"CONCAT(User, '@', Host)"*"account_locked <> 'Y'"*"LIMIT 33") printf '6f70734025\tY\tN\tY\n' ;;
 *"@@secure_file_priv"*"@@log_output")
   if [ "$GUARDIAN_DB_FILE_LOG" = 1 ]; then printf 'NULL\tFILE\n'; else printf '\tFILE,TABLE\n'; fi ;;
-*"mysql.general_log"*"ORDER BY event_time DESC LIMIT 200"*) printf '10\t1\t2\t3\t4\t5\t0\t0\t0\n' ;;
-*"mysql.slow_log"*"ORDER BY start_time DESC LIMIT 200"*)
+*"mysql.general_log"*"ORDER BY"*|*"mysql.slow_log"*"ORDER BY"*) exit 1 ;;
+*"mysql.general_log LIMIT 200"*) printf '10\t1\t2\t3\t4\t5\t0\t0\t0\n' ;;
+*"mysql.slow_log LIMIT 200"*)
   if [ "$GUARDIAN_DB_DENY" = 1 ]; then printf 'ERROR denied\n' >&2; exit 1; fi
   printf '0\t0\t0\t0\t0\t0\t0\t0\t0\n' ;;
 *) printf '0\n' ;;
@@ -598,6 +600,33 @@ esac`)
 	}
 }
 
+func TestDBMySQLAccountLockMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		response, want string
+		state          SourceState
+	}{
+		{"column\n", "account_locked <> 'Y'", SourceRead},
+		{"mariadb\n", "JSON_UNQUOTE(JSON_EXTRACT(g.Priv, '$.account_locked')) = 'true'", SourceRead},
+		{"unavailable\n", "", SourceRead},
+		{"", "", SourceNoPermission},
+	} {
+		t.Run(strings.TrimSpace(tc.response), func(t *testing.T) {
+			_, states := dbCheckFixture(t, "MySQL", func(d *dbCheck) {
+				filter, ok := d.mysqlAccountLockFilter(func(_, sql string) (string, bool) {
+					if !strings.Contains(sql, "COLUMN_NAME='account_locked'") || !strings.Contains(sql, "TABLE_NAME='global_priv'") {
+						t.Fatalf("unexpected metadata query: %q", sql)
+					}
+					return tc.response, true
+				})
+				if ok != (tc.state == SourceRead) || !strings.Contains(filter, tc.want) || (tc.want == "" && filter != "") {
+					t.Errorf("unexpected filter: %q (%t)", filter, ok)
+				}
+			})
+			dbAssertState(t, states, "mysql CLI: account lock metadata", tc.state)
+		})
+	}
+}
+
 func TestDBRedisModuleIntegrity(t *testing.T) {
 	dir := t.TempDir()
 	content := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00RedisModule_CreateCommand\x00popen\x00system.exec\x00"
@@ -619,6 +648,24 @@ func TestDBRedisModuleIntegrity(t *testing.T) {
 		dbAssertEvidence(t, items, "redis-cli: MODULE LIST", hash, "popen")
 		dbAssertState(t, states, "redis-cli: MODULE LIST", SourceRead)
 	})
+}
+
+func TestDBRedisRelativeModulePath(t *testing.T) {
+	dir := t.TempDir()
+	data := filepath.Join(dir, "data")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	module := dbFixture(t, filepath.Join(dir, "test.so"), "")
+	config := dbFixture(t, filepath.Join(dir, "redis.conf"), "loadmodule ../test.so\ndir data\n")
+	fallback := dbFixture(t, filepath.Join(data, "fallback.conf"), "loadmodule ../test.so\n")
+	items, states := dbCheckFixture(t, "Redis", func(d *dbCheck) {
+		d.redisFiles([]string{config, fallback})
+	})
+	hash := fmt.Sprintf("%x", sha256.Sum256(nil))
+	dbAssertState(t, states, module, SourceRead)
+	dbAssertEvidence(t, items, config, module, hash)
+	dbAssertEvidence(t, items, fallback, module, hash)
 }
 
 func TestDBLibraryBoundaries(t *testing.T) {
@@ -710,4 +757,22 @@ esac`, rows, dir, strings.ReplaceAll(argument, `\`, `\\`))
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(binary)))
 	dbAssertEvidence(t, items, source+" / C 语言函数", hash, "execve")
 	dbAssertEvidence(t, items, config, hash, "execve")
+}
+
+func TestDBPostgresVersionedLibrary(t *testing.T) {
+	dir := t.TempDir()
+	ext := ".so"
+	if runtime.GOOS == "windows" {
+		ext = ".dll"
+	}
+	versioned := dbFixture(t, filepath.Join(dir, "test-2.14.2"+ext), "")
+	dylib := dbFixture(t, filepath.Join(dir, "test.dylib"), "")
+	items, states := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgLibrary("versioned", "$libdir/test-2.14.2", dir, "C 语言函数库")
+		d.pgLibrary("explicit", dylib, "", "C 语言函数库")
+	})
+	for source, path := range map[string]string{"versioned": versioned, "explicit": dylib} {
+		dbAssertState(t, states, path, SourceRead)
+		dbAssertEvidence(t, items, source, path, "SHA256=")
+	}
 }
