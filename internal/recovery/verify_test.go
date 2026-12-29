@@ -3,31 +3,43 @@ package recovery
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"guardian/internal/collector"
 )
 
+func baselineReady(scan collector.ScanResult) collector.ScanResult {
+	scan.Host.OS = "linux"
+	scan.Sources = append(scan.Sources,
+		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "内核模块基线", Source: "/proc/modules", Status: collector.SourceRead},
+		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "eBPF", Source: "bpftool -j prog show", Status: collector.SourceRead},
+		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "eBPF", Source: "/sys/fs/bpf", Status: collector.SourceRead},
+	)
+	return scan
+}
+
 func TestVerifyBaseline(t *testing.T) {
-	clean := collector.ScanResult{
+	clean := baselineReady(collector.ScanResult{
 		Accounts:    []collector.AccountItem{{Username: "operator", UID: 1001}},
 		Persistence: []collector.PersistenceItem{{Category: "cron", Name: "backup", Command: "backup"}},
 		Connections: []collector.Connection{{LocalPort: 22, Status: "LISTEN"}},
-	}
-	fingerprints := collector.BaselineFingerprints(&clean)
+	})
+	fingerprints := collector.CaptureBaseline(&clean)
 	if got := VerifyBaseline(fingerprints, clean); !got.Passed || got.AddedCount != 0 || got.RemovedCount != 0 {
 		t.Fatal(got)
 	}
-	if got := VerifyBaseline(nil, collector.ScanResult{}); !got.Passed {
+	empty := baselineReady(collector.ScanResult{})
+	if got := VerifyBaseline(collector.CaptureBaseline(&empty), empty); !got.Passed {
 		t.Fatal(got)
 	}
-	after := collector.ScanResult{
+	after := baselineReady(collector.ScanResult{
 		Accounts:    []collector.AccountItem{{Username: "intruder", UID: 1002}},
 		Persistence: []collector.PersistenceItem{{Category: "systemd", Name: "new", Command: "new"}},
 		Connections: []collector.Connection{{LocalPort: 443, Status: "LISTEN"}},
 		Processes:   []collector.ProcessInfo{{PID: 15, Name: "unexpected", RiskLevel: collector.RiskHigh}},
-	}
+	})
 	got := VerifyBaseline(fingerprints, after)
 	if got.Passed || got.AddedCount != 3 || got.RemovedCount != 3 ||
 		len(got.Added.Accounts) != 1 || len(got.Added.Persistence) != 1 || len(got.Added.ListeningPorts) != 1 ||
@@ -35,7 +47,7 @@ func TestVerifyBaseline(t *testing.T) {
 		len(got.RemainingHighRisk) != 1 || !strings.Contains(got.RemainingHighRisk[0].Item, "unexpected") {
 		t.Fatalf("%+v", got)
 	}
-	if got := VerifyBaseline(collector.BaselineFingerprints(&after), after); got.Passed {
+	if got := VerifyBaseline(collector.CaptureBaseline(&after), after); got.Passed {
 		t.Fatalf("risk alone passed: %+v", got)
 	}
 	clean.Timeouts = []collector.TimedOutPart{{Dimension: "账号", Part: "账号"}}
@@ -46,15 +58,16 @@ func TestVerifyBaseline(t *testing.T) {
 
 func TestVerifyBaselineRejectsIncompleteSources(t *testing.T) {
 	denied := collector.SourceStatus{Dimension: "账号", Source: "/etc/shadow", Status: collector.SourceNoPermission}
-	scan := collector.ScanResult{Sources: []collector.SourceStatus{
+	scan := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{
 		{Source: "/etc/passwd", Status: collector.SourceRead},
 		{Source: "/var/log/audit", Status: collector.SourceNotFound},
-	}}
-	if got := VerifyBaseline(nil, scan); !got.Passed || len(got.IncompleteSources) != 0 {
+	}})
+	clean := collector.CaptureBaseline(&scan)
+	if got := VerifyBaseline(clean, scan); !got.Passed || len(got.IncompleteSources) != 0 {
 		t.Fatalf("available sources should pass: %+v", got)
 	}
 	scan.Sources = append(scan.Sources, denied)
-	if got := VerifyBaseline(nil, scan); got.Passed || len(got.IncompleteSources) != 1 ||
+	if got := VerifyBaseline(clean, scan); got.Passed || len(got.IncompleteSources) != 1 ||
 		got.IncompleteSources[0] != denied || !strings.Contains(got.Summary, "1 个采集源未完整读取") {
 		t.Fatalf("denied source must block verification: %+v", got)
 	}
@@ -66,8 +79,9 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 		Source:    "journalctl (sudo/cron)",
 		Status:    collector.SourceHitLimit,
 	}
-	scan := collector.ScanResult{Sources: []collector.SourceStatus{limit}}
-	got := VerifyBaseline(nil, scan)
+	scan := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit}})
+	clean := collector.CaptureBaseline(&scan)
+	got := VerifyBaseline(clean, scan)
 	if !got.Passed || len(got.IncompleteSources) != 1 || got.IncompleteSources[0] != limit ||
 		!strings.Contains(got.Summary, "1 个执行痕迹采集源触发上限，不影响复核") {
 		t.Fatalf("execution-history limit should be reported without blocking verification: %+v", got)
@@ -79,8 +93,8 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 		{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep},
 		{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceHitLimit},
 	} {
-		scan.Sources = []collector.SourceStatus{limit, source}
-		if got := VerifyBaseline(nil, scan); got.Passed || len(got.IncompleteSources) != 2 {
+		scan = baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit, source}})
+		if got := VerifyBaseline(clean, scan); got.Passed || len(got.IncompleteSources) != 2 {
 			t.Errorf("source %+v must still block verification: %+v", source, got)
 		}
 	}
@@ -94,7 +108,7 @@ func TestLoadBaseline(t *testing.T) {
 	if err := os.WriteFile(path, []byte("ACCT|root|0|/bin/bash\r\n\r\nLISTEN|22\r\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := LoadBaseline(path); err != nil || len(got) != 2 || got[1] != "LISTEN|22" {
+	if got, err := LoadBaseline(path); err != nil || !slices.Equal(got.Fingerprints, []string{"ACCT|root|0|/bin/bash", "LISTEN|22"}) {
 		t.Fatal(got, err)
 	}
 	if err := os.WriteFile(path, []byte("not a fingerprint"), 0600); err != nil {
@@ -102,6 +116,33 @@ func TestLoadBaseline(t *testing.T) {
 	}
 	if _, err := LoadBaseline(path); err == nil {
 		t.Fatal("malformed file accepted")
+	}
+}
+
+func TestRecoveryUsesSavedKernelAndEbpfBaseline(t *testing.T) {
+	scan := baselineReady(collector.ScanResult{
+		KernelModules: []string{"overlay"},
+		EbpfInventory: []string{"EBPF|xdp|sample|a1", "EBPF_PIN|/sys/fs/bpf/sample"},
+	})
+	path := filepath.Join(t.TempDir(), "clean.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(collector.CaptureBaseline(&scan).Lines(), "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := VerifyBaseline(clean, scan); !got.Passed || len(got.Uncompared) != 0 {
+		t.Fatalf("unchanged complete baseline: %+v", got)
+	}
+	scan.KernelModules = []string{"nf_tables"}
+	scan.EbpfInventory = []string{"EBPF|xdp|sample|a2", "EBPF_PIN|/sys/fs/bpf/other"}
+	got := VerifyBaseline(clean, scan)
+	if got.Passed || got.AddedCount != 3 || got.RemovedCount != 3 ||
+		!slices.Equal(got.Added.KernelModules, []string{"KMOD|nf_tables"}) ||
+		!slices.Equal(got.Added.EbpfPrograms, []string{"EBPF|xdp|sample|a2"}) ||
+		!slices.Equal(got.Removed.EbpfPins, []string{"EBPF_PIN|/sys/fs/bpf/sample"}) {
+		t.Fatalf("kernel and eBPF drift: %+v", got)
 	}
 }
 

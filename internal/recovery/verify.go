@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 
 	"guardian/internal/collector"
@@ -14,6 +13,9 @@ type BaselineDrift struct {
 	Accounts       []string `json:"accounts"`
 	Persistence    []string `json:"persistence"`
 	ListeningPorts []string `json:"listeningPorts"`
+	KernelModules  []string `json:"kernelModules"`
+	EbpfPrograms   []string `json:"ebpfPrograms"`
+	EbpfPins       []string `json:"ebpfPins"`
 }
 
 type BaselineFinding struct {
@@ -23,22 +25,23 @@ type BaselineFinding struct {
 }
 
 type BaselineVerifyReport struct {
-	Passed            bool                     `json:"passed"`
-	AddedCount        int                      `json:"addedCount"`
-	RemovedCount      int                      `json:"removedCount"`
-	Added             BaselineDrift            `json:"added"`
-	Removed           BaselineDrift            `json:"removed"`
-	RemainingHighRisk []BaselineFinding        `json:"remainingHighRisk"`
-	Timeouts          []collector.TimedOutPart `json:"timeouts,omitempty"`
-	IncompleteSources []collector.SourceStatus `json:"incompleteSources,omitempty"`
-	Summary           string                   `json:"summary"`
+	Passed            bool                             `json:"passed"`
+	AddedCount        int                              `json:"addedCount"`
+	RemovedCount      int                              `json:"removedCount"`
+	Added             BaselineDrift                    `json:"added"`
+	Removed           BaselineDrift                    `json:"removed"`
+	RemainingHighRisk []BaselineFinding                `json:"remainingHighRisk"`
+	Timeouts          []collector.TimedOutPart         `json:"timeouts,omitempty"`
+	IncompleteSources []collector.SourceStatus         `json:"incompleteSources,omitempty"`
+	Uncompared        []collector.BaselineInventoryGap `json:"uncompared,omitempty"`
+	Summary           string                           `json:"summary"`
 }
 
 // LoadBaseline 读取由 Guardian -baseline-save 导出的指纹。
-func LoadBaseline(path string) ([]string, error) {
+func LoadBaseline(path string) (collector.BaselineSnapshot, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return collector.BaselineSnapshot{}, err
 	}
 	defer f.Close()
 	var out []string
@@ -46,33 +49,35 @@ func LoadBaseline(path string) ([]string, error) {
 	s.Buffer(make([]byte, 4096), 1<<20)
 	for line := 1; s.Scan(); line++ {
 		fp := s.Text()
-		if fp == "" {
-			continue
-		}
-		prefix, value, ok := strings.Cut(fp, "|")
-		if !ok || value == "" || (prefix != "ACCT" && prefix != "PERSIST" && prefix != "LISTEN") {
-			return nil, fmt.Errorf("基线第 %d 行不是 Guardian 指纹", line)
+		if fp != "" && !strings.HasPrefix(fp, "#") {
+			prefix, value, ok := strings.Cut(fp, "|")
+			switch prefix {
+			case "ACCT", "PERSIST", "LISTEN", "KMOD", "EBPF", "EBPF_PIN":
+			default:
+				ok = false
+			}
+			if !ok || value == "" {
+				return collector.BaselineSnapshot{}, fmt.Errorf("基线第 %d 行不是 Guardian 指纹", line)
+			}
 		}
 		out = append(out, fp)
 	}
 	if err := s.Err(); err != nil {
-		return nil, err
+		return collector.BaselineSnapshot{}, err
 	}
-	return out, nil
+	return collector.ParseBaseline(strings.Join(out, "\n")), nil
 }
 
 // VerifyBaseline 对比同一恢复目标的干净基线与恢复后复扫，不改变目标主机。
-func VerifyBaseline(clean []string, scan collector.ScanResult) BaselineVerifyReport {
-	clean = append([]string(nil), clean...)
-	slices.Sort(clean)
-	clean = slices.Compact(clean)
-	added, removed := collector.DiffBaseline(clean, collector.BaselineFingerprints(&scan))
+func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult) BaselineVerifyReport {
+	diff := collector.CompareBaselines(clean, collector.CaptureBaseline(&scan))
 	r := BaselineVerifyReport{
-		Added: categorizeDrift(added), Removed: categorizeDrift(removed),
-		AddedCount: len(added), RemovedCount: len(removed),
+		Added: categorizeDrift(diff.Added), Removed: categorizeDrift(diff.Removed),
+		AddedCount: len(diff.Added), RemovedCount: len(diff.Removed),
 		RemainingHighRisk: baselineHighRisk(scan),
 		Timeouts:          scan.Timeouts,
 		IncompleteSources: scan.IncompleteSources(),
+		Uncompared:        diff.Uncompared,
 	}
 	nonBlockingLimits := 0
 	for _, source := range r.IncompleteSources {
@@ -81,12 +86,15 @@ func VerifyBaseline(clean []string, scan collector.ScanResult) BaselineVerifyRep
 		}
 	}
 	r.Passed = r.AddedCount == 0 && r.RemovedCount == 0 && len(r.RemainingHighRisk) == 0 &&
-		len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingLimits
+		len(r.Uncompared) == 0 && len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingLimits
 	status := "未通过"
 	if r.Passed {
 		status = "通过"
 	}
 	r.Summary = fmt.Sprintf("恢复基线复核%s：新增 %d，消失 %d，剩余高危 %d", status, r.AddedCount, r.RemovedCount, len(r.RemainingHighRisk))
+	if len(r.Uncompared) > 0 {
+		r.Summary += fmt.Sprintf("，%d 类清单未比对", len(r.Uncompared))
+	}
 	if len(r.Timeouts) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集片段超时或中止", len(r.Timeouts))
 	}
@@ -100,7 +108,8 @@ func VerifyBaseline(clean []string, scan collector.ScanResult) BaselineVerifyRep
 }
 
 func categorizeDrift(fingerprints []string) BaselineDrift {
-	d := BaselineDrift{Accounts: []string{}, Persistence: []string{}, ListeningPorts: []string{}}
+	d := BaselineDrift{Accounts: []string{}, Persistence: []string{}, ListeningPorts: []string{},
+		KernelModules: []string{}, EbpfPrograms: []string{}, EbpfPins: []string{}}
 	for _, fp := range fingerprints {
 		kind, _, _ := strings.Cut(fp, "|")
 		switch kind {
@@ -110,6 +119,12 @@ func categorizeDrift(fingerprints []string) BaselineDrift {
 			d.Persistence = append(d.Persistence, fp)
 		case "LISTEN":
 			d.ListeningPorts = append(d.ListeningPorts, fp)
+		case "KMOD":
+			d.KernelModules = append(d.KernelModules, fp)
+		case "EBPF":
+			d.EbpfPrograms = append(d.EbpfPrograms, fp)
+		case "EBPF_PIN":
+			d.EbpfPins = append(d.EbpfPins, fp)
 		}
 	}
 	return d
