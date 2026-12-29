@@ -401,7 +401,7 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 }
 
 func adWriteACE(ace adACE) bool {
-	return ace.Allow && ace.Rights&(0x40000000|0x10000000|0x40000|0x80000|0x20) != 0
+	return ace.Allow && (ace.Rights&(0x40000000|0x10000000|0x40000|0x80000) != 0 || ace.Rights&0x20 != 0 && (ace.ObjectType == "" || ace.ObjectType == adAllObjectTypes))
 }
 
 func adLowPrivilegeWriters(acl []adACE, domain, forest string) []string {

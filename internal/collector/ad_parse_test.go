@@ -196,6 +196,7 @@ func TestADCSWritePermissionsAndIISAuthentication(t *testing.T) {
 	snap := adSnapshot{
 		Templates: []adTemplate{
 			{Name: "Writable template", ACL: []adACE{writer, writer}},
+			{Name: "Description-only write", ACL: []adACE{{SID: writer.SID, ObjectType: "bf967950-0de6-11d0-a285-00aa003049e2", Rights: 0x20, Allow: true}}},
 			{Name: "Only administrators", ACL: []adACE{{SID: adTestDomain + "-512", Rights: 0x40000, Allow: true}}},
 		},
 		Services: []adEnrollmentService{
