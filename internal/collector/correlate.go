@@ -131,13 +131,16 @@ func (b correlationFailure) matches(id loginIdentity, at time.Time, accountCreat
 	if at.IsZero() || at.Before(b.first) || at.Sub(b.last) > correlationWindow {
 		return false
 	}
+	if accountCreation {
+		return !b.identity.ip.IsValid() || !id.ip.IsValid() || b.identity.ip == id.ip
+	}
 	if b.identity.ip.IsValid() && id.ip.IsValid() {
 		return b.identity.ip == id.ip && (b.identity.user == "" || id.user == "" || b.identity.user == id.user)
 	}
 	if b.identity.user != "" && id.user != "" {
 		return b.identity.user == id.user
 	}
-	return accountCreation && (!b.identity.ip.IsValid() || !id.ip.IsValid())
+	return false
 }
 
 // CollectCorrelations 内置检测规则引擎（Sigma 式多条件关联）：跨「日志/登录会话/持久化/进程」维度
@@ -199,7 +202,7 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	}
 	if len(created) > 0 {
 		add(75, "研判:疑似后门账号", "新建用户样本: "+strings.Join(created, "; "),
-			"爆破后 24 小时内出现新建用户，且可比较的身份未冲突——核实账号创建者和用途")
+			"爆破后 24 小时内出现新建用户，且可比较的来源 IP 一致——核实账号创建者和用途")
 	}
 	for _, p := range r.Persistence {
 		if p.Category == "反弹shell" {
