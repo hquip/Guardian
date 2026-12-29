@@ -42,6 +42,11 @@ func TestLocateJavaToolsFindsLegacyAndModularJDKs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			wantJava := writeTestJDK(t, home, tc.marker)
+			if tc.name == "JDK9+" {
+				if err := os.WriteFile(filepath.Join(home, "release"), []byte("MODULES=\"java.base jdk.attach jdk.jcmd\"\r\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			t.Setenv("JAVA_HOME", home)
 			t.Setenv("PATH", filepath.Join(home, "empty"))
 			if tc.viaPath {
@@ -56,5 +61,24 @@ func TestLocateJavaToolsFindsLegacyAndModularJDKs(t *testing.T) {
 				t.Fatalf("JDK = %q, %q; want %q, %q", java, tools, wantJava, wantTools)
 			}
 		})
+	}
+}
+
+func TestLocateJavaToolsSkipsRuntimeWithoutAttach(t *testing.T) {
+	runtimeHome := t.TempDir()
+	writeTestJDK(t, runtimeHome, filepath.Join("lib", "modules"))
+	t.Setenv("JAVA_HOME", runtimeHome)
+	pathJDK := t.TempDir()
+	wantJava := writeTestJDK(t, pathJDK, filepath.Join("jmods", "jdk.attach.jmod"))
+	t.Setenv("PATH", filepath.Dir(wantJava))
+
+	if java, tools := locateJavaTools(); java != wantJava || tools != "" {
+		t.Fatalf("JDK after attach-less runtime = %q, %q; want %q, no tools.jar", java, tools, wantJava)
+	}
+	if err := os.WriteFile(filepath.Join(runtimeHome, "release"), []byte("MODULES=\"java.base jdk.attach.extra\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if java, tools := locateJavaTools(); java != wantJava || tools != "" {
+		t.Fatalf("JDK after runtime with no exact attach module = %q, %q; want %q, no tools.jar", java, tools, wantJava)
 	}
 }

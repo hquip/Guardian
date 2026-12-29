@@ -154,9 +154,27 @@ func javaToolsAt(java, home string) (string, string) {
 	} else if !os.IsNotExist(err) {
 		return "", ""
 	}
-	for _, marker := range []string{filepath.Join("lib", "modules"), filepath.Join("jmods", "jdk.attach.jmod")} {
-		if st, err := os.Stat(filepath.Join(home, marker)); err == nil && trustedJavaFile(st) {
-			return java, ""
+	jmod := filepath.Join(home, "jmods", "jdk.attach.jmod")
+	if st, err := os.Stat(jmod); err == nil && trustedJavaFile(st) {
+		return java, ""
+	}
+	release := filepath.Join(home, "release")
+	if st, err := os.Stat(release); err == nil && trustedJavaFile(st) {
+		if data, err := os.ReadFile(release); err == nil {
+			for line := range strings.SplitSeq(string(data), "\n") {
+				modules, ok := strings.CutPrefix(strings.TrimSpace(line), `MODULES="`)
+				if !ok {
+					continue
+				}
+				modules, ok = strings.CutSuffix(modules, `"`)
+				if ok {
+					for _, module := range strings.Fields(modules) {
+						if module == "jdk.attach" {
+							return java, ""
+						}
+					}
+				}
+			}
 		}
 	}
 	return "", ""
