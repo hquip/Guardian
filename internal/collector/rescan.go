@@ -23,6 +23,8 @@ type TimelineRescan struct {
 	WebLogs      []WebLogItem
 	// Timeouts 本次重采中被放弃等待的片段，交给 ApplyTimelineRescan 并进结果。
 	Timeouts []TimedOutPart
+	// Sources 本次重采各采集源的读取状态，交给 ApplyTimelineRescan 按维度替换旧记录。
+	Sources []SourceStatus
 }
 
 // rescanDims 快速路径会整份替换掉的维度。
@@ -65,6 +67,9 @@ var rescanSrc = rescanFuncs{
 // 调大反而少了几十条」，最自然的解读恰恰是最错的那个：那段时间没事。
 func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 	tr := newTimeoutTracker(opt.partTimeout())
+	st := NewSourceTracker()
+	prevTracker := activeSourceTracker.Swap(st)
+	defer activeSourceTracker.Store(prevTracker)
 	// 与 ScanAllWith 开头同一句，理由也一样：中断通道一旦 close 就一直是 close 状态。
 	// 不重置的话，用户中断过一次之后，后面每一次拖动天数滑块都会立刻「全部片段因中断
 	// 未执行」，并产出一份格式完好、三个维度全空的结果覆盖掉原来那份好的。
@@ -101,6 +106,7 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 		EventLogs:    part.EventLogs,
 		WebLogs:      part.WebLogs,
 		Timeouts:     tr.list(),
+		Sources:      st.List(),
 	}
 }
 
@@ -116,6 +122,7 @@ func ApplyTimelineRescan(res *ScanResult, r TimelineRescan, opt ScanOptions) {
 	res.EventLogs = r.EventLogs
 	res.WebLogs = r.WebLogs
 	res.Timeouts = mergeRescanTimeouts(res.Timeouts, r.Timeouts, rescanDims)
+	res.Sources = mergeRescanSources(res.Sources, r.Sources, rescanDims)
 
 	// 关联研判必须在三份数据都换好之后重跑：它的输入是整份结果，而它上一次的结论就挂在
 	// EventLogs 里，刚刚被整份替换掉了。不重跑就是净丢失——丢的还是这个工具里结论性

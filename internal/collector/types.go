@@ -291,6 +291,11 @@ type ScanResult struct {
 	// 「本该查、这次没查完」，调大 -timeout 重扫就能补齐；这里是「本平台压根没有这项
 	// 检查」，重扫一万次也不会多出一条，能给的只有别的取证手段。
 	Unsupported []UnsupportedPart `json:"unsupported,omitempty"`
+	// Sources 本次扫描各具体采集源的实际读取状态（见 sourcestatus.go）。
+	//
+	// 第五个层级，细到单个文件、命令、进程或日志通道：每个来源显式标明
+	// 已读 / 未发现 / 无权限 / 依赖缺失 / 触发上限，避免「无告警 = 已排净」的误判。
+	Sources []SourceStatus `json:"sources,omitempty"`
 }
 
 // riskAccumulator 累加可疑分数与命中原因。

@@ -107,6 +107,9 @@ func ScanAll() ScanResult { return ScanAllWith(ScanOptions{}) }
 func ScanAllWith(opt ScanOptions) ScanResult {
 	start := time.Now()
 	tr := newTimeoutTracker(opt.partTimeout())
+	st := NewSourceTracker()
+	prevTracker := activeSourceTracker.Swap(st)
+	defer activeSourceTracker.Store(prevTracker)
 	resetAbort() // 同一进程里可以连着扫很多次（Web 端），上一次的中断状态不能带进这一次
 
 	// 运行环境自证不受任何 -skip 影响，也不挂在某个维度下：它不是一项可选的检查，
@@ -252,6 +255,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Runtime:       runtimeEnv,
 		Timeouts:      tr.list(),
 		Unsupported:   unsupportedList(),
+		Sources:       st.List(),
 	}
 	AnnotateSilverFox(&res)
 	AnnotateFamilies(&res)
