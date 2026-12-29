@@ -69,6 +69,20 @@ func TestScoreWinPersistRecords(t *testing.T) {
 	}
 }
 
+func TestWinPersistInterceptionRoot(t *testing.T) {
+	for _, tc := range []struct{ subject, issuer, hit string }{
+		{"CN=Superfish, Inc.", "CN=Superfish, Inc.", "superfish"},
+		{"CN=custom", "CN=DO_NOT_TRUST_FiddlerRoot", "do_not_trust_fiddlerroot"},
+		{"CN=Corporate Root", "CN=Corporate Root", ""},
+	} {
+		out := scoreWinPersistRecords([]winPersistRecord{{Kind: "root", Thumbprint: "AB", Subject: tc.subject, Issuer: tc.issuer}}, nil, false)
+		if len(out) != 1 || (out[0].RiskScore >= 80) != (tc.hit != "") ||
+			(tc.hit != "" && !strings.Contains(strings.Join(out[0].RiskReasons, " "), tc.hit)) {
+			t.Errorf("root %q/%q: got %#v", tc.subject, tc.issuer, out)
+		}
+	}
+}
+
 func TestWinPersistNetworkStartupRedirect(t *testing.T) {
 	for _, target := range []string{`\\server\share\Startup`, "//server/share/Startup"} {
 		row := winPersistRecord{Kind: "userstartup", Name: `User Shell Folders\Startup`, Value: target, User: "S-1-5-21-10", Location: "HKU registry"}

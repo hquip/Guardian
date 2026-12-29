@@ -13,6 +13,7 @@ type winSourceResult[T any] struct {
 	State  string
 	Detail string
 	Rows   []T
+	Count  int
 }
 
 // Windows PowerShell sources return their rows and error category separately so
@@ -32,8 +33,10 @@ function SourceError($err) {
         'SecurityError' { return 'denied' }
         'ObjectNotFound' { return 'absent' }
     }
-    if ($err.Exception -is [System.UnauthorizedAccessException] -or
-        ($err.Exception -is [System.ComponentModel.Win32Exception] -and $err.Exception.NativeErrorCode -eq 5)) { return 'denied' }
+    for($ex=$err.Exception; $null -ne $ex; $ex=$ex.InnerException){
+        if($ex -is [System.UnauthorizedAccessException]){ return 'denied' }
+        if($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -in @(5,1314)){ return 'denied' }
+    }
     return 'incomplete'
 }
 function ReadSource($name,[scriptblock]$read) {
@@ -78,7 +81,7 @@ func readWinExtSources[T any](scope SourceScope, names []string, script string, 
 }
 
 func recordWinExtSource[T any](scope SourceScope, r winSourceResult[T]) {
-	count := len(r.Rows)
+	count := max(r.Count, len(r.Rows))
 	switch r.State {
 	case "read":
 		scope.Read(r.Source, count, r.Detail)

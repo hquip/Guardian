@@ -37,6 +37,20 @@ func TestScoreWinExtEventsSecurity(t *testing.T) {
 	}
 }
 
+func TestWinExtNTLMValidation(t *testing.T) {
+	event := func(status, user, workstation string) winExtEvent {
+		return winExtEvent{Channel: "Security", ID: 4776, Data: map[string]string{"Status": status, "TargetUserName": user, "Workstation": workstation}}
+	}
+	items := scoreWinExtEvents([]winExtEvent{
+		event("0x0", "Alice", "PC1"), event("0X00000000", "alice", "pc1"), event("0x00000000", "Alice", "PC2"),
+		event("0x0", "PC1$", "PC1"), event("0x0", "", "PC1"), event("", "Alice", "PC1"), event("0xc000006a", "Alice", "PC1"),
+	})
+	if len(items) != 3 || items[0].Category != "NTLM 凭据验证成功" || items[1].Category != items[0].Category ||
+		!strings.Contains(items[1].Detail, "PC2") || items[2].Category != "NTLM 认证失败" || !strings.Contains(items[2].Detail, "1 次") {
+		t.Fatalf("unexpected NTLM findings: %#v", items)
+	}
+}
+
 func TestScoreWinExtEventsChannels(t *testing.T) {
 	for channel, records := range winExtFindings {
 		for id, want := range records {

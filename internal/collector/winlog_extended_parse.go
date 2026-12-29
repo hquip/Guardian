@@ -212,11 +212,25 @@ func scoreWinExtEvents(events []winExtEvent) []EventLogItem {
 		count int
 	}
 	failed := make(map[int]failures)
+	ntlmSeen := make(map[[2]string]bool)
 	for _, e := range events {
 		if e.Channel == "Security" && (e.ID == 4771 || e.ID == 4776) {
 			status := strings.TrimSpace(e.Data["Status"])
-			if e.ID == 4776 && (status == "" || strings.EqualFold(status, "0x0") || status == "0") {
-				continue
+			if e.ID == 4776 {
+				switch strings.ToLower(status) {
+				case "":
+					continue
+				case "0", "0x0", "0x00000000":
+					user := strings.TrimSpace(e.Data["TargetUserName"])
+					workstation := strings.TrimSpace(e.Data["Workstation"])
+					key := [2]string{strings.ToLower(user), strings.ToLower(workstation)}
+					if user != "" && user != "-" && !strings.HasSuffix(user, "$") && !ntlmSeen[key] {
+						ntlmSeen[key] = true
+						detail := fmt.Sprintf("账号=%s，工作站=%s", user, workstation)
+						out = append(out, winExtLogItem(e, winExtFinding{"NTLM 凭据验证成功", 30, "NTLM 验证成功；可结合其他证据排查哈希传递，单条事件不能证明攻击"}, detail))
+					}
+					continue
+				}
 			}
 			f := failed[e.ID]
 			if f.count == 0 {
