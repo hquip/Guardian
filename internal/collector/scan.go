@@ -70,6 +70,11 @@ type runtimeEnvPair struct {
 	items []PersistenceItem
 }
 
+type forensicsPersistSnapshot struct {
+	findings      []PersistenceItem
+	ebpfInventory []string
+}
+
 // scanProgress 保存当前扫描步骤描述，供 Web 端 scanning 页实时展示。
 var scanProgress atomic.Value
 
@@ -154,6 +159,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 
 	var persist []PersistenceItem
 	var kernelModules []string
+	var ebpfInventory []string
 	if !opt.SkipPersistence {
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
 		// 这个维度由十来个独立子采集拼成，逐个计时而不是整体包一个超时：
@@ -174,8 +180,10 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, CollectDefenseEvasion)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, CollectBrowserExt)...)
-		persist = append(persist, runPart(tr, dim, "服务端取证补全", slowPartMult,
-			func() []PersistenceItem { return CollectForensicsPersist(opt.TimelineDays) })...) // SSH/提权/计划任务/无文件
+		forensics := runPart(tr, dim, "服务端取证补全", slowPartMult,
+			func() forensicsPersistSnapshot { return CollectForensicsPersist(opt.TimelineDays) }) // SSH/提权/计划任务/无文件
+		persist = append(persist, forensics.findings...)
+		ebpfInventory = forensics.ebpfInventory
 		persist = append(persist, escapeItems...) // 容器逃逸面：仅当本工具正跑在容器内且命中判据时非空
 		persist = sortPersistence(persist)
 	}
@@ -245,6 +253,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Connections:   conns,
 		Persistence:   persist,
 		KernelModules: kernelModules,
+		EbpfInventory: ebpfInventory,
 		Accounts:      accounts,
 		EventLogs:     eventLogs,
 		FileTimeline:  fileTimeline,

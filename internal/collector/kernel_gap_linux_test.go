@@ -87,12 +87,13 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 		}
 		return "7: kprobe name odd tag abcd gpl\n  pids demo(36)\n8: xdp name cilium_ingress tag foo", SourceRead, ""
 	}
-	items := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), src)
-	if len(items) != 3 || !strings.Contains(items[0].Command, "pids=36(demo)") || items[1].RiskScore != 0 || !strings.HasSuffix(items[2].Location, "nested/object") {
+	items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), src)
+	if len(items) != 2 || !strings.Contains(items[0].Command, "pids=36(demo)") || !strings.HasSuffix(items[1].Location, "nested/object") {
 		t.Fatalf("findings: %+v", items)
 	}
-	if got := BaselineFingerprints(&ScanResult{Persistence: items}); len(got) != 3 || !strings.Contains(strings.Join(got, "\n"), "EBPF|xdp|cilium_ingress|foo") {
-		t.Fatalf("inventory missed unflagged program: %v", got)
+	if len(inventory) != 3 || inventory[0] != "EBPF|kprobe|odd|abcd" ||
+		inventory[1] != "EBPF|xdp|cilium_ingress|foo" || inventory[2] != "EBPF_PIN|"+filepath.Join(root, "pins/nested/object") {
+		t.Fatalf("inventory: %v", inventory)
 	}
 	for _, want := range []SourceState{SourceMissingDep, SourceNoPermission, SourceNotFound} {
 		run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
@@ -101,8 +102,8 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 			}
 			return "", want, "fixture"
 		}
-		if got := collectEbpfSnapshot(run, filepath.Join(root, "absent"), filepath.Join(root, "proc"), src); len(got) != 0 {
-			t.Fatalf("unexpected findings: %+v", got)
+		if got, inventory := collectEbpfSnapshot(run, filepath.Join(root, "absent"), filepath.Join(root, "proc"), src); len(got)+len(inventory) != 0 {
+			t.Fatalf("unexpected findings: %+v, inventory: %v", got, inventory)
 		}
 		if got := tracker.List(); got[len(got)-2].Status != want || got[len(got)-1].Status != SourceNotFound {
 			t.Fatalf("statuses: %+v", got)
@@ -125,12 +126,43 @@ func TestEbpfOwnerEvidenceOverridesNameBaseline(t *testing.T) {
 		return `[{"id":1,"type":"xdp","name":"cilium_normal","pids":[{"pid":1},{"pid":99}]},{"id":2,"type":"xdp","name":"cilium_other","pids":[{"pid":2},{"pid":3},{"pid":4}]}]`, SourceRead, ""
 	}
 	tracker := NewSourceTracker()
-	got := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, tracker.Scope(DimPersistence, "eBPF"))
-	if len(got) != 2 || got[0].Name != "程序 1" || got[0].RiskScore != 0 || got[1].Name != "程序 2" || len(got[1].RiskReasons) != 3 {
+	got, inventory := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, tracker.Scope(DimPersistence, "eBPF"))
+	if len(got) != 1 || got[0].Name != "程序 2" || len(got[0].RiskReasons) != 3 {
 		t.Fatalf("findings: %+v", got)
+	}
+	if len(inventory) != 2 {
+		t.Fatalf("inventory: %v", inventory)
 	}
 	if statuses := tracker.List(); len(statuses) != 3 || statuses[1].Status != SourceRead || statuses[1].Count != 4 {
 		t.Fatalf("statuses: %+v", statuses)
+	}
+}
+
+func TestEbpfBenignOwnerRestartDoesNotDrift(t *testing.T) {
+	root := t.TempDir()
+	snapshot := func(id, pid string) ScanResult {
+		dir := filepath.Join(root, pid)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/usr/bin/normal", filepath.Join(dir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+		run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
+			return `[{"id":` + id + `,"type":"xdp","name":"cilium_normal","tag":"a1","pids":[{"pid":` + pid + ` }]}]`, SourceRead, ""
+		}
+		items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, SourceScope{})
+		if len(items) != 0 || len(inventory) != 1 || inventory[0] != "EBPF|xdp|cilium_normal|a1" {
+			t.Fatalf("findings: %+v, inventory: %v", items, inventory)
+		}
+		return ScanResult{Persistence: items, EbpfInventory: inventory}
+	}
+	before, after := snapshot("7", "10"), snapshot("9", "20")
+	if got := Diff(before, after); len(got.NewPersist) != 0 {
+		t.Fatalf("benign owner restart produced new persistence: %+v", got.NewPersist)
+	}
+	if added, removed := DiffBaseline(BaselineFingerprints(&before), BaselineFingerprints(&after)); len(added)+len(removed) != 0 {
+		t.Fatalf("runtime ID/PID drift: +%q -%q", added, removed)
 	}
 }
 

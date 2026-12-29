@@ -256,6 +256,7 @@ type ScanResult struct {
 	Connections   []Connection       `json:"connections"`
 	Persistence   []PersistenceItem  `json:"persistence"`
 	KernelModules []string           `json:"kernelModules,omitempty"`
+	EbpfInventory []string           `json:"ebpfInventory,omitempty"`
 	Accounts      []AccountItem      `json:"accounts"`
 	EventLogs     []EventLogItem     `json:"eventLogs"`
 	FileTimeline  []FileTimelineItem `json:"fileTimeline"`

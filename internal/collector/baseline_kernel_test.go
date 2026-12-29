@@ -8,13 +8,9 @@ import (
 func TestBaselineFingerprintsKernelInventory(t *testing.T) {
 	r := ScanResult{
 		KernelModules: []string{"overlay", "nf_tables", "overlay", ""},
-		Persistence: []PersistenceItem{
-			{Category: "eBPF", Name: "程序 7", Command: `id=7 type=xdp name="cilium_net" tag="deadbeef" uid=0 pids=7(test)`},
-			{Category: "eBPF", Name: "程序 8", Command: `id=8 type=xdp name="cilium_net" tag="deadbeef"`},
-			{Category: "eBPF", Name: "程序 9", Command: `id=9 type=tracing name="" tag="1234"`},
-			{Category: "eBPF", Name: "pinned 对象", Location: "/sys/fs/bpf/net|trace\nlog"},
-			{Category: "eBPF", Name: "pinned 对象"},
-			{Category: "eBPF", Name: "invalid", Command: `id=11 type=xdp name="cut`},
+		EbpfInventory: []string{
+			"EBPF|xdp|cilium_net|deadbeef", "EBPF|xdp|cilium_net|deadbeef",
+			"EBPF|tracing||1234", "EBPF_PIN|/sys/fs/bpf/net%7Ctrace%0Alog", "",
 		},
 	}
 	want := []string{"EBPF_PIN|/sys/fs/bpf/net%7Ctrace%0Alog", "EBPF|tracing||1234", "EBPF|xdp|cilium_net|deadbeef", "KMOD|nf_tables", "KMOD|overlay"}
@@ -29,26 +25,31 @@ func TestBaselineFingerprintsKernelInventory(t *testing.T) {
 func TestDiffBaselineKernelInventory(t *testing.T) {
 	clean := ScanResult{
 		KernelModules: []string{"overlay"},
-		Persistence: []PersistenceItem{
-			{Category: "eBPF", Name: "程序 7", Command: `id=7 type=xdp name="cilium_net" tag="a1" pids=7(clean)`},
-		},
+		EbpfInventory: []string{"EBPF|xdp|cilium_net|a1"},
 	}
 	current := clean
-	current.Persistence = []PersistenceItem{
-		{Category: "eBPF", Name: "程序 100", Command: `id=100 type=xdp name="cilium_net" tag="a1" pids=34(new)`},
-	}
 	base := BaselineFingerprints(&clean)
-	if added, removed := DiffBaseline(base, BaselineFingerprints(&current)); len(added)+len(removed) != 0 {
-		t.Fatalf("runtime ID/PID drift: +%q -%q", added, removed)
-	}
 	current.KernelModules = []string{"overlay", "nf_tables"}
-	current.Persistence[0].Command = `id=100 type=xdp name="cilium_net" tag="a2"`
-	current.Persistence = append(current.Persistence, PersistenceItem{
-		Category: "eBPF", Name: "程序 101", Command: `id=101 type=tracing name="new_prog" tag="b1"`,
-	})
+	current.EbpfInventory = []string{"EBPF|xdp|cilium_net|a2", "EBPF|tracing|new_prog|b1"}
 	added, removed := DiffBaseline(base, BaselineFingerprints(&current))
 	if !slices.Equal(added, []string{"EBPF|tracing|new_prog|b1", "EBPF|xdp|cilium_net|a2", "KMOD|nf_tables"}) ||
 		!slices.Equal(removed, []string{"EBPF|xdp|cilium_net|a1"}) {
 		t.Fatalf("inventory drift: +%q -%q", added, removed)
+	}
+}
+
+func TestBaselinePreservesLegacyEbpfFindings(t *testing.T) {
+	command := `id=7 type=xdp name="odd" tag="a1" pids=7(test)`
+	r := ScanResult{
+		EbpfInventory: []string{"EBPF|xdp|odd|a1", "EBPF_PIN|/sys/fs/bpf/prog"},
+		Persistence: []PersistenceItem{
+			{Category: "eBPF", Name: "程序 7", Command: command, RiskScore: 35},
+			{Category: "eBPF", Name: "pinned 对象", Command: "/sys/fs/bpf/prog", RiskScore: 20},
+		},
+	}
+	legacy := []string{"PERSIST|eBPF|程序 7|" + command, "PERSIST|eBPF|pinned 对象|/sys/fs/bpf/prog"}
+	added, removed := DiffBaseline(legacy, BaselineFingerprints(&r))
+	if len(removed) != 0 || !slices.Equal(added, []string{"EBPF_PIN|/sys/fs/bpf/prog", "EBPF|xdp|odd|a1"}) {
+		t.Fatalf("legacy drift: +%q -%q", added, removed)
 	}
 }
