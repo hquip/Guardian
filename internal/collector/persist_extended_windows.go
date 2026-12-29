@@ -187,6 +187,29 @@ public static class GuardianOfflineHive {
     try { return [Microsoft.Win32.RegistryKey]::FromHandle($handle) }
     catch { $handle.Dispose(); throw }
 }
+function MountUserHive($action,$key,$file){
+    $reg=Get-Command -Name ([IO.Path]::Combine([Environment]::SystemDirectory,'reg.exe')) -CommandType Application
+    $ErrorActionPreference='Continue'
+    if($action -eq 'load'){ & $reg.Source $action $key $file 2>$null | Out-Null }
+    else { & $reg.Source $action $key 2>$null | Out-Null }
+    if($LASTEXITCODE -ne 0){ throw "reg $action failed for $key (exit $LASTEXITCODE)" }
+}
+function ReadOfflineUserHive($file,$sid,$profilePath){
+    try { $root=OpenOfflineHive $file }
+    catch {
+        $mount='GuardianTmp_'+[Guid]::NewGuid().ToString('N')
+        MountUserHive 'load' ('HKU\'+$mount) $file
+        try {
+            $root=OpenUserKey ([Microsoft.Win32.Registry]::Users) $mount
+            try { ReadUserHive $root $sid $profilePath } finally { $root.Dispose() }
+        } finally {
+            [GC]::Collect()
+            MountUserHive 'unload' ('HKU\'+$mount)
+        }
+        return
+    }
+    try { ReadUserHive $root $sid $profilePath } finally { $root.Dispose() }
+}
 $startupSuffix='AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
 $known=@{}
 $results=@(
@@ -351,8 +374,7 @@ $results=@(
                     try { [IO.File]::Copy(($file+$suffix),($copy+$suffix)) }
                     catch [IO.FileNotFoundException] {}
                 }
-                $root=OpenOfflineHive $copy
-                try { ReadUserHive $root $sid $owner.Value } finally { $root.Dispose() }
+                ReadOfflineUserHive $copy $sid $owner.Value
             } finally { [IO.Directory]::Delete($scratch,$true) }
         }
         $count=0
