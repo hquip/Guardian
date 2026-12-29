@@ -128,8 +128,11 @@ func (r *cloudAuditResult) readPostureIngress(raw json.RawMessage, channel, grou
 		}
 		return a.priority < b.priority
 	})
-	var deniedAny uint8
-	denied := make(map[int]uint8)
+	type ingressDenies struct {
+		any   uint8
+		ports [len(cloudPostureSensitivePorts)]uint8
+	}
+	deniedByGroup := make(map[string]ingressDenies)
 	for _, entry := range ordered {
 		if !r.countRecord() {
 			return
@@ -147,28 +150,38 @@ func (r *cloudAuditResult) readPostureIngress(raw json.RawMessage, channel, grou
 		if mask == 0 {
 			continue
 		}
+		id := group
+		if ruleGroup := rule.text("SecurityGroupId"); id == "" || channel == "Huawei VPC" && ruleGroup != "" {
+			id = ruleGroup
+		}
+		var denyGroup string
+		if channel == "Huawei VPC" {
+			denyGroup = id
+		}
+		denied := deniedByGroup[denyGroup]
 		spans := cloudPosturePorts(rule)
 		if entry.deny {
-			if entry.ordered && len(spans) != 0 {
-				deniedAny |= mask
-				for _, port := range cloudPostureSensitivePorts {
+			if entry.ordered && len(spans) != 0 && (channel != "Huawei VPC" || denyGroup != "") {
+				denied.any |= mask
+				for i, port := range cloudPostureSensitivePorts {
 					if cloudPostureHasPort(spans, port) {
-						denied[port] |= mask
+						denied.ports[i] |= mask
 					}
 				}
+				deniedByGroup[denyGroup] = denied
 			}
 			continue
 		}
 		var ports string
 		for _, span := range spans {
-			if span[0] <= 1 && span[1] == 65535 && (!entry.ordered || mask&^deniedAny != 0) {
+			if span[0] <= 1 && span[1] == 65535 && (!entry.ordered || mask&^denied.any != 0) {
 				ports = "全部端口"
 				break
 			}
 		}
 		if ports == "" {
-			for _, port := range cloudPostureSensitivePorts {
-				if cloudPostureHasPort(spans, port) && (!entry.ordered || mask&^denied[port] != 0) {
+			for i, port := range cloudPostureSensitivePorts {
+				if cloudPostureHasPort(spans, port) && (!entry.ordered || mask&^denied.ports[i] != 0) {
 					ports = "敏感端口 " + strconv.Itoa(port)
 					break
 				}
@@ -176,10 +189,6 @@ func (r *cloudAuditResult) readPostureIngress(raw json.RawMessage, channel, grou
 		}
 		if ports == "" {
 			continue
-		}
-		id := group
-		if id == "" {
-			id = rule.text("SecurityGroupId")
 		}
 		r.addFinding(cloudPostureFinding(channel, "安全组配置暴露", id, "安全组入站规则允许全球地址访问"+ports, 85))
 	}

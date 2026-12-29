@@ -170,7 +170,7 @@ func TestCloudPostureIngressPriority(t *testing.T) {
 			{"Action":"DROP","Protocol":"TCP","Port":"22","CidrBlock":"0.0.0.0/0"},
 			{"Action":"ACCEPT","Protocol":"TCP","Port":"22","CidrBlock":"0.0.0.0/0"}
 		]}}`, 0},
-		{"huawei denies only matching family, port and protocol", `{"security_group_rules":[
+		{"huawei denies only matching family, port and protocol", `{"security_group_id":"sg-huawei","security_group_rules":[
 			{"action":"deny","priority":1,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"},
 			{"action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"},
 			{"action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"0.0.0.0/0"},
@@ -184,6 +184,17 @@ func TestCloudPostureIngressPriority(t *testing.T) {
 				t.Fatalf("got %d findings and status %s; want %d findings and SourceRead", len(items), status.Status, tc.want)
 			}
 		})
+	}
+}
+
+func TestCloudPostureHuaweiDeniesStayInSecurityGroup(t *testing.T) {
+	items, status := importPostureTest(t, `{"security_group_rules":[
+		{"security_group_id":"sg-denied","action":"deny","priority":1,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"},
+		{"security_group_id":"sg-denied","action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"},
+		{"security_group_id":"sg-exposed","action":"allow","priority":10,"protocol":"tcp","multiport":"22","remote_ip_prefix":"::/0"}
+	]}`)
+	if len(items) != 1 || !strings.Contains(items[0].Detail, "sg-exposed") || status.Status != SourceRead {
+		t.Fatalf("expected only the other group's finding, got %+v, %+v", items, status)
 	}
 }
 
