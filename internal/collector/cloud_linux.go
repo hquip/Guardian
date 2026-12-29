@@ -125,9 +125,13 @@ func collectCloudContainerEnv(maxHits int) []PersistenceItem {
 			continue
 		}
 		found = true
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		out = append(out, scanCloudContainerRuntime(ctx, scope, runtime, bin, maxHits-len(out))...)
-		cancel()
+		endpoints := []string{""}
+		if runtime == "crictl" {
+			endpoints = append(endpoints, cloudCRIEndpoints(
+				"/run/containerd/containerd.sock", "/run/crio/crio.sock",
+				"/var/run/containerd/containerd.sock", "/var/run/crio/crio.sock")...)
+		}
+		out = append(out, scanCloudContainerEndpoints(scope, runtime, bin, endpoints, maxHits-len(out))...)
 		if ScanAborted() {
 			break
 		}
@@ -138,40 +142,89 @@ func collectCloudContainerEnv(maxHits int) []PersistenceItem {
 	return out
 }
 
-func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, bin string, maxHits int) []PersistenceItem {
-	list, clipped, err := runCloudContainerCommand(ctx, bin, "ps", "-q")
+func cloudCRIEndpoints(paths ...string) []string {
+	var endpoints []string
+	var sockets []os.FileInfo
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		duplicate := false
+		for _, socket := range sockets {
+			if os.SameFile(info, socket) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			sockets = append(sockets, info)
+			endpoints = append(endpoints, "unix://"+path)
+		}
+	}
+	return endpoints
+}
+
+func scanCloudContainerEndpoints(scope SourceScope, runtime, bin string, endpoints []string, maxHits int) []PersistenceItem {
+	var out []PersistenceItem
+	seen := make(map[string]bool)
+	for _, endpoint := range endpoints {
+		if ScanAborted() {
+			break
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		out = append(out, scanCloudContainerRuntime(ctx, scope, runtime, bin, endpoint, seen, maxHits-len(out))...)
+		cancel()
+	}
+	return out
+}
+
+func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, bin, endpoint string, seen map[string]bool, maxHits int) []PersistenceItem {
+	label := runtime
+	var prefix []string
+	if endpoint != "" {
+		label += " " + endpoint
+		prefix = []string{"--runtime-endpoint", endpoint}
+	}
+	listArgs := []string{"ps", "-a", "-q"}
+	if runtime == "docker" {
+		listArgs = []string{"ps", "-aq", "--no-trunc"}
+	}
+	list, clipped, err := runCloudContainerCommand(ctx, bin, append(prefix, listArgs...)...)
 	switch {
 	case ctx.Err() != nil || clipped:
-		scope.HitLimit(runtime, 0, "容器列表达到时间或字节上限")
+		scope.HitLimit(label, 0, "容器列表达到时间或字节上限")
 		return nil
 	case errors.Is(err, os.ErrPermission):
-		scope.NoPermission(runtime, "无法执行容器运行时命令")
+		scope.NoPermission(label, "无法执行容器运行时命令")
 		return nil
 	case err != nil:
-		scope.MissingDep(runtime, "无法访问容器运行时，检查运行状态与权限")
+		scope.MissingDep(label, "无法访问容器运行时，检查运行状态与权限")
 		return nil
 	}
 	ids := strings.Fields(string(list))
 	var out []PersistenceItem
 	var inspected int
-	for i, id := range ids {
+	var attempted int
+	for _, id := range ids {
 		if ScanAborted() {
 			return out
 		}
-		if len(out) >= maxHits || i >= cloudContainerMax || ctx.Err() != nil {
-			scope.HitLimit(runtime, len(out), "容器检查达到数量或时间上限")
-			return out
-		}
-		if !cloudContainerID.MatchString(id) {
+		if seen[id] || !cloudContainerID.MatchString(id) {
 			continue
 		}
+		if len(out) >= maxHits || attempted >= cloudContainerMax || ctx.Err() != nil {
+			scope.HitLimit(label, len(out), "容器检查达到数量或时间上限")
+			return out
+		}
+		attempted++
 		args := []string{"inspect", id}
 		if runtime == "docker" {
 			args = []string{"inspect", "--type", "container", "--format",
 				`[{"Name":{{json .Name}},"Config":{"Env":{{json .Config.Env}}}}]`, id}
 		}
-		source := runtime + ":" + id
-		raw, clipped, err := runCloudContainerCommand(ctx, bin, args...)
+		source := label + ":" + id
+		raw, clipped, err := runCloudContainerCommand(ctx, bin, append(prefix, args...)...)
 		if clipped || ctx.Err() != nil {
 			scope.HitLimit(source, 0, "容器检查达到时间或字节上限")
 			continue
@@ -185,6 +238,7 @@ func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, 
 			scope.NotFound(source, "容器检查结果无可解析的环境数据")
 			continue
 		}
+		seen[id] = true
 		inspected++
 		scope.Read(source, len(keys), "")
 		if len(keys) > 0 {
@@ -194,6 +248,6 @@ func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, 
 			out = append(out, cloudEnvItem(name, source, keys))
 		}
 	}
-	scope.Read(runtime, inspected, "成功检查的容器数")
+	scope.Read(label, inspected, "成功检查的容器数")
 	return out
 }

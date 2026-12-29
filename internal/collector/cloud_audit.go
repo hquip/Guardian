@@ -110,7 +110,7 @@ func readCloudAuditFile(scope SourceScope, path string, cutoff time.Time, maxFin
 		reader = gz
 	}
 	limited := &io.LimitedReader{R: reader, N: cloudAuditMaxBytes}
-	result := cloudAuditResult{cutoff: cutoff, maxFindings: maxFindings}
+	result := cloudAuditResult{cutoff: cutoff, maxFindings: maxFindings, sourceBase: filepath.Base(path)}
 	buffer := bufio.NewReader(limited)
 	if bom, _ := buffer.Peek(3); bytes.Equal(bom, []byte{0xef, 0xbb, 0xbf}) {
 		buffer.Discard(3)
@@ -129,13 +129,14 @@ func readCloudAuditFile(scope SourceScope, path string, cutoff time.Time, maxFin
 	case result.invalid:
 		scope.Record(path, SourceNotFound, len(result.items), "文件包含无效或无法识别的云审计 JSON，结果可能不完整")
 	default:
-		scope.Read(path, len(result.items), "已解析离线云审计记录")
+		scope.Read(path, len(result.items), "已解析离线云审计记录或配置快照")
 	}
 	return result.items
 }
 
 type cloudAuditResult struct {
 	items            []EventLogItem
+	sourceBase       string
 	cutoff           time.Time
 	maxFindings      int
 	records          int
@@ -285,13 +286,14 @@ func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth 
 func (r *cloudAuditResult) parseRecord(record cloudAuditObject, provider string) error {
 	name := record.text("eventName", "traceName", "action")
 	if name == "" {
+		if r.readPosture(record) {
+			return nil
+		}
 		return errCloudAuditFormat
 	}
-	if r.records >= cloudAuditMaxRecords {
-		r.clipped = true
+	if !r.countRecord() {
 		return nil
 	}
-	r.records++
 	rule, ok := cloudAuditRules[strings.ToLower(name)]
 	if !ok {
 		return nil
@@ -300,10 +302,26 @@ func (r *cloudAuditResult) parseRecord(record cloudAuditObject, provider string)
 	if !r.cutoff.IsZero() && !timestamp.IsZero() && timestamp.Before(r.cutoff) {
 		return nil
 	}
+	r.addFinding(record.finding(rule, provider, timestamp))
+	return nil
+}
+
+func (r *cloudAuditResult) countRecord() bool {
+	if r.clipped || ScanAborted() {
+		return false
+	}
+	if r.records >= cloudAuditMaxRecords {
+		r.clipped = true
+		return false
+	}
+	r.records++
+	return true
+}
+
+func (r *cloudAuditResult) addFinding(item EventLogItem) {
 	if len(r.items) >= r.maxFindings {
 		r.clipped = true
-		return nil
+		return
 	}
-	r.items = append(r.items, record.finding(rule, provider, timestamp))
-	return nil
+	r.items = append(r.items, item)
 }
