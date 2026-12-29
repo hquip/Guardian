@@ -1801,7 +1801,7 @@ const dashboardHTML = `<!DOCTYPE html>
   </section>
 
   <section class="pane" id="memshell">
-    <div class="tlhint">扫描 Java、.NET、PHP、Python、Node 等进程的内存马家族特征及运行时异常。启动参数与行为特征是排查线索，不等于确认入侵。Java 可显式开启 <b>-jvm-attach</b> 检查框架组件和关键类字节码；其 Attach 和重转换可能影响目标 JVM，宜使用目标进程的运行账户。也可用 JDK 的 <b>jcmd</b> 下载 JVM 现场快照，快照可能含敏感启动参数，请妥善保管。.NET 可用 <b>-clr-scan</b> 枚举无磁盘程序集。</div>
+    <div class="tlhint">扫描 Java、.NET、PHP、Python、Node 等进程的内存马家族特征及运行时异常。启动参数与行为特征是排查线索，不等于确认入侵。<b>-jvm-attach</b> 枚举 Java 框架组件及其来源，默认不检查字节码篡改；Attach 本身会向目标 JVM 加载 agent，宜使用目标进程的运行账户。<strong>警告：重转换可能撤销一次性 ClassFileTransformer 的修改，改变服务行为并破坏现场证据。</strong>仅在接受风险后，同时加上 <b>-jvm-retransform</b> 显式开启字节码检查；空结果不能排除字节码篡改。也可用 JDK 的 <b>jcmd</b> 下载 JVM 现场快照，快照可能含敏感启动参数，请妥善保管。.NET 可用 <b>-clr-scan</b> 枚举无磁盘程序集。</div>
     <div class="tlbar">
       <input class="filter" id="tm_q" placeholder="过滤内存马扫描…" onkeyup="tfApply('tm',1)" style="width:auto;flex:1;min-width:120px">
       <label>起 <input type="datetime-local" id="tm_from" step="1" onchange="tfApply('tm',1)"></label>

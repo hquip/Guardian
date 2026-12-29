@@ -79,4 +79,11 @@ func TestDashboardRendersWebshellActions(t *testing.T) {
 	if strings.Count(body, `action="/action/jcmd-dump"`) != 1 || strings.Contains(body, `name="pid" value="43"`) {
 		t.Error("jcmd action must only appear for the JVM")
 	}
+	defaultNote := strings.Index(body, "默认不检查字节码篡改")
+	warning := strings.Index(body, "警告：重转换可能撤销一次性 ClassFileTransformer 的修改，改变服务行为并破坏现场证据。")
+	optIn := strings.Index(body, "-jvm-retransform")
+	empty := strings.Index(body, "空结果不能排除字节码篡改")
+	if !(defaultNote >= 0 && defaultNote < warning && warning < optIn && optIn < empty) {
+		t.Error("dashboard should describe default coverage and warn before explaining retransformation opt-in")
+	}
 }

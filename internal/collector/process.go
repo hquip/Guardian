@@ -152,6 +152,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		families []string
 		signals  []string
 		attach   []string
+		jvmNote  string
 		dyn      int
 		coverage memScanDiag
 	}
@@ -184,9 +185,10 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			}
 			signals = append(signals, runtimeStartupHits(rt, args, env)...)
 			var att []string
+			var jvmNote string
 			if jvm {
 				signals = append(signals, jvmStartupHits(args)...)
-				att = jvmAttachScan(jvmSource, pid, exe) // 仅 -jvm-attach 开启时真正执行
+				att, jvmNote = jvmAttachScan(jvmSource, pid, exe)
 			}
 			if isDotNetProc(name) {
 				clrHits, state, detail := clrScan(pid) // 仅 -clr-scan 开启时真正执行
@@ -195,7 +197,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 					clrSource.Record(fmt.Sprintf("%s(pid=%d) CLR scan", name, pid), state, len(clrHits), detail)
 				}
 			}
-			results[idx] = scanRes{families: h, signals: signals, attach: att, dyn: d, coverage: coverage}
+			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, dyn: d, coverage: coverage}
 		}(i, procs[i].PID, procs[i].Name, procs[i].Exe, procs[i].Cmdline)
 	}
 	wg.Wait()
@@ -239,6 +241,12 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 				it.Note += "；"
 			}
 			it.Note += "进程内存未完整扫描（" + string(result.coverage.status) + "）：" + result.coverage.detail
+		}
+		if result.jvmNote != "" {
+			if it.Note != "" {
+				it.Note += "；"
+			}
+			it.Note += result.jvmNote
 		}
 		items = append(items, it)
 	}

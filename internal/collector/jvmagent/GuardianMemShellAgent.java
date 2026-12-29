@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.lang.annotation.Annotation;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -25,7 +26,7 @@ import java.util.jar.JarFile;
  *
  * 双角色：
  *  - main(pid, outfile)：作为可执行程序，用 Attach API 附加到目标 JVM 并把自身作为 agent 加载。
- *  - agentmain(outfile, inst)：检查加载的框架组件、CodeSource 与关键类字节码。
+ *  - agentmain(outfile, inst)：检查加载的框架组件与 CodeSource；字节码检查需显式开启。
  *  结果以 JSON 写入 outfile，供 Guardian(Go) 读取。
  */
 public class GuardianMemShellAgent {
@@ -43,46 +44,58 @@ public class GuardianMemShellAgent {
         "defineClass", "javax/naming/InitialContext", "java/net/URLClassLoader"
     ));
     private static final int MAX_RETRANSFORMS = 128;
+    private static final String RETRANSFORM_PREFIX = "retransform=1|";
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 2) {
-            System.err.println("usage: GuardianMemShellAgent <pid> <outfile>");
+        if (args.length < 2 || args.length > 3 || (args.length == 3 && !"--retransform".equals(args[2]))) {
+            System.err.println("usage: GuardianMemShellAgent <pid> <outfile> [--retransform]");
             System.exit(2);
         }
         String pid = args[0];
         String outFile = args[1];
+        if (outFile.startsWith(RETRANSFORM_PREFIX)) {
+            outFile = "." + File.separator + outFile;
+        }
+        boolean retransform = args.length == 3;
+        if (retransform) {
+            System.err.println("Warning: retransformation can undo one-shot ClassFileTransformer changes, altering service behavior and evidence.");
+        }
         String self = new File(GuardianMemShellAgent.class.getProtectionDomain()
                 .getCodeSource().getLocation().toURI()).getAbsolutePath();
         VirtualMachine vm = VirtualMachine.attach(pid);
         try {
-            vm.loadAgent(self, outFile);
+            vm.loadAgent(self, retransform ? RETRANSFORM_PREFIX + outFile : outFile);
         } finally {
             vm.detach();
         }
     }
 
     public static void agentmain(String agentArgs, Instrumentation inst) throws IOException {
+        boolean retransform = agentArgs.startsWith(RETRANSFORM_PREFIX);
+        String outFile = retransform ? agentArgs.substring(RETRANSFORM_PREFIX.length()) : agentArgs;
         StringBuilder sb = new StringBuilder("[");
         int remaining = MAX_RETRANSFORMS;
         Class<?>[] loaded = inst.getAllLoadedClasses();
-        for (Class<?> c : loaded) {
-            if (!CORE.contains(c.getName()) || remaining <= 0) {
-                continue;
-            }
-            try {
-                remaining--;
-                Set<String> live = liveAPIs(inst, c);
-                if (!live.isEmpty()) {
-                    Set<String> disk = diskAPIs(c, location(c));
-                    if (disk != null) {
-                        live.removeAll(disk);
-                    }
-                    if (!live.isEmpty()) {
-                        add(sb, c, "关键类字节码", (disk == null ? "无基线，运行时常量池引用: "
-                                : "相对磁盘新增的常量池引用: ") + live);
-                    }
+        if (retransform) {
+            for (Class<?> c : loaded) {
+                if (!CORE.contains(c.getName()) || remaining <= 0) {
+                    continue;
                 }
-            } catch (Exception | LinkageError ignored) {
+                try {
+                    remaining--;
+                    Set<String> live = liveAPIs(inst, c);
+                    if (!live.isEmpty()) {
+                        Set<String> disk = diskAPIs(c, location(c));
+                        if (disk != null) {
+                            live.removeAll(disk);
+                        }
+                        if (!live.isEmpty()) {
+                            add(sb, c, "关键类字节码", (disk == null ? "无基线，运行时常量池引用: "
+                                    : "相对磁盘新增的常量池引用: ") + live);
+                        }
+                    }
+                } catch (Exception | LinkageError ignored) {
+                }
             }
         }
         for (Class<?> c : loaded) {
@@ -98,11 +111,11 @@ public class GuardianMemShellAgent {
                     }
                 }
                 String kind = componentKind(c);
-                if (!framework && kind == null) {
+                if (kind == null && (!framework || Proxy.isProxyClass(c))) {
                     continue;
                 }
                 String detail = framework ? "框架命名空间无 CodeSource，疑似包名伪装" : "框架组件无 CodeSource";
-                if (!CORE.contains(c.getName()) && remaining > 0) {
+                if (retransform && !CORE.contains(c.getName()) && remaining > 0) {
                     remaining--;
                     try {
                         Set<String> refs = liveAPIs(inst, c);
@@ -116,7 +129,7 @@ public class GuardianMemShellAgent {
             } catch (Exception | LinkageError ignored) {
             }
         }
-        Files.write(Paths.get(agentArgs), sb.append("]").toString().getBytes(StandardCharsets.UTF_8));
+        Files.write(Paths.get(outFile), sb.append("]").toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private static URL location(Class<?> c) {

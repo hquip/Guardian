@@ -108,6 +108,8 @@ guardian -version             # 打印版本号、构建信息与运行平台
 
 可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity`。
 
+JVM 内存马排查：`-jvm-attach` 向目标 JVM 加载 agent 以枚举可疑框架组件及其来源，默认不检查字节码篡改。**警告：重转换可能撤销一次性 `ClassFileTransformer` 在类加载时的修改，改变服务行为并破坏现场证据。** 仅在接受风险后才将 `-jvm-retransform` 与 `-jvm-attach` 同用。空结果不能排除字节码篡改，因为一次性转换器可能不会重新应用其修改。
+
 「拉取最新特征」：银狐等家族的 IOC 持续轮换，可把最新清单（纯文本，每行一个：哈希/IP/域名/关键词）挂到任意 URL，用 `-feed <url>` 或 Web 端「概览 → 拉取最新特征」动态载入，无需改代码重编译。仓库内置 `silverfox-ioc-seed.txt` 可直接作起点。
 
 批量多主机恢复清单示例（`-hosts hosts.json`，会生成 `guardian-batch-runbook.md`）：

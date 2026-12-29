@@ -3,6 +3,7 @@ package collector
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -118,10 +119,77 @@ func TestJVMScanMissingDependency(t *testing.T) {
 	t.Cleanup(func() { jvmAttachOn.Store(wasEnabled) })
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimMemShell, "JVM Attach")
-	if hits := jvmAttachScan(src, 42, ""); len(hits) != 0 {
+	hits, note := jvmAttachScan(src, 42, "")
+	if len(hits) != 0 {
 		t.Fatalf("unexpected attach results without a JDK: %v", hits)
 	}
-	if statuses := tracker.List(); len(statuses) != 1 || statuses[0].Status != SourceMissingDep {
+	if statuses := tracker.List(); len(statuses) != 1 || statuses[0].Status != SourceMissingDep || note == "" || !strings.Contains(statuses[0].Detail, note) {
 		t.Fatalf("unexpected attach status: %+v", statuses)
+	}
+}
+
+func TestJVMScanRetransformOptIn(t *testing.T) {
+	const skipped = "未检查字节码篡改（需显式开启 -jvm-retransform）"
+	const inconclusive = "已开启字节码重转换；空结果不能排除字节码篡改：一次性 ClassFileTransformer 可能不会重新应用其修改"
+	if jvmRetransformOn.Load() {
+		t.Fatal("retransformation must be off by default")
+	}
+	wasEnabled := jvmAttachOn.Swap(false)
+	t.Cleanup(func() { jvmAttachOn.Store(wasEnabled); SetJVMRetransform(false) })
+	tracker := NewSourceTracker()
+	src := tracker.Scope(DimMemShell, "JVM Attach")
+	SetJVMRetransform(true)
+	if hits, note := jvmAttachScan(src, 42, ""); len(hits) != 0 || note != "未检查字节码篡改（-jvm-attach 未开启）" || len(tracker.List()) != 0 {
+		t.Fatalf("retransformation alone must not start Attach: %v / %q", hits, note)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("fake JDK uses a POSIX script")
+	}
+	dir := t.TempDir()
+	t.Setenv("JAVA_HOME", dir)
+	for _, sub := range []string{"bin", "lib"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "lib", "tools.jar"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const java = `#!/bin/sh
+case "$GUARDIAN_TEST_RETRANSFORM:$6" in
+  off:|on:--retransform) printf '%s' "$GUARDIAN_TEST_ATTACH_RESULT" > "$5" ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "bin", "java"), []byte(java), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	SetJVMAttach(true)
+	for _, tc := range []struct {
+		name, mode, data, note string
+		hits                   int
+		state                  SourceState
+	}{
+		{"default", "off", `[]`, skipped, 0, SourceRead},
+		{"opt-in empty", "on", `[]`, inconclusive, 0, SourceRead},
+		{"opt-in finding", "on", `[{"class":"Fixture","kind":"关键类字节码","detail":"test marker"}]`, inconclusive, 1, SourceRead},
+		{"invalid result", "off", `null`, skipped, 0, SourceNoPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetJVMRetransform(tc.mode == "on")
+			t.Setenv("GUARDIAN_TEST_RETRANSFORM", tc.mode)
+			t.Setenv("GUARDIAN_TEST_ATTACH_RESULT", tc.data)
+			tracker := NewSourceTracker()
+			hits, note := jvmAttachScan(tracker.Scope(DimMemShell, "JVM Attach"), 42, "")
+			if len(hits) != tc.hits || note != tc.note {
+				t.Fatalf("Attach returned %v / %q", hits, note)
+			}
+			if rows := collectMemShell([]ProcessInfo{{PID: 2147483647, Name: "java"}}); len(rows) != 1 || !strings.Contains(rows[0].Note, tc.note) {
+				t.Fatalf("MemShell rows missing %q: %+v", tc.note, rows)
+			}
+			if statuses := tracker.List(); len(statuses) != 1 || statuses[0].Status != tc.state || statuses[0].Count != tc.hits || !strings.HasSuffix(statuses[0].Detail, tc.note) {
+				t.Fatalf("unexpected Attach status: %+v", statuses)
+			}
+		})
 	}
 }

@@ -23,10 +23,16 @@ import (
 var jvmAgentJar []byte
 
 var jvmAttachOn atomic.Bool
+var jvmRetransformOn atomic.Bool
+
+const JVMRetransformWarning = "JVM 字节码重转换可能撤销一次性 ClassFileTransformer 在类加载时的修改，改变服务行为并破坏现场证据"
 
 // SetJVMAttach 开关 Option B（JVM-attach 深度内存马检测）。默认关：它会向目标 JVM 注入 agent，
 // 属侵入式操作，仅在确需深查 Java 内存马时由 -jvm-attach 显式开启。
 func SetJVMAttach(on bool) { jvmAttachOn.Store(on) }
+
+// SetJVMRetransform 控制 Attach 时是否重转换类；默认关闭。
+func SetJVMRetransform(on bool) { jvmRetransformOn.Store(on) }
 
 // IsJVMProc 判断进程名是否符合 JVM 或 Java 中间件载体。
 func IsJVMProc(name string) bool {
@@ -67,30 +73,36 @@ func jvmAgentHit(arg, label string) string {
 }
 
 // jvmAttachScan 仅在 -jvm-attach 开启时执行，失败不影响主扫描。
-func jvmAttachScan(src SourceScope, pid int32, javaExe string) []string {
+func jvmAttachScan(src SourceScope, pid int32, javaExe string) (hits []string, note string) {
 	if !jvmAttachOn.Load() {
-		return nil
+		return nil, "未检查字节码篡改（-jvm-attach 未开启）"
 	}
+	retransform := jvmRetransformOn.Load()
+	note = "未检查字节码篡改（需显式开启 -jvm-retransform）"
+	if retransform {
+		note = "已开启字节码重转换；空结果不能排除字节码篡改：一次性 ClassFileTransformer 可能不会重新应用其修改"
+	}
+	detail := func(reason string) string { return reason + "；" + note }
 	source := fmt.Sprintf("JVM PID %d", pid)
 	if len(jvmAgentJar) == 0 {
-		src.MissingDep(source, "内置检测 agent 缺失")
-		return nil
+		src.MissingDep(source, detail("内置检测 agent 缺失"))
+		return nil, note
 	}
 	java, tools := locateJavaTools(javaExe)
 	if java == "" {
-		src.MissingDep(source, "找不到 JDK java（JDK 8 需要 tools.jar，JDK 9+ 需要 jdk.attach）")
-		return nil
+		src.MissingDep(source, detail("找不到 JDK java（JDK 8 需要 tools.jar，JDK 9+ 需要 jdk.attach）"))
+		return nil, note
 	}
 	dir, err := os.MkdirTemp("", "guardian-ms-")
 	if err != nil {
-		src.NoPermission(source, "无法创建 Attach 工作目录: "+err.Error())
-		return nil
+		src.NoPermission(source, detail("无法创建 Attach 工作目录: "+err.Error()))
+		return nil, note
 	}
 	defer os.RemoveAll(dir)
 	jarPath := filepath.Join(dir, "agent.jar")
 	if err := os.WriteFile(jarPath, jvmAgentJar, 0o600); err != nil {
-		src.NoPermission(source, "无法写入检测 agent: "+err.Error())
-		return nil
+		src.NoPermission(source, detail("无法写入检测 agent: "+err.Error()))
+		return nil, note
 	}
 	outPath := filepath.Join(dir, "result.json")
 
@@ -101,36 +113,39 @@ func jvmAttachScan(src SourceScope, pid int32, javaExe string) []string {
 		args = []string{"-cp", jarPath + string(os.PathListSeparator) + tools}
 	}
 	args = append(args, "GuardianMemShellAgent", strconv.Itoa(int(pid)), outPath)
+	if retransform {
+		args = append(args, "--retransform")
+	}
 	if err := exec.CommandContext(ctx, java, args...).Run(); err != nil {
 		if ctx.Err() != nil {
-			src.HitLimit(source, 0, "Attach 超过 30 秒")
+			src.HitLimit(source, 0, detail("Attach 超过 30 秒"))
 		} else {
-			src.NoPermission(source, "Attach 未完成（检查进程身份、DisableAttachMechanism 及 JVM 兼容性）: "+err.Error())
+			src.NoPermission(source, detail("Attach 未完成（检查进程身份、DisableAttachMechanism 及 JVM 兼容性）: "+err.Error()))
 		}
-		return nil
+		return nil, note
 	}
 
 	f, err := os.Open(outPath)
 	if err != nil {
-		if !src.RecordFileErr(source, err, "无法打开 Attach 结果: "+err.Error()) {
-			src.NoPermission(source, "无法打开 Attach 结果: "+err.Error())
+		if msg := detail("无法打开 Attach 结果: " + err.Error()); !src.RecordFileErr(source, err, msg) {
+			src.NoPermission(source, msg)
 		}
-		return nil
+		return nil, note
 	}
 	defer f.Close()
 	const maxResult = 4 * 1024 * 1024
 	data, err := io.ReadAll(io.LimitReader(f, maxResult+1))
 	if err != nil {
-		src.NoPermission(source, "无法读取 Attach 结果: "+err.Error())
-		return nil
+		src.NoPermission(source, detail("无法读取 Attach 结果: "+err.Error()))
+		return nil, note
 	}
 	if len(data) > maxResult {
-		src.HitLimit(source, 0, "Attach 结果超过 4 MiB")
-		return nil
+		src.HitLimit(source, 0, detail("Attach 结果超过 4 MiB"))
+		return nil, note
 	}
 	if len(data) == 0 {
-		src.NotFound(source, "JVM attach 未产出结果")
-		return nil
+		src.NotFound(source, detail("JVM attach 未产出结果"))
+		return nil, note
 	}
 	var arr []struct {
 		Class  string `json:"class"`
@@ -139,19 +154,18 @@ func jvmAttachScan(src SourceScope, pid int32, javaExe string) []string {
 		Detail string `json:"detail"`
 	}
 	if json.Unmarshal(data, &arr) != nil || arr == nil {
-		src.NoPermission(source, "Attach 结果无效")
-		return nil
+		src.NoPermission(source, detail("Attach 结果无效"))
+		return nil, note
 	}
-	src.Read(source, len(arr), "")
-	var out []string
+	src.Read(source, len(arr), note)
 	for _, e := range arr {
 		detail := e.Detail
 		if detail == "" {
 			detail = "无磁盘 class 来源"
 		}
-		out = append(out, e.Kind+": "+e.Class+"（"+detail+"）")
+		hits = append(hits, e.Kind+": "+e.Class+"（"+detail+"）")
 	}
-	return out
+	return hits, note
 }
 
 // locateJavaTools 定位可执行的 JDK；不执行仅由被扫描进程的路径指定的程序。
