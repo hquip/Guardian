@@ -101,6 +101,46 @@ func memRuntimeEnv(pid int32) []string {
 	return env
 }
 
+func memRuntimeModuleHits(src SourceScope, pid int32) []string {
+	source := fmt.Sprintf("/proc/%d/maps", pid)
+	f, err := os.Open(source)
+	if err != nil {
+		if !src.RecordFileErr(source, err, err.Error()) {
+			src.NoPermission(source, err.Error())
+		}
+		return nil
+	}
+	defer f.Close()
+	hits, state, detail := runtimeMappedModules(f)
+	src.Record(source, state, len(hits), detail)
+	return hits
+}
+
+func runtimeMappedModules(r io.Reader) ([]string, SourceState, string) {
+	const maxBytes = 8 * 1024 * 1024
+	const maxHits = 64
+	limit := &io.LimitedReader{R: r, N: maxBytes + 1}
+	sc := bufio.NewScanner(limit)
+	seen := make(map[string]bool)
+	var hits []string
+	for sc.Scan() {
+		if hit := runtimeMappedModuleLine(sc.Text()); hit != "" && !seen[hit] {
+			if len(hits) == maxHits {
+				return hits, SourceHitLimit, "可疑原生模块超过 64 条"
+			}
+			seen[hit] = true
+			hits = append(hits, hit)
+		}
+	}
+	if limit.N == 0 {
+		return hits, SourceHitLimit, "进程映射超过 8 MiB"
+	}
+	if err := sc.Err(); err != nil {
+		return hits, SourceNoPermission, "无法完整读取进程映射：" + err.Error()
+	}
+	return hits, SourceRead, ""
+}
+
 // feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
 func feedProcMem(pid int32, acc *ruleMemAcc) {
 	forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })

@@ -2,6 +2,8 @@ package collector
 
 import (
 	"bytes"
+	"fmt"
+	"path"
 	"strings"
 )
 
@@ -26,6 +28,43 @@ func memRuntimeFor(name string) memRuntime {
 	default:
 		return memRuntimeOther
 	}
+}
+
+func runtimeMappedModuleLine(line string) string {
+	for i := 0; i < 5; i++ {
+		line = strings.TrimLeft(line, " \t")
+		n := strings.IndexAny(line, " \t")
+		if n < 0 {
+			return ""
+		}
+		if i == 1 && (n < 3 || line[2] != 'x') {
+			return ""
+		}
+		line = line[n:]
+	}
+	raw := strings.TrimLeft(line, " \t")
+	if !strings.HasPrefix(raw, "/") {
+		return ""
+	}
+	file, deleted := strings.CutSuffix(raw, " (deleted)")
+	file = path.Clean(file)
+	base := path.Base(file)
+	native := strings.HasSuffix(base, ".so") || strings.HasSuffix(base, ".node")
+	if _, version, ok := strings.Cut(base, ".so."); ok && version != "" &&
+		strings.Trim(version, "0123456789.") == "" {
+		native = true
+	}
+	if native {
+		if deleted {
+			return fmt.Sprintf("运行时映射已删除的原生模块：%q", file)
+		}
+		for _, dir := range []string{"/tmp/", "/var/tmp/", "/dev/shm/"} {
+			if strings.HasPrefix(file, dir) {
+				return fmt.Sprintf("运行时映射临时目录中的原生模块：%q", file)
+			}
+		}
+	}
+	return ""
 }
 
 func runtimeStartupHits(rt memRuntime, args, env []string) []string {

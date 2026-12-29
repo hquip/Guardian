@@ -147,12 +147,14 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 	const workers = 6
 	src := SourceFor(DimMemShell, "内存马扫描")
 	jvmSource := SourceFor(DimMemShell, "JVM Attach")
-	clrSource := SourceFor(DimMemShell, "中间件内存马扫描")
+	clrSource := SourceFor(DimMemShell, "CLR Scan")
+	moduleSource := SourceFor(DimMemShell, "运行时原生模块")
 	type scanRes struct {
 		families []string
 		signals  []string
 		attach   []string
 		jvmNote  string
+		clrNote  string
 		dyn      int
 		coverage memScanDiag
 	}
@@ -184,8 +186,12 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 				env = memRuntimeEnv(pid)
 			}
 			signals = append(signals, runtimeStartupHits(rt, args, env)...)
+			if rt != memRuntimeOther {
+				signals = append(signals, memRuntimeModuleHits(moduleSource, pid)...)
+			}
 			var att []string
 			var jvmNote string
+			var clrNote string
 			if jvm {
 				signals = append(signals, jvmStartupHits(args)...)
 				att, jvmNote = jvmAttachScan(jvmSource, pid, exe)
@@ -195,9 +201,12 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 				att = append(att, clrHits...)
 				if state != "" {
 					clrSource.Record(fmt.Sprintf("%s(pid=%d) CLR scan", name, pid), state, len(clrHits), detail)
+					if state != SourceRead {
+						clrNote = "CLR 未完成检查（" + string(state) + "）：" + detail
+					}
 				}
 			}
-			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, dyn: d, coverage: coverage}
+			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, clrNote: clrNote, dyn: d, coverage: coverage}
 		}(i, procs[i].PID, procs[i].Name, procs[i].Exe, procs[i].Cmdline)
 	}
 	wg.Wait()
@@ -242,11 +251,13 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			}
 			it.Note += "进程内存未完整扫描（" + string(result.coverage.status) + "）：" + result.coverage.detail
 		}
-		if result.jvmNote != "" {
-			if it.Note != "" {
-				it.Note += "；"
+		for _, note := range []string{result.jvmNote, result.clrNote} {
+			if note != "" {
+				if it.Note != "" {
+					it.Note += "；"
+				}
+				it.Note += note
 			}
-			it.Note += result.jvmNote
 		}
 		items = append(items, it)
 	}
