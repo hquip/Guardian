@@ -2,8 +2,8 @@
 
 package collector
 
-func forProcMemChunks(pid int32, fn func([]byte, bool)) memReadCoverage {
-	return memReadCoverage{SourceMissingDep, "当前平台未实现进程内存读取"}
+func forProcMemChunks(pid int32, fn func([]byte, bool)) memScanDiag {
+	return memScanDiag{status: SourceMissingDep, detail: "当前平台未实现进程内存读取"}
 }
 
 func memRuntimeEnv(pid int32) []string { return nil }

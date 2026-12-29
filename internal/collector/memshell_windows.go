@@ -4,6 +4,8 @@ package collector
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -17,13 +19,13 @@ const (
 
 // forProcMemChunks 遍历进程可读已提交内存，分块回调 fn(chunk, 是否私有内存)。供内存马签名扫描
 // 与 YARA 内存规则共用。
-func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCoverage {
+func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag {
 	h, err := windows.OpenProcess(procQueryInformation|procVMRead, false, uint32(pid))
 	if err != nil {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			return memReadCoverage{SourceNotFound, "进程已退出"}
+			return memScanDiag{status: SourceNotFound, detail: "进程已退出"}
 		}
-		return memReadOpenError(err)
+		return memReadOpenError(fmt.Errorf("OpenProcess(VM_READ) 失败（可能需要管理员权限或 SeDebugPrivilege）: %w", err))
 	}
 	defer windows.CloseHandle(h)
 
@@ -36,12 +38,15 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 	var mbi memoryBasicInformation
 	var addr uintptr
 	var scanned int64
-	var limited, failed bool
+	var lastErr error
+	cappedRegions := 0
 	i := 0
 	for ; i < 200000 && scanned < maxScan; i++ {
 		ret, _, err := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
 		if ret == 0 || mbi.RegionSize == 0 {
-			failed = failed || !errors.Is(err, windows.ERROR_INVALID_PARAMETER)
+			if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+				lastErr = err
+			}
 			break
 		}
 		prot := mbi.Protect & 0xff
@@ -51,7 +56,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 			region := mbi.RegionSize
 			if region > maxRegion {
 				region = maxRegion
-				limited = true
+				cappedRegions++
 			}
 			for off := uintptr(0); off < region && scanned < maxScan; {
 				toRead := min(uintptr(len(buf)), region-off)
@@ -64,7 +69,11 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 					scanned += int64(n)
 					fn(buf[:n], priv)
 				}
-				failed = failed || err != nil || n < toRead
+				if err != nil {
+					lastErr = err
+				} else if n < toRead {
+					lastErr = io.ErrUnexpectedEOF
+				}
 				if toRead < uintptr(len(buf)) {
 					break
 				}
@@ -77,7 +86,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 		}
 		addr = next
 	}
-	return memReadResult(scanned, limited || scanned >= maxScan || i == 200000, failed)
+	return memReadResult(scanned, maxScan, cappedRegions, i == 200000, lastErr)
 }
 
 func memRuntimeEnv(pid int32) []string { return nil }

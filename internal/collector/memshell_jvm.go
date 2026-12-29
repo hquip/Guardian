@@ -105,14 +105,16 @@ func jvmAttachScan(src SourceScope, pid int32, javaExe string) []string {
 		if ctx.Err() != nil {
 			src.HitLimit(source, 0, "Attach 超过 30 秒")
 		} else {
-			src.NoPermission(source, "Attach 未完成（检查进程身份、Attach 配置及 JVM 兼容性）: "+err.Error())
+			src.NoPermission(source, "Attach 未完成（检查进程身份、DisableAttachMechanism 及 JVM 兼容性）: "+err.Error())
 		}
 		return nil
 	}
 
 	f, err := os.Open(outPath)
 	if err != nil {
-		src.NoPermission(source, "无法打开 Attach 结果: "+err.Error())
+		if !src.RecordFileErr(source, err, "无法打开 Attach 结果: "+err.Error()) {
+			src.NoPermission(source, "无法打开 Attach 结果: "+err.Error())
+		}
 		return nil
 	}
 	defer f.Close()
@@ -124,6 +126,10 @@ func jvmAttachScan(src SourceScope, pid int32, javaExe string) []string {
 	}
 	if len(data) > maxResult {
 		src.HitLimit(source, 0, "Attach 结果超过 4 MiB")
+		return nil
+	}
+	if len(data) == 0 {
+		src.NotFound(source, "JVM attach 未产出结果")
 		return nil
 	}
 	var arr []struct {

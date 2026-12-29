@@ -61,10 +61,14 @@ func collectWebshell(roots []string, maxFiles int, src SourceScope) []Persistenc
 	var out []PersistenceItem
 	seen := map[string]bool{}
 	cutoff := time.Now().AddDate(0, 0, -webshellRecentDays)
+	allRootsMissing := true
 
 	for _, root := range roots {
 		fi, err := os.Lstat(root)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				allRootsMissing = false
+			}
 			if !src.RecordFileErr(root, err, "") {
 				src.NoPermission(root, "无法读取目录: "+err.Error())
 			}
@@ -74,14 +78,22 @@ func collectWebshell(roots []string, maxFiles int, src SourceScope) []Persistenc
 			src.NotFound(root, "不是站点目录")
 			continue
 		}
+		allRootsMissing = false
 		count := 0
+		readFailures := 0
 		rootFailed := false
+		recordPathErr := func(path, detail string, err error) {
+			if !os.IsNotExist(err) {
+				readFailures++
+			}
+			if !src.RecordFileErr(path, err, "") {
+				src.NoPermission(path, detail+err.Error())
+			}
+		}
 		walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				rootFailed = rootFailed || path == root
-				if !src.RecordFileErr(path, err, "") {
-					src.NoPermission(path, "无法遍历: "+err.Error())
-				}
+				recordPathErr(path, "无法遍历: ", err)
 				return nil
 			}
 			if entry.IsDir() {
@@ -102,9 +114,7 @@ func collectWebshell(roots []string, maxFiles int, src SourceScope) []Persistenc
 			seen[path] = true
 			info, err := entry.Info()
 			if err != nil {
-				if !src.RecordFileErr(path, err, "") {
-					src.NoPermission(path, "无法读取文件属性: "+err.Error())
-				}
+				recordPathErr(path, "无法读取文件属性: ", err)
 				return nil
 			}
 			if isArchive {
@@ -119,17 +129,13 @@ func collectWebshell(roots []string, maxFiles int, src SourceScope) []Persistenc
 
 			file, err := os.Open(path)
 			if err != nil {
-				if !src.RecordFileErr(path, err, "") {
-					src.NoPermission(path, "无法打开脚本: "+err.Error())
-				}
+				recordPathErr(path, "无法打开脚本: ", err)
 				return nil
 			}
 			data, err := io.ReadAll(io.LimitReader(file, webshellMaxEntry))
 			file.Close()
 			if err != nil {
-				if !src.RecordFileErr(path, err, "") {
-					src.NoPermission(path, "无法读取脚本: "+err.Error())
-				}
+				recordPathErr(path, "无法读取脚本: ", err)
 				return nil
 			}
 			low := strings.ToLower(string(data))
@@ -149,13 +155,25 @@ func collectWebshell(roots []string, maxFiles int, src SourceScope) []Persistenc
 			out = append(out, item)
 			return nil
 		})
-		if count >= maxFiles {
-			src.HitLimit(root, count, fmt.Sprintf("站点文件数已达上限 %d", maxFiles))
-		} else if walkErr != nil {
+		switch {
+		case count >= maxFiles:
+			detail := fmt.Sprintf("站点文件数已达上限 %d", maxFiles)
+			if readFailures > 0 {
+				detail += fmt.Sprintf("；有 %d 个子路径未能读取", readFailures)
+			}
+			src.HitLimit(root, count, detail)
+		case walkErr != nil:
 			src.NoPermission(root, "无法完整遍历站点: "+walkErr.Error())
-		} else if !rootFailed {
+		case rootFailed:
+			// 根目录的错误已经由遍历回调记录。
+		case readFailures > 0:
+			src.NoPermission(root, fmt.Sprintf("遍历时有 %d 个子路径未能读取", readFailures))
+		default:
 			src.Read(root, count, "已遍历站点文件")
 		}
+	}
+	if allRootsMissing {
+		src.NotFound("常见 Web 根目录", "固定候选 Web 目录在本机均不存在")
 	}
 	return out
 }

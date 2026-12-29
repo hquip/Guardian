@@ -4,6 +4,7 @@ package collector
 
 import (
 	"bufio"
+	"fmt"
 	"io"
 	"os"
 	"strconv"
@@ -12,7 +13,7 @@ import (
 
 // forProcMemChunks 解析 /proc/<pid>/maps + 读 /proc/<pid>/mem，分块回调 fn(chunk, 是否匿名内存)。
 // 供内存马签名扫描与 YARA 内存规则共用。
-func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCoverage {
+func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag {
 	pids := strconv.Itoa(int(pid))
 	maps, err := os.Open("/proc/" + pids + "/maps")
 	if err != nil {
@@ -21,7 +22,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 	defer maps.Close()
 	mem, err := os.Open("/proc/" + pids + "/mem")
 	if err != nil {
-		return memReadOpenError(err)
+		return memReadOpenError(fmt.Errorf("读取进程内存需满足用户权限或 CAP_SYS_PTRACE 条件: %w", err))
 	}
 	defer mem.Close()
 
@@ -32,7 +33,8 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 		overlap   = uint64(64)
 	)
 	var scanned int64
-	var limited, failed bool
+	var lastErr error
+	cappedRegions := 0
 	sc := bufio.NewScanner(maps)
 	for sc.Scan() && scanned < maxScan {
 		fields := strings.Fields(sc.Text())
@@ -55,7 +57,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 		size := end - start
 		if size > maxRegion {
 			size = maxRegion
-			limited = true
+			cappedRegions++
 		}
 		for off := uint64(0); off < size && scanned < maxScan; {
 			toRead := min(uint64(len(buf)), size-off, uint64(maxScan-scanned))
@@ -65,7 +67,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 				fn(buf[:n], anon)
 			}
 			if e != nil {
-				failed = true
+				lastErr = e
 				break
 			}
 			if toRead < uint64(len(buf)) {
@@ -74,7 +76,10 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memReadCover
 			off += toRead - overlap
 		}
 	}
-	return memReadResult(scanned, limited || scanned >= maxScan, failed || sc.Err() != nil)
+	if err := sc.Err(); err != nil {
+		lastErr = err
+	}
+	return memReadResult(scanned, maxScan, cappedRegions, false, lastErr)
 }
 
 func memRuntimeEnv(pid int32) []string {

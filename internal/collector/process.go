@@ -17,8 +17,12 @@ const cpuSampleInterval = 400 * time.Millisecond
 
 // CollectProcesses 枚举全部进程并做可疑度评分，按风险分降序返回。
 func CollectProcesses() []ProcessInfo {
+	src := SourceFor(DimProcess, "进程列表")
 	procs, err := process.Processes()
 	if err != nil {
+		if !src.RecordFileErr("进程枚举", err, "") {
+			src.NoPermission("进程枚举", err.Error())
+		}
 		return []ProcessInfo{}
 	}
 
@@ -59,6 +63,7 @@ func CollectProcesses() []ProcessInfo {
 
 	annotateMemAnomaly(out)
 	annotateProcessTree(out)
+	src.Read("进程枚举", len(out), "")
 
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
@@ -142,12 +147,13 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 	const workers = 6
 	src := SourceFor(DimMemShell, "内存马扫描")
 	jvmSource := SourceFor(DimMemShell, "JVM Attach")
+	clrSource := SourceFor(DimMemShell, "中间件内存马扫描")
 	type scanRes struct {
 		families []string
 		signals  []string
 		attach   []string
 		dyn      int
-		coverage memReadCoverage
+		coverage memScanDiag
 	}
 	results := make([]scanRes, len(procs))
 	sem := make(chan struct{}, workers)
@@ -183,7 +189,11 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 				att = jvmAttachScan(jvmSource, pid, exe) // 仅 -jvm-attach 开启时真正执行
 			}
 			if isDotNetProc(name) {
-				att = append(att, clrScan(pid)...) // 仅 -clr-scan 开启时真正执行
+				clrHits, state, detail := clrScan(pid) // 仅 -clr-scan 开启时真正执行
+				att = append(att, clrHits...)
+				if state != "" {
+					clrSource.Record(fmt.Sprintf("%s(pid=%d) CLR scan", name, pid), state, len(clrHits), detail)
+				}
 			}
 			results[idx] = scanRes{families: h, signals: signals, attach: att, dyn: d, coverage: coverage}
 		}(i, procs[i].PID, procs[i].Name, procs[i].Exe, procs[i].Cmdline)
@@ -198,7 +208,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		}
 		p := &procs[i]
 		hits := append(append(result.families, result.attach...), result.signals...)
-		src.Record(fmt.Sprintf("%s PID %d", p.Name, p.PID), result.coverage.status, len(hits), result.coverage.detail)
+		src.Record(fmt.Sprintf("%s(pid=%d) 内存扫描", p.Name, p.PID), result.coverage.status, len(result.families), result.coverage.detail)
 		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: result.dyn}
 		switch {
 		case len(result.families) > 0 || len(result.attach) > 0:
@@ -233,7 +243,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		items = append(items, it)
 	}
 	if len(items) == 0 {
-		src.NotFound("运行时进程", "未发现可扫描的目标进程")
+		src.NotFound("中间件进程", "未发现运行中的 Java/PHP/.NET/Node 等中间件进程")
 	}
 	return items
 }
