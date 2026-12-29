@@ -106,15 +106,41 @@ func TestCollectWebServerLogsFiltersIISFailedRequestTraceDates(t *testing.T) {
 	trace := middlewareFixture(t, t.TempDir(), "fr000001.xml",
 		"<failedRequest>\n"+event("invalid", "invalid trace")+
 			event(recent.Format("2006-01-02T15:04:05.000000000Z"), "recent trace")+
+			event(recent.Format(time.RFC3339Nano), "duplicate recent trace")+
 			event(recent.AddDate(0, 0, -2).Format(time.RFC3339Nano), "old trace")+"</failedRequest>\n")
 	d := middlewareDiscovery{errorLogs: []string{trace}}
 	got := collectWebServerLogs(1, d, nil, nil, SourceScope{})
 	if len(got) != 1 || !strings.Contains(got[0].Detail, "recent trace") || got[0].Time != recent.Format(time.RFC3339) {
 		t.Fatalf("expected only the recent IIS trace event with its timestamp: %+v", got)
 	}
-	if all := collectWebServerLogs(0, d, nil, nil, SourceScope{}); len(all) != 3 {
-		t.Fatalf("without a cutoff expected all 3 IIS trace events: %+v", all)
+	if all := collectWebServerLogs(0, d, nil, nil, SourceScope{}); len(all) != 1 {
+		t.Fatalf("without a cutoff expected one finding for the IIS trace: %+v", all)
 	}
+}
+
+func TestCollectWebServerLogsReportsStrongestMatchPerIISFailedRequest(t *testing.T) {
+	dir := t.TempDir()
+	header := "\ufeff<?xml version=\"1.0\"?>\n<failedRequest statusCode=\"404\">\n"
+	first := middlewareFixture(t, dir, "W3SVC1/fr000001.xml", header+
+		"<Event><Data>eval(first match)</Data></Event>\n"+
+		"<Event><Data>eval(/tmp/strongest match)</Data></Event>\n"+
+		"<Event><Data>eval(last match)</Data></Event>\n</failedRequest>\n")
+	second := middlewareFixture(t, dir, "W3SVC2/fr000001.xml", header+
+		"<Event><Data>eval(second trace)</Data></Event>\n</failedRequest>\n")
+	clean := middlewareFixture(t, dir, "fr000002.xml", header+
+		"<Event><Data>ordinary 404</Data></Event>\n</failedRequest>\n")
+	broken := middlewareFixture(t, dir, "fr000003.xml", header+
+		strings.Repeat("x", 1024*1024)+"\n</failedRequest>\n")
+	tracker := NewSourceTracker()
+	got := collectWebServerLogs(0, middlewareDiscovery{errorLogs: []string{first, second, clean, broken}},
+		nil, nil, tracker.Scope(DimLogAudit, partWebSrvLog))
+	if len(got) != 2 || got[0].RiskScore <= got[1].RiskScore ||
+		!strings.Contains(got[0].Detail, "/tmp/strongest match") || !strings.Contains(got[1].Detail, "second trace") {
+		t.Fatalf("expected the strongest finding from each matching trace: %+v", got)
+	}
+	assertMiddlewareLogStatuses(t, tracker, map[string]SourceState{
+		first: SourceRead, second: SourceRead, clean: SourceRead, broken: SourceHitLimit, "middleware": SourceNotFound,
+	})
 }
 
 func TestWebAccessLogCorrelatesSharedLogByHost(t *testing.T) {

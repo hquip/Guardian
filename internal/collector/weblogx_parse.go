@@ -120,6 +120,9 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 		}
 		perFile, lines := 0, 0
 		var logTime time.Time
+		canBeTrace := strings.EqualFold(filepath.Ext(path), ".xml")
+		isTrace := false
+		var traceMatch *EventLogItem
 		limited := false
 		sc := bufio.NewScanner(rc)
 		// 中间件的异常栈单行可以很长（含完整类路径与参数），默认 64KB 上限会
@@ -135,6 +138,9 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 			if line == "" {
 				continue
 			}
+			if canBeTrace && !isTrace {
+				isTrace = iisFailedRequestRoot.MatchString(strings.TrimPrefix(line, "\ufeff"))
+			}
 			if !spec.Cutoff.IsZero() {
 				if t := webServerLogTime(line); !t.IsZero() {
 					logTime = t
@@ -148,9 +154,6 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 			if !ok {
 				continue
 			}
-			perFile++
-			total++
-
 			var r riskAccumulator
 			r.add(spec.BaseScore, spec.BaseReason+strings.TrimSpace(hit))
 			if spec.Extra != nil {
@@ -167,7 +170,20 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 				it.Time = logTime.Format(time.RFC3339)
 			}
 			it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
+			if isTrace {
+				if traceMatch == nil || it.RiskScore > traceMatch.RiskScore {
+					traceMatch = &it
+				}
+				continue
+			}
+			perFile++
+			total++
 			out = append(out, it)
+		}
+		if traceMatch != nil {
+			perFile++
+			total++
+			out = append(out, *traceMatch)
 		}
 		switch {
 		case limited:
@@ -231,6 +247,7 @@ func recordWebLogError(scope SourceScope, path string, count int, err error) {
 var serverLogTimePrefix = regexp.MustCompile(`^\[?(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)?|\d{1,2}-[A-Za-z]{3}-\d{4} \d\d:\d\d:\d\d(?:[.,]\d+)?(?: UTC)?|\d{1,2}/[A-Za-z]{3}/\d{4}:\d\d:\d\d:\d\d(?: [+-]\d{4})?|[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d\d:\d\d:\d\d(?:[.,]\d+)? \d{4}|[A-Za-z]{3} \d{1,2}, \d{4} \d{1,2}:\d\d:\d\d [AP]M)`)
 
 var serverLogSystemTime = regexp.MustCompile(`[\t ]SystemTime[\t ]*=[\t ]*"([^"]+)"`)
+var iisFailedRequestRoot = regexp.MustCompile(`^<failedRequest(?:[ \t>]|$)`)
 
 func webServerLogTime(line string) time.Time {
 	m := serverLogTimePrefix.FindStringSubmatch(line)
