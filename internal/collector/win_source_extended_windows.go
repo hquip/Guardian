@@ -34,6 +34,7 @@ function SourceError($err) {
         'ObjectNotFound' { return 'absent' }
     }
     for($ex=$err.Exception; $null -ne $ex; $ex=$ex.InnerException){
+        if($ex -is [System.Management.Automation.ItemNotFoundException]){ return 'absent' }
         if($ex -is [System.UnauthorizedAccessException]){ return 'denied' }
         if($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -in @(5,1314)){ return 'denied' }
     }

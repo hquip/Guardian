@@ -20,6 +20,28 @@ func TestContiFamilyMatchesTokenNotSubstring(t *testing.T) {
 	}
 }
 
+func TestCobaltStrikeArtifactMatchesExecutableFilename(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		hit  bool
+	}{
+		{`C:\tools\artifact.sh`, false},
+		{`C:\tools\artifact.exe.txt`, false},
+		{`C:\tools\artifact.exe\other.txt`, false},
+		{`C:\tools\otherartifact.exe`, false},
+		{"", false},
+		{`C:\tools\ARTIFACT.EXE`, true},
+		{`C:\tools\artifact.dll`, true},
+		{`C:\tools\artifact64.exe`, true},
+		{"artifact32.dll", true},
+	} {
+		res := ScanResult{FileTimeline: []FileTimelineItem{{Path: tc.path}}}
+		if n := AnnotateFamilies(&res); (n == 1) != tc.hit || (res.FileTimeline[0].RiskLevel == RiskHigh) != tc.hit {
+			t.Errorf("%q: unexpected family matches %d, %+v", tc.path, n, res.FileTimeline[0])
+		}
+	}
+}
+
 func TestDiskMeterpreterRuleAcceptsJavaArchive(t *testing.T) {
 	dir := t.TempDir()
 	var data bytes.Buffer

@@ -2,6 +2,7 @@ package collector
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -143,6 +144,13 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 	}
 }
 
+func processArgsOrSnapshot(args []string, snapshot string) []string {
+	if slices.ContainsFunc(args, func(arg string) bool { return strings.TrimSpace(arg) != "" }) {
+		return args
+	}
+	return strings.Fields(snapshot)
+}
+
 // collectMemShell 只对内存马高发载体进程(java/tomcat/weblogic/jboss/w3wp/php 等)扫描内存中的
 // 内存马家族签名与运行时异常，并返回每个目标进程的覆盖情况和命中。
 func collectMemShell(procs []ProcessInfo) []MemShellItem {
@@ -178,9 +186,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			if jvm || rt != memRuntimeOther {
 				target := &process.Process{Pid: pid}
 				args, _ = target.CmdlineSlice()
-				if len(args) == 0 {
-					args = strings.Fields(cmdline)
-				}
+				args = processArgsOrSnapshot(args, cmdline)
 			}
 			h, signals, d, coverage := scanMemShell(pid, rt)
 			var env []string

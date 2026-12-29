@@ -3,8 +3,85 @@ package collector
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
+
+func TestWinExtendedRegistrySourceStates(t *testing.T) {
+	tracker := NewSourceTracker()
+	WithSourceTracker(tracker, func() {
+		scope := SourceFor(DimPersistence, "registry fixture")
+		rows := readWinExtSources[string](scope, []string{"existing", "missing", "denied", "other"}, `
+$results=@(
+    ReadSource 'existing' { 'value' }
+    ReadSource 'missing' { throw [System.Management.Automation.ItemNotFoundException]::new('fixture subkey') }
+    ReadSource 'denied' { throw [System.UnauthorizedAccessException]::new('fixture denied') }
+    ReadSource 'other' { throw [System.Management.Automation.SessionStateException]::new('fixture other') }
+)
+$json=ConvertTo-Json -InputObject $results -Depth 4 -Compress
+`, 15*time.Second)
+		for _, row := range rows {
+			recordWinExtSource(scope, row)
+		}
+	})
+	want := map[string]SourceState{"existing": SourceRead, "missing": SourceNotFound, "denied": SourceNoPermission, "other": SourceHitLimit}
+	got := tracker.List()
+	if len(got) != len(want) {
+		t.Fatalf("unexpected sources: %+v", got)
+	}
+	for _, source := range got {
+		if source.Status != want[source.Source] {
+			t.Errorf("unexpected source status: %+v", source)
+		}
+	}
+}
+
+func TestMatchBYOVDDriver(t *testing.T) {
+	for path, want := range map[string]string{
+		`C:\Windows\System32\drivers\EhStorTcgDrv.sys`: "",
+		`C:\gdrv.sys\other.sys`:                        "",
+		`C:\Windows\System32\drivers\GDRV.SYS`:         "gdrv.sys",
+		`"C:\My Drivers\RTCore64.sys"`:                 "rtcore64",
+		"gdrv.sys.bak":                                 "",
+		"":                                             "",
+	} {
+		if got := matchBYOVDDriver(path); got != want {
+			t.Errorf("%q: got %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestIsUnknownLSAPackage(t *testing.T) {
+	for value, want := range map[string]bool{
+		"": false, " \t ": false, `""`: false, ` "  " `: false,
+		" Kerberos.DLL ": false, `"WDigest.dll"`: false, "custom.dll": true,
+	} {
+		if got := isUnknownLSAPackage(value); got != want {
+			t.Errorf("%q: got %t, want %t", value, got, want)
+		}
+	}
+}
+
+func TestScoreWinWMIPersistenceSCM(t *testing.T) {
+	for _, tc := range []struct {
+		row  winWMIPersistRow
+		want RiskLevel
+	}{
+		{winWMIPersistRow{Kind: "__EventFilter", Name: "SCM Event Log Filter", Detail: "select * from MSFT_SCMEventLogEvent"}, RiskLow},
+		{winWMIPersistRow{Kind: "__FilterToConsumerBinding", Name: `__EventFilter.Name="SCM Event Log Filter" -> NTEventLogEventConsumer.Name="SCM Event Log Consumer"`}, RiskLow},
+		{winWMIPersistRow{Kind: "__FilterToConsumerBinding", Name: `__EventFilter.Name="SCM Event Log Filter" -> CommandLineEventConsumer.Name="SCM Event Log Consumer"`}, RiskHigh},
+		{winWMIPersistRow{Kind: "__EventFilter", Name: "SCM Event Log Filter", Detail: "select * from __InstanceCreationEvent"}, RiskMedium},
+		{winWMIPersistRow{Kind: "__EventFilter", Name: "BVTFilter"}, RiskMedium},
+	} {
+		got := scoreWinWMIPersistence([]winWMIPersistRow{tc.row})
+		if len(got) != 1 || got[0].RiskLevel != tc.want {
+			t.Errorf("%+v: unexpected persistence scores %+v", tc, got)
+		}
+	}
+	if got := scoreWinWMIPersistence(nil); len(got) != 0 {
+		t.Errorf("empty source produced findings: %+v", got)
+	}
+}
 
 func TestDecodeTaskXML(t *testing.T) {
 	const command = "C:\\工具\\任务.exe"

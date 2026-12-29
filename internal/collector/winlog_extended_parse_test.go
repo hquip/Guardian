@@ -37,6 +37,26 @@ func TestScoreWinExtEventsSecurity(t *testing.T) {
 	}
 }
 
+func TestWinExtWMISCMSubscription(t *testing.T) {
+	for _, tc := range []struct {
+		namespace, filter, consumer string
+		want                        RiskLevel
+	}{
+		{"//./root/subscription", "SCM Event Log Filter", `NTEventLogEventConsumer="SCM Event Log Consumer"`, RiskLow},
+		{"//./root/subscription", "SCM Event Log Filter", `CommandLineEventConsumer="SCM Event Log Consumer"`, RiskHigh},
+		{"//./root/subscription", "BVTFilter", `NTEventLogEventConsumer="SCM Event Log Consumer"`, RiskHigh},
+		{"//./root/other", "SCM Event Log Filter", `NTEventLogEventConsumer="SCM Event Log Consumer"`, RiskHigh},
+		{"", "", "", RiskHigh},
+	} {
+		items := scoreWinExtEvents([]winExtEvent{{Channel: winExtWMI, ID: 5861, Data: map[string]string{
+			"Namespace": tc.namespace, "ESS": tc.filter, "CONSUMER": tc.consumer,
+		}}})
+		if len(items) != 1 || items[0].RiskLevel != tc.want {
+			t.Errorf("%+v: unexpected event scores %+v", tc, items)
+		}
+	}
+}
+
 func TestWinExtNTLMValidation(t *testing.T) {
 	event := func(status, user, workstation string) winExtEvent {
 		return winExtEvent{Channel: "Security", ID: 4776, Data: map[string]string{"Status": status, "TargetUserName": user, "Workstation": workstation}}

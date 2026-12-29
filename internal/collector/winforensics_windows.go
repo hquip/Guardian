@@ -277,6 +277,26 @@ func openWinForensicsFile(path string, access uint32) (windows.Handle, error) {
 		nil, windows.OPEN_EXISTING, 0, 0)
 }
 
+type winUSNReadInput struct {
+	start                              uint64
+	reasonMask, returnOnlyOnClose      uint32
+	timeout, bytesToWaitFor, journalID uint64
+	minMajor, maxMajor                 uint16
+	_                                  [4]byte
+}
+
+func (in *winUSNReadInput) size(queryBytes uint32) uint32 {
+	if queryBytes == 56 {
+		return uint32(unsafe.Offsetof(in.minMajor))
+	}
+	return uint32(unsafe.Sizeof(*in))
+}
+
+func makeWinUSNReadBuffer() []byte {
+	words := make([]uint64, winUSNReadBuffer/8)
+	return unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), winUSNReadBuffer)
+}
+
 func collectUSNJournal() []ExecArtifactItem {
 	src := SourceFor(DimExecArtifacts, "USN日志")
 	path := `\\.\` + windowsForensicsDrive()
@@ -301,25 +321,19 @@ func collectUSNJournal() []ExecArtifactItem {
 	var out []ExecArtifactItem
 	count := 0
 	limit := ""
-	var in [48]byte
-	winLE.PutUint32(in[8:], 0xffffffff)
-	winLE.PutUint64(in[32:], winLE.Uint64(header[:]))
-	winLE.PutUint16(in[40:], 2)
-	winLE.PutUint16(in[42:], 3)
-	inputSize := uint32(48)
-	if n == 56 {
-		inputSize = 40
-	}
+	in := winUSNReadInput{reasonMask: 0xffffffff, journalID: winLE.Uint64(header[:]), minMajor: 2, maxMajor: 3}
+	inputSize := in.size(n)
 	start := recentUSNStart(first, end)
-	buf := make([]byte, winUSNReadBuffer)
+	// FSCTL_READ_USN_JOURNAL uses METHOD_NEITHER and validates buffer alignment.
+	buf := makeWinUSNReadBuffer()
 	deadline := time.Now().Add(15 * time.Second)
 	for current, bytesRead := start, 0; current < end; {
 		if bytesRead >= winUSNReadBudget || time.Now().After(deadline) {
 			limit = "达到 USN 日志的读取时间/字节上限"
 			break
 		}
-		winLE.PutUint64(in[:], current)
-		if err := windows.DeviceIoControl(handle, readUSN, &in[0], inputSize, &buf[0], uint32(len(buf)), &n, nil); err != nil {
+		in.start = current
+		if err := windows.DeviceIoControl(handle, readUSN, (*byte)(unsafe.Pointer(&in)), inputSize, &buf[0], uint32(len(buf)), &n, nil); err != nil {
 			if current == start && start != first && errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 				start, current = first, first
 				continue

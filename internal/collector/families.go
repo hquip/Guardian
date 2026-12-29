@@ -24,6 +24,7 @@ var malwareFamilies = map[string][]string{
 }
 
 var contiToken = regexp.MustCompile(`(^|[^\pL\pN])conti([^\pL\pN]|$)`)
+var cobaltStrikeArtifact = regexp.MustCompile(`(?:^|[\\/\s"'=])(artifact(?:32|64)?\.(?:exe|dll))(?:$|[\s"'])`)
 
 // AnnotateFamilies 比对常见恶意家族特征，命中项升高危并标注家族名，返回命中数。
 func AnnotateFamilies(res *ScanResult) int {
@@ -41,12 +42,21 @@ func AnnotateFamilies(res *ScanResult) int {
 		low := strings.ToLower(hay)
 		for fam, markers := range malwareFamilies {
 			for _, m := range markers {
-				if m == "conti" {
+				switch m {
+				case "conti":
 					if !contiToken.MatchString(low) {
 						continue
 					}
-				} else if !strings.Contains(low, m) {
-					continue
+				case "\\artifact":
+					match := cobaltStrikeArtifact.FindStringSubmatch(low)
+					if match == nil {
+						continue
+					}
+					m = match[1]
+				default:
+					if !strings.Contains(low, m) {
+						continue
+					}
 				}
 				mark(level, score, reasons, fam, where, m)
 				return

@@ -90,7 +90,15 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 				risk.add(85, "TaskCache 任务缺少 SD 安全描述符")
 			}
 			if row.MissingXML {
-				risk.add(65, "TaskCache 任务缺少磁盘任务文件")
+				name := strings.TrimPrefix(winEvidencePath(row.Name), `\`)
+				if strings.HasPrefix(name, `microsoft\windows\`) || name == `microsoft\onecore\directx\directxdatabaseupdater` {
+					if !row.MissingSD {
+						cat = "TaskCache 残留任务"
+					}
+					risk.add(15, "Windows 任务缓存项缺少磁盘任务文件，可能是残留记录")
+				} else {
+					risk.add(65, "TaskCache 任务缺少磁盘任务文件")
+				}
 			}
 		case "sam-record":
 			cat = "SAM 克隆账号"

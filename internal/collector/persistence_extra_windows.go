@@ -5,7 +5,6 @@ package collector
 import (
 	"bytes"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -37,14 +36,20 @@ $json=$out | ConvertTo-Json -Compress -Depth 4`
 	if len(data) == 0 {
 		return nil
 	}
-	var rows []struct {
-		Kind   string `json:"kind"`
-		Name   string `json:"name"`
-		Detail string `json:"detail"`
-	}
+	var rows []winWMIPersistRow
 	if json.Unmarshal(jsonArrayBytes(data), &rows) != nil {
 		return nil
 	}
+	return scoreWinWMIPersistence(rows)
+}
+
+type winWMIPersistRow struct {
+	Kind   string `json:"kind"`
+	Name   string `json:"name"`
+	Detail string `json:"detail"`
+}
+
+func scoreWinWMIPersistence(rows []winWMIPersistRow) []PersistenceItem {
 	var out []PersistenceItem
 	for _, r := range rows {
 		if r.Kind == "" {
@@ -56,17 +61,36 @@ $json=$out | ConvertTo-Json -Compress -Depth 4`
 			score = 70 // 执行体/绑定更可疑
 			reason = "WMI 事件消费者/绑定（无文件持久化，落地即执行命令/脚本，T1546.003）"
 		}
+		if (r.Kind == "__EventFilter" && strings.EqualFold(r.Name, winSCMEventFilter) &&
+			strings.EqualFold(strings.Join(strings.Fields(r.Detail), " "), "select * from MSFT_SCMEventLogEvent")) ||
+			(r.Kind == "__FilterToConsumerBinding" && strings.EqualFold(r.Name, winSCMEventFilterPath+" -> "+winSCMEventConsumerPath)) {
+			score, reason = 15, "Windows 服务控制管理器内置事件日志订阅"
+		}
 		out = append(out, bump(it, score, reason))
 	}
 	return out
 }
 
-// byovdDrivers 已知易受攻击 / 被滥用的驱动名（BYOVD，来源 loldrivers 等，小写 basename 子串匹配）。
+// byovdDrivers 已知易受攻击 / 被滥用的驱动文件名（BYOVD）。
 var byovdDrivers = []string{
 	"rtcore64", "gdrv.sys", "dbutil_2_3", "amsdk", "wnbios", "winio", "winring0",
 	"procexp152", "aswarpot", "mhyprot", "kprocesshacker", "gmer", "asrdrv",
 	"msio64", "phymemx64", "atillk64", "pcdsrvc", "viragt64", "htsysm72", "ene.sys",
 	"semav6msr", "speedfan", "nvflash", "asupio", "iqvw64", "dbk64", "truesight",
+}
+
+func matchBYOVDDriver(driverPath string) string {
+	base := winEvidenceBase(strings.Trim(strings.TrimSpace(driverPath), `"`))
+	for _, driver := range byovdDrivers {
+		filename := driver
+		if !strings.HasSuffix(filename, ".sys") {
+			filename += ".sys"
+		}
+		if base == filename {
+			return driver
+		}
+	}
+	return ""
 }
 
 // collectDrivers 枚举运行中的内核驱动，仅上报可疑者：已知易受攻击驱动(BYOVD) 或 位于非标准路径。
@@ -93,8 +117,7 @@ $json=$out | ConvertTo-Json -Compress -Depth 3`
 			continue
 		}
 		lp := strings.ToLower(r.Path)
-		base := strings.ToLower(filepath.Base(r.Path))
-		byovd, _ := matchAny(base, byovdDrivers)
+		byovd := matchBYOVDDriver(r.Path)
 		standard := strings.Contains(lp, `\system32\drivers\`) || strings.Contains(lp, `\systemroot\`) ||
 			strings.HasPrefix(lp, `c:\windows\`) || strings.Contains(lp, `\driverstore\`)
 		if byovd == "" && standard {

@@ -16,6 +16,11 @@ const (
 	winExtTasks    = "Microsoft-Windows-TaskScheduler/Operational"
 	winExtWMI      = "Microsoft-Windows-WMI-Activity/Operational"
 	winExtCI       = "Microsoft-Windows-CodeIntegrity/Operational"
+
+	winSCMEventFilter       = "SCM Event Log Filter"
+	winSCMEventFilterPath   = `__EventFilter.Name="` + winSCMEventFilter + `"`
+	winSCMEventConsumer     = "SCM Event Log Consumer"
+	winSCMEventConsumerPath = `NTEventLogEventConsumer.Name="` + winSCMEventConsumer + `"`
 )
 
 type winExtEvent struct {
@@ -178,6 +183,13 @@ func winExtEventFinding(e winExtEvent) winExtFinding {
 		}
 	case winExtSysmon:
 		return winExtSysmonFinding(e)
+	case winExtWMI:
+		if e.ID == 5861 &&
+			strings.TrimPrefix(winEvidencePath(d["Namespace"]), `\\.\`) == `root\subscription` &&
+			strings.EqualFold(strings.TrimSpace(d["ESS"]), winSCMEventFilter) &&
+			strings.EqualFold(strings.TrimSpace(d["CONSUMER"]), `NTEventLogEventConsumer="`+winSCMEventConsumer+`"`) {
+			return winExtFinding{"WMI 永久事件订阅", 15, "Windows 服务控制管理器内置事件日志订阅"}
+		}
 	case winExtTasks:
 		if e.ID == 106 || e.ID == 140 || e.ID == 200 {
 			name := winEvidencePath(d["TaskName"])

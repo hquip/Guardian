@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -72,6 +73,23 @@ func TestRuntimeMemoryHits(t *testing.T) {
 	far = append(far, "child_process"...)
 	if hits := runtimeMemoryHits(memRuntimeNode, far); len(hits) != 0 {
 		t.Errorf("distant markers matched: %v", hits)
+	}
+}
+
+func TestProcessArgsOrSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		args     []string
+		snapshot string
+		want     []string
+	}{
+		{nil, "java -javaagent:example.jar", []string{"java", "-javaagent:example.jar"}},
+		{[]string{"", " \t ", ""}, "java -javaagent:example.jar", []string{"java", "-javaagent:example.jar"}},
+		{[]string{"", "java", "two words"}, "unused", []string{"", "java", "two words"}},
+		{[]string{""}, "  ", nil},
+	} {
+		if got := processArgsOrSnapshot(tc.args, tc.snapshot); !slices.Equal(got, tc.want) {
+			t.Errorf("args=%q snapshot=%q: got %q, want %q", tc.args, tc.snapshot, got, tc.want)
+		}
 	}
 }
 
