@@ -1,10 +1,18 @@
 package collector
 
-import "strings"
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+	"time"
+)
 
 // CollectCorrelations 内置检测规则引擎（Sigma 式多条件关联）：跨「日志/登录会话/持久化/进程」维度
 // 关联已采集痕迹，产出高置信度的攻击研判结论（区别于单点告警，直接给出"是否被入侵"的判断）。
 func CollectCorrelations(r *ScanResult) []EventLogItem {
+	if r == nil {
+		return nil
+	}
 	var out []EventLogItem
 	brute, newUser := false, false
 	bruteSrc := ""
@@ -51,7 +59,349 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 				"存在可执行已删除仍在运行的进程，典型无文件后门，建议 dump 内存留证")
 		}
 	}
+	if corrWindows(r) {
+		collectWindowsCorrelations(r, add)
+	}
 	return out
+}
+
+func corrWindows(r *ScanResult) bool {
+	if r.Host.OS != "" {
+		return strings.EqualFold(r.Host.OS, "windows")
+	}
+	if strings.Contains(strings.ToLower(r.Host.Platform), "windows") {
+		return true
+	}
+	for _, e := range r.EventLogs {
+		if corrWindowsChannel(e.Channel) {
+			return true
+		}
+	}
+	for _, n := range r.NetRecon {
+		if n.Kind == "SMB" {
+			return true
+		}
+	}
+	return len(r.ExecArtifacts) > 0
+}
+
+func corrWindowsChannel(channel string) bool {
+	return strings.EqualFold(channel, "Security") || strings.EqualFold(channel, "System") ||
+		strings.HasPrefix(strings.ToLower(channel), "microsoft-windows-")
+}
+
+func corrEventHas(category string, values ...string) bool {
+	for _, value := range values {
+		if strings.Contains(category, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func winLogonIdentity(detail string) (account string, ip netip.Addr) {
+	for _, field := range strings.SplitN(detail, "；", 3) {
+		if value, ok := strings.CutPrefix(field, "登录账号="); ok {
+			account = strings.ToLower(strings.TrimSpace(value))
+		}
+		if value, ok := strings.CutPrefix(field, "来源IP="); ok {
+			ip, _ = netip.ParseAddr(strings.TrimSpace(value))
+			ip = ip.Unmap()
+			if ip.IsUnspecified() || ip.IsLoopback() {
+				ip = netip.Addr{}
+			}
+		}
+	}
+	return account, ip
+}
+
+func corrEventDelay(a, b EventLogItem, window time.Duration) (possible, known bool) {
+	const layout = "2006-01-02 15:04:05"
+	start, x := time.Parse(layout, a.Time)
+	end, y := time.Parse(layout, b.Time)
+	if x != nil || y != nil {
+		return true, false
+	}
+	delta := end.Sub(start)
+	return delta >= 0 && delta <= window, true
+}
+
+func corrWindowsBruteForce(e EventLogItem) bool {
+	return e.EventID == 4625 && e.RiskScore >= 40 ||
+		e.EventID != 4625 && corrEventHas(e.Category, "爆破") && e.RiskScore >= psRiskMediumMin
+}
+
+func corrLogonPair(failures, successes []EventLogItem) (EventLogItem, EventLogItem, int) {
+	var first, second EventLogItem
+	best := 0
+	for _, success := range successes {
+		suser, sip := winLogonIdentity(success.Detail)
+		for _, failure := range failures {
+			possible, timed := corrEventDelay(failure, success, 30*time.Minute)
+			if !possible {
+				continue
+			}
+			fuser, fip := winLogonIdentity(failure.Detail)
+			bothIPs, bothUsers := fip.IsValid() && sip.IsValid(), fuser != "" && suser != ""
+			if bothIPs && fip != sip || bothUsers && fuser != suser {
+				continue
+			}
+			score := 35
+			if timed && (bothIPs || bothUsers) && (failure.RiskScore == 0 || failure.RiskScore >= psRiskMediumMin) {
+				score = 80
+			}
+			if score > best {
+				first, second, best = failure, success, score
+			}
+		}
+	}
+	return first, second, best
+}
+
+func relatedWindowsLogons(events, candidates []EventLogItem) []EventLogItem {
+	type logonKey struct{ category, account, ip string }
+	key := func(e EventLogItem) logonKey {
+		account, ip := winLogonIdentity(e.Detail)
+		return logonKey{e.Category, account, ip.String()}
+	}
+	var failures []EventLogItem
+	reported := map[logonKey]string{}
+	for _, e := range events {
+		if corrWindowsBruteForce(e) {
+			failures = append(failures, e)
+		}
+		if e.EventID == 4624 {
+			reported[key(e)] = e.Time
+		}
+	}
+	var related []EventLogItem
+	seen := map[logonKey]bool{}
+	for _, e := range candidates {
+		k := key(e)
+		if seen[k] {
+			continue
+		}
+		if _, _, score := corrLogonPair(failures, []EventLogItem{e}); score < psRiskHighMin {
+			continue
+		}
+		seen[k] = true
+		if stamp, ok := reported[k]; ok && stamp == e.Time {
+			continue
+		}
+		related = append(related, e)
+		if len(related) == 20 {
+			break
+		}
+	}
+	return related
+}
+
+func corrSample(s string) string {
+	if runes := []rune(s); len(runes) > 180 {
+		return string(runes[:180]) + "…"
+	}
+	return s
+}
+
+func corrEventSample(e EventLogItem) string {
+	return fmt.Sprintf("%d %s %s", e.EventID, e.Time, corrSample(e.Detail))
+}
+
+func collectWindowsCorrelations(r *ScanResult, add func(int, string, string, string)) {
+	var failures, successes, accountChanges, clearLogs []EventLogItem
+	for _, e := range r.EventLogs {
+		if e.Channel == "correlation" || e.Channel != "" && !corrWindowsChannel(e.Channel) {
+			continue
+		}
+		switch {
+		case corrWindowsBruteForce(e):
+			failures = append(failures, e)
+		case e.EventID == 4624 || corrEventHas(e.Category, "登录成功"):
+			successes = append(successes, e)
+		case e.EventID == 4720 || e.EventID == 4732 || e.EventID == 4728 || corrEventHas(e.Category, "新建用户", "创建用户", "特权组"):
+			accountChanges = append(accountChanges, e)
+		case !strings.HasPrefix(e.Category, "应用日志") && (e.EventID == 1102 || e.EventID == 104 ||
+			corrEventHas(e.Category, "清除日志", "日志被清")):
+			clearLogs = append(clearLogs, e)
+		}
+	}
+	if first, second, score := corrLogonPair(failures, successes); score > 0 {
+		reason := "登录失败后出现成功登录，但缺少足够的共同来源、账户或时间信息；需核实是否同一登录链"
+		if score >= psRiskHighMin {
+			reason = "同一来源或账户在 30 分钟内由登录失败转为成功；核实是否为授权登录"
+		}
+		add(score, "Windows 疑似爆破成功入侵", corrEventSample(first)+" → "+corrEventSample(second), reason)
+	}
+accountLoop:
+	for _, change := range accountChanges {
+		if change.EventID == 4732 && !corrEventHas(change.Category, "特权组") &&
+			change.RiskScore < psRiskHighMin && change.RiskLevel != RiskHigh {
+			continue
+		}
+		for _, failure := range failures {
+			if possible, timed := corrEventDelay(failure, change, 2*time.Hour); possible {
+				score := 45
+				if timed {
+					score = 70
+				}
+				add(score, "Windows 疑似爆破后建立后门账号", corrEventSample(failure)+" → "+corrEventSample(change),
+					"登录失败与帐户创建或特权组变更同现；请核实时间及操作者")
+				break accountLoop
+			}
+		}
+	}
+
+	var suspicious []string
+	for _, p := range r.Persistence {
+		if riskRank(p.RiskLevel) >= riskRank(RiskMedium) && p.Category != winPipeCategory && p.Category != winDLLCategory {
+			suspicious = append(suspicious, p.Category+" "+p.Name+" "+p.Command+" "+p.Location)
+		}
+	}
+	for _, p := range r.Processes {
+		if riskRank(p.RiskLevel) >= riskRank(RiskMedium) {
+			suspicious = append(suspicious, p.Name+" "+p.Exe)
+		}
+	}
+	if len(clearLogs) > 0 {
+		var context string
+		switch {
+		case len(suspicious) > 0:
+			context = corrSample(suspicious[0])
+		case len(accountChanges) > 0:
+			context = corrEventSample(accountChanges[0])
+		default:
+			for _, a := range r.Accounts {
+				if riskRank(a.RiskLevel) >= riskRank(RiskMedium) {
+					context = "可疑账户 " + a.Username
+					break
+				}
+			}
+		}
+		if context != "" {
+			add(80, "Windows 清日志掩盖入侵痕迹", corrEventSample(clearLogs[0])+"；"+context,
+				"安全或系统日志被清除，同时检出可疑持久化、进程或账户活动；核实维护变更")
+		}
+	}
+	corrWindowsMemoryNetwork(r, add)
+	corrWindowsExecution(r.ExecArtifacts, suspicious, add)
+}
+
+func corrWindowsMemoryNetwork(r *ScanResult, add func(int, string, string, string)) {
+	memory := map[int32]string{}
+	var memorySample, unattributed string
+	note := func(pid int32, text string) {
+		if pid > 0 {
+			memory[pid] = text
+		} else if unattributed == "" {
+			unattributed = text
+		}
+		if memorySample == "" {
+			memorySample = text
+		}
+	}
+	for _, p := range r.Processes {
+		reasons := strings.Join(p.RiskReasons, " ")
+		if riskRank(p.RiskLevel) >= riskRank(RiskMedium) &&
+			!strings.Contains(reasons, memAnomalyDowngraded) && corrEventHas(reasons, winStompSignal, "反射注入", "反射加载", "reflective PE") {
+			note(p.PID, p.Name+" "+corrSample(reasons))
+		}
+	}
+	for _, p := range r.Persistence {
+		if riskRank(p.RiskLevel) < riskRank(RiskMedium) {
+			continue
+		}
+		switch p.Category {
+		case winPipeCategory:
+			if p.RiskLevel == RiskHigh {
+				note(0, p.Category+" "+p.Name)
+			}
+		case winDLLCategory:
+			var pid int32
+			if _, tail, ok := strings.Cut(p.Command, "(PID "); ok {
+				_, _ = fmt.Sscanf(tail, "%d", &pid)
+			}
+			note(pid, p.Category+" "+p.Name+" "+p.Command)
+		}
+	}
+	if memorySample == "" {
+		return
+	}
+	const category = "Windows 内存注入/C2通道与网络活动关联"
+	var network string
+	for _, c := range r.Connections {
+		if !isPublicIP(c.RemoteAddr) || riskRank(c.RiskLevel) < riskRank(RiskMedium) {
+			continue
+		}
+		endpoint := fmt.Sprintf("%s → %s:%d", c.ProcessName, c.RemoteAddr, c.RemotePort)
+		if related := memory[c.PID]; related != "" {
+			add(85, category, corrSample(related)+"；"+endpoint, "同一进程出现内存或 DLL 异常与可疑外连")
+			return
+		}
+		if network == "" && (c.PID <= 0 || unattributed != "") {
+			network = endpoint
+		}
+	}
+	if network != "" && unattributed != "" {
+		memorySample = unattributed
+	}
+	if network == "" {
+		for _, item := range r.NetRecon {
+			if item.Kind == "SMB" && riskRank(item.RiskLevel) >= riskRank(RiskMedium) {
+				network = "SMB " + item.Value + " " + corrSample(item.Detail)
+				break
+			}
+		}
+	}
+	if network != "" {
+		add(50, category, corrSample(memorySample)+"；"+network, "内存/C2 通道异常与可疑网络活动在同一主机出现；未证实同一进程")
+	}
+}
+
+func corrWindowsExecution(artifacts []ExecArtifactItem, suspicious []string, add func(int, string, string, string)) {
+	const category = "Windows 落地执行与持久化/反取证关联"
+	var candidate, context string
+	for _, a := range artifacts {
+		switch a.Source {
+		case "ShimCache", "SRUM", "Prefetch", "RecentLNK", "Recent", "LNK", "JumpList", "Zone.Identifier", "$MFT", "USN日志":
+		default:
+			continue
+		}
+		if a.RiskLevel == "" || a.RiskLevel == RiskInfo || a.Name == "" || len(suspicious) == 0 {
+			continue
+		}
+		detail := a.Source + " " + a.Name + " " + corrSample(a.Detail)
+		if candidate == "" {
+			candidate, context = detail, suspicious[0]
+		}
+		name := strings.ToLower(winBase(a.Name))
+		for _, s := range suspicious {
+			if corrWindowsBasenameIn(strings.ToLower(s), name) {
+				add(75, category, detail+"；"+corrSample(s), "可疑取证工件与持久化或进程使用同名文件；需核实路径及时间")
+				return
+			}
+		}
+	}
+	if candidate != "" {
+		add(45, category, candidate+"；"+corrSample(context), "可疑执行或反取证工件与持久化/进程异常同现，未确认属于同一文件")
+	}
+}
+
+func corrWindowsBasenameIn(context, name string) bool {
+	const delimiters = " \"'\\/:;=\t"
+	for start := 0; name != "" && start < len(context); {
+		offset := strings.Index(context[start:], name)
+		if offset < 0 {
+			break
+		}
+		i := start + offset
+		end := i + len(name)
+		if (i == 0 || strings.IndexByte(delimiters, context[i-1]) >= 0) &&
+			(end == len(context) || strings.IndexByte(delimiters, context[end]) >= 0) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
 }
 
 func corrFirstField(s string) string {

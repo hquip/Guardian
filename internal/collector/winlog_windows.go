@@ -5,6 +5,7 @@ package collector
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -81,6 +82,7 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 	}
 
 	// 4625 登录失败：聚合为一条，按次数判定爆破强度。
+	var logonCandidates []EventLogItem
 	if fails := byID[4625]; len(fails) > 0 {
 		cnt := len(fails)
 		var r riskAccumulator
@@ -106,6 +108,7 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 		byIP := map[string]int{}
 		byAcct := map[string]int{}
 		lastSeen := map[string]string{}
+		lastAcct := map[string]string{}
 		for _, e := range fails {
 			if ip := strings.TrimSpace(e.Data["IpAddress"]); ip != "" && ip != "-" {
 				byIP[ip]++
@@ -114,7 +117,11 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 				}
 			}
 			if acct := strings.TrimSpace(e.Data["TargetUserName"]); acct != "" && acct != "-" {
+				acct = strings.ToLower(acct)
 				byAcct[acct]++
+				if lastAcct[acct] == "" {
+					lastAcct[acct] = e.Time
+				}
 			}
 		}
 		for _, kv := range topNCounts(byIP, 10) {
@@ -125,7 +132,7 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 				score = 50
 			}
 			it := EventLogItem{Time: lastSeen[kv.k], Channel: "Security", EventID: 4625, Category: "爆破来源 IP",
-				Detail: fmt.Sprintf("来源 %s 共 %d 次登录失败", kv.k, kv.n)}
+				Detail: winLogonDetail("", kv.k, fmt.Sprintf("来源 %s 共 %d 次登录失败", kv.k, kv.n))}
 			var rr riskAccumulator
 			rr.add(score, fmt.Sprintf("疑似爆破源 %s：%d 次失败登录", kv.k, kv.n))
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
@@ -138,12 +145,34 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 			} else if kv.n >= 5 {
 				score = 40
 			}
-			it := EventLogItem{Time: fails[0].Time, Channel: "Security", EventID: 4625, Category: "被爆破账号",
-				Detail: fmt.Sprintf("账号 %s 被尝试 %d 次", kv.k, kv.n)}
+			it := EventLogItem{Time: lastAcct[kv.k], Channel: "Security", EventID: 4625, Category: "被爆破账号",
+				Detail: winLogonDetail(kv.k, "", fmt.Sprintf("账号 %s 被尝试 %d 次", kv.k, kv.n))}
 			var rr riskAccumulator
 			rr.add(score, fmt.Sprintf("账号 %s 遭 %d 次口令尝试", kv.k, kv.n))
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
 			out = append(out, it)
+		}
+		for _, e := range byID[4624] {
+			acct, ip := wlData(e, "TargetUserName"), wlData(e, "IpAddress")
+			if wlMachineAcct(acct) {
+				continue
+			}
+			addr, err := netip.ParseAddr(ip)
+			if err != nil || addr.IsLoopback() || addr.IsUnspecified() || byIP[ip] == 0 && byAcct[strings.ToLower(acct)] == 0 {
+				continue
+			}
+			var category string
+			switch wlData(e, "LogonType") {
+			case "3":
+				category = "网络登录成功"
+			case "10":
+				category = "RDP 远程登录"
+			default:
+				continue
+			}
+			it := wlItem(e, category, 0, "与失败登录共享来源或账户的登录样本（4624）")
+			it.Detail = winLogonDetail(acct, ip, it.Detail)
+			logonCandidates = append(logonCandidates, it)
 		}
 	}
 
@@ -175,6 +204,7 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 		return out[i].Time > out[j].Time
 	})
 	out = applyEventLogCap(out, eventLogMaxWindows)
+	out = append(out, relatedWindowsLogons(out, logonCandidates)...)
 	// 注册表取证产物在上面的条数上限之外追加。
 	// 这类证据条目数量有限（不像事件日志能有几万条），混进去参与排序截断会被
 	// 爆破日志之类的高分噪声挤掉——而「U 盘在事发时间点插过」恰恰是量最小、
@@ -195,7 +225,7 @@ func collectEventLogs(raw []rawWinEvent, usbHistory, recycleBin func() []EventLo
 
 // runWinEventQuery 调用 PowerShell Get-WinEvent 拉取关键事件。
 // 除渲染消息外，还从事件 XML 提取 EventData 命名字段（data），供语言无关的高级检测使用：
-//   - 高量、模板稳定的 4624 用位置化 Properties 快速过滤 LogonType=10（免逐条 XML 开销）；
+//   - 高量、模板稳定的 4624 用位置化 Properties 快速过滤网络/RDP 登录（免逐条 XML 开销）；
 //   - 其余高级事件（4662/4663/5145/5136/4738… 多需高级审计策略，通常事件量很少）走 XML 命名字段。
 func runWinEventQuery(days int) []rawWinEvent {
 	// fallback 传 0：事件日志默认不按时间限制，改用「最近 N 条」控制量。命令行 -days
@@ -235,7 +265,7 @@ _q 'Security' @(4663,4656) 400 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5145,5140) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4765,4766) 200 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5136) 400 | %{ _emit $_ (_nd $_) }
-_q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 8 -and ([string]$_.Properties[8].Value) -eq '10' } | %{ $ip=''; if($_.Properties.Count -gt 18){ $ip=[string]$_.Properties[18].Value }; $tu=''; if($_.Properties.Count -gt 5){ $tu=[string]$_.Properties[5].Value }; _emit $_ @{ LogonType='10'; TargetUserName=$tu; IpAddress=$ip } }
+_q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 18 -and ([string]$_.Properties[8].Value) -in '3','10' } | %{ $lt=[string]$_.Properties[8].Value; $ip=[string]$_.Properties[18].Value; $tu=[string]$_.Properties[5].Value; _emit $_ @{ LogonType=$lt; TargetUserName=$tu; IpAddress=$ip } }
 _q 'Security' @(4625) 1500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4688) 500 | %{ _emit $_ (_nd $_) }
 _q 'System' @(7045,104) 300 | %{ _emit $_ (_nd $_) }
@@ -285,4 +315,22 @@ func cleanWinMsg(s string) string {
 	s = strings.ReplaceAll(s, "\n", " | ")
 	s = strings.ReplaceAll(s, "\r", " | ")
 	return strings.TrimSpace(s)
+}
+
+func winLogonDetail(account, ip, detail string) string {
+	account = strings.Map(func(r rune) rune {
+		if r == '；' || r < ' ' {
+			return -1
+		}
+		return r
+	}, account)
+	if account == "-" {
+		account = ""
+	}
+	addr, err := netip.ParseAddr(ip)
+	ip = ""
+	if err == nil {
+		ip = addr.Unmap().String()
+	}
+	return "登录账号=" + account + "；来源IP=" + ip + "；" + detail
 }

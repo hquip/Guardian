@@ -3,7 +3,6 @@
 package collector
 
 import (
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -16,8 +15,7 @@ const execArtifactMaxItems = 600
 // execSuspectNames 已移到 attack_tools.go：那张表同时被回收站删除记录的判定消费，
 // 而且它是纯数据、没有平台依赖，留在 *_windows.go 里就永远无法在开发机上验证。
 
-// CollectExecArtifacts 采集程序执行痕迹：Prefetch(需管理员) + UserAssist(当前用户)。
-// 证明"某程序在某时间运行过"，命中攻击工具名则升为可疑，其余为信息项。
+// CollectExecArtifacts 采集 Windows 程序执行痕迹及相关文件、使用记录。
 func CollectExecArtifacts() []ExecArtifactItem {
 	var out []ExecArtifactItem
 	out = append(out, collectPrefetch()...)
@@ -32,6 +30,11 @@ func CollectExecArtifacts() []ExecArtifactItem {
 	out = append(out, collectJumpLists()...)        // B 组：JumpLists
 	out = append(out, collectRDPBitmapCache()...)   // B 组：RDP 位图缓存
 	out = append(out, collectShellBags()...)        // B 组：ShellBags 存在性
+	out = append(out, collectShimCache()...)
+	out = append(out, collectSRUM()...)
+	out = append(out, collectZoneIdentifiers()...)
+	out = append(out, collectUSNJournal()...)
+	out = append(out, collectMFTCheck()...)
 	sort.SliceStable(out, func(i, j int) bool {
 		if riskRank(out[i].RiskLevel) != riskRank(out[j].RiskLevel) {
 			return riskRank(out[i].RiskLevel) > riskRank(out[j].RiskLevel)
@@ -45,35 +48,21 @@ func CollectExecArtifacts() []ExecArtifactItem {
 }
 
 func collectPrefetch() []ExecArtifactItem {
-	dir := filepath.Join(os.Getenv("SystemRoot"), "Prefetch")
-	if !strings.Contains(dir, `\`) {
-		dir = `C:\Windows\Prefetch`
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil // 非管理员通常无权读 Prefetch
-	}
+	src := SourceFor(DimExecArtifacts, "Prefetch")
 	var out []ExecArtifactItem
-	for _, e := range entries {
-		n := e.Name()
-		if !strings.HasSuffix(strings.ToLower(n), ".pf") {
-			continue
+	readWinArtifactDir(src, filepath.Join(windowsForensicsRoot(), "Prefetch"), 2048, func(name string) bool {
+		return strings.HasSuffix(strings.ToLower(name), ".pf")
+	}, func(name, mt string, data []byte) bool {
+		info, ok := ParsePrefetch(name, data)
+		if info.Compressed {
+			if unpacked, decoded := decompressPrefetchMAM(data); decoded {
+				data = unpacked
+				_, ok = ParsePrefetch(name, data)
+			}
 		}
-		base := n
-		if i := strings.LastIndex(n, "-"); i > 0 {
-			base = n[:i] // PROG.EXE-XXXXXXXX.pf → PROG.EXE
-		}
-		mt := ""
-		if info, e2 := e.Info(); e2 == nil && info != nil {
-			mt = info.ModTime().Format("2006-01-02 15:04:05")
-		}
-		it := ExecArtifactItem{Source: "Prefetch", Name: base, Detail: "已执行(Prefetch 记录)", Time: mt, RiskLevel: RiskInfo}
-		if hit, ok := matchAny(strings.ToLower(base), execSuspectNames); ok {
-			it.RiskLevel = RiskMedium
-			it.RiskReasons = []string{"执行过攻击/红队工具: " + hit}
-		}
-		out = append(out, it)
-	}
+		out = append(out, PrefetchToItem(name, mt, data))
+		return ok
+	})
 	return out
 }
 
