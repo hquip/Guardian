@@ -21,35 +21,54 @@ import (
 // days 控制「近期改动」高亮阈值（用户在 Web 端可选 7/30/90 天）。
 func CollectSSHForensics(days int) []PersistenceItem {
 	days = normDays(days)
+	static := auditSSHDConfig()
+	effective := auditSSHEffective(static)
 	var out []PersistenceItem
-	out = append(out, auditSSHDConfig()...)
-	out = append(out, auditSSHEffective(out)...)
+	for _, entry := range static {
+		out = append(out, entry.PersistenceItem)
+	}
+	out = append(out, effective...)
 	out = append(out, sshConfigFileTimes(days)...)
 	out = append(out, sshUserArtifacts(days)...)
 	return out
 }
 
 // auditSSHDConfig 审计 sshd_config 及其 .d 片段里的危险配置项。
-func auditSSHDConfig() []PersistenceItem {
+func auditSSHDConfig() []sshFileFinding {
 	files := []string{"/etc/ssh/sshd_config"}
 	files = append(files, globFiles("/etc/ssh/sshd_config.d")...)
-	var out []PersistenceItem
+	var out []sshFileFinding
 	for _, path := range files {
-		for _, raw := range readLines(path) {
-			line := strings.TrimSpace(raw)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			key, val := sshKV(line)
-			if r := sshConfigRisk(key, val); len(r.reasons) > 0 {
-				out = append(out, newPersist("SSH配置审计", key, line, path, r))
-			}
+		out = append(out, auditSSHConfigLines(path, readLines(path))...)
+	}
+	return out
+}
+
+type sshFileFinding struct {
+	PersistenceItem
+	inMatch bool
+}
+
+func auditSSHConfigLines(path string, lines []string) []sshFileFinding {
+	var out []sshFileFinding
+	inMatch := false
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if isCommentOrBlank(line) {
+			continue
+		}
+		key, val := sshKV(line)
+		if strings.EqualFold(key, "match") {
+			inMatch = true
+		}
+		if r := sshConfigRisk(key, val); len(r.reasons) > 0 {
+			out = append(out, sshFileFinding{newPersist("SSH配置审计", key, line, path, r), inMatch})
 		}
 	}
 	return out
 }
 
-func auditSSHEffective(static []PersistenceItem) []PersistenceItem {
+func auditSSHEffective(static []sshFileFinding) []PersistenceItem {
 	const source = "sshd -T"
 	src := SourceFor(DimPersistence, "SSH生效配置")
 	body, state, detail := runLinuxSnapshotCommand(5*time.Second, "sshd", "-T")
@@ -61,7 +80,7 @@ func auditSSHEffective(static []PersistenceItem) []PersistenceItem {
 	return effectiveSSHFindings(settings, static)
 }
 
-func effectiveSSHFindings(settings []sshEffectiveSetting, static []PersistenceItem) []PersistenceItem {
+func effectiveSSHFindings(settings []sshEffectiveSetting, static []sshFileFinding) []PersistenceItem {
 	type settingKey struct{ key, value string }
 	identity := func(key, value string) settingKey {
 		key = strings.ToLower(key)
@@ -74,6 +93,9 @@ func effectiveSSHFindings(settings []sshEffectiveSetting, static []PersistenceIt
 	}
 	matches := make(map[settingKey][]int)
 	for i, item := range static {
+		if item.inMatch {
+			continue
+		}
 		key, value := sshKV(item.Command)
 		id := identity(key, value)
 		matches[id] = append(matches[id], i)

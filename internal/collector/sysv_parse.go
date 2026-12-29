@@ -7,7 +7,8 @@ import (
 
 var (
 	sysVShellPipe = regexp.MustCompile(`(^|[^|])\|[ \t]*(/(usr/)?bin/)?(sh|bash|dash)([ \t;|&)]|$)`)
-	sysVTempExec  = regexp.MustCompile(`(^|[;&|(\x60]|\b(then|do|else|exec|command|env)\s+)[ \t]*(['"]?(/(usr/)?bin/)?(ba|da)?sh[ \t]+(-[^ \t]+[ \t]+)*|[.][ \t]+|source[ \t]+)?['"]?/(tmp|var/tmp|dev/shm|run/shm)/[^ \t;"'|&)]+`)
+	sysVCaseLabel = regexp.MustCompile(`^\(?[[:alnum:]_.*?+!-]+([ \t]*\|[ \t]*[[:alnum:]_.*?+!-]+)*[ \t]*\)[ \t]*`)
+	sysVPathExec  = regexp.MustCompile(`(^|[;&|(\x60]|\b(then|do|else|exec|command|env)\s+)[ \t]*(['"]?(/(usr/)?bin/)?(ba|da)?sh[ \t]+(-[^ \t]+[ \t]+)*|[.][ \t]+|source[ \t]+)?['"]?(/(?:tmp|var/tmp|dev/shm|run/shm|home|root|run/user)/)[^ \t;"'|&)]+`)
 )
 
 func sysVScriptRisk(body string) riskAccumulator {
@@ -39,11 +40,23 @@ func sysVScriptRisk(body string) riskAccumulator {
 			break
 		}
 	}
+	tempExec, userExec := false, false
 	for _, line := range code {
-		if sysVTempExec.MatchString(line) {
-			r.add(40, "从临时目录启动")
-			break
+		line = sysVCaseLabel.ReplaceAllString(line, "")
+		for _, match := range sysVPathExec.FindAllStringSubmatch(line, -1) {
+			switch match[len(match)-1] {
+			case "/home/", "/root/", "/run/user/":
+				userExec = true
+			default:
+				tempExec = true
+			}
 		}
+	}
+	if tempExec {
+		r.add(40, "从临时目录启动")
+	}
+	if userExec {
+		r.add(40, "从用户目录启动")
 	}
 	if strings.Contains(script, "ld_preload=") {
 		r.add(45, "配置 LD_PRELOAD")

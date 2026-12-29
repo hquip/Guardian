@@ -1,6 +1,9 @@
 package collector
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestSysVScriptRisk(t *testing.T) {
 	for _, body := range []string{
@@ -20,5 +23,31 @@ func TestSysVScriptRisk(t *testing.T) {
 		if got := sysVScriptRisk(body); got.score == 0 {
 			t.Errorf("suspicious body %q missed", body)
 		}
+	}
+}
+
+func TestSysVUserPathExecution(t *testing.T) {
+	for _, body := range []string{"exec /home/demo/task", "sh /root/task", ". /run/user/1000/task"} {
+		if got := sysVScriptRisk(body); !slices.Contains(got.reasons, "从用户目录启动") {
+			t.Errorf("%q: %v", body, got.reasons)
+		}
+	}
+	if got := sysVScriptRisk("script=/root/task\nstat /home/demo/task\nrm /run/user/1000/task"); got.score != 0 {
+		t.Fatalf("non-executable references flagged: %v", got.reasons)
+	}
+}
+
+func TestSysVCaseArmPathExecution(t *testing.T) {
+	for _, tt := range []struct{ arm, reason string }{
+		{"start) /tmp/task ;;", "从临时目录启动"},
+		{"reload|force-reload) /home/demo/task ;;", "从用户目录启动"},
+		{"(stop | restart) /bin/sh /var/tmp/task ;;", "从临时目录启动"},
+	} {
+		if got := sysVScriptRisk("case \"$1\" in\n  " + tt.arm + "\nesac"); !slices.Contains(got.reasons, tt.reason) {
+			t.Errorf("%q: %v", tt.arm, got.reasons)
+		}
+	}
+	if got := sysVScriptRisk("reload|force-reload) stat /home/demo/task ;;"); got.score != 0 {
+		t.Fatalf("non-executable case arm flagged: %v", got.reasons)
 	}
 }

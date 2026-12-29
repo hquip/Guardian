@@ -76,7 +76,7 @@ func TestScanSysV(t *testing.T) {
 }
 
 func TestEffectiveSSHFindings(t *testing.T) {
-	static := []PersistenceItem{{Command: "PermitRootLogin=yes"}}
+	static := auditSSHConfigLines("sshd_config", []string{"PermitRootLogin=yes"})
 	settings := parseSSHDEffectiveConfig("permitrootlogin yes\nport 22\nauthorizedkeysfile .ssh/authorized_keys /opt/keys\nsubsystem sftp /tmp/sftp-server")
 	got := effectiveSSHFindings(settings, static)
 	if len(got) != 3 || got[0].RiskScore != 0 || got[1].RiskScore == 0 || got[2].RiskScore == 0 {
@@ -88,14 +88,29 @@ func TestEffectiveSSHFindings(t *testing.T) {
 }
 
 func TestEffectiveSSHMarksMatchingFileSetting(t *testing.T) {
-	static := []PersistenceItem{
-		{Command: "PermitRootLogin=YES", RiskScore: 45, RiskReasons: []string{"existing"}},
-		{Command: "PermitRootLogin prohibit-password", RiskScore: 15},
-	}
+	static := auditSSHConfigLines("sshd_config", []string{"PermitRootLogin=YES", "PermitRootLogin prohibit-password"})
 	got := effectiveSSHFindings(parseSSHDEffectiveConfig("permitrootlogin yes\npermitrootlogin yes"), static)
 	if len(got) != 0 || len(static[0].RiskReasons) != 2 || !strings.Contains(static[0].RiskReasons[1], "sshd -T") ||
-		static[0].RiskScore != 45 || len(static[1].RiskReasons) != 0 {
+		static[0].RiskScore != 45 || len(static[1].RiskReasons) != 1 {
 		t.Fatalf("static=%+v, effective=%+v", static, got)
+	}
+}
+
+func TestEffectiveSSHDoesNotConfirmMatchDirectives(t *testing.T) {
+	static := auditSSHConfigLines("sshd_config", []string{
+		"PasswordAuthentication yes",
+		"  mAtCh User analyst",
+		"  PasswordAuthentication yes",
+		"Match all",
+		"  PermitRootLogin yes",
+	})
+	got := effectiveSSHFindings(parseSSHDEffectiveConfig("passwordauthentication yes\npermitrootlogin yes"), static)
+	if len(static) != 5 || static[0].inMatch || !static[2].inMatch || !static[4].inMatch ||
+		len(static[0].RiskReasons) != 2 || len(static[2].RiskReasons) != 1 || len(static[4].RiskReasons) != 1 {
+		t.Fatalf("static findings: %+v", static)
+	}
+	if len(got) != 1 || got[0].Location != "sshd -T" || got[0].Command != "permitrootlogin yes" {
+		t.Fatalf("effective findings: %+v", got)
 	}
 }
 
