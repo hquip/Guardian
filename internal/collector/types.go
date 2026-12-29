@@ -80,16 +80,17 @@ type AccountItem struct {
 // EventLogItem 单条 Windows 事件日志的研判结果（日志审计）：
 // 日志清除、账户增删、提权组变更、登录爆破、特权登录、计划任务、服务安装、可疑进程等。
 type EventLogItem struct {
-	Time          string    `json:"time"`
-	Channel       string    `json:"channel"` // Security / System
-	EventID       int       `json:"eventId"`
-	Category      string    `json:"category"` // 事件中文含义
-	Detail        string    `json:"detail"`   // 事件消息摘要
-	RiskLevel     RiskLevel `json:"riskLevel"`
-	RiskScore     int       `json:"riskScore"`
-	RiskReasons   []string  `json:"riskReasons"`
-	loginFailures []correlationFailure
-	winFailures   []time.Time
+	Time               string    `json:"time"`
+	Channel            string    `json:"channel"` // Security / System
+	EventID            int       `json:"eventId"`
+	Category           string    `json:"category"` // 事件中文含义
+	Detail             string    `json:"detail"`   // 事件消息摘要
+	RiskLevel          RiskLevel `json:"riskLevel"`
+	RiskScore          int       `json:"riskScore"`
+	RiskReasons        []string  `json:"riskReasons"`
+	loginFailures      []correlationFailure
+	winFailures        []time.Time
+	matchHiddenCommand func(string) bool
 }
 
 // FileTimelineItem 最近创建/修改的可疑「落地」文件（文件时间线取证）。

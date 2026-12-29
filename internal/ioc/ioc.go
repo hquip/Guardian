@@ -211,6 +211,8 @@ func Annotate(res *collector.ScanResult, s Set) int {
 		e := &res.EventLogs[i]
 		if kw := matchText(s, e.Detail); kw != "" {
 			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, kw)
+		} else if matchHiddenCommand(s, e.HiddenCommandContains) {
+			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, "已隐藏的命令内容")
 		}
 	}
 

@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -39,4 +40,27 @@ func redactCloudMetadataCommand(cmd string) string {
 		return "[已隐藏原命令] 云元数据端点: " + metadata
 	}
 	return cmd
+}
+
+func hiddenCommandMatcher(commands ...string) func(string) bool {
+	if len(commands) == 0 {
+		return nil
+	}
+	for i, command := range commands {
+		commands[i] = strings.ToLower(command)
+	}
+	return func(indicator string) bool {
+		_, ipErr := netip.ParseAddr(indicator)
+		for _, command := range commands {
+			if ipErr == nil && ContainsIP(command, indicator) || ipErr != nil && strings.Contains(command, indicator) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// HiddenCommandContains reports a match without exposing the redacted audit command.
+func (e EventLogItem) HiddenCommandContains(indicator string) bool {
+	return e.matchHiddenCommand != nil && indicator != "" && e.matchHiddenCommand(strings.ToLower(indicator))
 }

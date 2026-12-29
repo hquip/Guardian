@@ -2,7 +2,6 @@ package collector
 
 import (
 	"bufio"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -265,13 +264,7 @@ collect:
 			command := redactCloudMetadataCommand(line)
 			var matchHidden func(string) bool
 			if command != line {
-				hidden := strings.ToLower(line)
-				matchHidden = func(indicator string) bool {
-					if _, err := netip.ParseAddr(indicator); err == nil {
-						return ContainsIP(hidden, indicator)
-					}
-					return strings.Contains(hidden, indicator)
-				}
+				matchHidden = hiddenCommandMatcher(line)
 			}
 			out = append(out, CmdHistoryItem{
 				User:               user,

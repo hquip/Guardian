@@ -381,8 +381,9 @@ func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 	for _, e := range events {
 		var r riskAccumulator
 		cat := ""
+		command, userCommand := e.command(), decodeAuditValue(e.user["cmd"])
 		if e.exec || e.userType == "USER_CMD" {
-			if hit, ok := matchAny(strings.ToLower(e.command()+" "+decodeAuditValue(e.user["cmd"])), suspiciousCmd); ok {
+			if hit, ok := matchAny(strings.ToLower(command+" "+userCommand), suspiciousCmd); ok {
 				r.add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
 				cat = "可疑 execve"
 			}
@@ -400,6 +401,13 @@ func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 			break
 		}
 		it := EventLogItem{Time: e.at.Format(time.RFC3339), Channel: "auditd", Category: cat, Detail: cleanLine(e.detail())}
+		var hidden []string
+		for _, text := range []string{command, userCommand} {
+			if redactCloudMetadataCommand(text) != text {
+				hidden = append(hidden, text)
+			}
+		}
+		it.matchHiddenCommand = hiddenCommandMatcher(hidden...)
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
 	}
