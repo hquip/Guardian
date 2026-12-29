@@ -547,7 +547,7 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 	if len(listeners) == 0 {
 		return out
 	}
-	owners := s.withPart("Docker TCP 监听归属").dockerListenerOwners(targets)
+	owners := s.dockerListenerOwners(targets)
 	probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for _, l := range listeners {

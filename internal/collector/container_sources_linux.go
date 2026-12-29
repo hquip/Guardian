@@ -102,22 +102,26 @@ func (s runtimeSources) jsonFile(name string, dst any) bool {
 }
 
 func (s runtimeSources) entries(name string, limit int, visit func(os.DirEntry)) {
+	s.entriesFor(name, name, limit, visit)
+}
+
+func (s runtimeSources) entriesFor(name, source string, limit int, visit func(os.DirEntry)) {
 	dir, err := os.Open(s.path(name))
 	if err != nil {
-		s.fileError(name, err)
+		s.fileError(source, err)
 		return
 	}
 	defer dir.Close()
 	entries, err := dir.ReadDir(limit + 1)
 	if err != nil && err != io.EOF {
-		s.fileError(name, err)
+		s.fileError(source, err)
 		return
 	}
 	if len(entries) > limit {
-		s.src.HitLimit(name, limit, "目录条目上限")
+		s.src.HitLimit(source, limit, "目录条目上限")
 		entries = entries[:limit]
 	} else {
-		s.src.Read(name, len(entries), "目录条目")
+		s.src.Read(source, len(entries), "目录条目")
 	}
 	for _, entry := range entries {
 		visit(entry)

@@ -25,7 +25,7 @@ func (s runtimeSources) dockerListenerOwners(targets map[string]bool) map[string
 	const limit = 65536
 	remaining, denied := limit, false
 	owners := make(map[string]dockerListenerOwner)
-	s.entries("/proc", 32768, func(entry os.DirEntry) {
+	s.entriesFor("/proc", "Docker TCP 监听归属: /proc", 32768, func(entry os.DirEntry) {
 		pid := entry.Name()
 		if n, err := strconv.Atoi(pid); err != nil || n <= 0 || !entry.IsDir() || remaining == 0 {
 			return
