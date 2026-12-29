@@ -1,10 +1,29 @@
 package collector
 
 import (
+	"archive/zip"
+	"bytes"
 	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+func TestJVMRegistryPackaged(t *testing.T) {
+	jar, err := zip.NewReader(bytes.NewReader(jvmAgentJar), int64(len(jvmAgentJar)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"GuardianMemShellAgent.class", "GuardianClassFile.class", "GuardianFrameworkRegistry.class"} {
+		f, err := jar.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestJVMBytecodeParser(t *testing.T) {
 	java, _ := locateJavaTools("")

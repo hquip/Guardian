@@ -15,6 +15,7 @@ import java.security.CodeSource;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
@@ -97,9 +98,33 @@ public class GuardianMemShellAgent {
                 }
             }
         }
+        Map<Class<?>, Map<String, Set<String>>> registrations = GuardianFrameworkRegistry.scan(loaded, retransform);
+        for (Map.Entry<Class<?>, Map<String, Set<String>>> entry : registrations.entrySet()) {
+            Class<?> c = entry.getKey();
+            String bytecode = "";
+            if (retransform && !CORE.contains(c.getName()) && remaining > 0) {
+                remaining--;
+                try {
+                    GuardianClassFile live = liveClassFile(inst, c);
+                    if (live != null) {
+                        GuardianClassFile disk = diskClassFile(c, location(c));
+                        if (disk != null) live.calls.removeAll(disk.calls);
+                        if (!live.calls.isEmpty()) bytecode = "；运行时危险调用: " + live.calls;
+                    }
+                } catch (Exception | LinkageError ignored) {
+                }
+            }
+            if (bytecode.isEmpty() && GuardianFrameworkRegistry.origin(c) == null) {
+                continue;
+            }
+            for (Map.Entry<String, Set<String>> finding : entry.getValue().entrySet()) {
+                String detail = String.join("；", finding.getValue()) + bytecode;
+                add(sb, c, finding.getKey(), detail.startsWith("；") ? detail.substring(1) : detail);
+            }
+        }
         for (Class<?> c : loaded) {
             try {
-                if (c.isArray() || c.isPrimitive() || location(c) != null) {
+                if (c.isArray() || c.isPrimitive() || location(c) != null || registrations.containsKey(c)) {
                     continue;
                 }
                 boolean framework = false;
