@@ -562,6 +562,21 @@ const reportHTML = `<!DOCTYPE html>
   </tbody></table>
   {{end}}
 
+  {{if .Res.Sources}}
+  <h2>采集源读取明细（{{len .Res.Sources}} 个来源）</h2>
+  {{if .Res.SourceHeadline}}<p style="color:#f59e0b;line-height:1.7;margin:0 0 8px">{{.Res.SourceHeadline}}。下列标为「无权限」「依赖缺失」「触发上限」的来源对应的空白或低计数不代表无异常。</p>{{end}}
+  <table><thead><tr><th>维度</th><th>片段</th><th>采集源</th><th>状态</th><th>计数</th><th>说明</th></tr></thead><tbody>
+  {{range .Res.Sources}}<tr>
+    <td>{{.Dimension}}</td>
+    <td style="color:var(--dim)">{{.Part}}</td>
+    <td class="mono">{{.Source}}</td>
+    <td><span class="badge {{if eq .Status "已读"}}b-low{{else if eq .Status "未发现"}}b-info{{else if eq .Status "触发上限"}}b-medium{{else}}b-high{{end}}">{{.Status}}</span></td>
+    <td class="mono">{{if .Count}}{{.Count}}{{else}}—{{end}}</td>
+    <td style="color:var(--dim)">{{.Detail}}</td>
+  </tr>{{end}}
+  </tbody></table>
+  {{end}}
+
   <footer>本报告由 Guardian 应急响应工具自动生成，仅供授权的安全排查与取证留存使用。</footer>
 </body>
 </html>`

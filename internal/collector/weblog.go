@@ -276,6 +276,7 @@ func CollectWebAccessLog(days int) []WebLogItem {
 }
 
 func collectWebAccessLogs(files []string, days int) []WebLogItem {
+	src := SourceFor(DimWebLog, partAccessLog)
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
 	days = effectiveDays(days, 0)
@@ -284,23 +285,32 @@ func collectWebAccessLogs(files []string, days int) []WebLogItem {
 		cutoff = time.Now().AddDate(0, 0, -days)
 	}
 	if len(files) > weblogMaxFiles {
+		src.HitLimit("Web 访问日志文件列表", weblogMaxFiles,
+			"候选日志文件共 "+itoa(len(files))+" 个，仅解析前 "+itoa(weblogMaxFiles)+" 个")
 		files = files[:weblogMaxFiles]
 	}
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
+	readFiles := 0
 
 	for _, fp := range files {
 		rc, err := openWebLog(fp)
 		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(fp, "无权限打开 Web 访问日志："+err.Error())
+			}
 			continue
 		}
+		readFiles++
 		sc := bufio.NewScanner(rc)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		lines := 0
+		hitLineLimit := false
 		var w3cIdx map[string]int // 每文件独立的 IIS W3C 列映射（遇 #Fields: 重建）
 		for sc.Scan() {
 			lines++
 			if lines > weblogMaxLinesPerFile {
+				hitLineLimit = true
 				break
 			}
 			line := sc.Text()
@@ -360,7 +370,15 @@ func collectWebAccessLogs(files []string, days int) []WebLogItem {
 				}
 			}
 		}
+		if hitLineLimit {
+			src.HitLimit(fp, weblogMaxLinesPerFile, "单文件解析达到上限 "+itoa(weblogMaxLinesPerFile)+" 行")
+		} else {
+			src.Read(fp, lines, "")
+		}
 		rc.Close()
+	}
+	if readFiles == 0 {
+		src.NotFound("常见 Web 访问日志", "固定候选 Web 访问日志路径在本机均未找到")
 	}
 
 	var out []WebLogItem

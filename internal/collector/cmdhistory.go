@@ -167,23 +167,32 @@ func CollectCmdHistory() []CmdHistoryItem {
 }
 
 func collectCmdHistory(paths []string) []CmdHistoryItem {
+	src := SourceFor(DimCmdHistory, "命令历史")
 	var out []CmdHistoryItem
 	seen := map[string]bool{}
+	readFiles := 0
+	hitItemLimit := false
 
 collect:
 	for _, fp := range paths {
 		f, err := os.Open(fp)
 		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(fp, "无权限读取命令历史："+err.Error())
+			}
 			continue
 		}
+		readFiles++
 		user, shell := histMeta(fp)
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		lines := 0
+		hitLineLimit := false
 		lastTS := "" // bash HISTTIMEFORMAT 的 #epoch 行作用于下一条命令
 		for sc.Scan() {
 			lines++
 			if lines > cmdHistMaxLinesPerFile {
+				hitLineLimit = true
 				break
 			}
 			line := strings.TrimSpace(sc.Text())
@@ -228,11 +237,21 @@ collect:
 				RiskReasons: reasons,
 			})
 			if len(out) >= cmdHistMaxItems {
+				hitItemLimit = true
 				f.Close()
+				src.HitLimit(fp, lines, "命令历史上报总条数达到上限 "+itoa(cmdHistMaxItems)+"，提前中止后续解析")
 				break collect
 			}
 		}
 		f.Close()
+		if hitLineLimit {
+			src.HitLimit(fp, cmdHistMaxLinesPerFile, "单文件解析达到上限 "+itoa(cmdHistMaxLinesPerFile)+" 行")
+		} else {
+			src.Read(fp, lines, "")
+		}
+	}
+	if readFiles == 0 && !hitItemLimit {
+		src.NotFound("用户命令历史文件", "常见 bash/zsh/PowerShell 历史文件在本机均未找到")
 	}
 
 	for i := 1; i < len(out); i++ {

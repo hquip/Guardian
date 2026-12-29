@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,18 +44,35 @@ const (
 
 // CollectWebshell 扫描 Web 目录中命中危险特征或近期修改的脚本文件，作为高危持久化项上报（可隔离）。
 func CollectWebshell() []PersistenceItem {
+	src := SourceFor(DimPersistence, "Webshell 扫描")
 	var out []PersistenceItem
 	seen := map[string]bool{}
 	cutoff := time.Now().AddDate(0, 0, -webshellRecentDays)
+	foundRoot := false
 
 	for _, root := range webRoots {
 		fi, err := os.Stat(root)
-		if err != nil || !fi.IsDir() {
+		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(root, "无权限访问 Web 根目录："+err.Error())
+			}
 			continue
 		}
+		if !fi.IsDir() {
+			continue
+		}
+		foundRoot = true
 		count := 0
+		hitLimit := false
+		permDenied := 0
 		filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info == nil {
+			if err != nil {
+				if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+					permDenied++
+				}
+				return nil
+			}
+			if info == nil {
 				return nil
 			}
 			if info.IsDir() {
@@ -62,6 +80,7 @@ func CollectWebshell() []PersistenceItem {
 			}
 			count++
 			if count > webshellMaxFiles {
+				hitLimit = true
 				return filepath.SkipDir
 			}
 			if info.Size() <= 0 || info.Size() > webshellMaxFileSize {
@@ -75,7 +94,16 @@ func CollectWebshell() []PersistenceItem {
 			}
 			seen[path] = true
 
-			low := strings.ToLower(string(readHead(path, 256*1024)))
+			f, err := os.Open(path)
+			if err != nil {
+				if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+					permDenied++
+				}
+				return nil
+			}
+			head, _ := io.ReadAll(io.LimitReader(f, 256*1024))
+			f.Close()
+			low := strings.ToLower(string(head))
 			hit, ok := matchAny(low, webshellSigs)
 			recent := info.ModTime().After(cutoff)
 			if !ok && !recent {
@@ -92,6 +120,17 @@ func CollectWebshell() []PersistenceItem {
 			out = append(out, item)
 			return nil
 		})
+		switch {
+		case hitLimit:
+			src.HitLimit(root, count, "单目录文件数达到上限 "+itoa(webshellMaxFiles)+"，已跳过剩余文件")
+		case permDenied > 0:
+			src.NoPermission(root, "遍历时有 "+itoa(permDenied)+" 个子路径无权限读取")
+		default:
+			src.Read(root, count, "")
+		}
+	}
+	if !foundRoot {
+		src.NotFound("常见 Web 根目录", "固定候选 Web 目录在本机均不存在")
 	}
 	return out
 }

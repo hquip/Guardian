@@ -24,6 +24,11 @@ func applyEventLogCap(out []EventLogItem, max int) []EventLogItem {
 	}
 	dropped := len(out) - max
 	out = out[:max]
+	SourceFor(DimLogAudit, partSysLog).HitLimit(
+		"日志事件上报汇总",
+		len(out),
+		"上报条数达到上限 "+itoa(max)+"，已丢弃 "+itoa(dropped)+" 条低风险条目",
+	)
 	// 声明必须在截断之后构造，否则它自己会被截掉，而那正是它要报告的那件事；
 	// 放最前面是因为它是关于整份清单的元信息，不是一个真实事件，不该按风险分
 	// 跟真实条目排在一起——一份 300 行的表格，最后一行没人会看到。
