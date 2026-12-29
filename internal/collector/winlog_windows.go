@@ -3,7 +3,6 @@
 package collector
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -207,7 +206,7 @@ func runWinEventQuery(days int) []rawWinEvent {
 	// 4104（脚本块日志）单独一套查询函数：它不在 Security/System 通道，且正文可能几十 KB，
 	// 必须在 PowerShell 侧截断——否则一次扫描回传的 JSON 能到几十 MB。
 	// _len 带回截断前的真实长度，让判定侧能如实声明「只看了前 N 字符」而不是假装看了全文。
-	psFns := fmt.Sprintf(`function _qps($lvl,$max){ $ht=@{LogName='%s'; Id=4104; Level=$lvl}; if($gstart){ $ht['StartTime']=$gstart }; return Get-WinEvent -FilterHashtable $ht -MaxEvents $max }
+	psFns := fmt.Sprintf(`function _qps($lvl,$max){ _query @{LogName='%s'; Id=4104; Level=$lvl} $max }
 function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Length; if($t.Length -gt %d){ $d['%s']=$t.Substring(0,%d) }; $d['%s']=$lv; _emit $e $d }
 `, psOperationalChannel, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel)
 
@@ -219,11 +218,37 @@ function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Le
 		psLevelWarning, psMaxWarningEvents, psLevelWarning,
 		psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
 
-	body := gstart + `$ErrorActionPreference='SilentlyContinue'
+	body := gstart + `
 $out = New-Object System.Collections.ArrayList
+$coverage=@{}
 function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.Event.EventData.Data){ if($n.Name){ $d[[string]$n.Name]=[string]$n.'#text' } } }catch{}; return $d }
-function _emit($e,$d){ $m=''; if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) }; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d }) }
-function _q($log,$ids,$max){ $ht=@{LogName=$log; Id=$ids}; if($gstart){ $ht['StartTime']=$gstart }; return Get-WinEvent -FilterHashtable $ht -MaxEvents $max }
+function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d }) }
+function _query($filter,$max){
+    $name=$filter.LogName
+    if(-not $coverage.ContainsKey($name)){
+        $coverage[$name]=@{State='absent';Detail='没有匹配事件';Count=0;Rank=0}
+    }
+    $c=$coverage[$name]
+    if($gstart){ $filter['StartTime']=$gstart }
+    $n=0
+    try {
+        Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop | ForEach-Object {
+            $n++
+            if($n -le $max){ $_ }
+        }
+        if($n -gt 0 -and $c.Rank -lt 1){ $c.State='read'; $c.Detail=''; $c.Rank=1 }
+        if($n -gt $max -and $c.Rank -lt 2){ $c.State='incomplete'; $c.Detail="单个查询超过 $max 条"; $c.Rank=2 }
+    } catch {
+        $state=SourceError $_
+        $rank=2
+        if($state -eq 'denied' -or $state -eq 'dep'){ $rank=3 }
+        if($state -eq 'absent'){ $rank=0 }
+        if($state -ne 'read' -and $rank -ge $c.Rank){
+            $c.State=$state; $c.Detail=$_.FullyQualifiedErrorId; $c.Rank=$rank
+        }
+    } finally { $c.Count += [Math]::Min($n,$max) }
+}
+function _q($log,$ids,$max){ _query @{LogName=$log; Id=$ids} $max }
 ` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{ _emit $_ @{} }
 _q 'Security' @(4732) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4738,4742) 300 | %{ _emit $_ (_nd $_) }
@@ -238,20 +263,17 @@ _q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 8 -and ([string]$_.Prope
 _q 'Security' @(4625) 1500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4688) 500 | %{ _emit $_ (_nd $_) }
 _q 'System' @(7045,104) 300 | %{ _emit $_ (_nd $_) }
-$json = ConvertTo-Json -InputObject @($out) -Compress -Depth 5`
-
-	data := psRunJSON(body, 120*time.Second)
-	if len(data) == 0 {
-		return nil
-	}
-	text := string(data)
-	if strings.HasPrefix(text, "{") { // 单条事件时 ConvertTo-Json 不会包成数组
-		text = "[" + text + "]"
-	}
+$results=@(foreach($name in $coverage.Keys){
+    $c=$coverage[$name]
+    [pscustomobject]@{Source=$name;State=$c.State;Detail=$c.Detail;Count=$c.Count;Rows=@($out.ToArray() | Where-Object { $_.Channel -eq $name })}
+})
+$json = ConvertTo-Json -InputObject $results -Compress -Depth 6`
 
 	var events []rawWinEvent
-	if err := json.Unmarshal([]byte(text), &events); err != nil {
-		return nil
+	scope := SourceFor(DimLogAudit, "Windows 事件日志")
+	for _, result := range readWinExtSources[rawWinEvent](scope, []string{"Security", "System", psOperationalChannel}, body, 120*time.Second) {
+		recordWinExtSource(scope, result)
+		events = append(events, result.Rows...)
 	}
 	return events
 }
