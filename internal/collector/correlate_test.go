@@ -98,6 +98,28 @@ func TestCollectCorrelationsWindowsSingleFailedLogon(t *testing.T) {
 	}
 }
 
+func TestCollectCorrelationsWindowsSpacedExecutableName(t *testing.T) {
+	const path = `C:\ProgramData\MY TOOL.exe`
+	for _, tc := range []struct {
+		name   string
+		result ScanResult
+		want   RiskLevel
+	}{
+		{"process path", ScanResult{Processes: []ProcessInfo{{Exe: path, RiskLevel: RiskMedium}}}, RiskHigh},
+		{"persistence command", ScanResult{Persistence: []PersistenceItem{{Command: `"` + path + `" --run`, RiskLevel: RiskMedium}}}, RiskHigh},
+		{"partial name", ScanResult{Processes: []ProcessInfo{{Exe: path + ".bak", RiskLevel: RiskMedium}}}, RiskMedium},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.result.Host.OS = "windows"
+			tc.result.ExecArtifacts = []ExecArtifactItem{{Source: "$MFT", Name: `C:\Downloads\My Tool.exe`, RiskLevel: RiskLow}}
+			if got := CollectCorrelations(&tc.result); len(got) != 1 || got[0].RiskLevel != tc.want ||
+				got[0].Category != "Windows 落地执行与持久化/反取证关联" {
+				t.Fatalf("want %s execution correlation, got %+v", tc.want, got)
+			}
+		})
+	}
+}
+
 func TestCollectCorrelationsWindowsKeepsInWindowLogon(t *testing.T) {
 	failure := EventLogItem{Channel: "Security", EventID: 4625, Time: "2026-01-01 09:00:00", RiskScore: 50,
 		Detail: "来源IP=203.0.113.4；来源 203.0.113.4 共 5 次登录失败"}

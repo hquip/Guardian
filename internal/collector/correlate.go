@@ -375,19 +375,33 @@ func corrWindowsExecution(artifacts []ExecArtifactItem, suspicious []string, add
 		}
 		name := strings.ToLower(winBase(a.Name))
 		for _, s := range suspicious {
-			for _, word := range strings.FieldsFunc(strings.ToLower(s), func(c rune) bool {
-				return strings.ContainsRune(" \"'\\/:;=\t", c)
-			}) {
-				if word == name {
-					add(75, category, detail+"；"+corrSample(s), "可疑取证工件与持久化或进程使用同名文件；需核实路径及时间")
-					return
-				}
+			if corrWindowsBasenameIn(strings.ToLower(s), name) {
+				add(75, category, detail+"；"+corrSample(s), "可疑取证工件与持久化或进程使用同名文件；需核实路径及时间")
+				return
 			}
 		}
 	}
 	if candidate != "" {
 		add(45, category, candidate+"；"+corrSample(context), "可疑执行或反取证工件与持久化/进程异常同现，未确认属于同一文件")
 	}
+}
+
+func corrWindowsBasenameIn(context, name string) bool {
+	const delimiters = " \"'\\/:;=\t"
+	for start := 0; name != "" && start < len(context); {
+		offset := strings.Index(context[start:], name)
+		if offset < 0 {
+			break
+		}
+		i := start + offset
+		end := i + len(name)
+		if (i == 0 || strings.IndexByte(delimiters, context[i-1]) >= 0) &&
+			(end == len(context) || strings.IndexByte(delimiters, context[end]) >= 0) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
 }
 
 func corrFirstField(s string) string {
