@@ -113,23 +113,38 @@ func TestEbpfOwnerEvidenceOverridesNameBaseline(t *testing.T) {
 
 func TestAuditKernelModuleSignerEvidence(t *testing.T) {
 	root := t.TempDir()
-	writeLinuxGapFixture(t, root, "proc/modules", "disk 1 0 - Live 0x0\n")
+	writeLinuxGapFixture(t, root, "proc/modules", "disk 1 0 - Live 0x0\nsigned 1 0 - Live 0x0\n")
 	writeLinuxGapFixture(t, root, "sys/disk/initstate", "live\n")
-	writeLinuxGapFixture(t, root, "tree/modules.dep", "disk.ko:\n")
+	writeLinuxGapFixture(t, root, "sys/signed/initstate", "live\n")
+	writeLinuxGapFixture(t, root, "tree/modules.dep", "disk.ko:\nsigned.ko:\n")
 	writeLinuxGapFixture(t, root, "tree/disk.ko", "")
+	writeLinuxGapFixture(t, root, "tree/signed.ko", "")
 	for _, tc := range []struct {
-		signer string
-		ok     bool
-		want   int
-	}{{"Vendor", true, 0}, {"", false, 0}, {"", true, 1}} {
+		diskSigner, otherSigner string
+		ok                      bool
+		want                    int
+	}{
+		{"Vendor", "Vendor", true, 0},
+		{"", "Vendor", false, 0},
+		{"", "", true, 0},
+		{"", "Vendor", true, 1},
+	} {
 		items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), SourceScope{}, func(file string) (string, bool) {
+			if file == filepath.Join(root, "tree/signed.ko") {
+				return tc.otherSigner, true
+			}
 			if file != filepath.Join(root, "tree/disk.ko") {
 				t.Fatalf("unexpected probe: %s", file)
 			}
-			return tc.signer, tc.ok
+			return tc.diskSigner, tc.ok
 		})
-		if len(items) != tc.want || (tc.want > 0 && !strings.Contains(strings.Join(items[0].RiskReasons, " "), "磁盘模块没有签名者")) {
+		if len(items) != tc.want || (tc.want > 0 && (items[0].Name != "disk" || !strings.Contains(strings.Join(items[0].RiskReasons, " "), "磁盘模块没有签名者"))) {
 			t.Fatalf("%+v: %+v", tc, items)
 		}
+	}
+	writeLinuxGapFixture(t, root, "sys/disk/taint", "E\n")
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), SourceScope{}, func(string) (string, bool) { return "", true })
+	if len(items) != 1 || items[0].Name != "disk" || len(items[0].RiskReasons) != 1 || !strings.Contains(items[0].RiskReasons[0], "未签名 (E)") {
+		t.Fatalf("taint evidence: %+v", items)
 	}
 }

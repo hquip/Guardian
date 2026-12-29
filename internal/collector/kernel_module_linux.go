@@ -108,6 +108,13 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 	}
 	sort.Strings(names)
 	taintRead, taintDenied, filesRead, filesDenied := 0, false, 0, false
+	type moduleFinding struct {
+		name, path, detail string
+		risk               riskAccumulator
+		signerMissing      bool
+	}
+	var findingsToEmit []moduleFinding
+	signerFieldAvailable := false
 	for _, name := range names {
 		if !filepath.IsLocal(name) || filepath.Base(name) != name {
 			continue
@@ -124,6 +131,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 		}
 		var findings []string
 		unsignedTaint := false
+		signerMissing := false
 		if inProc || inSys {
 			body, state, _ := readLinuxSnapshot(filepath.Join(path, "taint"), 256)
 			taintDenied = taintDenied || (state != SourceRead && state != SourceNotFound)
@@ -155,9 +163,10 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 						if signer != nil {
 							if name, ok := signer(filepath.Join(tree, file)); ok {
 								if name != "" {
+									signerFieldAvailable = true
 									findings = append(findings, "磁盘签名者="+name)
 								} else if !unsignedTaint {
-									r.add(20, "磁盘模块没有签名者元数据；不代表运行中的映像未经签名")
+									signerMissing = true
 								}
 							}
 						}
@@ -174,8 +183,16 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 				}
 			}
 		}
-		if len(r.reasons) > 0 {
-			out = append(out, newPersist("内核模块", name, strings.Join(findings, "; "), path, r))
+		if len(r.reasons) > 0 || signerMissing {
+			findingsToEmit = append(findingsToEmit, moduleFinding{name, path, strings.Join(findings, "; "), r, signerMissing})
+		}
+	}
+	for _, finding := range findingsToEmit {
+		if finding.signerMissing && signerFieldAvailable {
+			finding.risk.add(20, "磁盘模块没有签名者元数据；不代表运行中的映像未经签名")
+		}
+		if len(finding.risk.reasons) > 0 {
+			out = append(out, newPersist("内核模块", finding.name, finding.detail, finding.path, finding.risk))
 		}
 	}
 	if sysErr == nil || procState == SourceRead {

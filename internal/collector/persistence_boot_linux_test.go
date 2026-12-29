@@ -89,6 +89,37 @@ func TestVendorServiceCapKeepsRiskAndTimers(t *testing.T) {
 	}
 }
 
+func TestVendorServiceCapCountsDistinctTargets(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 100; i++ {
+		writeLinuxGapFixture(t, dir, strconv.Itoa(i)+".service", "[Service]\nExecStart=/usr/bin/true")
+	}
+	for _, group := range []string{"boot.target.wants", "multi-user.target.wants", "network.target.requires"} {
+		path := filepath.Join(dir, group)
+		if err := os.Mkdir(path, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../0.service", filepath.Join(path, "0.service")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracker := NewSourceTracker()
+	items := scanSystemdRoots([]systemdRoot{{path: dir, vendor: true}}, tracker.Scope(DimPersistence, "systemd"))
+	if len(items) != 100 {
+		t.Fatalf("got %d services, want 100", len(items))
+	}
+	seen := make(map[string]bool)
+	for _, item := range items {
+		if seen[item.Name] {
+			t.Fatalf("unexpected duplicate: %+v", item)
+		}
+		seen[item.Name] = true
+	}
+	if got := tracker.List(); len(got) != 1 || got[0].Status != SourceRead || got[0].Count != 100 {
+		t.Fatalf("statuses: %+v", got)
+	}
+}
+
 func TestScanSysV(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "rc2.d")

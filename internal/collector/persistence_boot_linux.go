@@ -82,6 +82,8 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			items  []PersistenceItem
 			score  int
 			recent bool
+			target string
+			direct bool
 		}
 		var services []vendorUnit
 		_ = filepath.WalkDir(path, func(p string, entry fs.DirEntry, err error) error {
@@ -128,7 +130,10 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 				if len(items) == 0 {
 					items = []PersistenceItem{newPersist("systemd", name, "", p, riskAccumulator{})}
 				}
-				unit := vendorUnit{items: items, recent: recent}
+				if target == "" {
+					target = p
+				}
+				unit := vendorUnit{items: items, recent: recent, target: target, direct: target == p}
 				for _, item := range items {
 					unit.score = max(unit.score, item.RiskScore)
 				}
@@ -142,15 +147,24 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			if services[i].score != services[j].score {
 				return services[i].score > services[j].score
 			}
-			return services[i].recent && !services[j].recent
+			if services[i].recent != services[j].recent {
+				return services[i].recent
+			}
+			return services[i].direct && !services[j].direct
 		})
 		const vendorServiceLimit = 100
-		if len(services) > vendorServiceLimit {
-			services = services[:vendorServiceLimit]
-			limited = true
-		}
+		seenTargets := make(map[string]bool)
 		for _, unit := range services {
-			out = append(out, unit.items...)
+			if seenTargets[unit.target] {
+				count--
+				continue
+			}
+			seenTargets[unit.target] = true
+			if len(seenTargets) <= vendorServiceLimit {
+				out = append(out, unit.items...)
+			} else {
+				limited = true
+			}
 		}
 		recordLinuxSnapshot(src, root.path, count, limited, denied)
 	}
