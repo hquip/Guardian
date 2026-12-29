@@ -88,7 +88,7 @@ func main() {
 	hardenOut := flag.String("harden", "", "根据扫描结果生成一键加固脚本(.sh)：关 root 登录、封爆破源、提示装 fail2ban")
 	dumpPID := flag.Int("dump-pid", 0, "dump 指定 PID 的进程内存到文件（取证留样，供离线分析/YARA）")
 	procGraph := flag.Int("procgraph", 0, "打印指定 PID 的取证画像（exe/cmd/打开的 socket·文件/deleted 内存映射）")
-	baseSave := flag.String("baseline-save", "", "扫描后把基线指纹(账号/持久化/监听端口)保存到文件，作为干净基线")
+	baseSave := flag.String("baseline-save", "", "扫描后把基线指纹(账号/持久化/内核模块/eBPF/监听端口)保存到文件，作为干净基线")
 	baseDiff := flag.String("baseline-diff", "", "与指定基线文件对比，只报新增/消失项(drift 漂移检测，抓入侵后改动)")
 	watchSec := flag.Int("watch", 0, "实时监控模式：每 N 秒刷新，打印新出现的进程/外联连接(应急盯现场，Ctrl+C 退出)")
 	yaraScanDir := flag.String("yara-scan", "", "全盘/指定目录 YARA filescan：递归扫描该目录落地文件并报命中(如 -yara-scan /var/www 或 /)")
@@ -156,12 +156,17 @@ func main() {
 		return
 	case *baseSave != "":
 		res := scan()
-		fp := collector.BaselineFingerprints(&res)
-		if err := os.WriteFile(*baseSave, []byte(strings.Join(fp, "\n")), 0o600); err != nil {
+		baseline := collector.CaptureBaseline(&res)
+		if err := os.WriteFile(*baseSave, []byte(strings.Join(baseline.Lines(), "\n")), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, "保存基线失败:", err)
 			os.Exit(1)
 		}
-		fmt.Printf("已保存干净基线: %s（%d 项指纹）\n", *baseSave, len(fp))
+		if unread := baseline.UnreadInventories(); len(unread) > 0 {
+			fmt.Printf("已保存不完整基线: %s（%d 项指纹，%d 类清单未完整读取）\n", *baseSave, len(baseline.Fingerprints), len(unread))
+			printBaselineUncompared(unread)
+		} else {
+			fmt.Printf("已保存干净基线: %s（%d 项指纹）\n", *baseSave, len(baseline.Fingerprints))
+		}
 		return
 	case *baseDiff != "":
 		data, err := os.ReadFile(*baseDiff)
@@ -170,14 +175,15 @@ func main() {
 			os.Exit(1)
 		}
 		res := scan()
-		added, removed := collector.DiffBaseline(strings.Split(strings.TrimSpace(string(data)), "\n"), collector.BaselineFingerprints(&res))
-		fmt.Printf("== 基线 drift 对比：新增 %d / 消失 %d ==\n", len(added), len(removed))
+		diff := collector.CompareBaselines(collector.ParseBaseline(string(data)), collector.CaptureBaseline(&res))
+		fmt.Printf("== 基线 drift 对比：已比对项新增 %d / 消失 %d；%d 类清单未比对 ==\n", len(diff.Added), len(diff.Removed), len(diff.Uncompared))
+		printBaselineUncompared(diff.Uncompared)
 		fmt.Println("[新增 — 重点核实是否入侵后改动]")
-		for _, s := range added {
+		for _, s := range diff.Added {
 			fmt.Println("  +", s)
 		}
 		fmt.Println("[消失]")
-		for _, s := range removed {
+		for _, s := range diff.Removed {
 			fmt.Println("  -", s)
 		}
 		return
@@ -351,6 +357,24 @@ func installAbortOnInterrupt() func() {
 	return func() {
 		signal.Stop(ch)
 		close(done)
+	}
+}
+
+func printBaselineUncompared(gaps []collector.BaselineInventoryGap) {
+	for _, gap := range gaps {
+		fmt.Printf("  %s 未比对", gap.Prefix)
+		for _, side := range []struct {
+			name  string
+			issue collector.BaselineInventoryIssue
+		}{{"基线", gap.Baseline}, {"当前扫描", gap.Current}} {
+			if side.issue.State != "" {
+				fmt.Printf("；%s：%s", side.name, safeField(side.issue.State))
+				if side.issue.Detail != "" {
+					fmt.Printf("（%s）", safeField(side.issue.Detail))
+				}
+			}
+		}
+		fmt.Println()
 	}
 }
 

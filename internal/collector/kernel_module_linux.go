@@ -1,16 +1,31 @@
+//go:build linux
+
 package collector
 
 import (
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
+
+func CollectKernelModuleNames() []string {
+	return collectKernelModuleNames("/proc/modules", SourceFor(DimPersistence, kernelBaselinePart))
+}
+
+func collectKernelModuleNames(path string, src SourceScope) []string {
+	body, state, detail := readLinuxSnapshot(path, 4<<20)
+	names := slices.Sorted(maps.Keys(parseProcModules(body)))
+	src.Record(path, state, len(names), detail)
+	return names
+}
 
 func kernelModuleTree() string {
 	var uts syscall.Utsname

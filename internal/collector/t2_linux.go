@@ -46,12 +46,11 @@ func CollectReverseShell() []PersistenceItem {
 	return out
 }
 
-// CollectEbpf 枚举已加载的 eBPF 程序与 pinned 对象（现代内核级 rootkit/后门可能驻留其中）。
-func CollectEbpf() []PersistenceItem {
+func collectEbpf() ([]PersistenceItem, []string) {
 	return collectEbpfSnapshot(runLinuxSnapshotCommand, "/sys/fs/bpf", "/proc", SourceFor(DimPersistence, "eBPF"))
 }
 
-func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot, proc string, src SourceScope) []PersistenceItem {
+func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot, proc string, src SourceScope) ([]PersistenceItem, []string) {
 	const timeout = 5 * time.Second
 	source := "bpftool -j prog show"
 	body, state, detail := run(timeout, "bpftool", "-j", "prog", "show")
@@ -71,7 +70,9 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 	owners := make(map[int]string)
 	read, limited, denied := 0, false, false
 	var out []PersistenceItem
+	var inventory []string
 	for _, prog := range progs {
+		inventory = append(inventory, "EBPF|"+baselineField.Replace(prog.Type)+"|"+baselineField.Replace(prog.Name)+"|"+baselineField.Replace(prog.Tag))
 		var r riskAccumulator
 		if !baselineEbpfName(prog.Name) {
 			r.add(10, "程序名称未匹配常见 eBPF 基线；名称仅用于筛查，需核实来源")
@@ -117,7 +118,11 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 			recordLinuxSnapshot(src, path, read, limited, denied)
 		}
 	}
-	return append(out, collectEbpfPins(pinRoot, src)...)
+	pins := collectEbpfPins(pinRoot, src)
+	for _, pin := range pins {
+		inventory = append(inventory, "EBPF_PIN|"+baselineField.Replace(pin.Location))
+	}
+	return append(out, pins...), inventory
 }
 
 func collectEbpfPins(root string, src SourceScope) []PersistenceItem {
