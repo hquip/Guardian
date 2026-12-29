@@ -1848,8 +1848,8 @@ const dashboardHTML = `<!DOCTYPE html>
       <td>{{.Dimension}}</td>
       <td class="reasons">{{.Part}}</td>
       <td class="mono">{{.Source}}</td>
-      <td><span class="badge {{if eq .Status "已读"}}b-low{{else if eq .Status "未发现"}}b-info{{else if eq .Status "触发上限"}}b-medium{{else}}b-high{{end}}">{{.Status}}</span></td>
-      <td class="mono">{{if .Count}}{{.Count}}{{else}}—{{end}}</td>
+      <td style="white-space:nowrap"><span class="badge {{if eq .Status "已读"}}b-low{{else if eq .Status "未发现"}}b-info{{else if eq .Status "触发上限"}}b-medium{{else}}b-high{{end}}">{{.Status}}</span></td>
+      <td class="mono" style="white-space:nowrap">{{if .Count}}{{.Count}}{{else}}—{{end}}</td>
       <td class="reasons">{{.Detail}}</td>
     </tr>{{end}}
     </tbody></table>
