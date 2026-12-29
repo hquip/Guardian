@@ -634,6 +634,9 @@ func ParseUSNJournalOutput(output string) []ExecArtifactItem {
 		if strings.Contains(flags, "FILE_DELETE") {
 			mask |= 0x200
 		}
+		if strings.Contains(flags, "RENAME_OLD_NAME") {
+			mask |= 0x1000
+		}
 		if strings.Contains(flags, "RENAME_NEW_NAME") {
 			mask |= 0x2000
 		}
@@ -723,7 +726,7 @@ func usnItem(name, reason, stamp string, mask uint32) (ExecArtifactItem, bool) {
 		if mask&0x200 != 0 {
 			winArtifactRisk(&it, RiskLow, "USN 记录到脚本/可执行文件被删除")
 		}
-		if mask&0x2000 != 0 {
+		if mask&(0x1000|0x2000) != 0 {
 			winArtifactRisk(&it, RiskLow, "USN 记录到脚本/可执行文件重命名")
 		}
 	}

@@ -282,6 +282,29 @@ func TestUSN(t *testing.T) {
 	}
 }
 
+func TestUSNRenameRemovesExecutableExtension(t *testing.T) {
+	text := "USN,File name,Reason,Time stamp\n20,sample.exe,RENAME_OLD_NAME,2026-01-01 01:00:00\n21,sample.tmp,RENAME_NEW_NAME,2026-01-01 01:00:00"
+	if got := ParseUSNJournalOutput(text); len(got) != 1 || got[0].Name != "sample.exe" || got[0].RiskLevel != RiskLow {
+		t.Fatalf("text USN rename: %+v", got)
+	}
+
+	record := func(filename string, reason uint32) []byte {
+		name := winTestUTF16(filename)
+		row := make([]byte, 60+len(name))
+		winLE.PutUint32(row, uint32(len(row)))
+		winLE.PutUint16(row[4:], 2)
+		winLE.PutUint32(row[40:], reason)
+		winLE.PutUint16(row[56:], uint16(len(name)))
+		winLE.PutUint16(row[58:], 60)
+		copy(row[60:], name)
+		return row
+	}
+	data := append(record("sample.exe", 0x1000), record("sample.tmp", 0x2000)...)
+	if got, count, valid := parseUSNRecords(data); !valid || count != 2 || len(got) != 1 || got[0].Name != "sample.exe" {
+		t.Fatalf("binary USN rename: %+v count=%d valid=%v", got, count, valid)
+	}
+}
+
 func TestUSNRecentStart(t *testing.T) {
 	const first = 6000
 	for _, next := range []uint64{0, first, first + winUSNReadBudget} {
