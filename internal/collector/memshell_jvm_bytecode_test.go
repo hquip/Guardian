@@ -26,7 +26,7 @@ func TestJVMRegistryPackaged(t *testing.T) {
 }
 
 func TestJVMBytecodeParser(t *testing.T) {
-	java, _ := locateJavaTools("")
+	java, _ := locateJavaTools()
 	if java == "" {
 		t.Skip("no JDK available for Java bytecode fixtures")
 	}
