@@ -16,6 +16,7 @@ type kubeContainer struct {
 	Name, Image     string
 	Command, Args   []string
 	SecurityContext struct{ Privileged bool }
+	VolumeMounts    []struct{ Name, MountPath, SubPath, SubPathExpr string }
 }
 
 type kubePodSpec struct {

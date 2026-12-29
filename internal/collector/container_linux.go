@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -22,8 +23,11 @@ const containerCategory = "容器"
 func CollectContainers() []PersistenceItem {
 	src := SourceFor(DimPersistence, "服务端取证补全")
 	s := runtimeSources{src: src}
+	layers := s.dockerOverlayMounts()
 	checks := []func() []PersistenceItem{
-		s.collectDocker, s.collectDockerOverlay, s.collectCRI, s.collectHostContainerArtifacts,
+		s.collectDocker, func() []PersistenceItem { return s.collectDockerOverlay(layers) }, s.collectCRI,
+		func() []PersistenceItem { return s.collectHostContainerArtifacts(layers) },
+		s.collectHostContainerPersistence,
 		s.collectStaticPods, s.collectKubernetesAPI, s.collectKubernetesAudit,
 	}
 	results := make([]chan []PersistenceItem, len(checks))
@@ -209,17 +213,40 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 	return out
 }
 
-func (s runtimeSources) collectDockerOverlay() (out []PersistenceItem) {
+const dockerOverlayMountsDir = "/var/lib/docker/image/overlay2/layerdb/mounts"
+
+func (s runtimeSources) dockerOverlayMounts() map[string]string {
+	layers := make(map[string]string)
+	s.entries(dockerOverlayMountsDir, runtimeObjectLimit, func(entry os.DirEntry) {
+		if !entry.IsDir() {
+			return
+		}
+		s.file(filepath.Join(dockerOverlayMountsDir, entry.Name(), "mount-id"), 256, func(data []byte) (int, error) {
+			id := strings.TrimSpace(string(data))
+			if !runtimeID(id) {
+				return 0, errors.New("无效 overlay2 mount-id")
+			}
+			layers[id] = entry.Name()
+			return 1, nil
+		})
+	})
+	if _, err := os.Stat(s.path(dockerOverlayMountsDir)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return layers
+}
+
+func (s runtimeSources) collectDockerOverlay(layers map[string]string) (out []PersistenceItem) {
 	const overlay = "/var/lib/docker/overlay2"
 	const entryLimit = 16384
 	remaining := entryLimit
 	limited := false
 	findingsLimited := false
-	s.entries(overlay, runtimeObjectLimit, func(layer os.DirEntry) {
-		if !layer.IsDir() || remaining <= 0 || findingsLimited {
+	scan := func(layer, owner string) {
+		if remaining <= 0 || findingsLimited {
 			return
 		}
-		diff := filepath.Join(overlay, layer.Name(), "diff")
+		diff := filepath.Join(overlay, layer, "diff")
 		info, err := os.Lstat(s.path(diff))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			s.fileError(diff, err)
@@ -262,17 +289,42 @@ func (s runtimeSources) collectDockerOverlay() (out []PersistenceItem) {
 					findingsLimited = true
 					return false
 				}
+				if owner != "" {
+					r.add(0, "容器: "+owner)
+				}
 				out = append(out, newPersist(containerCategory, "overlay2 敏感路径", rel, filepath.Join(diff, rel), r))
 			}
 			return false
 		})
-	})
+	}
+	if layers != nil {
+		ids := make([]string, 0, len(layers))
+		for layer := range layers {
+			ids = append(ids, layer)
+		}
+		slices.Sort(ids)
+		for _, layer := range ids {
+			scan(layer, layers[layer])
+		}
+	} else {
+		s.entries(overlay, runtimeObjectLimit, func(entry os.DirEntry) {
+			if !entry.IsDir() {
+				return
+			}
+			work := filepath.Join(overlay, entry.Name(), "work")
+			if info, err := os.Lstat(s.path(work)); err == nil && info.IsDir() {
+				scan(entry.Name(), "")
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				s.fileError(work, err)
+			}
+		})
+	}
 	if findingsLimited {
 		s.src.HitLimit(overlay+"/*/diff", len(out), "命中记录上限")
 	} else if limited || remaining == 0 {
 		s.src.HitLimit(overlay+"/*/diff", entryLimit-remaining, "遍历条目或深度上限")
 	} else if remaining < entryLimit {
-		s.src.Read(overlay+"/*/diff", entryLimit-remaining, "镜像层与容器可写层均可能存在，需核查归属")
+		s.src.Read(overlay+"/*/diff", entryLimit-remaining, "容器可写层")
 	}
 	return out
 }
@@ -398,12 +450,12 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 	configSource := "/etc/docker/daemon.json"
 	var c dockerAPIConfig
 	s.jsonFile(configSource, &c)
-	added := map[string]bool{}
+	findings := map[string]int{}
 	add := func(addr, source string, observed bool) {
-		if added[addr] {
+		if _, exists := findings[addr]; exists {
 			return
 		}
-		added[addr] = true
+		findings[addr] = len(out)
 		out = append(out, newPersist(containerCategory, "Docker TCP", addr, source, dockerEndpointRisk(addr, observed)))
 	}
 	var unitConfigs []dockerDaemonProcess
@@ -470,16 +522,69 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 	for _, d := range unitConfigs {
 		check(d.config, d.source)
 	}
+	targets := make(map[string]bool)
+	var listeners []struct {
+		dockerListener
+		source string
+	}
 	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		s.file(name, runtimeFileLimit, func(data []byte) (int, error) {
 			list := parseDockerListeners(string(data), binary.NativeEndian.Uint16([]byte{1, 0}) == 1)
 			for _, l := range list {
-				if !verified[l.address] {
-					add(l.address, name, true)
-				}
+				targets[l.inode] = true
+				listeners = append(listeners, struct {
+					dockerListener
+					source string
+				}{l, name})
 			}
 			return len(list), nil
 		})
+	}
+	if len(listeners) == 0 {
+		return out
+	}
+	owners := s.dockerListenerOwners(targets)
+	probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, l := range listeners {
+		owner := owners[l.inode]
+		attributed := owner.dockerd
+		if owner.pid != "" && !attributed {
+			continue
+		}
+		confirmed := false
+		if attributed && s.root == "" && probeCtx.Err() == nil {
+			confirmed = probeDockerPing(probeCtx, l.address)
+		}
+		if !confirmed && verified[l.address] {
+			continue
+		}
+		if !confirmed && !attributed {
+			add(l.address, l.source, true)
+			continue
+		}
+		r := dockerEndpointRisk(l.address, true)
+		if confirmed {
+			if loopbackDockerEndpoint(l.address) {
+				r = riskAccumulator{}
+				r.add(30, "Docker API 无需认证即可响应 HTTP /_ping（仅回环）")
+			} else {
+				r = riskAccumulator{}
+				r.add(80, "Docker API 无需认证即可响应 HTTP /_ping（非回环）")
+			}
+		}
+		r.add(0, "监听 socket 归属 dockerd，PID "+owner.pid)
+		item := newPersist(containerCategory, "Docker TCP", l.address, l.source, r)
+		if i, exists := findings[l.address]; exists {
+			if confirmed {
+				out[i] = item
+			} else {
+				out[i].RiskReasons = append(out[i].RiskReasons, r.reasons[len(r.reasons)-1])
+			}
+		} else {
+			findings[l.address] = len(out)
+			out = append(out, item)
+		}
 	}
 	return out
 }

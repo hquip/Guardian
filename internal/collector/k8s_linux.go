@@ -4,6 +4,7 @@ package collector
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -14,6 +15,16 @@ import (
 )
 
 func (s runtimeSources) collectStaticPods() (out []PersistenceItem) {
+	s.staticManifests(func(name string, o kubeObject, pod kubePodSpec) {
+		r := pod.risk()
+		if len(r.reasons) > 0 {
+			out = append(out, newPersist(kubernetesCategory, "静态 Pod "+o.Metadata.name(), "", name, r))
+		}
+	})
+	return out
+}
+
+func (s runtimeSources) staticManifests(visit func(string, kubeObject, kubePodSpec)) {
 	const manifests = "/etc/kubernetes/manifests"
 	s.entries(manifests, 256, func(e os.DirEntry) {
 		ext := strings.ToLower(filepath.Ext(e.Name()))
@@ -47,15 +58,11 @@ func (s runtimeSources) collectStaticPods() (out []PersistenceItem) {
 					continue
 				}
 				count++
-				r := pod.risk()
-				if len(r.reasons) > 0 {
-					out = append(out, newPersist(kubernetesCategory, "静态 Pod "+o.Metadata.name(), "", name, r))
-				}
+				visit(name, o, pod)
 			}
 			return count, parseErr
 		})
 	})
-	return out
 }
 
 func kubeListParser[T any](visit func(T) error) func([]byte, bool) (int, bool, error) {
@@ -145,7 +152,8 @@ func (s runtimeSources) collectKubernetesAPI() (out []PersistenceItem) {
 
 func (s runtimeSources) collectKubernetesAudit() []PersistenceItem {
 	results := kubeAuditResults{seen: make(map[string]kubeAuditPosition)}
-	for _, name := range []string{
+	paths := s.kubeAuditPaths()
+	paths = append(paths,
 		"/var/log/kubernetes/audit.log",
 		"/var/log/kubernetes/audit/audit.log",
 		"/var/log/kube-apiserver/audit.log",
@@ -153,9 +161,8 @@ func (s runtimeSources) collectKubernetesAudit() []PersistenceItem {
 		"/var/log/kube-apiserver-audit.log",
 		"/var/log/audit/kube-apiserver-audit.log",
 		"/var/log/apiserver/audit.log",
-	} {
-		s.auditFile(name, &results)
-	}
+	)
+	s.scanKubeAuditLogs(paths, &results)
 	return results.items
 }
 
@@ -187,23 +194,46 @@ func (s runtimeSources) auditFile(name string, results *kubeAuditResults) {
 		return
 	}
 	skip := ""
-	if stat.Size() > kubeAuditBytes {
+	var reader io.Reader = f
+	compressed := strings.HasSuffix(name, ".gz")
+	tail := !compressed && stat.Size() > kubeAuditBytes
+	if compressed {
+		z, err := gzip.NewReader(io.LimitReader(f, kubeAuditBytes+1))
+		if err != nil {
+			s.src.Read(name, 0, "gzip 解析失败: "+err.Error())
+			return
+		}
+		defer z.Close()
+		reader = z
+	} else if tail {
 		if _, err = f.Seek(stat.Size()-kubeAuditBytes, io.SeekStart); err != nil {
 			s.fileError(name, err)
 			return
 		}
 		skip = "仅检查文件尾部"
 	}
-	data, err := io.ReadAll(io.LimitReader(f, kubeAuditBytes+1))
-	if err != nil {
+	data, err := io.ReadAll(io.LimitReader(reader, kubeAuditBytes+1))
+	if err != nil && !compressed {
 		s.fileError(name, err)
 		return
+	}
+	var compressionError string
+	if err != nil {
+		if stat.Size() > kubeAuditBytes {
+			skip = "压缩文件字节上限"
+		} else {
+			compressionError = "gzip 解析失败: " + err.Error()
+		}
 	}
 	if len(data) > kubeAuditBytes {
 		data = data[:kubeAuditBytes]
 		skip = "字节上限"
 	}
-	if stat.Size() > kubeAuditBytes {
+	if compressed && (err != nil || skip != "") && !bytes.HasSuffix(data, []byte{'\n'}) {
+		i := bytes.LastIndexByte(data, '\n')
+		data = data[:i+1]
+	}
+	if tail {
 		_, data, _ = bytes.Cut(data, []byte{'\n'})
 	}
 	data = bytes.TrimSuffix(data, []byte{'\n'})
@@ -248,7 +278,7 @@ func (s runtimeSources) auditFile(name string, results *kubeAuditResults) {
 			continue
 		}
 		where := fmt.Sprintf("%s:%d", name, i+1+offset)
-		if stat.Size() > kubeAuditBytes {
+		if tail {
 			where = fmt.Sprintf("%s (尾部片段行 %d)", name, i+1+offset)
 		}
 		resource := e.ObjectRef.Resource
@@ -271,9 +301,12 @@ func (s runtimeSources) auditFile(name string, results *kubeAuditResults) {
 			results.seen[key] = position
 		}
 	}
-	detail := ""
+	detail := compressionError
 	if malformed > 0 {
-		detail = fmt.Sprintf("%d 行 JSON 解析失败", malformed)
+		if detail != "" {
+			detail += "；"
+		}
+		detail += fmt.Sprintf("%d 行 JSON 解析失败", malformed)
 	}
 	if skip != "" {
 		if detail != "" {

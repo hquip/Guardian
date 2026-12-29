@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -83,7 +84,7 @@ type dockerDaemonProcess struct {
 	config dockerAPIConfig
 }
 
-func (s runtimeSources) collectHostContainerArtifacts() (out []PersistenceItem) {
+func (s runtimeSources) collectHostContainerArtifacts(layers map[string]string) (out []PersistenceItem) {
 	const processLimit = 32768
 	var dockerd []dockerDaemonProcess
 	host := s.readNamespaces("/proc/1/ns")
@@ -145,17 +146,20 @@ func (s runtimeSources) collectHostContainerArtifacts() (out []PersistenceItem) 
 		}
 	})
 	out = append(out, s.collectDockerAPI(dockerd)...)
-	out = append(out, s.collectReleaseAgents()...)
-	out = append(out, s.collectHostContainerPersistence()...)
+	out = append(out, s.collectReleaseAgents(layers)...)
 	return out
 }
 
-func (s runtimeSources) collectReleaseAgents() (out []PersistenceItem) {
+func (s runtimeSources) collectReleaseAgents(layers map[string]string) (out []PersistenceItem) {
 	const root = "/sys/fs/cgroup"
 	const entryLimit = 32768
 	remaining := entryLimit
 	limited := false
-	agents := map[string]bool{}
+	type agent struct {
+		path, cgroup string
+		enabled      bool
+	}
+	agents := map[string]*agent{}
 	var notifications []string
 	s.walkRuntimeDir(root, 32, &remaining, &limited, func(rel string, e os.DirEntry) bool {
 		if e.IsDir() {
@@ -168,8 +172,8 @@ func (s runtimeSources) collectReleaseAgents() (out []PersistenceItem) {
 		switch e.Name() {
 		case "release_agent":
 			s.file(filepath.Join(root, rel), 8192, func(data []byte) (int, error) {
-				if len(bytes.TrimSpace(data)) > 0 {
-					agents[dir] = false
+				if value := strings.TrimSpace(string(data)); value != "" {
+					agents[dir] = &agent{path: value}
 					return 1, nil
 				}
 				return 0, nil
@@ -195,9 +199,13 @@ func (s runtimeSources) collectReleaseAgents() (out []PersistenceItem) {
 		return false
 	})
 	for _, dir := range notifications {
+		group := dir
 		for {
-			if _, ok := agents[dir]; ok {
-				agents[dir] = true
+			if a := agents[dir]; a != nil {
+				a.enabled = true
+				if runtimeCgroupPath.MatchString(group) && (a.cgroup == "" || group < a.cgroup) {
+					a.cgroup = group
+				}
 				break
 			}
 			if dir == "." {
@@ -206,8 +214,15 @@ func (s runtimeSources) collectReleaseAgents() (out []PersistenceItem) {
 			dir = filepath.Dir(dir)
 		}
 	}
-	for dir, enabled := range agents {
-		out = append(out, newPersist(containerCategory, "cgroup release_agent", "", filepath.Join(root, dir, "release_agent"), releaseAgentRisk(enabled)))
+	for dir, a := range agents {
+		r := releaseAgentRisk(a.enabled)
+		if owner := releaseAgentRuntime(a.path, layers); owner != "" {
+			r.add(0, "release_agent 路径关联 "+owner)
+		}
+		if a.cgroup != "" {
+			r.add(0, "启用 notify_on_release 的容器 cgroup: "+a.cgroup)
+		}
+		out = append(out, newPersist(containerCategory, "cgroup release_agent", a.path, filepath.Join(root, dir, "release_agent"), r))
 	}
 	if limited {
 		s.src.HitLimit(root, entryLimit-remaining, "遍历条目或深度上限")
@@ -220,21 +235,43 @@ func (s runtimeSources) collectReleaseAgents() (out []PersistenceItem) {
 }
 
 func (s runtimeSources) collectHostContainerPersistence() (out []PersistenceItem) {
+	mounts := s.dockerHostPersistenceMounts()
 	check := func(name string) {
 		s.file(name, 256<<10, func(data []byte) (int, error) {
 			scanner := bufio.NewScanner(bytes.NewReader(data))
 			scanner.Buffer(make([]byte, 4096), 256<<10+1)
 			line := 0
-			found := false
+			hit := 0
+			var r riskAccumulator
 			for scanner.Scan() {
 				line++
-				if !found {
-					r := hostContainerPersistenceRisk(scanner.Text())
+				if hit == 0 {
+					r = hostContainerPersistenceRisk(scanner.Text())
 					if len(r.reasons) > 0 {
-						out = append(out, newPersist(containerCategory, "容器关联宿主持久化", "", fmt.Sprintf("%s:%d", name, line), r))
-						found = true
+						hit = line
 					}
 				}
+			}
+			where := name
+			if hit > 0 {
+				where = fmt.Sprintf("%s:%d", name, hit)
+			}
+			matches := 0
+			for _, m := range mounts {
+				if name == m.source || strings.HasPrefix(name, strings.TrimSuffix(m.source, "/")+"/") {
+					score := 0
+					if matches == 0 {
+						score = 15
+					}
+					r.add(score, "Docker 容器 "+m.container+" 的可写挂载覆盖此路径（不证明该容器写入）: "+m.source)
+					matches++
+					if matches == 3 {
+						break
+					}
+				}
+			}
+			if len(r.reasons) > 0 && line > 0 {
+				out = append(out, newPersist(containerCategory, "容器关联宿主持久化", "", where, r))
 			}
 			return line, scanner.Err()
 		})
@@ -245,10 +282,16 @@ func (s runtimeSources) collectHostContainerPersistence() (out []PersistenceItem
 	const limit = 8192
 	remaining := limit
 	limited := false
-	for _, dir := range []string{"/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron", "/etc/systemd/system"} {
+	for _, dir := range []string{"/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron", "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/home"} {
 		before := remaining
 		dirLimited := false
 		s.walkRuntimeDir(dir, 12, &remaining, &dirLimited, func(rel string, e os.DirEntry) bool {
+			if dir == "/home" {
+				if e.IsDir() && !strings.ContainsRune(rel, '/') {
+					check(filepath.Join(dir, rel, ".ssh/authorized_keys"))
+				}
+				return false
+			}
 			if e.Type().IsRegular() {
 				check(filepath.Join(dir, rel))
 			}
@@ -267,4 +310,58 @@ func (s runtimeSources) collectHostContainerPersistence() (out []PersistenceItem
 		s.src.HitLimit("容器关联宿主持久化", limit-remaining, "遍历条目或深度上限")
 	}
 	return out
+}
+
+type dockerPersistenceMount struct{ source, container string }
+
+func (s runtimeSources) dockerHostPersistenceMounts() (mounts []dockerPersistenceMount) {
+	const root = "/var/lib/docker/containers"
+	const limit = 4096
+	s.entries(root, runtimeObjectLimit, func(e os.DirEntry) {
+		if !e.IsDir() || len(mounts) == limit {
+			return
+		}
+		dir := filepath.Join(root, e.Name())
+		var c dockerArtifact
+		s.jsonFile(filepath.Join(dir, "config.v2.json"), &c)
+		var h dockerHostConfig
+		s.jsonFile(filepath.Join(dir, "hostconfig.json"), &h)
+		name := strings.TrimPrefix(c.Name, "/")
+		if name == "" {
+			name = e.Name()
+		}
+		add := func(p string) {
+			if len(mounts) < limit && filepath.IsAbs(p) {
+				mounts = append(mounts, dockerPersistenceMount{filepath.Clean(p), name})
+			}
+		}
+		seen := map[string]bool{}
+		for _, m := range c.MountPoints {
+			seen[m.Destination] = true
+			if m.Type == "bind" && m.RW {
+				add(m.Source)
+			}
+		}
+		for _, m := range h.Mounts {
+			if !seen[m.Target] && m.Type == "bind" && !m.ReadOnly {
+				add(m.Source)
+			}
+		}
+		for _, bind := range h.Binds {
+			parts := strings.SplitN(bind, ":", 3)
+			if len(parts) >= 2 && !seen[parts[1]] && (len(parts) == 2 || !slices.Contains(strings.Split(parts[2], ","), "ro")) {
+				add(parts[0])
+			}
+		}
+	})
+	if len(mounts) == limit {
+		s.src.HitLimit("Docker 宿主持久化挂载", limit, "挂载条目上限")
+	}
+	slices.SortFunc(mounts, func(a, b dockerPersistenceMount) int {
+		if c := strings.Compare(a.container, b.container); c != 0 {
+			return c
+		}
+		return strings.Compare(a.source, b.source)
+	})
+	return slices.Compact(mounts)
 }

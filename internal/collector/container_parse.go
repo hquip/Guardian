@@ -77,7 +77,15 @@ type dockerHostConfig struct {
 	Privileged           bool
 	PidMode, NetworkMode string
 	Binds                []string
-	Mounts               []struct{ Source, Target string }
+	Mounts               []struct {
+		Source, Target, Type string
+		ReadOnly             bool
+	}
+}
+
+type dockerMountPoint struct {
+	Source, Destination, Type string
+	RW                        bool
 }
 
 type dockerArtifact struct {
@@ -93,7 +101,7 @@ type dockerArtifact struct {
 	}
 	HostConfig  dockerHostConfig
 	Mounts      []runtimeMount
-	MountPoints map[string]struct{ Source, Destination string }
+	MountPoints map[string]dockerMountPoint
 }
 
 func (c dockerArtifact) state() string {
@@ -509,6 +517,28 @@ func releaseAgentRisk(enabled bool) (r riskAccumulator) {
 		r.add(20, "同一层级存在 notify_on_release=1")
 	}
 	return r
+}
+
+func releaseAgentRuntime(name string, layers map[string]string) string {
+	name = path.Clean(name)
+	if rel, ok := strings.CutPrefix(name, "/var/lib/docker/overlay2/"); ok {
+		layer, _, _ := strings.Cut(rel, "/")
+		if id := layers[layer]; id != "" {
+			return "Docker 容器: " + id
+		}
+		return "Docker overlay2 层: " + layer
+	}
+	if rel, ok := strings.CutPrefix(name, "/var/lib/containers/storage/overlay-containers/"); ok {
+		id, _, _ := strings.Cut(rel, "/")
+		return "containers/storage 容器: " + id
+	}
+	if strings.HasPrefix(name, "/var/lib/containerd/") {
+		return "containerd 数据目录（未确定容器）"
+	}
+	if strings.HasPrefix(name, "/var/lib/containers/") {
+		return "containers/storage 数据目录（未确定容器）"
+	}
+	return ""
 }
 
 func hostContainerPersistenceRisk(line string) (r riskAccumulator) {
