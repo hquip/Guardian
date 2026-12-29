@@ -177,6 +177,22 @@ func TestDBPostgres(t *testing.T) {
 	}
 }
 
+func TestDBPostgresAutoConfig(t *testing.T) {
+	dataDir := t.TempDir()
+	config := dbFixture(t, filepath.Join(t.TempDir(), "postgresql.conf"),
+		"data_directory = '"+dataDir+"'\nlisten_addresses = 'localhost'\nshared_preload_libraries = 'unidentified'\n")
+	auto := dbFixture(t, filepath.Join(dataDir, "postgresql.auto.conf"), "listen_addresses = '*'\nshared_preload_libraries = ''\n")
+	items, statuses := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgFiles([]string{config}, nil, nil)
+	})
+	dbAssertState(t, statuses, config, SourceRead)
+	dbAssertState(t, statuses, auto, SourceRead)
+	dbAssertFindings(t, items, "监听全部地址")
+	if len(items) != 1 || items[0].Location != auto {
+		t.Fatalf("automatic settings did not override the base file: %+v", items)
+	}
+}
+
 func TestDBMongo(t *testing.T) {
 	dir := t.TempDir()
 	config := dbFixture(t, filepath.Join(dir, "mongod.conf"), "net:\n  bindIp: \"127.0.0.1,::\"\nsystemLog:\n  path: custom.log\n")

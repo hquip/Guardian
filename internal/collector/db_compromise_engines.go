@@ -117,6 +117,22 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 		dir := cfg["data_directory"]
 		if dir == "" {
 			dir = filepath.Dir(path)
+		} else {
+			dir = dbLogPath(filepath.Dir(path), dir)
+		}
+		autoPath := filepath.Join(dir, "postgresql.auto.conf")
+		var auto map[string]string
+		if content, ok := d.read(autoPath, dbConfigLimit, false); ok {
+			auto = dbKeyValues(content, false)
+			for key, value := range auto {
+				cfg[key] = value
+			}
+		}
+		sourceFor := func(key string) string {
+			if _, ok := auto[key]; ok {
+				return autoPath
+			}
+			return path
 		}
 		if value := cfg["hba_file"]; value != "" {
 			hbas = append(hbas, dbLogPath(dir, value))
@@ -125,18 +141,18 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			logs = append(logs, filepath.Join(dbLogPath(dir, value), "*.log"), filepath.Join(dbLogPath(dir, value), "*.csv"))
 		}
 		if dbWildcard(cfg["listen_addresses"]) {
-			d.finding(path, "监听全部地址", "listen_addresses 允许监听全部网络接口", 30)
+			d.finding(sourceFor("listen_addresses"), "监听全部地址", "listen_addresses 允许监听全部网络接口", 30)
 		}
 		for _, library := range strings.Split(cfg["shared_preload_libraries"], ",") {
 			name := strings.Trim(strings.TrimSpace(library), `"'`)
 			if name != "" && !containsDBValue(strings.Fields("auto_explain pg_stat_statements pg_cron pg_hint_plan pg_prewarm pgaudit timescaledb citus"), name) {
-				d.finding(path, "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
+				d.finding(sourceFor("shared_preload_libraries"), "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
 				break
 			}
 		}
 		for _, key := range []string{"archive_command", "restore_command"} {
 			if pgSuspiciousCommand.MatchString(cfg[key]) {
-				d.finding(path, "异常 "+key, "归档或恢复命令包含脚本执行、联网或临时目录特征", 45)
+				d.finding(sourceFor(key), "异常 "+key, "归档或恢复命令包含脚本执行、联网或临时目录特征", 45)
 			}
 		}
 	}
