@@ -242,6 +242,8 @@ func Annotate(res *collector.ScanResult, s Set) int {
 		c := &res.CmdHistory[i]
 		if kw := matchText(s, c.Command); kw != "" {
 			mark(&c.RiskLevel, &c.RiskScore, &c.RiskReasons, kw)
+		} else if matchHiddenCommand(s, c.HiddenCommandContains) {
+			mark(&c.RiskLevel, &c.RiskScore, &c.RiskReasons, "已隐藏的命令内容")
 		}
 	}
 
@@ -316,7 +318,7 @@ func ApplyWhitelist(res *collector.ScanResult, wl Set) int {
 	}
 	for i := range res.CmdHistory {
 		c := &res.CmdHistory[i]
-		if matchText(wl, c.Command) != "" {
+		if matchText(wl, c.Command) != "" || matchHiddenCommand(wl, c.HiddenCommandContains) {
 			clear(&c.RiskLevel, &c.RiskScore, &c.RiskReasons)
 		}
 	}
@@ -329,6 +331,25 @@ func ApplyWhitelist(res *collector.ScanResult, wl Set) int {
 	collector.Resummarize(res)
 	res.Timeline = collector.BuildTimeline(res)
 	return n
+}
+
+func matchHiddenCommand(s Set, contains func(string) bool) bool {
+	for ip := range s.IPs {
+		if contains(ip) {
+			return true
+		}
+	}
+	for domain := range s.Domains {
+		if contains(domain) {
+			return true
+		}
+	}
+	for _, kw := range s.Keywords {
+		if contains(kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchText 在文本里匹配 IP / 域名 / 关键词（子串，大小写不敏感），返回首个命中描述。

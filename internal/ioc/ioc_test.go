@@ -1,6 +1,23 @@
 package ioc
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestMatchHiddenCommand(t *testing.T) {
+	for _, indicator := range []string{"203.0.113.9", "ioc.example", "approved-probe"} {
+		contains := func(token string) bool {
+			return strings.Contains("approved-probe curl http://169.254.169.254/ --proxy http://ioc.example:80 # 203.0.113.9", token)
+		}
+		if !matchHiddenCommand(Parse(indicator), contains) {
+			t.Errorf("missed hidden indicator %q", indicator)
+		}
+		if matchHiddenCommand(Set{}, contains) || matchHiddenCommand(Parse("missing.example"), contains) {
+			t.Fatal("unexpected hidden match")
+		}
+	}
+}
 
 // Clone 必须是深拷贝：这是 Web 端 copy-on-write 的前提。若 Clone 只是浅拷贝，
 // 对副本 Merge 会写穿到正在被扫描 goroutine 读取的那批 map，导致 fatal error。

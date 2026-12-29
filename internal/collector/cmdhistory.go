@@ -166,6 +166,11 @@ func CollectCmdHistory() []CmdHistoryItem {
 	return collectCmdHistory(cmdHistoryPaths())
 }
 
+// HiddenCommandContains reports a match without exposing the redacted command.
+func (c CmdHistoryItem) HiddenCommandContains(indicator string) bool {
+	return c.matchHiddenCommand != nil && indicator != "" && c.matchHiddenCommand(strings.ToLower(indicator))
+}
+
 func collectCmdHistory(paths []string) []CmdHistoryItem {
 	src := SourceFor(DimCmdHistory, "命令历史")
 	var out []CmdHistoryItem
@@ -226,15 +231,22 @@ collect:
 				continue
 			}
 			seen[key] = true
+			command := redactCloudMetadataCommand(line)
+			var matchHidden func(string) bool
+			if command != line {
+				hidden := strings.ToLower(line)
+				matchHidden = func(indicator string) bool { return strings.Contains(hidden, indicator) }
+			}
 			out = append(out, CmdHistoryItem{
-				User:        user,
-				Shell:       shell,
-				Command:     redactCloudMetadataCommand(line),
-				Source:      fp,
-				Time:        ts,
-				RiskLevel:   levelFromScore(score),
-				RiskScore:   score,
-				RiskReasons: reasons,
+				User:               user,
+				Shell:              shell,
+				Command:            command,
+				matchHiddenCommand: matchHidden,
+				Source:             fp,
+				Time:               ts,
+				RiskLevel:          levelFromScore(score),
+				RiskScore:          score,
+				RiskReasons:        reasons,
 			})
 			if len(out) >= cmdHistMaxItems {
 				hitItemLimit = true
