@@ -122,6 +122,7 @@ func (d *devopsCheck) zabbix(configs, logs []string) {
 }
 
 func (d *devopsCheck) zabbixIncludes(pattern string) []string {
+	wildcard := strings.ContainsAny(pattern, "*?[")
 	var out []string
 	for _, path := range d.paths(pattern) {
 		resolved, ok := d.resolve(path)
@@ -133,9 +134,9 @@ func (d *devopsCheck) zabbixIncludes(pattern string) []string {
 			d.fileError(path, err)
 			continue
 		}
-		if !st.IsDir() {
+		if st.Mode().IsRegular() || (!wildcard && !st.IsDir()) {
 			out = append(out, path)
-		} else {
+		} else if st.IsDir() && !wildcard {
 			for _, entry := range d.entries(path) {
 				if entry.Type().IsRegular() {
 					out = append(out, filepath.Join(path, entry.Name()))

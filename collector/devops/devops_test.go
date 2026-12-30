@@ -287,6 +287,26 @@ func TestZabbixReadsIncludeDirectory(t *testing.T) {
 	}
 }
 
+func TestZabbixIncludeWildcardSkipsMatchingDirectories(t *testing.T) {
+	root := t.TempDir()
+	pattern := filepath.Join(root, "custom", "*.conf")
+	path := putFile(t, root, "zabbix_agentd.conf", "Include="+pattern+"\n", 0600)
+	included := putFile(t, root, "custom/rules.conf", "AllowRoot=1\n", 0600)
+	putFile(t, root, "custom/ignored.conf/nested.conf", "EnableRemoteCommands=1\n", 0600)
+	tracker := model.NewSourceTracker()
+	d := devopsCheck{src: tracker.Scope(model.DimPersistence, Part), platform: "Zabbix"}
+	d.zabbix([]string{path}, nil)
+	expectFindings(t, d.items, map[string]model.RiskLevel{"Zabbix 允许以 root 运行": model.RiskMedium})
+	if len(d.items) == 1 && d.items[0].Location != included {
+		t.Errorf("got %q, want included config %q", d.items[0].Location, included)
+	}
+	for _, status := range tracker.List() {
+		if status.Incomplete() {
+			t.Errorf("unexpected source status: %+v", status)
+		}
+	}
+}
+
 func TestJavaPropertiesSeparators(t *testing.T) {
 	got := properties(" # comment\n! comment\r\nequals=one\ncolon:two\nspace three\n\ttab\tfour\nform\ffive\nspaced \t: six\nencoded: abc==\nempty\n")
 	want := map[string]string{
