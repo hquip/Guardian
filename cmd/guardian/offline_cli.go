@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"guardian/assets"
 	"guardian/collector/memshell"
@@ -163,19 +164,23 @@ func protectOfflineInputs(output string, opts scan.OfflineOptions) error {
 			return conflict
 		}
 		if inInfo.IsDir() {
+			if relative, err := filepath.Rel(inPath, outPath); err == nil &&
+				relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
+				return conflict
+			}
 			dir, err := filepath.EvalSymlinks(input)
 			if err != nil {
 				return err
 			}
 			err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 				if err != nil || !entry.Type().IsRegular() {
-					return err
+					return nil
 				}
 				info, err := entry.Info()
 				if err == nil && os.SameFile(info, outInfo) {
 					return conflict
 				}
-				return err
+				return nil
 			})
 			if err != nil {
 				return err

@@ -78,6 +78,43 @@ func TestOfflineCLIRefusesEvidenceOverwrite(t *testing.T) {
 	})
 }
 
+func TestOfflineCLIExportWithUnreadableSubdirectory(t *testing.T) {
+	dir := t.TempDir()
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blocked, 0700) })
+	if _, err := os.ReadDir(blocked); !os.IsPermission(err) {
+		t.Skip("runner can read the restricted directory")
+	}
+	input := filepath.Join(dir, "corrupt.evtx")
+	if err := os.WriteFile(input, []byte("corrupt EVTX"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(out, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runOfflineCLI(&bytes.Buffer{}, scan.OfflineOptions{EVTXPath: dir}, "", "", "", offlineOutput{out: out}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report model.ScanResult
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.IncompleteSources()) != 2 {
+		t.Fatalf("expected both walk and file read gaps, got %+v", report.Sources)
+	}
+}
+
 func TestOfflineCLIOutputs(t *testing.T) {
 	dir := t.TempDir()
 	put := func(name, data string) string {
