@@ -175,7 +175,7 @@ func panOSText(line string) fields {
 	if len(first) != 5 {
 		return nil
 	}
-	switch first[3] {
+	switch strings.ToUpper(strings.Trim(first[3], "\"")) {
 	case "THREAT", "TRAFFIC", "GLOBALPROTECT":
 	default:
 		return nil

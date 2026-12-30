@@ -82,6 +82,39 @@ func TestProductLogShapes(t *testing.T) {
 	}
 }
 
+func TestQuotedPANOSText(t *testing.T) {
+	row := make([]string, 36)
+	row[0], row[6], row[7], row[8] = "\"1\"", "\"2026/12/30 17:26:29\"", "\"203.0.113.2\"", "\"10.0.0.1\""
+	for _, tc := range []struct{ ext, kind, action, port, severity, want string }{
+		{".log", "THREAT", "alert", "443", "high", "防火墙高危威胁告警"},
+		{".txt", "TRAFFIC", "allow", "3389", "", "公网入站访问高风险管理端口"},
+		{".log", "TRAFFIC", "allow", "443", "", ""},
+		{".txt", "UNKNOWN", "allow", "3389", "", ""},
+	} {
+		t.Run(tc.kind+"/"+tc.port, func(t *testing.T) {
+			row[3], row[25], row[30], row[34] = fmt.Sprintf("%q", tc.kind), tc.port, tc.action, tc.severity
+			path := writeLog(t, t.TempDir(), "panos"+tc.ext, strings.Join(row, ","))
+			out := CollectPerimeter(path, 0)
+			if tc.kind == "UNKNOWN" {
+				if len(out) != 0 {
+					t.Fatalf("unexpected events for unknown record type: %+v", out)
+				}
+				return
+			}
+			var found bool
+			for _, e := range out {
+				found = found || e.Category == tc.want
+				if tc.want == "" && e.RiskLevel == model.RiskHigh {
+					t.Fatalf("unexpected High for benign traffic: %+v", e)
+				}
+			}
+			if len(out) == 0 || tc.want != "" && !found {
+				t.Fatalf("missing parsed record or category %q: %+v", tc.want, out)
+			}
+		})
+	}
+}
+
 func TestCEFReceiptTime(t *testing.T) {
 	for rt, want := range map[string]string{"Jan 02 2026 15:04:05": "2026-01-02T15:04:05Z", "not a timestamp": "2026-01-03T08:09:10Z"} {
 		path := writeLog(t, t.TempDir(), "cef.log", "<165>1 2026-01-03T08:09:10Z host waf - - - CEF:0|Example|WAF|1|1|Attack matched|8|act=log src=203.0.113.2 rt="+rt)
