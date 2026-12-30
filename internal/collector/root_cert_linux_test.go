@@ -39,9 +39,11 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 	writeLinuxGapFixture(t, root, "local/invalid.crt", "-----BEGIN CERTIFICATE-----\neA==\n-----END CERTIFICATE-----\n")
 	writeLinuxGapFixture(t, root, "bundle.pem", stock+untrusted+untrusted)
 	writeLinuxGapFixture(t, root, "stock.pem", stock)
-	writeLinuxGapFixture(t, root, "hashed/abcdef01.0", untrusted)
-	writeLinuxGapFixture(t, root, "hashed/abcdef02.0", untrusted)
+	writeLinuxGapFixture(t, root, "hashed/abcdef01.1", untrusted)
+	writeLinuxGapFixture(t, root, "hashed/abcdef02.2", untrusted)
 	writeLinuxGapFixture(t, root, "hashed/ignored.pem", "invalid")
+	writeLinuxGapFixture(t, root, "hashed/ignored.0", "invalid")
+	writeLinuxGapFixture(t, root, "hashed/abcdef05.r0", "invalid")
 	if err := os.Symlink("../refs/stock.crt", filepath.Join(root, "hashed", "abcdef03.0")); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +78,9 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 	dbAssertState(t, tracker.List(), filepath.Join(root, "missing"), SourceNotFound)
 	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed", "abcdef03.0"), SourceRead)
 	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed", "abcdef04.0"), SourceNotFound)
+	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed", "abcdef01.1"), SourceRead)
+	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed", "abcdef02.2"), SourceRead)
+	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed"), SourceRead)
 	paths.localDirs = nil
 	tracker = NewSourceTracker()
 	src = tracker.Scope(DimPersistence, rootCertCategory)

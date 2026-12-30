@@ -41,7 +41,7 @@ func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFil
 		}
 	}
 	for _, dir := range paths.referenceDirs {
-		if !walkRootCerts(dir, src, "", addReference) {
+		if !walkRootCerts(dir, src, false, addReference) {
 			incomplete = true
 		}
 	}
@@ -88,11 +88,11 @@ func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFil
 		check(path, false, make(map[[sha256.Size]byte]bool))
 	}
 	for _, dir := range paths.localDirs {
-		walkRootCerts(dir, src, "", func(path string) { check(path, true, make(map[[sha256.Size]byte]bool)) })
+		walkRootCerts(dir, src, false, func(path string) { check(path, true, make(map[[sha256.Size]byte]bool)) })
 	}
 	for _, dir := range paths.hashedDirs {
 		seen := make(map[[sha256.Size]byte]bool)
-		walkRootCerts(dir, src, ".0", func(path string) { check(path, false, seen) })
+		walkRootCerts(dir, src, true, func(path string) { check(path, false, seen) })
 	}
 	return out
 }
@@ -116,7 +116,12 @@ func readRootCerts(path string, src SourceScope, reference bool) ([]rootCert, bo
 	return certs, true
 }
 
-func walkRootCerts(dir string, src SourceScope, suffix string, visit func(string)) bool {
+func isOpenSSLHashedCert(name string) bool {
+	hash, index, ok := strings.Cut(name, ".")
+	return ok && len(hash) == 8 && hexString(hash) && index != "" && strings.Trim(index, "0123456789") == ""
+}
+
+func walkRootCerts(dir string, src SourceScope, hashed bool, visit func(string)) bool {
 	visited, count := 0, 0
 	missing, denied, limited := false, false, false
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -133,11 +138,11 @@ func walkRootCerts(dir string, src SourceScope, suffix string, visit func(string
 			limited = true
 			return filepath.SkipAll
 		}
-		if d.IsDir() && path != dir && suffix != "" {
+		if d.IsDir() && path != dir && hashed {
 			return filepath.SkipDir
 		}
 		ext := strings.ToLower(filepath.Ext(path))
-		if !d.IsDir() && (suffix != "" && ext == suffix || suffix == "" && (ext == ".crt" || ext == ".pem")) {
+		if !d.IsDir() && (hashed && isOpenSSLHashedCert(d.Name()) || !hashed && (ext == ".crt" || ext == ".pem")) {
 			count++
 			visit(path)
 		}
