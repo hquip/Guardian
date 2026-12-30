@@ -115,7 +115,7 @@ func CollectMemRuleHitsScoped(procs []model.ProcessInfo, rules []ScanRule, scope
 			fams = append(fams, r)
 			standard = standard || r.standard != nil
 		} else if r.standard != nil {
-			scope.Record(r.standard.Source+" ["+r.Name+"]", model.SourceUnsupported, 0, "rule needs file context or matches that cannot be evaluated across memory chunks")
+			scope.Record(r.standard.Source+" ["+r.Name+"]", model.SourceUnsupported, 0, "not evaluated in memory: rule needs file context or its matches cannot be evaluated reliably across memory chunks")
 		}
 	}
 	if len(fams) == 0 {

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"guardian/model"
+	"guardian/rules"
 )
 
 // forProcMemChunks 解析 /proc/<pid>/maps + 读 /proc/<pid>/mem，分块回调 fn(chunk, 是否匿名内存)。
@@ -32,7 +33,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 	maxScan := memScanLimitBytes()
 	const (
 		maxRegion = uint64(128) * 1024 * 1024
-		overlap   = uint64(64)
+		overlap   = uint64(rules.YARAMemoryOverlap)
 	)
 	var scanned int64
 	var lastErr error

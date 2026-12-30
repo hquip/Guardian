@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"guardian/model"
+	"guardian/rules"
 )
 
 // 额外内存保护常量。
@@ -34,8 +35,8 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 	buf := make([]byte, 4*1024*1024) // 4MB 分块
 	maxScan := memScanLimitBytes()
 	const (
-		maxRegion = uintptr(128) * 1024 * 1024 // 单内存区最多扫 128MB
-		overlap   = uintptr(64)                // 块间重叠，避免签名跨块漏匹配
+		maxRegion = uintptr(128) * 1024 * 1024       // 单内存区最多扫 128MB
+		overlap   = uintptr(rules.YARAMemoryOverlap) // 块间重叠，避免签名跨块漏匹配
 	)
 	var mbi memoryBasicInformation
 	var addr uintptr

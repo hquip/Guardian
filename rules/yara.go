@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 )
+
+const YARAMemoryOverlap = 64
 
 type YARA struct {
 	Name, Source string
@@ -354,6 +357,10 @@ func (p *yaraParser) pattern() (s yaraPattern, err error) {
 		if err != nil || s.re.MatchString("") {
 			return s, fmt.Errorf("%s: unsupported or empty-matching regex: %v", s.name, err)
 		}
+		if s.memory {
+			expr, err := syntax.Parse(body, syntax.Perl)
+			s.memory = err == nil && yaraRegexWidth(expr) <= YARAMemoryOverlap+1
+		}
 	} else {
 		s.ascii = s.ascii || !s.wide
 		if s.nocase {
@@ -367,8 +374,39 @@ func (p *yaraParser) pattern() (s yaraPattern, err error) {
 				s.wideLiteral[2*i] = b
 			}
 		}
+		s.memory = s.memory && max(len(s.literal), len(s.wideLiteral)) <= YARAMemoryOverlap+1
 	}
 	return s, nil
+}
+
+func yaraRegexWidth(expr *syntax.Regexp) int {
+	const tooWide = YARAMemoryOverlap + 2
+	switch expr.Op {
+	case syntax.OpLiteral:
+		return min(len(expr.Rune), tooWide)
+	case syntax.OpCharClass, syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return 1
+	case syntax.OpEmptyMatch, syntax.OpNoMatch:
+		return 0
+	case syntax.OpCapture, syntax.OpQuest:
+		return yaraRegexWidth(expr.Sub[0])
+	case syntax.OpRepeat:
+		if expr.Max >= 0 {
+			return min(expr.Max*yaraRegexWidth(expr.Sub[0]), tooWide)
+		}
+	case syntax.OpConcat, syntax.OpAlternate:
+		width := 0
+		for _, sub := range expr.Sub {
+			n := yaraRegexWidth(sub)
+			if expr.Op == syntax.OpConcat {
+				width = min(width+n, tooWide)
+			} else {
+				width = max(width, n)
+			}
+		}
+		return width
+	}
+	return tooWide
 }
 
 func (p *yaraParser) hex(group bool) (string, error) {

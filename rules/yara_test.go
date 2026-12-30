@@ -1,9 +1,45 @@
 package rules
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
+
+func TestYARAMemoryChunkWidth(t *testing.T) {
+	for _, tc := range []struct {
+		pattern   string
+		match     string
+		supported bool
+	}{
+		{fmt.Sprintf("%q", "A"+strings.Repeat("x", 63)+"B"), "A" + strings.Repeat("x", 63) + "B", true},
+		{fmt.Sprintf("%q", "A"+strings.Repeat("x", 64)+"B"), "A" + strings.Repeat("x", 64) + "B", false},
+		{`"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh" wide`, "", false},
+		{`{ 41 [0-63] 42 }`, "A" + strings.Repeat("x", 63) + "B", true},
+		{`{ 41 [0-64] 42 }`, "A" + strings.Repeat("x", 64) + "B", false},
+		{`/A.{63}B/`, "A" + strings.Repeat("x", 63) + "B", true},
+		{`/A.*B/`, "A" + strings.Repeat("x", 64) + "B", false},
+	} {
+		t.Run(tc.pattern, func(t *testing.T) {
+			r, skipped := ParseYARA("fixture.yar", []byte("rule test { strings: $a = "+tc.pattern+" condition: $a }"))
+			if len(r) != 1 || len(skipped) != 0 || r[0].MemorySupported() != tc.supported {
+				t.Fatalf("want memory support %v: rules=%v skipped=%v", tc.supported, r, skipped)
+			}
+			if tc.match == "" {
+				return
+			}
+			if matched, _ := r[0].Match([]byte(tc.match)); !matched {
+				t.Fatal("file match was lost")
+			}
+			m := r[0].NewMemory()
+			m.Feed([]byte(tc.match[:len(tc.match)-1]))
+			m.Feed([]byte(tc.match[len(tc.match)-1-YARAMemoryOverlap:]))
+			if matched, _ := m.Result(); matched != tc.supported {
+				t.Fatalf("memory matched=%v, want %v", matched, tc.supported)
+			}
+		})
+	}
+}
 
 func TestYARAStandard(t *testing.T) {
 	input := "/* comment */ rule sample : test {\n" +
