@@ -963,7 +963,7 @@ func TestDBPostgresHBALoopbackTrust(t *testing.T) {
 	}{
 		{"127.0.0.1/32", false}, {"127.0.0.0/8", false}, {"127.12.5.1 255.0.0.0", false},
 		{"::1/128", false}, {"::1 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
-		{"localhost", false}, {`"localhost"`, false},
+		{"localhost", true}, {`"localhost"`, true},
 		{"127.0.0.1/7", true}, {"127.1.2.3 254.0.0.0", true}, {"::1/127", true},
 		{"all", true}, {"0.0.0.0/0", true}, {"::/0", true}, {"192.0.2.0/24", true}, {"10.0.0.0/8", true},
 	} {

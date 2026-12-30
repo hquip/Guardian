@@ -358,7 +358,7 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 		address, method := fields[3], fields[4]
 		network, err := netip.ParsePrefix(address)
 		open := address == "all" || err == nil && network.Bits() == 0
-		loopback := strings.EqualFold(strings.Trim(address, `"`), "localhost") || err == nil && pgLoopbackPrefix(network)
+		loopback := err == nil && pgLoopbackPrefix(network)
 		if len(fields) >= 6 {
 			ip, ipErr := netip.ParseAddr(address)
 			if mask, maskErr := netip.ParseAddr(fields[4]); ipErr == nil && maskErr == nil {
