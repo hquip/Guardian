@@ -574,6 +574,7 @@ func parseTongWebAccess(line string) (webHit, bool) {
 }
 
 var domesticAgent = regexp.MustCompile(`(?i)-(?:javaagent|agentpath):\s*(?:"([^"]+)"|'([^']+)'|([^\s"';<>|]+))`)
+var domesticXMLComment = regexp.MustCompile(`(?s)<!--.*?(?:-->|$)`)
 var domesticStartupCommand = regexp.MustCompile(`(?i)\b(?:curl|wget|invoke-webrequest)\b[^|\r\n]*\|\s*(?:[\w/.-]+/)?(?:ba)?sh\b|\b(?:nohup\s+)?/(?:var/)?tmp/[^\s]+\.(?:sh|py)\b|/dev/shm/[^\s]+\.(?:sh|py)\b|\bpowershell(?:\.exe)?\s+[^\r\n]*-(?:enc|encodedcommand)\b`)
 
 func domesticRiskyPath(value string) bool {
@@ -587,6 +588,9 @@ func domesticRiskyPath(value string) bool {
 }
 
 func (r *middlewareReader) parseDomesticStartup(c middlewareConfig, data []byte) error {
+	if filepath.Base(c.path) == "server.config" {
+		data = domesticXMLComment.ReplaceAll(data, []byte(" "))
+	}
 	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	sc.Buffer(make([]byte, 4096), middlewareConfigSize+1)
 	for sc.Scan() {

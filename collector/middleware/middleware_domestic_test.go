@@ -228,6 +228,22 @@ func TestDomesticDisabledAutodeploymentStillInspectsWARs(t *testing.T) {
 	}
 }
 
+func TestBESStartupIgnoresXMLComments(t *testing.T) {
+	root := t.TempDir()
+	config := middlewareFixture(t, root, "conf/server.config", `<bes-server>
+		<!--
+		<jvm-options>-javaagent:/tmp/ignored.jar</jvm-options>
+		--> <jvm-options>-agentpath:/dev/shm/fixture.so</jvm-options>
+	</bes-server>`)
+	items := auditMiddleware(discoverMiddleware([]middlewareConfig{{kind: "bes", path: config}}, model.SourceScope{}))
+	domesticAssertFinding(t, items, config, "可疑 JVM 代理", model.RiskHigh)
+	for _, item := range items {
+		if item.Command == "-javaagent" {
+			t.Errorf("commented-out agent emitted a finding: %+v", item)
+		}
+	}
+}
+
 func TestDomesticMiddlewareUnreadSources(t *testing.T) {
 	root := t.TempDir()
 	cfg := middlewareFixture(t, root, "conf/tongweb.xml", "<unclosed>")
