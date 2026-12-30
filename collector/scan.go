@@ -9,6 +9,7 @@ import (
 	"github.com/shirou/gopsutil/v3/host"
 
 	"guardian/buildinfo"
+	"guardian/collector/shared"
 )
 
 // ScanOptions 控制本次扫描启用哪些维度（零值表示全部启用）。
@@ -121,8 +122,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	start := time.Now()
 	tr := newTimeoutTracker(opt.partTimeout())
 	st := NewSourceTracker()
-	prevTracker := activeSourceTracker.Swap(st)
-	defer activeSourceTracker.Store(prevTracker)
+	defer shared.BindSourceTracker(st)()
 	resetAbort() // 同一进程里可以连着扫很多次（Web 端），上一次的中断状态不能带进这一次
 
 	// 运行环境自证不受任何 -skip 影响，也不挂在某个维度下：它不是一项可选的检查，

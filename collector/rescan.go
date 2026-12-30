@@ -1,5 +1,7 @@
 package collector
 
+import "guardian/collector/shared"
+
 // 「近 N 天」快速路径：只重采按天数过滤的那几个维度，其余沿用上一次完整扫描的结果。
 //
 // 放在 collector 而不是留在 Web 层，是因为它需要的东西全在这个包里且都不导出：runPart
@@ -68,8 +70,7 @@ var rescanSrc = rescanFuncs{
 func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 	tr := newTimeoutTracker(opt.partTimeout())
 	st := NewSourceTracker()
-	prevTracker := activeSourceTracker.Swap(st)
-	defer activeSourceTracker.Store(prevTracker)
+	defer shared.BindSourceTracker(st)()
 	// 与 ScanAllWith 开头同一句，理由也一样：中断通道一旦 close 就一直是 close 状态。
 	// 不重置的话，用户中断过一次之后，后面每一次拖动天数滑块都会立刻「全部片段因中断
 	// 未执行」，并产出一份格式完好、三个维度全空的结果覆盖掉原来那份好的。

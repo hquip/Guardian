@@ -1,4 +1,4 @@
-package collector
+package model
 
 import (
 	"errors"
@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // 采集维度名常量，与 coverageDims、platgap.go 及各采集器保持同一份出处。
@@ -168,6 +167,15 @@ type SourceScope struct {
 	part    string
 }
 
+// WithPart 返回绑定到同一追踪器和维度、但使用指定片段名的作用域。
+func (s SourceScope) WithPart(part string) SourceScope {
+	s.part = part
+	return s
+}
+
+// RecordedSources 返回同一追踪器的全部记录的副本。
+func (s SourceScope) RecordedSources() []SourceStatus { return s.tracker.List() }
+
 func (s SourceScope) Record(source string, status SourceState, count int, detail string) {
 	s.tracker.Record(SourceStatus{
 		Dimension: s.dim,
@@ -229,27 +237,6 @@ func ClassifyFileErr(err error) (SourceState, bool) {
 		return SourceNotFound, true
 	}
 	return "", false
-}
-
-// activeSourceTracker 指向当前正在运行的扫描（ScanAllWith / RescanTimelineDims）所持有的追踪器。
-var activeSourceTracker atomic.Pointer[SourceTracker]
-
-// SourceFor 返回绑定到当前激活扫描的 SourceScope；在扫描外调用时为空操作作用域。
-func SourceFor(dim, part string) SourceScope {
-	return SourceScope{tracker: activeSourceTracker.Load(), dim: dim, part: part}
-}
-
-// RecordSource 直接向当前激活的扫描上报一条采集源状态；在扫描外调用为空操作。
-func RecordSource(s SourceStatus) {
-	activeSourceTracker.Load().Record(s)
-}
-
-// WithSourceTracker 在 fn 执行期间将 t 绑定为激活追踪器，并在返回时恢复原值。
-// 供 ScanAllWith、RescanTimelineDims 及单元测试使用。
-func WithSourceTracker(t *SourceTracker, fn func()) {
-	prev := activeSourceTracker.Swap(t)
-	defer activeSourceTracker.Store(prev)
-	fn()
 }
 
 // IncompleteSources 返回本次扫描中所有未完整读取的采集源。
@@ -346,11 +333,11 @@ func sourcesByDim(sources []SourceStatus) map[string][]SourceStatus {
 	return m
 }
 
-// mergeSourceGapNote 把该维度下未完整读取的采集源摘要并入覆盖清单说明。
+// MergeSourceGapNote 把该维度下未完整读取的采集源摘要并入覆盖清单说明。
 //
 // 只摘要读取盲区：正常「已读」与「未发现」在明细表里可见，
 // 不需要把覆盖清单的 Note 栏撑爆。
-func mergeSourceGapNote(base string, sources []SourceStatus) (string, int) {
+func MergeSourceGapNote(base string, sources []SourceStatus) (string, int) {
 	var incomplete []SourceStatus
 	for _, s := range sources {
 		if s.Incomplete() {
@@ -378,23 +365,4 @@ func mergeSourceGapNote(base string, sources []SourceStatus) (string, int) {
 		return n, len(incomplete)
 	}
 	return n + "。" + base, len(incomplete)
-}
-
-// mergeRescanSources 用新一轮快速重采的来源状态替换被重采维度的旧记录，其余维度原样保留。
-func mergeRescanSources(old, fresh []SourceStatus, dims []string) []SourceStatus {
-	drop := make(map[string]bool, len(dims))
-	for _, d := range dims {
-		drop[d] = true
-	}
-	out := make([]SourceStatus, 0, len(old)+len(fresh))
-	for _, s := range old {
-		if !drop[s.Dimension] {
-			out = append(out, s)
-		}
-	}
-	out = append(out, fresh...)
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }

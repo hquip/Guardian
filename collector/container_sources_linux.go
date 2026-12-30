@@ -31,7 +31,7 @@ type runtimeSources struct {
 func (s runtimeSources) path(p string) string { return filepath.Join(s.root, p) }
 
 func (s runtimeSources) withPart(part string) runtimeSources {
-	s.src.part = part
+	s.src = s.src.WithPart(part)
 	return s
 }
 

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"guardian/model"
 )
 
 func TestScoreWinTaskCoverage(t *testing.T) {
@@ -28,7 +30,7 @@ func TestScoreWinTaskCoverage(t *testing.T) {
 		!strings.Contains(got[1].Detail, "XML 解析失败 1") || got[2].Status != SourceNotFound {
 		t.Fatalf("unexpected task coverage: %#v", got)
 	}
-	if note, gaps := mergeSourceGapNote("", got); gaps != 1 || !strings.Contains(note, "XML 解析失败 1") {
+	if note, gaps := model.MergeSourceGapNote("", got); gaps != 1 || !strings.Contains(note, "XML 解析失败 1") {
 		t.Fatalf("unexpected coverage summary (%d gaps): %q", gaps, note)
 	}
 }

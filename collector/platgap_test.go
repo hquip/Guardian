@@ -4,6 +4,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"guardian/model"
 )
 
 // TestPlatformGapsDeclaredForThisBuild 本平台编译进来的空壳实现必须都有声明。
@@ -40,15 +42,9 @@ func TestPlatformGapsDeclaredForThisBuild(t *testing.T) {
 
 // TestPlatformGapsTargetRealDimensions 声明必须挂在真实维度上，并且带替代手段。
 func TestPlatformGapsTargetRealDimensions(t *testing.T) {
+	cov := buildCoverageFor(runtime.GOOS, ScanOptions{}, &ScanResult{})
 	for _, p := range unsupportedList() {
-		found := false
-		for _, d := range coverageDims {
-			if d.name == p.Dimension {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, ok := findCoverage(cov, p.Dimension); !ok {
 			t.Errorf("声明「%s」挂在维度 %q 上，而覆盖清单里没有这个维度——它永远不会被显示出来",
 				p.Part, p.Dimension)
 		}
@@ -114,7 +110,7 @@ func TestCoverageNoteDeclaresPlatformGap(t *testing.T) {
 // 一万次，Windows 上也不会多出一条 rootkit 检测结果，而那段时间本可以拿去开
 // PCHunter。
 func TestGapNoteDoesNotAdviseRetry(t *testing.T) {
-	n := mergeGapNote("", []UnsupportedPart{{Part: partRootkit, Reason: "需内核态检测"}})
+	n := model.MergeGapNote("", []UnsupportedPart{{Part: partRootkit, Reason: "需内核态检测"}})
 	if !strings.Contains(n, "重扫或调大 -timeout 都不会让它们出现") {
 		t.Errorf("缺口说明没点破「重扫无用」：%s", n)
 	}
@@ -173,10 +169,10 @@ func TestGapNoteSkippedWhenDimensionUnsupported(t *testing.T) {
 //
 // 平台差异是常态，常态不该在报告里占位置——同 timeoutHeadline 对空结果返回空串。
 func TestGapNoteEmptyWhenNoGaps(t *testing.T) {
-	if got := mergeGapNote("原说明", nil); got != "原说明" {
+	if got := model.MergeGapNote("原说明", nil); got != "原说明" {
 		t.Errorf("无缺口时说明被改动了：%q", got)
 	}
-	if got := mergeGapNote("", nil); got != "" {
+	if got := model.MergeGapNote("", nil); got != "" {
 		t.Errorf("无缺口、无原说明时凭空多了一段：%q", got)
 	}
 }

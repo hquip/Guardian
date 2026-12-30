@@ -174,7 +174,7 @@ func rankAndCapTimeline(out []FileTimelineItem, days int) []FileTimelineItem {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
 		}
-		if left, right := max(out[i].evidenceScore, out[i].RiskScore), max(out[j].evidenceScore, out[j].RiskScore); left != right {
+		if left, right := max(out[i].EvidenceScore(), out[i].RiskScore), max(out[j].EvidenceScore(), out[j].RiskScore); left != right {
 			return left > right
 		}
 		return out[i].ModUnix > out[j].ModUnix
@@ -399,7 +399,7 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	clearTimestampAnomaly := epochLike(times.Mod) || times.Mod.After(now.Add(timestompClockSkew)) ||
 		(plausible(times.Mod) && plausible(times.Change) && times.Mod.Sub(times.Change) > timestompInverseGap)
 	if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && item.RiskLevel == RiskHigh && !disguise && !webScript && !minerHit && !clearTimestampAnomaly {
-		item.evidenceScore = item.RiskScore
+		item.SetEvidenceScore(item.RiskScore)
 		item.RiskScore = psRiskHighMin - 1
 		item.RiskLevel = levelFromScore(item.RiskScore)
 	}

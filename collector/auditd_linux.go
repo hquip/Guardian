@@ -476,7 +476,7 @@ func auditLogFindings(events []*auditEvent, scope SourceScope) []EventLogItem {
 				hidden = append(hidden, text)
 			}
 		}
-		it.matchHiddenCommand = hiddenCommandMatcher(hidden...)
+		it.SetHiddenCommandMatcher(hiddenCommandMatcher(hidden...))
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
 	}

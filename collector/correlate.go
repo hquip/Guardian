@@ -16,20 +16,10 @@ const (
 	minBruteFailures  = 5
 )
 
-type loginIdentity struct {
-	ip   netip.Addr
-	user string
-}
-
-type correlationFailure struct {
-	identity               loginIdentity
-	first, qualified, last time.Time
-}
-
 type failureTimes map[loginIdentity][]time.Time
 
 func (f failureTimes) add(id loginIdentity, at time.Time) {
-	if !at.IsZero() && (id.ip.IsValid() || id.user != "") {
+	if !at.IsZero() && (id.IP.IsValid() || id.User != "") {
 		f[id] = append(f[id], at)
 	}
 }
@@ -48,12 +38,12 @@ func (f failureTimes) bursts() []correlationFailure {
 			}
 			if len(out) > 0 {
 				prev := &out[len(out)-1]
-				if prev.identity == id && !at.After(prev.last) && times[end].Sub(prev.first) <= correlationWindow {
-					prev.last = times[end]
+				if prev.Identity == id && !at.After(prev.Last) && times[end].Sub(prev.First) <= correlationWindow {
+					prev.Last = times[end]
 					continue
 				}
 			}
-			out = append(out, correlationFailure{id, at, times[end], times[end]})
+			out = append(out, correlationFailure{Identity: id, First: at, Qualified: times[end], Last: times[end]})
 		}
 	}
 	return out
@@ -80,17 +70,17 @@ func eventLoginIdentity(detail string) loginIdentity {
 	var id loginIdentity
 	if m := sshIdentity.FindStringSubmatch(detail); m != nil {
 		if m[1] != "" {
-			return loginIdentity{correlationIP(m[2]), m[1]}
+			return loginIdentity{IP: correlationIP(m[2]), User: m[1]}
 		}
-		return loginIdentity{correlationIP(m[4]), m[3]}
+		return loginIdentity{IP: correlationIP(m[4]), User: m[3]}
 	}
 	detail = strings.TrimSpace(detail)
 	if user, rest, ok := strings.Cut(detail, " @ "); ok {
 		fields := strings.Fields(rest)
 		if len(fields) > 0 {
-			id.ip = correlationIP(fields[0])
+			id.IP = correlationIP(fields[0])
 		}
-		id.user = user
+		id.User = user
 		return id
 	}
 	for _, match := range correlationField.FindAllStringSubmatch(detail, -1) {
@@ -99,19 +89,19 @@ func eventLoginIdentity(detail string) loginIdentity {
 		switch strings.ToLower(key) {
 		case "addr", "rhost", "ip":
 			if ip := correlationIP(value); ip.IsValid() {
-				id.ip = ip
+				id.IP = ip
 			}
 		case "actor", "acct", "ruser", "user", "name":
-			if value != "" && value != "?" && (id.user == "" || key == "actor") {
-				id.user = value
+			if value != "" && value != "?" && (id.User == "" || key == "actor") {
+				id.User = value
 			}
 		}
 	}
 	fields := strings.Fields(detail)
-	if !id.ip.IsValid() && len(fields) > 0 {
-		id.ip = correlationIP(fields[0])
-		if id.ip.IsValid() && id.user == "" && len(fields) > 1 && fields[1] != "失败" && fields[1] != "成功登录" {
-			id.user = fields[1]
+	if !id.IP.IsValid() && len(fields) > 0 {
+		id.IP = correlationIP(fields[0])
+		if id.IP.IsValid() && id.User == "" && len(fields) > 1 && fields[1] != "失败" && fields[1] != "成功登录" {
+			id.User = fields[1]
 		}
 	}
 	return id
@@ -134,13 +124,13 @@ func correlationTime(event EventLogItem) time.Time {
 	return time.Time{}
 }
 
-func (b correlationFailure) inWindow(at time.Time) bool {
-	return !at.IsZero() && !at.Before(b.qualified) && at.Sub(b.last) <= correlationWindow
+func failureInWindow(b correlationFailure, at time.Time) bool {
+	return !at.IsZero() && !at.Before(b.Qualified) && at.Sub(b.Last) <= correlationWindow
 }
 
-func (b correlationFailure) matches(id loginIdentity, at time.Time) bool {
-	return b.inWindow(at) && b.identity.ip.IsValid() && id.ip.IsValid() && b.identity.ip == id.ip &&
-		(b.identity.user == "" || id.user == "" || b.identity.user == id.user)
+func failureMatches(b correlationFailure, id loginIdentity, at time.Time) bool {
+	return failureInWindow(b, at) && b.Identity.IP.IsValid() && id.IP.IsValid() && b.Identity.IP == id.IP &&
+		(b.Identity.User == "" || id.User == "" || b.Identity.User == id.User)
 }
 
 type creationIdentity struct {
@@ -208,23 +198,23 @@ func (a creationAttribution) String() string {
 
 func (c creationIdentity) compare(id loginIdentity, accountUIDs map[string]string) (creationAttribution, bool) {
 	var a creationAttribution
-	if c.ip.IsValid() && id.ip.IsValid() {
-		if c.ip != id.ip {
+	if c.ip.IsValid() && id.IP.IsValid() {
+		if c.ip != id.IP {
 			return a, false
 		}
 		a.ip = c.ip.String()
 	}
-	if c.actor != "" && id.user != "" {
-		if c.actor != id.user {
+	if c.actor != "" && id.User != "" {
+		if c.actor != id.User {
 			return a, false
 		}
 		a.actor = c.actor
 	}
-	if uid := accountUIDs[id.user]; c.auid != "" && uid != "" {
+	if uid := accountUIDs[id.User]; c.auid != "" && uid != "" {
 		if c.auid != uid {
 			return a, false
 		}
-		a.actor = id.user
+		a.actor = id.User
 	}
 	return a, true
 }
@@ -332,14 +322,14 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	var out []EventLogItem
 	var brute []correlationFailure
 	for _, e := range r.EventLogs {
-		if e.loginFailures != nil {
-			brute = append(brute, e.loginFailures...)
+		if e.LoginFailures != nil {
+			brute = append(brute, e.LoginFailures...)
 			continue
 		}
 		if e.Channel == "btmp" || ((e.Channel == "auth.log" || e.Channel == "journald") && strings.Contains(e.Category, "爆破")) {
 			id, at := eventLoginIdentity(e.Detail), correlationTime(e)
-			if !at.IsZero() && (id.ip.IsValid() || id.user != "") {
-				brute = append(brute, correlationFailure{id, at, at, at})
+			if !at.IsZero() && (id.IP.IsValid() || id.User != "") {
+				brute = append(brute, correlationFailure{Identity: id, First: at, Qualified: at, Last: at})
 			}
 		}
 	}
@@ -369,10 +359,10 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		best := -1
 		var attribution creationAttribution
 		for _, attempt := range brute {
-			if !attempt.inWindow(creation.at) {
+			if !failureInWindow(attempt, creation.at) {
 				continue
 			}
-			if a, ok := creation.id.compare(attempt.identity, accountUIDs); ok && a.strength() > best {
+			if a, ok := creation.id.compare(attempt.Identity, accountUIDs); ok && a.strength() > best {
 				attribution, best = a, a.strength()
 			}
 			if best == 2 {
@@ -398,14 +388,14 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		var matched bool
 		var chainBurst correlationFailure
 		for _, attempt := range brute {
-			if !attempt.matches(id, at) {
+			if !failureMatches(attempt, id, at) {
 				continue
 			}
 			matched = true
-			if !id.ip.IsValid() || id.user == "" {
+			if !id.IP.IsValid() || id.User == "" {
 				break
 			}
-			if id == attempt.identity && attempt.last.After(chainBurst.last) {
+			if id == attempt.Identity && attempt.Last.After(chainBurst.Last) {
 				chainBurst = attempt
 			}
 		}
@@ -415,7 +405,7 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 		if len(success) < 3 {
 			success = append(success, sample)
 		}
-		if !chainBurst.last.IsZero() {
+		if !chainBurst.Last.IsZero() {
 			chainLogins = append(chainLogins, chainLogin{at, chainBurst})
 		}
 	}
@@ -435,16 +425,16 @@ chain:
 		for _, creation := range creations {
 			sameWholeSecond := login.at.Nanosecond() == 0 && creation.at.Equal(login.at)
 			if (!sameWholeSecond && !creation.at.After(login.at)) || creation.at.Sub(login.at) > correlationWindow ||
-				creation.at.Sub(login.burst.last) > correlationWindow {
+				creation.at.Sub(login.burst.Last) > correlationWindow {
 				continue
 			}
-			a, ok := creation.id.compare(login.burst.identity, accountUIDs)
+			a, ok := creation.id.compare(login.burst.Identity, accountUIDs)
 			if !ok || a.strength() < 1 || a.strength() <= best {
 				continue
 			}
 			best = a.strength()
 			chainDetail = fmt.Sprintf("爆破来源 %s，目标账号 %q，爆破成立于 %s，登录成功于 %s；新建用户 [%s]: %s",
-				login.burst.identity.ip, login.burst.identity.user, login.burst.qualified.Format(time.RFC3339Nano),
+				login.burst.Identity.IP, login.burst.Identity.User, login.burst.Qualified.Format(time.RFC3339Nano),
 				login.at.Format(time.RFC3339Nano), a.String(), creation.sample())
 			if best == 2 {
 				break chain
@@ -550,14 +540,14 @@ func corrLogonPair(failures, successes []EventLogItem) (EventLogItem, EventLogIt
 		suser, sip := winLogonIdentity(success.Detail)
 		at := winLogonTime(success.Time)
 		for _, failure := range failures {
-			if len(failure.winFailures) > 0 && !at.IsZero() {
-				end := sort.Search(len(failure.winFailures), func(i int) bool {
-					return failure.winFailures[i].After(at)
+			if len(failure.WinFailures) > 0 && !at.IsZero() {
+				end := sort.Search(len(failure.WinFailures), func(i int) bool {
+					return failure.WinFailures[i].After(at)
 				})
-				if end < minBruteFailures || at.Sub(failure.winFailures[end-minBruteFailures]) > 30*time.Minute {
+				if end < minBruteFailures || at.Sub(failure.WinFailures[end-minBruteFailures]) > 30*time.Minute {
 					continue
 				}
-				failure.Time = failure.winFailures[end-1].Format(winLogonTimeLayout)
+				failure.Time = failure.WinFailures[end-1].Format(winLogonTimeLayout)
 			}
 			possible, timed := corrEventDelay(failure, success, 30*time.Minute)
 			if !possible {

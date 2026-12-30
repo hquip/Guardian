@@ -59,8 +59,3 @@ func hiddenCommandMatcher(commands ...string) func(string) bool {
 		return false
 	}
 }
-
-// HiddenCommandContains reports a match without exposing the redacted audit command.
-func (e EventLogItem) HiddenCommandContains(indicator string) bool {
-	return e.matchHiddenCommand != nil && indicator != "" && e.matchHiddenCommand(strings.ToLower(indicator))
-}

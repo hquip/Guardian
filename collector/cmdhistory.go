@@ -166,11 +166,6 @@ func CollectCmdHistory() []CmdHistoryItem {
 	return collectCmdHistory(cmdHistoryPaths())
 }
 
-// HiddenCommandContains reports a match without exposing the redacted command.
-func (c CmdHistoryItem) HiddenCommandContains(indicator string) bool {
-	return c.matchHiddenCommand != nil && indicator != "" && c.matchHiddenCommand(strings.ToLower(indicator))
-}
-
 // ContainsIP matches a whole address in normalized text.
 func ContainsIP(text, ip string) bool {
 	if ip == "" {
@@ -262,21 +257,20 @@ collect:
 			}
 			seen[key] = true
 			command := redactCloudMetadataCommand(line)
-			var matchHidden func(string) bool
-			if command != line {
-				matchHidden = hiddenCommandMatcher(line)
+			item := CmdHistoryItem{
+				User:        user,
+				Shell:       shell,
+				Command:     command,
+				Source:      fp,
+				Time:        ts,
+				RiskLevel:   levelFromScore(score),
+				RiskScore:   score,
+				RiskReasons: reasons,
 			}
-			out = append(out, CmdHistoryItem{
-				User:               user,
-				Shell:              shell,
-				Command:            command,
-				matchHiddenCommand: matchHidden,
-				Source:             fp,
-				Time:               ts,
-				RiskLevel:          levelFromScore(score),
-				RiskScore:          score,
-				RiskReasons:        reasons,
-			})
+			if command != line {
+				item.SetHiddenCommandMatcher(hiddenCommandMatcher(line))
+			}
+			out = append(out, item)
 			if len(out) >= cmdHistMaxItems {
 				hitItemLimit = true
 				f.Close()

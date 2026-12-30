@@ -18,6 +18,7 @@ COPY buildinfo ./buildinfo
 COPY collector ./collector
 COPY feed ./feed
 COPY ioc ./ioc
+COPY model ./model
 COPY oscodec ./oscodec
 COPY recovery ./recovery
 COPY report ./report

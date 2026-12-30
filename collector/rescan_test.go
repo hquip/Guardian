@@ -25,12 +25,9 @@ func TestRescanTimelineDimsDoesNotRunSkippedCollectors(t *testing.T) {
 // 显示「已执行 N 条」，而 N 是卡住之前采到的那点，看起来和一次正常的成功毫无区别。
 // 超时声明整套机制存在的理由就是把这两种情况分开，挂错名字等于机制没接上。
 func TestRescanDimsAreKnownToCoverage(t *testing.T) {
-	known := make(map[string]bool, len(coverageDims))
-	for _, d := range coverageDims {
-		known[d.name] = true
-	}
+	cov := buildCoverageFor("linux", ScanOptions{}, &ScanResult{})
 	for _, d := range rescanDims {
-		if !known[d] {
+		if _, ok := findCoverage(cov, d); !ok {
 			t.Errorf("rescanDims 里的 %q 不在 coverageDims 中：这个维度的超时记录不会被任何人消费", d)
 		}
 	}

@@ -1,8 +1,11 @@
-// Package collector 实现 Windows/Linux 应急排查的取证采集核心：
-// 进程、网络连接、自启/持久化项，并对每一项做可疑度启发式评分。
-package collector
+// Package model 定义取证采集的结果及其覆盖情况。
+package model
 
-import "time"
+import (
+	"net/netip"
+	"strings"
+	"time"
+)
 
 // RiskLevel 风险等级（前端按它着色）。
 type RiskLevel string
@@ -80,17 +83,39 @@ type AccountItem struct {
 // EventLogItem 单条 Windows 事件日志的研判结果（日志审计）：
 // 日志清除、账户增删、提权组变更、登录爆破、特权登录、计划任务、服务安装、可疑进程等。
 type EventLogItem struct {
-	Time               string    `json:"time"`
-	Channel            string    `json:"channel"` // Security / System
-	EventID            int       `json:"eventId"`
-	Category           string    `json:"category"` // 事件中文含义
-	Detail             string    `json:"detail"`   // 事件消息摘要
-	RiskLevel          RiskLevel `json:"riskLevel"`
-	RiskScore          int       `json:"riskScore"`
-	RiskReasons        []string  `json:"riskReasons"`
-	loginFailures      []correlationFailure
-	winFailures        []time.Time
+	Time               string         `json:"time"`
+	Channel            string         `json:"channel"` // Security / System
+	EventID            int            `json:"eventId"`
+	Category           string         `json:"category"` // 事件中文含义
+	Detail             string         `json:"detail"`   // 事件消息摘要
+	RiskLevel          RiskLevel      `json:"riskLevel"`
+	RiskScore          int            `json:"riskScore"`
+	RiskReasons        []string       `json:"riskReasons"`
+	LoginFailures      []LoginFailure `json:"-"`
+	WinFailures        []time.Time    `json:"-"`
 	matchHiddenCommand func(string) bool
+}
+
+// LoginIdentity identifies the source and account in a login event.
+type LoginIdentity struct {
+	IP   netip.Addr
+	User string
+}
+
+// LoginFailure describes a burst of failed logins for in-memory correlation.
+type LoginFailure struct {
+	Identity               LoginIdentity
+	First, Qualified, Last time.Time
+}
+
+// SetHiddenCommandMatcher installs a matcher without retaining the raw command in the report.
+func (e *EventLogItem) SetHiddenCommandMatcher(match func(string) bool) {
+	e.matchHiddenCommand = match
+}
+
+// HiddenCommandContains reports a match without exposing the redacted audit command.
+func (e EventLogItem) HiddenCommandContains(indicator string) bool {
+	return e.matchHiddenCommand != nil && indicator != "" && e.matchHiddenCommand(strings.ToLower(indicator))
 }
 
 // FileTimelineItem 最近创建/修改的可疑「落地」文件（文件时间线取证）。
@@ -119,6 +144,12 @@ type FileTimelineItem struct {
 
 	evidenceScore int
 }
+
+// EvidenceScore 返回未写入报告的文件取证排序分数。
+func (f FileTimelineItem) EvidenceScore() int { return f.evidenceScore }
+
+// SetEvidenceScore 设置文件取证排序分数。
+func (f *FileTimelineItem) SetEvidenceScore(score int) { f.evidenceScore = score }
 
 // WebLogItem Web 访问日志(access.log)分析出的一个可疑来源/行为：扫描器探测、目录爆破、
 // 对 Webshell/敏感路径的访问、SQL 注入 / 路径穿越特征等。按来源 IP 聚合。
@@ -161,6 +192,16 @@ type CmdHistoryItem struct {
 	RiskScore          int       `json:"riskScore"`
 	RiskReasons        []string  `json:"riskReasons"`
 	matchHiddenCommand func(string) bool
+}
+
+// SetHiddenCommandMatcher installs a matcher without retaining the raw command in the report.
+func (c *CmdHistoryItem) SetHiddenCommandMatcher(match func(string) bool) {
+	c.matchHiddenCommand = match
+}
+
+// HiddenCommandContains reports a match without exposing the redacted command.
+func (c CmdHistoryItem) HiddenCommandContains(indicator string) bool {
+	return c.matchHiddenCommand != nil && indicator != "" && c.matchHiddenCommand(strings.ToLower(indicator))
 }
 
 // IntegrityItem 系统命令完整性校验异常：关键命令(ps/ls/netstat/ss/find…)的内容/大小
@@ -307,53 +348,4 @@ type ScanResult struct {
 	// 第五个层级，细到单个文件、命令、进程或日志通道：每个来源显式标明
 	// 记录读取结果及读取盲区，避免「无告警 = 已排净」的误判。
 	Sources []SourceStatus `json:"sources,omitempty"`
-}
-
-// riskAccumulator 累加可疑分数与命中原因。
-type riskAccumulator struct {
-	score   int
-	reasons []string
-}
-
-func (r *riskAccumulator) add(score int, reason string) {
-	r.score += score
-	if reason != "" {
-		r.reasons = append(r.reasons, reason)
-	}
-}
-
-// merge 并入另一处算好的分数与理由，用于把可独立测试的子判据（如 timestompSignals）
-// 整体接进来，而不必把 riskAccumulator 传进去破坏子判据的纯函数性。
-func (r *riskAccumulator) merge(score int, reasons []string) {
-	r.score += score
-	r.reasons = append(r.reasons, reasons...)
-}
-
-func (r *riskAccumulator) result() (RiskLevel, int, []string) {
-	reasons := r.reasons
-	if reasons == nil {
-		reasons = []string{}
-	}
-	return levelFromScore(r.score), r.score, reasons
-}
-
-// 风险分级的分数边界。提成常量而不是留在 switch 里的字面量，是因为有判定逻辑
-// 需要主动把结论压在某一级以下（例如「确认被混淆但没识别出意图」不该占 high），
-// 那种代码必须引用同一个边界值——各写一个 60 的话，调阈值时压制逻辑会静默失效。
-const (
-	psRiskHighMin   = 60
-	psRiskMediumMin = 30
-)
-
-func levelFromScore(score int) RiskLevel {
-	switch {
-	case score >= psRiskHighMin:
-		return RiskHigh
-	case score >= psRiskMediumMin:
-		return RiskMedium
-	case score > 0:
-		return RiskLow
-	default:
-		return RiskInfo
-	}
 }

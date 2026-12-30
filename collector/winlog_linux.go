@@ -144,7 +144,7 @@ func collectTextAuth(files []string, cutoff time.Time, src SourceScope, read fun
 			r.add(15, strconv.Itoa(failCount)+" 次登录失败")
 		}
 		event := newAuthEvent(lastFailTime, "登录失败 / 爆破", lastFailDetail, r)
-		event.loginFailures = failures.bursts()
+		event.LoginFailures = failures.bursts()
 		out = append(out, event)
 	}
 	return out

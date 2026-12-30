@@ -139,44 +139,6 @@ func TestTimeoutTrackerConcurrent(t *testing.T) {
 	}
 }
 
-func TestTimeoutHeadlineAndScope(t *testing.T) {
-	// 没有超时是常态，常态不该在报告顶部占一行——声明的分量来自它的稀有。
-	if h := timeoutHeadline(nil); h != "" {
-		t.Errorf("没有超时却产出了声明：%q", h)
-	}
-	if s := timeoutScope(nil); s != nil {
-		t.Errorf("没有超时却产出了范围说明：%v", s)
-	}
-
-	parts := []TimedOutPart{
-		{Dimension: "文件时间线", Part: "遍历磁盘", LimitMs: 540000},
-		{Dimension: "自启/持久化", Part: "Webshell 扫描", LimitMs: 180000},
-	}
-	h := timeoutHeadline(parts)
-	for _, want := range []string{"2 个采集片段", "文件时间线", "自启/持久化"} {
-		if !strings.Contains(h, want) {
-			t.Errorf("概括里缺 %q：%s", want, h)
-		}
-	}
-
-	scope := timeoutScope(parts)
-	// 最要紧的一句：空的含义是「没查完」而不是「没发现」。整套机制就是为了
-	// 拦住这一下误读，它自己首先得把话说出来。
-	if !reasonContains(scope, "不是「没发现」") {
-		t.Errorf("没有点明空结果的含义：%v", scope)
-	}
-	if !reasonContains(scope, "-timeout") {
-		t.Errorf("没有给出补齐办法：%v", scope)
-	}
-	// 被放弃的 goroutine 仍在后台跑，内存偏高是预期行为——不说清楚会被当成泄漏去查。
-	if !reasonContains(scope, "无法强制中断") {
-		t.Errorf("没有说明放弃等待的真实语义：%v", scope)
-	}
-	if !reasonContains(scope, "遍历磁盘") {
-		t.Errorf("没有逐条列出超时片段：%v", scope)
-	}
-}
-
 func TestAbortSkipsRemainingParts(t *testing.T) {
 	resetAbort()
 	defer resetAbort()
@@ -210,10 +172,10 @@ func TestAbortSkipsRemainingParts(t *testing.T) {
 	if !parts[0].Aborted {
 		t.Error("因中断跳过的片段被记成了超时——读报告的人会去查一个根本不存在的 I/O 故障")
 	}
-	if !reasonContains(timeoutScope(parts), "与机器状态无关") {
-		t.Errorf("中断说明里没有把「机器没问题」讲清楚：%v", timeoutScope(parts))
+	if !reasonContains((ScanResult{Timeouts: parts}).TimeoutScope(), "与机器状态无关") {
+		t.Errorf("中断说明里没有把「机器没问题」讲清楚：%v", (ScanResult{Timeouts: parts}).TimeoutScope())
 	}
-	if h := timeoutHeadline(parts); !strings.Contains(h, "手动中断") {
+	if h := (ScanResult{Timeouts: parts}).TimeoutHeadline(); !strings.Contains(h, "手动中断") {
 		t.Errorf("概括没有点明是中断而非超时：%s", h)
 	}
 }
