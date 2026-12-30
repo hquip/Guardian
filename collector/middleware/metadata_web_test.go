@@ -64,6 +64,18 @@ func TestCloudMetadataWebAccessLog(t *testing.T) {
 	}
 }
 
+func TestCloudMetadataWebAccessLogWithDashClient(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	line := `- - - [10/Jan/2025:00:00:00 +0000] "GET /test?url=http://169.254.169.254/ HTTP/1.1" 403 5 "-" "-"`
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil)
+	if len(items) != 1 || items[0].ClientIP != "-" || items[0].SamplePath != "169.254.169.254" {
+		t.Fatalf("expected metadata finding for dash client, got %+v", items)
+	}
+}
+
 func TestCloudMetadataWebLogChecksUpstreamBehindFrontend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "access.jsonl")
 	lines := []string{

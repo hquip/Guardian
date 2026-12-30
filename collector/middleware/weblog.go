@@ -393,7 +393,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					observe(h.sigmaEvent(fp, line))
 				}
 			}
-			if ip == "" || ip == "-" {
+			if ip == "" {
 				continue
 			}
 			a := aggs[ip]
