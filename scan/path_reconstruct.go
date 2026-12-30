@@ -32,17 +32,18 @@ const (
 
 type pathFinding struct {
 	model.PathNode
-	stage     int
-	file      string
-	cwd       string
-	name      string
-	command   string
-	user      string
-	pid, ppid int32
-	event     *model.EventLogItem
-	win       *model.WindowsEventEvidence
-	winTask   bool
-	iisTimes  []int64
+	stage      int
+	file       string
+	cwd        string
+	name       string
+	command    string
+	user       string
+	pid, ppid  int32
+	event      *model.EventLogItem
+	win        *model.WindowsEventEvidence
+	winTask    bool
+	iisTimes   []int64
+	iisCommand string
 }
 
 // BuildIntrusionPath links observations from one scan. Even a direct link
@@ -125,7 +126,13 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 	for _, w := range r.WebLogs {
 		if pathRisk(w.RiskLevel) {
 			source := firstPathValue(w.SampleSource, w.Source)
-			add(pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath), iisTimes: w.IISRequestTimes}, "WebLog", w.ClientIP+" "+w.SamplePath,
+			f := pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath), iisTimes: w.IISRequestTimes}
+			if len(f.iisTimes) != 0 {
+				if uri, err := url.Parse(w.SamplePath); err == nil {
+					f.iisCommand = uri.Query().Get("cmd")
+				}
+			}
+			add(f, "WebLog", w.ClientIP+" "+w.SamplePath,
 				w.SampleTime, 0, w.RiskLevel, source, "来源 IP："+w.ClientIP+"；请求样本："+w.SamplePath, w.RiskReasons)
 		}
 	}

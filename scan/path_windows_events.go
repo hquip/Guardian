@@ -188,6 +188,9 @@ func appendWindowsIISLinks(links []windowsPathCandidate, fs []pathFinding, bySta
 				path.Base(windowsImage(child.win.ParentImage)) != "w3wp.exe" {
 				continue
 			}
+			if request.iisCommand != "" && !windowsIISCommandMatches(request.iisCommand, child) {
+				continue
+			}
 			for _, timestamp := range request.iisTimes {
 				if delta := child.Unix - timestamp; delta >= -iisChildWindow && delta <= iisChildWindow {
 					links = append(links, windowsPathCandidate{payload, j, "iis-webshell-child",
@@ -199,6 +202,23 @@ func appendWindowsIISLinks(links []windowsPathCandidate, fs []pathFinding, bySta
 		}
 	}
 	return links
+}
+
+func windowsIISCommandMatches(requested string, child pathFinding) bool {
+	if path.Base(windowsImage(child.file)) != "cmd.exe" {
+		return false
+	}
+	parts := strings.Fields(strings.TrimSpace(child.command))
+	if len(parts) == 0 {
+		return true
+	}
+	for i := 1; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "/c") {
+			action := strings.Trim(strings.Join(parts[i+1:], " "), "\"")
+			return strings.EqualFold(action, strings.Trim(strings.Join(strings.Fields(requested), " "), "\""))
+		}
+	}
+	return false
 }
 
 func selectWindowsPathLinks(fs []pathFinding, links []windowsPathCandidate, liveRoot func(int) int, commit func(int, int, string, string)) (omitted [len(pathStages)]int) {

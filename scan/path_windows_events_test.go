@@ -21,7 +21,7 @@ func TestIntrusionPathWindowsPrunesHistoricalNoise(t *testing.T) {
 	info, high := model.RiskInfo, model.RiskHigh
 	r := model.ScanResult{
 		Host: model.HostInfo{OS: "windows"},
-		WebLogs: []model.WebLogItem{{SamplePath: "/test_shell.aspx?cmd=whoami", RiskLevel: model.RiskMedium,
+		WebLogs: []model.WebLogItem{{SamplePath: "/test_shell.aspx?cmd=C%3A%5CLab%5Cexample.cmd", RiskLevel: model.RiskMedium,
 			SampleTime: stamp.Add(-time.Hour).Format(time.RFC3339), IISRequestTimes: []int64{stamp.Unix()}}},
 		Persistence: []model.PersistenceItem{{Category: "Webshell", Name: "test_shell.aspx", Command: marker, RiskLevel: high}},
 		EventLogs: []model.EventLogItem{
@@ -33,6 +33,8 @@ func TestIntrusionPathWindowsPrunesHistoricalNoise(t *testing.T) {
 			event(sysmon, 3, time.Second, info, model.WindowsEventEvidence{PID: 21, Image: cmd, Endpoint: "127.0.0.1", Port: 9000}),
 			event("Security", 4688, time.Second, info, model.WindowsEventEvidence{PID: 90, ParentImage: "not-w3wp.exe", Image: cmd}),
 			event("Security", 4688, time.Minute, info, model.WindowsEventEvidence{PID: 91, ParentImage: worker, Image: cmd}),
+			event("Security", 4688, time.Second, info, model.WindowsEventEvidence{PID: 92, ParentImage: worker, Image: `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`}),
+			event("Security", 4688, time.Second, info, model.WindowsEventEvidence{PID: 93, ParentImage: worker, Image: cmd, Command: "cmd.exe /c other"}),
 		},
 	}
 	for i := 0; i < 350; i++ {
