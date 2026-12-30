@@ -202,6 +202,46 @@ func TestBaselinePreservesLegacyEbpfFindings(t *testing.T) {
 	}
 }
 
+func TestBaselinePreservesLocalPersistenceWithIncompleteIMDS(t *testing.T) {
+	scan := ScanResult{
+		Host:        HostInfo{OS: "linux"},
+		Coverage:    baselinePersistenceCoverage(),
+		Sources:     readableBaselineSources(),
+		Persistence: []PersistenceItem{{Category: "cron", Name: "backup", Command: "/bin/backup"}},
+	}
+	clean := CaptureBaseline(&scan)
+	if len(clean.Fingerprints) != 1 {
+		t.Fatalf("expected one local fingerprint, got %q", clean.Fingerprints)
+	}
+	for _, state := range []SourceState{SourceHitLimit, SourceMissingDep} {
+		t.Run(string(state), func(t *testing.T) {
+			current := scan
+			current.Sources = append(current.Sources, SourceStatus{
+				Dimension: DimPersistence, Part: partCloudIMDS, Source: "fixture metadata", Status: state,
+			})
+			saved := CaptureBaseline(&current)
+			gaps := saved.UnreadInventories()
+			if len(gaps) != 1 || gaps[0].Prefix != baselineIMDS || gaps[0].Baseline.State != string(state) ||
+				!slices.Equal(saved.Fingerprints, clean.Fingerprints) {
+				t.Fatalf("IMDS affected local inventory: %q; %+v", saved.Fingerprints, saved.UnreadInventories())
+			}
+			reloaded := ParseBaseline(strings.Join(saved.Lines(), "\n"))
+			if diff := CompareBaselines(clean, reloaded); len(diff.Uncompared) != 1 || diff.Uncompared[0].Prefix != baselineIMDS ||
+				len(diff.Added)+len(diff.Removed) != 0 {
+				t.Fatalf("expected only an IMDS coverage gap: %+v", diff)
+			}
+			if gaps := current.IncompleteSources(); len(gaps) != 1 || gaps[0].Status != state {
+				t.Fatalf("IMDS source gap was lost: %+v", gaps)
+			}
+		})
+	}
+	scan.Timeouts = []TimedOutPart{{Dimension: DimPersistence, Part: partCloudIMDS}}
+	if got := CaptureBaseline(&scan); len(got.UnreadInventories()) != 1 || got.UnreadInventories()[0].Prefix != baselineIMDS ||
+		!slices.Equal(got.Fingerprints, clean.Fingerprints) {
+		t.Fatalf("IMDS part timeout affected local inventory: %q; %+v", got.Fingerprints, got.UnreadInventories())
+	}
+}
+
 func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	r := ScanResult{Host: HostInfo{OS: "windows"}, Coverage: baselinePersistenceCoverage(), Sources: []SourceStatus{
 		{Dimension: DimAccounts, Source: "Get-LocalUser", Status: SourceRead},

@@ -15,6 +15,7 @@ const (
 	baselineUnreadHeader  = "# GUARDIAN_UNREAD|"
 	baselineMissingHeader = "# GUARDIAN_MISSING_DEP|"
 	baselineNonLinux      = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
+	baselineIMDS          = "-cloud-imds"
 )
 
 var baselineInventories = [...]struct {
@@ -59,6 +60,16 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 	for _, source := range r.Sources {
 		if source.Status == SourceMissingDep {
 			b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}] = true
+		}
+		if source.Dimension == DimPersistence && source.Part == partCloudIMDS && source.Incomplete() {
+			if issue := b.unread[baselineIMDS]; issue.State == "" || issue.State == string(SourceMissingDep) {
+				b.unread[baselineIMDS] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
+			}
+		}
+	}
+	for _, timeout := range r.Timeouts {
+		if timeout.Dimension == DimPersistence && timeout.Part == partCloudIMDS {
+			b.unread[baselineIMDS] = BaselineInventoryIssue{"未采集", "云元数据采集片段超时或中止，结果未返回"}
 		}
 	}
 	for _, inv := range baselineDimensions {
@@ -114,7 +125,7 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 
 func baselineDimensionIssue(r *ScanResult, hostOS, dim string) BaselineInventoryIssue {
 	for _, timeout := range r.Timeouts {
-		if timeout.Dimension == dim && timeout.Part != kernelBaselinePart {
+		if timeout.Dimension == dim && timeout.Part != kernelBaselinePart && timeout.Part != partCloudIMDS {
 			if timeout.Aborted {
 				return BaselineInventoryIssue{"未采集", "采集片段已中断，结果未返回"}
 			}
@@ -145,7 +156,7 @@ func baselineDimensionIssue(r *ScanResult, hostOS, dim string) BaselineInventory
 	readRequired := false
 	var missing BaselineInventoryIssue
 	for _, src := range r.Sources {
-		if src.Dimension != dim || (dim == DimPersistence && (src.Part == kernelBaselinePart || src.Part == "eBPF")) {
+		if src.Dimension != dim || (dim == DimPersistence && (src.Part == kernelBaselinePart || src.Part == "eBPF" || src.Part == partCloudIMDS)) {
 			continue
 		}
 		if src.Status == SourceMissingDep && missing.State == "" {
@@ -179,6 +190,9 @@ func (b BaselineSnapshot) Lines() []string {
 		if !b.nonLinux {
 			lines = b.appendInventoryLine(lines, inv.prefix)
 		}
+	}
+	if _, ok := b.unread[baselineIMDS]; ok {
+		lines = b.appendInventoryLine(lines, baselineIMDS)
 	}
 	start := len(lines)
 	for source := range b.missingDeps {
@@ -263,6 +277,9 @@ func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
 		}
 	}
+	if issue, ok := b.unread[baselineIMDS]; ok {
+		out = append(out, BaselineInventoryGap{Prefix: baselineIMDS, Baseline: issue})
+	}
 	return out
 }
 
@@ -280,6 +297,7 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	for _, inv := range baselineDimensions {
 		addGap(inv.prefix, saved.unread[inv.prefix], current.unread[inv.prefix])
 	}
+	addGap(baselineIMDS, saved.unread[baselineIMDS], current.unread[baselineIMDS])
 	for _, inv := range baselineInventories {
 		if saved.nonLinux && current.nonLinux {
 			break
