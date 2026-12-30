@@ -214,9 +214,10 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 		authFailed = true
 	}
 
-	// 1b. Empty / missing From email address (e.g. From: "Facebook" <>)
-	if hs.From != "" && hs.FromAddr == "" {
-		acc.Add(50, "From 头缺少有效发件人邮箱地址("+hs.From+")，疑似发件人伪造")
+	// 1b. Explicitly empty angle-bracket From address (e.g. From: "Facebook" <>)
+	// Avoids false positives on internal Exchange X.500 DN strings in .msg files.
+	if hs.FromAddr == "" && strings.Contains(hs.From, "<>") {
+		acc.Add(50, "From 头包含空发件人地址 <>("+hs.From+")，疑似发件人伪造")
 		if hs.ReplyToDom != "" {
 			acc.Add(20, "空发件人地址但指定 Reply-To 域("+hs.ReplyToDom+")")
 		}
@@ -252,11 +253,11 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 		}
 	}
 
-	// 4. Return-Path mismatch: only flag when auth failed or DMARC did not pass (avoids marketing/list FP)
-	if !hs.IsMailingList && hs.ReturnDom != "" && hs.FromDomain != "" && !sameOrgDomain(hs.ReturnDom, hs.FromDomain) {
+	// 4. Return-Path mismatch: always score when auth failed; suppress benign mismatch on mailing lists/newsletters.
+	if hs.ReturnDom != "" && hs.FromDomain != "" && !sameOrgDomain(hs.ReturnDom, hs.FromDomain) {
 		if authFailed {
 			acc.Add(20, "Return-Path 域("+hs.ReturnDom+")与 From 域("+hs.FromDomain+")不一致且认证失败")
-		} else if hs.DMARC != "pass" && hs.DKIM != "pass" && hs.SPF != "pass" {
+		} else if !hs.IsMailingList && hs.DMARC != "pass" && hs.DKIM != "pass" && hs.SPF != "pass" {
 			acc.Add(15, "Return-Path 域("+hs.ReturnDom+")与 From 域("+hs.FromDomain+")不一致且无有效 SPF/DKIM/DMARC 通过记录")
 		}
 	}
@@ -275,15 +276,13 @@ func hasInvisibleSpoofRune(s string) bool {
 		switch {
 		case r == 0x00AD: // soft hyphen
 			return true
-		case r >= 0x200B && r <= 0x200F: // zero-width / directional marks
+		case r == 0x200B: // zero-width space (excludes ZWNJ/ZWJ used in Persian/emoji)
 			return true
 		case r >= 0x202A && r <= 0x202E: // BiDi override/embedding
 			return true
-		case r >= 0x2060 && r <= 0x206F: // word joiner / BiDi isolate
+		case r >= 0x2060 && r <= 0x2069: // word joiner / BiDi isolate
 			return true
-		case r >= 0xFE00 && r <= 0xFE0F: // variation selectors
-			return true
-		case r >= 0xE0100 && r <= 0xE01EF: // variation selectors supplement
+		case r >= 0xE0100 && r <= 0xE01EF: // variation selectors supplement (excludes BMP U+FE0E/U+FE0F emoji selectors)
 			return true
 		}
 	}
