@@ -138,14 +138,18 @@ func parseRules(text string) []ScanRule {
 		}
 		switch {
 		case strings.HasPrefix(line, "str:"):
-			cur.Strings = append(cur.Strings, strings.ToLower(strings.TrimSpace(line[4:])))
+			if s := strings.TrimSpace(line[4:]); s != "" {
+				cur.Strings = append(cur.Strings, strings.ToLower(s))
+			}
 		case strings.HasPrefix(line, "hex:"):
 			if b, err := hex.DecodeString(strings.ReplaceAll(strings.TrimSpace(line[4:]), " ", "")); err == nil && len(b) > 0 {
 				cur.Hexes = append(cur.Hexes, b)
 			}
 		case strings.HasPrefix(line, "re:"):
-			if re, err := regexp.Compile(strings.TrimSpace(line[3:])); err == nil {
-				cur.Regexps = append(cur.Regexps, re)
+			if pattern := strings.TrimSpace(line[3:]); pattern != "" {
+				if re, err := regexp.Compile(pattern); err == nil {
+					cur.Regexps = append(cur.Regexps, re)
+				}
 			}
 		}
 	}

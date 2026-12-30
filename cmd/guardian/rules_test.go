@@ -50,3 +50,18 @@ func TestLoadRulesPathSimplifiedStandardExtensions(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRulesPathRejectsBlankSimplifiedPatterns(t *testing.T) {
+	for _, pattern := range []string{"str:", "hex:", "re:"} {
+		t.Run(pattern, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "blank.yar")
+			if err := os.WriteFile(path, []byte("[legacy|fixture|1]\n"+pattern+" \t\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			data, imported, issues, err := loadRulesPath(path)
+			if err != nil || data != nil || len(issues) != 0 || len(imported.YARA) != 0 || len(imported.YARAIssues) == 0 {
+				t.Fatalf("legacy=%q imported=%+v issues=%v err=%v", data, imported, issues, err)
+			}
+		})
+	}
+}
