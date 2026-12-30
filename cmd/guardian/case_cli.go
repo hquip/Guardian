@@ -90,6 +90,10 @@ func runCorrelateCLI(cfg caseCLIConfig, stdout, stderr io.Writer) bool {
 	}
 	res := scan.CorrelateCase(scans, issues, scan.CaseOptions{Window: win})
 
+	statusOut := stdout
+	if cfg.AsJSON {
+		statusOut = stderr
+	}
 	wroteFile := false
 	if cfg.JSONOut != "" {
 		data, err := report.CaseJSON(res)
@@ -101,7 +105,7 @@ func runCorrelateCLI(cfg caseCLIConfig, stdout, stderr io.Writer) bool {
 			fmt.Fprintln(stderr, "写入 JSON 失败:", err)
 			return false
 		}
-		fmt.Fprintf(stdout, "已写入多主机关联 JSON: %s\n", cfg.JSONOut)
+		fmt.Fprintf(statusOut, "已写入多主机关联 JSON: %s\n", cfg.JSONOut)
 		wroteFile = true
 	}
 	if cfg.HTMLOut != "" {
@@ -114,7 +118,7 @@ func runCorrelateCLI(cfg caseCLIConfig, stdout, stderr io.Writer) bool {
 			fmt.Fprintln(stderr, "写入 HTML 失败:", err)
 			return false
 		}
-		fmt.Fprintf(stdout, "已写入多主机关联 HTML 报告: %s\n", cfg.HTMLOut)
+		fmt.Fprintf(statusOut, "已写入多主机关联 HTML 报告: %s\n", cfg.HTMLOut)
 		wroteFile = true
 	}
 	if cfg.CSVOut != "" {
@@ -127,7 +131,7 @@ func runCorrelateCLI(cfg caseCLIConfig, stdout, stderr io.Writer) bool {
 			fmt.Fprintln(stderr, "写入 CSV 失败:", err)
 			return false
 		}
-		fmt.Fprintf(stdout, "已导出案件级时间线 CSV: %s（%d 条定时事件，%d 条无时间戳事件）\n",
+		fmt.Fprintf(statusOut, "已导出案件级时间线 CSV: %s（%d 条定时事件，%d 条无时间戳事件）\n",
 			cfg.CSVOut, len(res.Timeline), len(res.UntimedTimeline))
 		wroteFile = true
 	}

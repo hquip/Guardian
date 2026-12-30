@@ -109,4 +109,27 @@ func TestRunCorrelateCLI_OutputsAndSanitization(t *testing.T) {
 	if err != nil || !bytes.Equal(origData, afterData) {
 		t.Errorf("original scan file was modified despite collision check")
 	}
+
+	// 5. -json 与文件导出联用时，stdout 必须是纯净可解析的 JSON（导出提示写往 stderr）。
+	out.Reset()
+	errBuf.Reset()
+	htmlOut2 := filepath.Join(dir, "case-json.html")
+	if !runCorrelateCLI(caseCLIConfig{
+		Inputs:      []string{p1, p2},
+		WindowHours: 24,
+		AsJSON:      true,
+		HTMLOut:     htmlOut2,
+	}, &out, &errBuf) {
+		t.Fatalf("runCorrelateCLI -json + HTMLOut failed: %s", errBuf.String())
+	}
+	var parsed model.CaseCorrelation
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("stdout is not valid JSON when -json combined with export: %v\nstdout=%s", err, out.String())
+	}
+	if parsed.Summary.HostCount != 2 {
+		t.Errorf("parsed hostCount = %d, want 2", parsed.Summary.HostCount)
+	}
+	if !strings.Contains(errBuf.String(), "已写入多主机关联 HTML 报告") {
+		t.Errorf("expected export status on stderr, got: %s", errBuf.String())
+	}
 }
