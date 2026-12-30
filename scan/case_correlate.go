@@ -147,12 +147,13 @@ func looksLikeScanResult(r *model.ScanResult) bool {
 }
 
 type hostContext struct {
-	idx      int
-	host     model.CaseHost
-	res      model.ScanResult
-	localIPs map[string]bool
-	procRisk map[int32]bool
-	hasRisk  bool
+	idx         int
+	host        model.CaseHost
+	res         model.ScanResult
+	localIPs    map[string]bool
+	listenPorts map[uint32]bool
+	procRisk    map[int32]bool
+	hasRisk     bool
 }
 
 type edgeKey struct {
@@ -309,13 +310,31 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			Coverage:      cov,
 		}
 
+		listenPorts := make(map[uint32]bool)
+		for _, c := range sc.Result.Connections {
+			if strings.EqualFold(strings.TrimSpace(c.Status), "LISTEN") && c.LocalPort > 0 {
+				listenPorts[c.LocalPort] = true
+			}
+		}
+		for _, nr := range sc.Result.NetRecon {
+			if !strings.EqualFold(nr.Kind, "Listen") {
+				continue
+			}
+			if _, portStr, err := net.SplitHostPort(strings.TrimSpace(nr.Value)); err == nil {
+				if p, err := strconv.ParseUint(portStr, 10, 32); err == nil && p > 0 {
+					listenPorts[uint32(p)] = true
+				}
+			}
+		}
+
 		ctx := &hostContext{
-			idx:      i,
-			host:     ch,
-			res:      sc.Result,
-			localIPs: localIPSet,
-			procRisk: procRisk,
-			hasRisk:  high > 0 || med > 0,
+			idx:         i,
+			host:        ch,
+			res:         sc.Result,
+			localIPs:    localIPSet,
+			listenPorts: listenPorts,
+			procRisk:    procRisk,
+			hasRisk:     high > 0 || med > 0,
 		}
 		ctxs = append(ctxs, ctx)
 		hostnameCount[strings.ToLower(hostname)] = append(hostnameCount[strings.ToLower(hostname)], id)
@@ -504,12 +523,17 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			}
 			remoteIP := remoteAddr.String()
 			connRisky := isCaseRisk(c.RiskLevel) || src.procRisk[c.PID]
-			tech, isLatPort := lateralPortTech(c.RemotePort)
+			accepted := isAcceptedServerConn(src, c)
+			svcPort := c.RemotePort
+			if accepted {
+				svcPort = c.LocalPort
+			}
+			tech, isLatPort := lateralPortTech(svcPort)
 
-			if dstIdx, ok := unambiguousIP[remoteIP]; ok && dstIdx != src.idx {
-				dst := ctxs[dstIdx]
+			if peerIdx, ok := unambiguousIP[remoteIP]; ok && peerIdx != src.idx {
+				peer := ctxs[peerIdx]
 				// 避免两台完全干净主机之间的常规业务连接误报。
-				if !connRisky && !(isLatPort && (src.hasRisk || dst.hasRisk)) {
+				if !connRisky && !(isLatPort && (src.hasRisk || peer.hasRisk)) {
 					continue
 				}
 				if tech == "" {
@@ -519,19 +543,32 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				if !isCaseRisk(edgeRisk) {
 					edgeRisk = model.RiskMedium
 				}
-				acc := getEdge(src.host.ID, src.host.Hostname, false, dst)
-				acc.hostSourceHit = true
-				detail := fmt.Sprintf("%s:%d → %s:%d (%s, 进程=%s PID=%d)", c.LocalAddr, c.LocalPort, remoteIP, c.RemotePort, c.Status, c.ProcessName, c.PID)
-				if len(c.RiskReasons) > 0 {
-					detail += "；" + strings.Join(c.RiskReasons, "；")
+				if accepted {
+					// 本机为服务端监听端口（如 sshd/smb/rdp），说明是对端发起连接进入本机，避免方向反转。
+					acc := getEdge(peer.host.ID, peer.host.Hostname, false, src)
+					acc.hostSourceHit = true
+					detail := fmt.Sprintf("服务端接受连接 %s:%d → %s:%d (%s, 进程=%s PID=%d)", remoteIP, c.RemotePort, c.LocalAddr, c.LocalPort, c.Status, c.ProcessName, c.PID)
+					if len(c.RiskReasons) > 0 {
+						detail += "；" + strings.Join(c.RiskReasons, "；")
+					}
+					addEdgeEvidence(acc, tech, edgeRisk, "", remoteIP, c.LocalAddr, c.LocalPort, 0, "",
+						model.CaseEvidence{HostID: src.host.ID, Hostname: src.host.Hostname, Source: model.DimNetwork, Detail: detail},
+						false, true)
+				} else {
+					acc := getEdge(src.host.ID, src.host.Hostname, false, peer)
+					acc.hostSourceHit = true
+					detail := fmt.Sprintf("%s:%d → %s:%d (%s, 进程=%s PID=%d)", c.LocalAddr, c.LocalPort, remoteIP, c.RemotePort, c.Status, c.ProcessName, c.PID)
+					if len(c.RiskReasons) > 0 {
+						detail += "；" + strings.Join(c.RiskReasons, "；")
+					}
+					addEdgeEvidence(acc, tech, edgeRisk, "", c.LocalAddr, remoteIP, c.RemotePort, 0, "",
+						model.CaseEvidence{HostID: src.host.ID, Hostname: src.host.Hostname, Source: model.DimNetwork, Detail: detail},
+						true, false)
 				}
-				addEdgeEvidence(acc, tech, edgeRisk, "", c.LocalAddr, remoteIP, c.RemotePort, 0, "",
-					model.CaseEvidence{HostID: src.host.ID, Hostname: src.host.Hostname, Source: model.DimNetwork, Detail: detail},
-					true, false)
 				continue
 			}
 
-			// 未纳入扫描的内网对端：仅记录高危/可疑连接，或已失陷主机对横向端口的外联。
+			// 未纳入扫描的内网对端：仅记录高危/可疑连接，或已失陷主机对横向端口的交互。
 			if connRisky || (isLatPort && src.hasRisk) {
 				if tech == "" {
 					tech = "网络连接"
@@ -540,8 +577,13 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				if !isCaseRisk(peerRisk) {
 					peerRisk = model.RiskMedium
 				}
-				reason := fmt.Sprintf("%s(%s) 通过 %s(%d) 出站连接至未扫描内网主机 %s（进程=%s）", src.host.ID, src.host.Hostname, tech, c.RemotePort, remoteIP, c.ProcessName)
-				recordUnscannedPeer(remoteIP, c.RemotePort, tech, src, true, peerRisk, reason)
+				if accepted {
+					reason := fmt.Sprintf("未扫描内网主机 %s 通过 %s(%d) 连接至 %s(%s)（进程=%s）", remoteIP, tech, c.LocalPort, src.host.ID, src.host.Hostname, c.ProcessName)
+					recordUnscannedPeer(remoteIP, c.LocalPort, tech, src, false, peerRisk, reason)
+				} else {
+					reason := fmt.Sprintf("%s(%s) 通过 %s(%d) 出站连接至未扫描内网主机 %s（进程=%s）", src.host.ID, src.host.Hostname, tech, c.RemotePort, remoteIP, c.ProcessName)
+					recordUnscannedPeer(remoteIP, c.RemotePort, tech, src, true, peerRisk, reason)
+				}
 			}
 		}
 	}
@@ -998,6 +1040,18 @@ func riskRank(l model.RiskLevel) int {
 	default:
 		return 0
 	}
+}
+
+func isAcceptedServerConn(src *hostContext, c model.Connection) bool {
+	_, remoteIsLat := lateralPortTech(c.RemotePort)
+	_, localIsLat := lateralPortTech(c.LocalPort)
+	if src.listenPorts[c.LocalPort] && !remoteIsLat {
+		return true
+	}
+	if localIsLat && !remoteIsLat && c.RemotePort >= 1024 {
+		return true
+	}
+	return false
 }
 
 func lateralPortTech(port uint32) (string, bool) {

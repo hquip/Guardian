@@ -451,3 +451,40 @@ func TestBuildLateralChains_RejectsBackwardTimeOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestCorrelateCase_AcceptedServerConnDoesNotReverseDirection(t *testing.T) {
+	client := LoadedScan{
+		SourceFile: "client.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "web-01", OS: "linux"},
+			ScanTime: "2026-12-30 10:00:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.40.0.10", LocalPort: 54321, RemoteAddr: "10.40.0.20", RemotePort: 22, Status: "ESTABLISHED", PID: 100, ProcessName: "ssh", RiskLevel: model.RiskMedium},
+			},
+			Summary: model.Summary{MediumCount: 1},
+		},
+	}
+	server := LoadedScan{
+		SourceFile: "server.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "app-01", OS: "linux"},
+			ScanTime: "2026-12-30 10:00:00",
+			Processes: []model.ProcessInfo{
+				{PID: 200, Name: "sshd", RiskLevel: model.RiskHigh},
+			},
+			Connections: []model.Connection{
+				{LocalAddr: "10.40.0.20", LocalPort: 22, Status: "LISTEN", PID: 200, ProcessName: "sshd"},
+				{LocalAddr: "10.40.0.20", LocalPort: 22, RemoteAddr: "10.40.0.10", RemotePort: 54321, Status: "ESTABLISHED", PID: 200, ProcessName: "sshd", RiskLevel: model.RiskHigh},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+	res := CorrelateCase([]LoadedScan{client, server}, nil, CaseOptions{Window: 24 * time.Hour})
+	if len(res.LateralEdges) != 1 {
+		t.Fatalf("edges = %d, want 1 (no reversed server->client edge): %+v", len(res.LateralEdges), res.LateralEdges)
+	}
+	e := res.LateralEdges[0]
+	if e.FromLabel != "web-01" || e.ToLabel != "app-01" {
+		t.Errorf("edge direction = %s -> %s, want web-01 -> app-01", e.FromLabel, e.ToLabel)
+	}
+}
