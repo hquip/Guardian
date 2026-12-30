@@ -97,6 +97,10 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			el = append(el, runPart(tr, DimLogAudit, partCloudAudit, 1,
 				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, days) })...)
 		}
+		if opt.CloudLive {
+			el = append(el, runPart(tr, DimLogAudit, partCloudLive, 1,
+				func() []EventLogItem { return CollectCloudLive(opt) })...)
+		}
 	}
 
 	var wl []WebLogItem

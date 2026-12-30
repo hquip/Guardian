@@ -178,14 +178,14 @@ func cloudAuditRestrictedPrincipal(value any) bool {
 		keys, _ := fields.(map[string]any)
 		for key, raw := range keys {
 			switch strings.ToLower(key) {
-			case "aws:principalorgid", "aws:sourceaccount", "aws:sourcearn", "aws:sourcevpc", "aws:sourcevpce":
+			case "aws:principalorgid", "aws:sourceaccount", "aws:sourcearn", "aws:sourcevpc", "aws:sourcevpce", "acs:sourcevpc":
 				switch operator {
 				case "stringequals", "stringlike", "arnequals", "arnlike":
 					if cloudAuditFixedCondition(raw, false) {
 						return true
 					}
 				}
-			case "aws:sourceip":
+			case "aws:sourceip", "acs:sourceip":
 				if operator == "ipaddress" && cloudAuditFixedCondition(raw, true) {
 					return true
 				}
