@@ -21,6 +21,7 @@ type Sigma struct {
 
 type SigmaEvent struct {
 	Stream, Channel, Time, Message string
+	RecordKey                      string
 	EventID                        int
 	Fields                         map[string]string
 }

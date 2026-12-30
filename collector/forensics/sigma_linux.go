@@ -33,7 +33,7 @@ func (e *auditEvent) observeSigma(observe rules.SigmaObserver) {
 	if fields["cmd"] != "" && fields["commandline"] == "" {
 		fields["commandline"] = decodeAuditValue(e.user["cmd"])
 	}
-	event := rules.SigmaEvent{Stream: rules.SigmaAuditd, Channel: "auditd", Time: e.at.Format(time.RFC3339), Message: e.detail(), Fields: fields}
+	event := rules.SigmaEvent{Stream: rules.SigmaAuditd, Channel: "auditd", RecordKey: e.id, Time: e.at.Format(time.RFC3339), Message: e.detail(), Fields: fields}
 	if e.userType != "" {
 		fields["type"] = e.userType
 		observe(event)

@@ -1,12 +1,13 @@
 package forensics
 
 import (
+	"strconv"
 	"strings"
 
 	"guardian/rules"
 )
 
-func sigmaWindowsEvent(channel, time, msg, provider string, id int, data map[string]string) rules.SigmaEvent {
+func sigmaWindowsEvent(channel, time, msg, provider string, id int, recordID uint64, data map[string]string) rules.SigmaEvent {
 	fields := make(map[string]string, len(data)+5)
 	for name, value := range data {
 		if value != "" && value != "-" {
@@ -31,5 +32,9 @@ func sigmaWindowsEvent(channel, time, msg, provider string, id int, data map[str
 			fields["user"] = user
 		}
 	}
-	return rules.SigmaEvent{Channel: channel, Time: time, Message: msg, EventID: id, Fields: fields}
+	var recordKey string
+	if recordID != 0 {
+		recordKey = strconv.FormatUint(recordID, 10)
+	}
+	return rules.SigmaEvent{Channel: channel, Time: time, Message: msg, EventID: id, RecordKey: recordKey, Fields: fields}
 }

@@ -130,7 +130,7 @@ $results=@(foreach($channel in $channels){
                     }
                     $msg=''
                     try { $msg=[string]$e.Message; $msg=$msg.Substring(0,[Math]::Min(500,$msg.Length)) } catch {}
-                    $rows.Add([pscustomobject]@{Time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss');ID=$e.Id;Channel=$name;Provider=$e.ProviderName;Msg=$msg;Data=$d})
+                    $rows.Add([pscustomobject]@{Time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss');ID=$e.Id;RecordId=$e.RecordId;Channel=$name;Provider=$e.ProviderName;Msg=$msg;Data=$d})
                 }
             } catch {
                 $errState=SourceError $_
@@ -156,7 +156,7 @@ $json=ConvertTo-Json -InputObject $results -Depth 6 -Compress
 		events = append(events, result.Rows...)
 		if observe != nil {
 			for _, e := range result.Rows {
-				observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.Data))
+				observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.RecordID, e.Data))
 			}
 		}
 	}

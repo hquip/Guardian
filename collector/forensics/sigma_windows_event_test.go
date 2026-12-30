@@ -26,7 +26,7 @@ detection:
 	if len(list) != 1 || len(skipped) != 0 {
 		t.Fatalf("rules=%v skipped=%v", list, skipped)
 	}
-	e := sigmaWindowsEvent(eventJSON.Channel, "", "", "", eventJSON.ID, eventJSON.Data)
+	e := sigmaWindowsEvent(eventJSON.Channel, "", "", "", eventJSON.ID, 0, eventJSON.Data)
 	if !list[0].Matches(e) {
 		t.Fatalf("task rule did not match: %+v", e)
 	}
@@ -48,7 +48,7 @@ detection:
 	if len(list) != 1 || len(skipped) != 0 {
 		t.Fatalf("rules=%v skipped=%v", list, skipped)
 	}
-	event := sigmaWindowsEvent("Security", "2026-01-01 00:00:00", "", "Microsoft-Windows-Security-Auditing", 4688, map[string]string{
+	event := sigmaWindowsEvent("Security", "2026-01-01 00:00:00", "", "Microsoft-Windows-Security-Auditing", 4688, 1, map[string]string{
 		"NewProcessName": "C:\\example.exe", "ParentProcessName": "C:\\parent.exe",
 		"CommandLine": "example.exe --demo", "SubjectDomainName": "TEST", "SubjectUserName": "op",
 	})

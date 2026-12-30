@@ -45,6 +45,7 @@ type rawWinEvent struct {
 	Channel  string `json:"channel"`
 	Msg      string `json:"msg"`
 	Provider string `json:"provider"`
+	RecordID uint64 `json:"recordId"`
 	// Data 为该事件的 EventData 命名字段（语言无关），由 PowerShell 侧从事件 XML 提取。
 	// 高级检测（DCSync/LSASS/RDP/管理共享/UAC 标志等）据此判定，不依赖中文/英文渲染文本。
 	Data map[string]string `json:"data"`
@@ -60,7 +61,7 @@ func CollectEventLogsObserved(days int, observe rules.SigmaObserver) []model.Eve
 	raw := runWinEventQuery(days, observe != nil)
 	if observe != nil {
 		for _, e := range raw {
-			observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.Data))
+			observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.RecordID, e.Data))
 		}
 	}
 	return collectEventLogs(raw, func() []model.EventLogItem {
@@ -296,7 +297,7 @@ function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Le
 $out = New-Object System.Collections.ArrayList
 $coverage=@{}
 function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][@Name]")){ $d[$n.GetAttribute('Name')]=$n.InnerText } }catch{}; return $d }
-function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
+function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; recordId=$e.RecordId; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
 function _query($filter,$max){
     $name=$filter.LogName
     if(-not $coverage.ContainsKey($name)){

@@ -10,10 +10,16 @@ import (
 )
 
 type SigmaEvaluator struct {
-	streams map[string][]*Sigma
-	read    map[string]int
-	hits    []model.EventLogItem
-	limited bool
+	streams  map[string][]*Sigma
+	read     map[string]int
+	hits     []model.EventLogItem
+	limited  bool
+	reported map[sigmaHitKey]bool
+}
+
+type sigmaHitKey struct {
+	rule            *Sigma
+	channel, record string
 }
 
 func NewSigmaEvaluator(list []*Sigma, web bool, scope model.SourceScope) *SigmaEvaluator {
@@ -53,11 +59,21 @@ func (ev *SigmaEvaluator) observe(e SigmaEvent) {
 		}
 		ev.read[stream]++
 		for _, r := range ev.streams[stream] {
-			if len(ev.hits) >= 300 {
-				ev.limited = true
-				return
+			key := sigmaHitKey{r, strings.ToLower(e.Channel), e.RecordKey}
+			if e.RecordKey != "" && ev.reported[key] {
+				continue
 			}
 			if r.match(e) {
+				if len(ev.hits) >= 300 {
+					ev.limited = true
+					return
+				}
+				if e.RecordKey != "" {
+					if ev.reported == nil {
+						ev.reported = make(map[sigmaHitKey]bool)
+					}
+					ev.reported[key] = true
+				}
 				ev.hits = append(ev.hits, sigmaFinding(r, e))
 			}
 		}
@@ -82,7 +98,7 @@ func (ev *SigmaEvaluator) Findings(scope model.SourceScope) []model.EventLogItem
 		}
 	}
 	if ev.limited {
-		scope.HitLimit("Sigma findings", len(ev.hits), "additional event matches were not evaluated")
+		scope.HitLimit("Sigma findings", len(ev.hits), "additional event matches were not reported")
 	}
 	return ev.hits
 }

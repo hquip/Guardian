@@ -80,3 +80,19 @@ detection:
 		t.Fatal("escaped wildcard was treated as a wildcard")
 	}
 }
+
+func TestSigmaDeduplicatesMatchingRecordsBeforeLimit(t *testing.T) {
+	rule := &Sigma{Title: "test", match: func(e SigmaEvent) bool { return e.Fields["type"] != "CWD" }}
+	ev := &SigmaEvaluator{streams: map[string][]*Sigma{SigmaAuditd: {rule}}, read: map[string]int{}}
+	event := SigmaEvent{Stream: SigmaAuditd, Channel: "auditd", RecordKey: "audit(100.0:42)", Fields: map[string]string{"type": "CWD"}}
+	ev.observe(event)
+	event.Fields["type"] = "SYSCALL"
+	for range 301 {
+		ev.observe(event)
+	}
+	event.RecordKey = "audit(100.0:43)"
+	ev.observe(event)
+	if len(ev.hits) != 2 || ev.limited {
+		t.Fatalf("hits=%d limited=%v; want two unique findings", len(ev.hits), ev.limited)
+	}
+}
