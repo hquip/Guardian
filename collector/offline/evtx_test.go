@@ -279,6 +279,23 @@ func TestAnalyzeEVTXOverlappingExports(t *testing.T) {
 	}
 }
 
+func TestAnalyzeEVTXRetainsDistinctPayloads(t *testing.T) {
+	events := newOfflineEVTXEvents(time.Time{})
+	partial := EvtxEvent{RecordID: 7, TimeCreated: time.Now(), EventID: 4688, Channel: "Security", Computer: "HOST",
+		EventData: map[string]string{"TargetUserName": "fixture"}, UserData: map[string]string{}}
+	events.add(partial)
+	intact := partial
+	intact.UserData = map[string]string{"CommandLine": "mimikatz.exe", "Additional": "detail"}
+	events.add(intact)
+	intact.UserData = map[string]string{"Additional": "detail", "CommandLine": "mimikatz.exe"}
+	events.add(intact)
+	if len(events.hosts["HOST"]) != 2 || !slices.ContainsFunc(events.items(), func(item model.EventLogItem) bool {
+		return item.EventID == 4688 && item.RiskLevel == model.RiskHigh
+	}) {
+		t.Fatalf("records=%+v, detections=%+v", events.hosts["HOST"], events.items())
+	}
+}
+
 func TestAnalyzeEVTXDirectoryAndWindow(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "nested")

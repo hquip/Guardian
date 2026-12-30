@@ -1,6 +1,8 @@
 package offline
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -85,6 +87,7 @@ type offlineEVTXKey struct {
 	recordID      uint64
 	eventID       int
 	at            time.Time
+	payload       [sha256.Size]byte
 }
 
 func newOfflineEVTXEvents(cutoff time.Time) *offlineEVTXEvents {
@@ -97,11 +100,13 @@ func (e *offlineEVTXEvents) add(event EvtxEvent) {
 	}
 	host := strings.ToUpper(strings.TrimSpace(event.Computer))
 	if event.RecordID > 0 {
-		key := offlineEVTXKey{strings.ToLower(event.Channel), host, event.RecordID, event.EventID, event.TimeCreated.UTC()}
-		if _, seen := e.seen[key]; seen {
-			return
+		if payload, err := json.Marshal([2]map[string]string{event.EventData, event.UserData}); err == nil {
+			key := offlineEVTXKey{strings.ToLower(event.Channel), host, event.RecordID, event.EventID, event.TimeCreated.UTC(), sha256.Sum256(payload)}
+			if _, seen := e.seen[key]; seen {
+				return
+			}
+			e.seen[key] = struct{}{}
 		}
-		e.seen[key] = struct{}{}
 	}
 	if _, ok := e.hosts[host]; !ok {
 		e.order = append(e.order, host)
