@@ -62,6 +62,48 @@ func TestWebAccessAggregationLimit(t *testing.T) {
 	t.Fatalf("missing bounded aggregation status: %+v", tr.List())
 }
 
+func TestWebAccessKeepsBenignClientsEvictable(t *testing.T) {
+	var log strings.Builder
+	for i := 0; i < webLogMaxClients; i++ {
+		line := fmt.Sprintf("10.%d.%d.%d - - [29/Dec/2026:10:00:00 +0000] \"GET /index HTTP/1.1\" 200 1 \"-\" \"browser\"\n", i>>16, i>>8&255, i&255)
+		log.WriteString(strings.Repeat(line, 20))
+	}
+	for i := 0; i <= webLogMaxPaths; i++ {
+		fmt.Fprintf(&log, "192.0.2.1 - - [29/Dec/2026:10:00:00 +0000] \"GET /pages/%d HTTP/1.1\" 200 1 \"-\" \"browser\"\n", i)
+	}
+	path := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(path, []byte(log.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil)
+	if len(got) != 1 || got[0].ClientIP != "192.0.2.1" || got[0].Paths != webLogMaxPaths || got[0].Bad4xx != 0 {
+		t.Fatalf("unexpected findings: %+v", got)
+	}
+}
+
+func TestWebAccessCountsFirstProbationRequest(t *testing.T) {
+	var log strings.Builder
+	for i := 0; i < webLogMaxClients; i++ {
+		fmt.Fprintf(&log, "10.%d.%d.%d - - [29/Dec/2026:10:00:00 +0000] \"GET /index HTTP/1.1\" 200 1 \"-\" \"browser\"\n", i>>16, i>>8&255, i&255)
+	}
+	for i, firstStatus := range []string{"404", "200", "200"} {
+		ip := fmt.Sprintf("192.0.2.%d", i+1)
+		fmt.Fprintf(&log, "%s - - [29/Dec/2026:10:00:00 +0000] \"GET /index HTTP/1.1\" %s 1 \"-\" \"browser\"\n", ip, firstStatus)
+		line := fmt.Sprintf("%s - - [29/Dec/2026:10:00:00 +0000] \"GET /index HTTP/1.1\" 404 1 \"-\" \"browser\"\n", ip)
+		log.WriteString(strings.Repeat(line, 19+i/2))
+	}
+	path := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(path, []byte(log.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil)
+	if len(got) != 2 ||
+		got[0].ClientIP != "192.0.2.1" || got[0].Hits != 20 || got[0].Bad4xx != 20 ||
+		got[1].ClientIP != "192.0.2.3" || got[1].Hits != 21 || got[1].Bad4xx != 20 {
+		t.Fatalf("unexpected findings: %+v", got)
+	}
+}
+
 func BenchmarkWebAccessHighCardinality(b *testing.B) {
 	path := writeCardinalityLog(b, 200000)
 	fi, err := os.Stat(path)

@@ -317,17 +317,22 @@ type webLogClients struct {
 	limited   bool
 }
 
-func (c *webLogClients) get(ip, source string, risk bool) *webLogAgg {
+func (c *webLogClients) get(ip, source string, risk, bad4xx bool) *webLogAgg {
 	if a := c.aggs[ip]; a != nil {
 		return a
 	}
+	var initialHits, initialBad4xx int
 	if len(c.aggs) >= webLogMaxClients {
 		c.limited = true
-		h := maphash.String(c.seed, ip) | 1
-		slot := &c.probation[(h>>1)%uint64(len(c.probation))]
-		repeated := *slot == h
-		*slot = h
+		const bad4xxBit uint64 = 1
+		h := maphash.String(c.seed, ip)&^bad4xxBit | 2
+		slot := &c.probation[(h>>2)%uint64(len(c.probation))]
+		repeated := *slot&^bad4xxBit == h
 		if !risk && !repeated {
+			*slot = h
+			if bad4xx {
+				*slot |= bad4xxBit
+			}
 			return nil
 		}
 		if oldest := c.evictable.Front(); oldest != nil {
@@ -336,9 +341,16 @@ func (c *webLogClients) get(ip, source string, risk bool) *webLogAgg {
 		} else if !risk || len(c.aggs) >= webLogMaxClients+webLogRiskReserve {
 			return nil
 		}
+		if repeated {
+			initialHits = 1
+			if *slot&bad4xxBit != 0 {
+				initialBad4xx = 1
+			}
+			*slot = 0
+		}
 	}
 	ip = retainWebLogField(ip)
-	a := &webLogAgg{source: source}
+	a := &webLogAgg{source: source, hits: initialHits, bad4xx: initialBad4xx}
 	a.evictable = c.evictable.PushBack(ip)
 	c.aggs[ip] = a
 	return a
@@ -397,8 +409,12 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		ip string
 		route
 	}
-	requests := map[request]string{}
-	hits := map[route]int{}
+	type requestSample struct {
+		time      string
+		routeHits *int
+	}
+	requests := map[request]*requestSample{}
+	hits := map[route]*int{}
 	fileRoots := map[string][]middlewareRoot{}
 	hostRoots := map[string]map[string][]middlewareRoot{}
 	uriLimit := false
@@ -460,19 +476,28 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
 				if uri := webDiskURI(path); uri != "" {
 					k := request{ip, route{fp, h.host, uri}}
-					_, seen := requests[k]
-					keyBytes := len(ip) + len(h.host) + len(uri)
-					if seen || len(requests) < webURIMaxClients && uriKeyBytes+keyBytes <= webURIMaxKeyBytes {
-						if !seen {
+					sample := requests[k]
+					if sample == nil {
+						keyBytes := len(ip) + len(h.host) + len(uri)
+						if len(requests) < webURIMaxClients && uriKeyBytes+keyBytes <= webURIMaxKeyBytes {
 							uriKeyBytes += keyBytes
 							k = request{strings.Clone(ip), route{fp, strings.Clone(h.host), strings.Clone(uri)}}
+							count := hits[k.route]
+							if count == nil {
+								count = new(int)
+								hits[k.route] = count
+							}
+							sample = &requestSample{routeHits: count}
+							requests[k] = sample
+						} else {
+							uriLimit = true
 						}
-						requests[k] = retainWebLogField(tm)
-						if hits[k.route] < 3 {
-							hits[k.route]++
+					}
+					if sample != nil {
+						sample.time = retainWebLogField(tm)
+						if *sample.routeHits < 3 {
+							(*sample.routeHits)++
 						}
-					} else {
-						uriLimit = true
 					}
 				}
 			}
@@ -481,7 +506,8 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			_, sensitive := shared.MatchAny(lp, shared.SensitivePaths)
 			_, scanner := shared.MatchAny(strings.ToLower(ua), scannerUA)
 			scanner = scanner && metadata == ""
-			a := clients.get(ip, fp, scanner || hit != "" || sensitive || metadata != "")
+			bad4xx := len(status) == 3 && status[0] == '4'
+			a := clients.get(ip, fp, scanner || hit != "" || sensitive || metadata != "", bad4xx)
 			if a == nil {
 				continue
 			}
@@ -496,7 +522,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			if ua != "" && metadata == "" && (scanner || !a.scanner) {
 				a.ua = retainWebLogField(ua)
 			}
-			if len(status) == 3 && status[0] == '4' {
+			if bad4xx {
 				a.bad4xx++
 			}
 			if scanner {
@@ -519,7 +545,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					a.sampleTime, a.sampleSource = a.lastTime, fp
 				}
 			}
-			if a.evictable != nil && (a.hits >= 20 || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "") {
+			if a.evictable != nil && (a.bad4xx >= 20 || a.distinct >= webLogMaxPaths || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "") {
 				clients.evictable.Remove(a.evictable)
 				a.evictable = nil
 			}
@@ -543,17 +569,17 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if !ok {
 			bound = fileRoots[key.log]
 		}
-		if n >= 3 && missingWebURI(key.uri, bound) {
+		if *n >= 3 && missingWebURI(key.uri, bound) {
 			missing[key] = true
 		}
 	}
 	samples := map[string]route{}
-	for req, tm := range requests {
+	for req, sample := range requests {
 		picked := samples[req.ip]
 		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
 			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri &&
 				(req.log < picked.log || req.log == picked.log && req.host < picked.host)))) {
-			a := clients.get(req.ip, req.log, true)
+			a := clients.get(req.ip, req.log, true, false)
 			if a == nil {
 				continue
 			}
@@ -562,8 +588,8 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.evictable = nil
 			}
 			samples[req.ip] = req.route
-			a.suspPath, a.lastTime, a.source = req.uri, tm, req.log
-			a.sampleTime, a.sampleSource = tm, req.log
+			a.suspPath, a.lastTime, a.source = req.uri, sample.time, req.log
+			a.sampleTime, a.sampleSource = sample.time, req.log
 		}
 	}
 	if clients.limited {
