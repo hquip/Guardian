@@ -195,7 +195,9 @@ func (a *linuxArtifacts) analyze(cutoff time.Time, out *DiskAnalysisResult) {
 	const dropIns = sshd + ".d"
 	sshFiles := []string{sshd}
 	for _, name := range a.children(dim, dropIns, false) {
-		sshFiles = append(sshFiles, path.Join(dropIns, name))
+		if strings.HasSuffix(name, ".conf") {
+			sshFiles = append(sshFiles, path.Join(dropIns, name))
+		}
 	}
 	for _, filename := range sshFiles {
 		lines, mtime, err := a.lines(dim, filename)

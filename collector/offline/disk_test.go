@@ -116,6 +116,8 @@ func makeExtVolume(t *testing.T, fsType string, planted, htree bool) []byte {
 		put("root/.ssh/authorized_keys", "environment=\"FIXTURE=yes\" ssh-ed25519 TESTFIXTURE root\n")
 		put("etc/ssh/sshd_config", "PermitEmptyPasswords yes\n")
 		put("etc/ssh/sshd_config.d/10-fixture.conf", "PermitEmptyPasswords yes\n")
+		put("etc/ssh/sshd_config.d/10-fixture.conf.bak", "PermitEmptyPasswords yes\n")
+		put("etc/ssh/sshd_config.d/10-fixture.conf.dpkg-old", "PermitEmptyPasswords yes\n")
 		auth += strings.Repeat(time.Now().Format(time.RFC3339)+" host sshd[2]: Failed password for fixture from 192.0.2.5 port 42 ssh2\n", 20)
 	}
 	put("etc/passwd", passwd)
@@ -270,6 +272,13 @@ func TestAnalyzeDiskImageMBRExtendedIntrusion(t *testing.T) {
 		}) {
 			t.Errorf("missing %s history: %+v", shell, result.CmdHistory)
 		}
+	}
+	if slices.ContainsFunc(sources, func(s model.SourceStatus) bool {
+		return strings.HasSuffix(s.Source, ".conf.bak") || strings.HasSuffix(s.Source, ".conf.dpkg-old")
+	}) || slices.ContainsFunc(result.Persistence, func(p model.PersistenceItem) bool {
+		return strings.HasSuffix(p.Location, ".conf.bak") || strings.HasSuffix(p.Location, ".conf.dpkg-old")
+	}) {
+		t.Error("SSH backup files were analyzed as active snippets")
 	}
 	if !slices.ContainsFunc(result.EventLogs, func(e model.EventLogItem) bool { return e.RiskScore == 70 }) ||
 		len(result.Findings) < 8 {
