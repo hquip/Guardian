@@ -22,6 +22,32 @@ func TestOllamaJournalBufferCapsCopiedOutput(t *testing.T) {
 	}
 }
 
+func TestOllamaHostExposure(t *testing.T) {
+	for _, tc := range []struct{ host, finding string }{
+		{"10.0.0.5:11434", "未认证接口在非回环地址监听"},
+		{"192.168.1.10", "未认证接口在非回环地址监听"},
+		{"http://[2001:db8::1]:11434", "未认证接口在非回环地址监听"},
+		{":11434", "未认证接口在通配地址监听"},
+		{"", ""},
+		{"127.0.0.1:11434", ""},
+		{"localhost", ""},
+		{"[::1]:11434", ""},
+		{"https://", ""},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			c := testCheck("Ollama")
+			if got := c.ollamaSettings("ollama.service", map[string]string{"OLLAMA_HOST": tc.host}); got != (tc.finding != "") {
+				t.Fatalf("network exposure = %v", got)
+			}
+			if tc.finding != "" {
+				requireFindings(t, c, model.RiskHigh, tc.finding)
+			} else if len(c.items) != 0 {
+				t.Fatalf("unexpected findings: %+v", c.items)
+			}
+		})
+	}
+}
+
 func TestOllamaJournal(t *testing.T) {
 	for _, tc := range []struct {
 		name, output, diagnostic string

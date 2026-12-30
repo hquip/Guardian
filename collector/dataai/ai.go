@@ -231,12 +231,20 @@ func (c *check) ollamaSettings(path string, cfg map[string]string) bool {
 	if strings.Contains(","+strings.ReplaceAll(cfg["OLLAMA_ORIGINS"], " ", "")+",", ",*,") {
 		c.finding(path, "允许任意跨域来源", "Ollama 配置使用通配 CORS 来源", high)
 	}
-	host := cfg["OLLAMA_HOST"]
-	if u, err := url.Parse(host); err == nil && u.Host != "" {
+	host := strings.TrimSpace(cfg["OLLAMA_HOST"])
+	if strings.Contains(host, "://") {
+		u, err := url.Parse(host)
+		if err != nil || u.Host == "" {
+			return false
+		}
 		host = u.Host
 	}
 	if wildcard(host) || strings.HasPrefix(host, ":") && !strings.Contains(host[1:], ":") {
 		c.finding(path, "未认证接口在通配地址监听", "Ollama 配置将无内建认证的 API 绑定到通配地址", high)
+		return true
+	}
+	if host != "" && !loopback(host) {
+		c.finding(path, "未认证接口在非回环地址监听", "Ollama 配置将无内建认证的 API 绑定到非回环地址", high)
 		return true
 	}
 	return false
@@ -251,5 +259,5 @@ func (c *check) ollamaResponse(b []byte) {
 		return
 	}
 	c.src.Read(ollamaEndpoint, len(b), "")
-	c.finding(ollamaEndpoint, "匿名读取模型列表", "已配置通配地址的 Ollama 在本机接受未认证的 API 请求", high)
+	c.finding(ollamaEndpoint, "匿名读取模型列表", "已配置网络监听的 Ollama 在本机接受未认证的 API 请求", high)
 }
