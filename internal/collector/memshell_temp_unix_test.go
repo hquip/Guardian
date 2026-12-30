@@ -3,20 +3,32 @@
 package collector
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 func TestMemShellScanUsesPrivateTemporaryFiles(t *testing.T) {
+	clrPrepare := prepareCLRScanFiles
+	if _, err := fs.Stat(clrPublishFS, "clragent/publish/clrscan.dll"); errors.Is(err, fs.ErrNotExist) {
+		clrPrepare = func() (string, string, error) {
+			return prepareCLRScanFilesFrom(fstest.MapFS{
+				"clragent/publish/.gitkeep":    {},
+				"clragent/publish/clrscan.dll": {Data: []byte("test helper")},
+			})
+		}
+	}
 	for _, tc := range []struct {
 		prefix              string
 		prepare             func() (string, string, error)
 		dirMode, helperMode os.FileMode
 	}{
 		{"guardian-jvm-", prepareJVMScanFiles, 0o711, 0o644},
-		{"guardian-clr-", prepareCLRScanFiles, 0o700, 0o600},
+		{"guardian-clr-", clrPrepare, 0o700, 0o600},
 	} {
 		t.Run(tc.prefix, func(t *testing.T) {
 			root := t.TempDir()
@@ -41,6 +53,9 @@ func TestMemShellScanUsesPrivateTemporaryFiles(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, entry := range entries {
+					if entry.Name() == ".gitkeep" {
+						t.Error("unexpected .gitkeep in extracted helper directory")
+					}
 					st, err := entry.Info()
 					wantMode := os.FileMode(0o600)
 					if entry.Name() == filepath.Base(helper) {
@@ -62,5 +77,26 @@ func TestMemShellScanUsesPrivateTemporaryFiles(t *testing.T) {
 				t.Errorf("missing TMPDIR: helper = %q, output = %q, err = %v; want empty paths and error", helper, output, err)
 			}
 		})
+	}
+}
+
+func TestPrepareCLRScanFilesWithoutBundle(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	helper, output, err := prepareCLRScanFilesFrom(fstest.MapFS{
+		"clragent/publish/.gitkeep": {},
+	})
+	if helper != "" || output != "" || !errors.Is(err, errCLRAgentNotBundled) {
+		t.Fatalf("missing CLR bundle: helper = %q, output = %q, err = %v; want empty paths and errCLRAgentNotBundled", helper, output, err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("missing CLR bundle left temporary files: %v, %v", entries, err)
+	}
+	if _, err := fs.Stat(clrPublishFS, "clragent/publish/clrscan.dll"); errors.Is(err, fs.ErrNotExist) {
+		previous := clrScanOn.Swap(true)
+		defer SetCLRScan(previous)
+		if hits, state, detail := clrScan(0); len(hits) != 0 || state != SourceMissingDep || !strings.Contains(detail, "make build-clr-agent") {
+			t.Errorf("missing CLR bundle reported as %v, %q, %q", hits, state, detail)
+		}
 	}
 }
