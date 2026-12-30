@@ -2,10 +2,12 @@ package collector
 
 import (
 	"crypto/sha256"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,17 +134,53 @@ func readRootCerts(path string, src SourceScope, reference bool) ([]rootCert, bo
 }
 
 func parseP11RootCerts(body string) ([]rootCert, bool) {
+	const header = "[p11-kit-object-v1]"
+	const ekuID = "2.5.29.37"
+	type candidate struct {
+		der, key []byte
+		server   bool
+	}
+	var candidates []candidate
+	purposes := make(map[string]bool)
 	var certs []rootCert
 	invalid := false
-	for object := range strings.SplitSeq(body, "[p11-kit-object-v1]") {
+	for object := range strings.SplitSeq(body, header) {
 		trusted, distrusted := false, false
+		var class, oid, value string
 		for line := range strings.SplitSeq(object, "\n") {
+			key, v, _ := strings.Cut(line, ":")
+			switch strings.TrimSpace(key) {
+			case "class":
+				class = strings.TrimSpace(v)
+			case "object-id":
+				oid = strings.TrimSpace(v)
+			case "value":
+				value = strings.TrimSpace(v)
+			}
 			switch strings.TrimSpace(line) {
 			case "trusted: true":
 				trusted = true
 			case "x-distrusted: true":
 				distrusted = true
 			}
+		}
+		if class == "x-certificate-extension" && oid == ekuID {
+			block, _ := pem.Decode([]byte(object))
+			encoded := strings.TrimPrefix(strings.TrimSuffix(value, `"`), `"`)
+			der, err := url.PathUnescape(encoded)
+			var ext pkix.Extension
+			rest, extErr := asn1.Unmarshal([]byte(der), &ext)
+			server, valid := p11ServerEKU(ext.Value)
+			if block == nil || block.Type != "PUBLIC KEY" || err != nil || extErr != nil ||
+				len(rest) != 0 || ext.Id.String() != ekuID || !valid {
+				invalid = true
+				continue
+			}
+			if previous, found := purposes[string(block.Bytes)]; found {
+				server = server && previous
+			}
+			purposes[string(block.Bytes)] = server
+			continue
 		}
 		if !trusted || distrusted {
 			continue
@@ -153,18 +191,60 @@ func parseP11RootCerts(body string) ([]rootCert, bool) {
 			continue
 		}
 		var envelope struct {
-			TBS       asn1.RawValue
+			TBS struct {
+				Version         int `asn1:"optional,explicit,tag:0"`
+				Serial          asn1.RawValue
+				Algorithm       asn1.RawValue
+				Issuer          asn1.RawValue
+				Validity        asn1.RawValue
+				Subject         asn1.RawValue
+				Key             asn1.RawValue
+				IssuerUniqueID  asn1.BitString   `asn1:"optional,tag:1"`
+				SubjectUniqueID asn1.BitString   `asn1:"optional,tag:2"`
+				Extensions      []pkix.Extension `asn1:"optional,explicit,tag:3"`
+			}
 			Algorithm asn1.RawValue
 			Signature asn1.BitString
 		}
 		if rest, err := asn1.Unmarshal(block.Bytes, &envelope); err != nil || len(rest) != 0 ||
-			envelope.TBS.Tag != asn1.TagSequence || envelope.Algorithm.Tag != asn1.TagSequence {
+			envelope.TBS.Key.Tag != asn1.TagSequence || envelope.Algorithm.Tag != asn1.TagSequence {
 			invalid = true
 			continue
 		}
-		certs = append(certs, rootCert{fingerprint: sha256.Sum256(block.Bytes)})
+		server := true
+		for _, ext := range envelope.TBS.Extensions {
+			if ext.Id.String() == ekuID {
+				allowed, valid := p11ServerEKU(ext.Value)
+				server = server && allowed
+				invalid = invalid || !valid
+			}
+		}
+		candidates = append(candidates, candidate{block.Bytes, envelope.TBS.Key.FullBytes, server})
+	}
+	for _, cert := range candidates {
+		// p11-kit 附加的 EKU 扩展按公钥匹配，并优先于证书内的 EKU。
+		if server, found := purposes[string(cert.key)]; found {
+			cert.server = server
+		}
+		if cert.server {
+			certs = append(certs, rootCert{fingerprint: sha256.Sum256(cert.der)})
+		}
 	}
 	return certs, invalid
+}
+
+func p11ServerEKU(der []byte) (server, valid bool) {
+	var oids []asn1.ObjectIdentifier
+	if rest, err := asn1.Unmarshal(der, &oids); err != nil || len(rest) != 0 || len(oids) == 0 {
+		return false, false
+	}
+	for _, oid := range oids {
+		switch oid.String() {
+		case "1.3.6.1.5.5.7.3.1", "2.5.29.37.0":
+			return true, true
+		}
+	}
+	return false, true
 }
 
 func isOpenSSLHashedCert(name string) bool {
