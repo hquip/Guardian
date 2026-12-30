@@ -14,6 +14,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+
+	"guardian/collector/shared"
 )
 
 const (
@@ -69,7 +71,7 @@ func loadWinOrgRoots(path string, src SourceScope, localPath func(string) bool) 
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		recordIntegrityError(src, source, err)
+		shared.RecordIntegrityError(src, source, err)
 		return nil
 	}
 	if !localPath(resolved) {
@@ -78,7 +80,7 @@ func loadWinOrgRoots(path string, src SourceScope, localPath func(string) bool) 
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		recordIntegrityError(src, source, err)
+		shared.RecordIntegrityError(src, source, err)
 		return nil
 	}
 	if !info.Mode().IsRegular() {
@@ -87,13 +89,13 @@ func loadWinOrgRoots(path string, src SourceScope, localPath func(string) bool) 
 	}
 	f, err := os.Open(resolved)
 	if err != nil {
-		recordIntegrityError(src, source, err)
+		shared.RecordIntegrityError(src, source, err)
 		return nil
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, winOrgRootLimit+1))
 	if err != nil {
-		recordIntegrityError(src, source, err)
+		shared.RecordIntegrityError(src, source, err)
 		return nil
 	}
 	if len(data) > winOrgRootLimit {

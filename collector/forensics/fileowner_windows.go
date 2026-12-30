@@ -1,0 +1,8 @@
+//go:build windows
+
+package forensics
+
+import "os"
+
+// fileOwner：Windows 取文件属主需 SID→账户转换，成本高，时间线以路径/时间/特征为主，留空。
+func FileOwner(os.FileInfo) string { return "" }

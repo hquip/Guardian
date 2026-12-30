@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"guardian/collector/shared"
 )
 
 func TestAuditRootCertificatesByFingerprint(t *testing.T) {
@@ -59,11 +61,11 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 	}
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimPersistence, rootCertCategory)
-	verify := func(path string, _ SourceScope) pkgFileStatus {
+	verify := func(path string, _ SourceScope) shared.PkgFileStatus {
 		if filepath.Base(path) == "stock.crt" {
-			return pkgVerified
+			return shared.PkgVerified
 		}
-		return pkgUnowned
+		return shared.PkgUnowned
 	}
 	items := auditRootCertificates(paths, src, verify)
 	if len(items) != 3 {
@@ -92,11 +94,11 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 
 	const header = "[p11-kit-object-v1]\n"
 	p11 := filepath.Join(root, "bundle.p11-kit")
-	verifyP11 := func(path string, _ SourceScope) pkgFileStatus {
+	verifyP11 := func(path string, _ SourceScope) shared.PkgFileStatus {
 		if path != p11 {
 			t.Fatalf("unexpected reference %s", path)
 		}
-		return pkgVerified
+		return shared.PkgVerified
 	}
 	paths = rootCertSources{referenceFiles: []string{p11}, bundles: []string{filepath.Join(root, "bundle.pem")}}
 	for _, tt := range []struct {

@@ -5,6 +5,8 @@ import (
 	"net"
 	"path"
 	"strings"
+
+	"guardian/collector/forensics"
 )
 
 const (
@@ -86,14 +88,14 @@ func winExtSysmonFinding(e winExtEvent) winExtFinding {
 	image := d["Image"]
 	switch e.ID {
 	case 1:
-		if winExtSuspiciousCommand(image+" "+d["CommandLine"]) || matchAttackTool(winEvidenceBase(image)) != "" {
+		if winExtSuspiciousCommand(image+" "+d["CommandLine"]) || forensics.MatchAttackTool(winEvidenceBase(image)) != "" {
 			return winExtFinding{"Sysmon 可疑进程", 75, "进程命中可疑工具或命令特征"}
 		}
 		if winEvidenceWritable(image) {
 			return winExtFinding{"Sysmon 可疑进程", 35, "进程位于常见可写目录"}
 		}
 	case 3, 22:
-		if matchAttackTool(winEvidenceBase(image)) != "" || winEvidenceWritable(image) {
+		if forensics.MatchAttackTool(winEvidenceBase(image)) != "" || winEvidenceWritable(image) {
 			score := 45
 			if e.ID == 3 {
 				if ip := net.ParseIP(d["DestinationIp"]); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
@@ -118,7 +120,7 @@ func winExtSysmonFinding(e winExtEvent) winExtFinding {
 	case 11:
 		target := winEvidencePath(d["TargetFilename"])
 		if strings.Contains(target, `\start menu\programs\startup\`) ||
-			(winEvidenceWritable(target) && execScriptExts[path.Ext(target)]) {
+			(winEvidenceWritable(target) && forensics.ExecScriptExts[path.Ext(target)]) {
 			return winExtFinding{"Sysmon 可疑文件创建", 45, "在自启或常见可写目录创建文件"}
 		}
 	case 12, 13, 14:
@@ -193,7 +195,7 @@ func winExtEventFinding(e winExtEvent) winExtFinding {
 	case winExtTasks:
 		if e.ID == 106 || e.ID == 140 || e.ID == 200 {
 			name := winEvidencePath(d["TaskName"])
-			if action := d["ActionName"]; winEvidenceWritable(action) || winExtSuspiciousCommand(action) || matchAttackTool(winEvidenceBase(action)) != "" {
+			if action := d["ActionName"]; winEvidenceWritable(action) || winExtSuspiciousCommand(action) || forensics.MatchAttackTool(winEvidenceBase(action)) != "" {
 				return winExtFinding{"计划任务可疑操作", 70, "任务动作引用可疑工具或常见可写目录"}
 			}
 			if name != "" && !strings.HasPrefix(name, `\microsoft\windows\`) {

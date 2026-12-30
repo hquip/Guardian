@@ -2,7 +2,10 @@
 
 package collector
 
-import "errors"
+import (
+	"errors"
+	"guardian/collector/shared"
+)
 
 // 这批服务端取证功能在 Linux 与 Windows 上都有实现，本文件是**第三平台**（macOS、
 // 各 BSD 等）的空实现——构建标签 !linux && !windows 就是这个意思。
@@ -36,15 +39,10 @@ func CollectConfigTimeline(days int) []FileTimelineItem { return nil }
 // CollectWebServerLogs 在本平台无实现，返回空。
 func CollectWebServerLogs(days int) []EventLogItem { return nil }
 
-// CollectEvidence 在本平台无实现。Linux 与 Windows 上均可用。
-func CollectEvidence(outPath string) (string, error) {
-	return "", errors.New(unsupportedOnThisPlatform("证据采集"))
-}
-
 // DumpProcessMem 在本平台无实现。Linux 与 Windows 上均可用。
 func DumpProcessMem(pid int, outPath string) (string, error) {
-	return "", errors.New(unsupportedOnThisPlatform("进程内存 dump"))
+	return "", errors.New(shared.UnsupportedOnThisPlatform("进程内存 dump"))
 }
 
 // ProcessGraph 在本平台无实现。Linux 与 Windows 上均可用。
-func ProcessGraph(pid int) string { return unsupportedOnThisPlatform("进程画像") }
+func ProcessGraph(pid int) string { return shared.UnsupportedOnThisPlatform("进程画像") }

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"guardian/collector/forensics"
 )
 
 func TestCloudMetadataIndicators(t *testing.T) {
@@ -97,7 +99,7 @@ func TestCloudMetadataCommandHistory(t *testing.T) {
 	if err := os.WriteFile(path, []byte("echo regular\ncurl -H 'X-Token: SyntheticNeverReported' http://100.100.100.200/latest/meta-data/\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	items := collectCmdHistory([]string{path, path + ".missing"})
+	items := forensics.CollectCmdHistoryFrom([]string{path, path + ".missing"})
 	if len(items) != 1 || !strings.Contains(items[0].Command, "100.100.100.200") ||
 		!strings.Contains(strings.Join(items[0].RiskReasons, " "), "T1552.005") {
 		t.Fatalf("unexpected metadata command findings: %+v", items)
@@ -105,7 +107,7 @@ func TestCloudMetadataCommandHistory(t *testing.T) {
 	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
 		t.Fatal("raw metadata command leaked")
 	}
-	if got := collectCmdHistory(nil); len(got) != 0 {
+	if got := forensics.CollectCmdHistoryFrom(nil); len(got) != 0 {
 		t.Fatalf("empty input generated findings: %v", got)
 	}
 }
@@ -117,7 +119,7 @@ func TestCloudMetadataHistoryMatchesHiddenText(t *testing.T) {
 	if err := os.WriteFile(path, []byte(history), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	items := collectCmdHistory([]string{path})
+	items := forensics.CollectCmdHistoryFrom([]string{path})
 	if len(items) != 2 {
 		t.Fatalf("expected two command findings, got %d", len(items))
 	}

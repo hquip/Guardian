@@ -10,6 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"guardian/collector/database"
+	"guardian/collector/shared"
 )
 
 const partMiddlewareAudit = "中间件配置与模块审计"
@@ -18,7 +21,7 @@ const partMiddlewareAudit = "中间件配置与模块审计"
 func CollectMiddlewareAudit() []PersistenceItem {
 	scope := SourceFor(DimPersistence, partMiddlewareAudit)
 	d := discoverMiddleware(defaultMiddlewareConfigs(), scope)
-	return auditMiddlewareWithIntegrity(d, scope, newPackageVerifier())
+	return auditMiddlewareWithIntegrity(d, scope, shared.NewPackageVerifier())
 }
 
 func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) {
@@ -242,28 +245,28 @@ func phpConfigABI(path string) string {
 	}[version]
 }
 
-func scorePHPExtension(x middlewareDirective, dir, resolved string, src SourceScope, verify pkgFileVerifier) (int, string) {
-	status := pkgUnknown
+func scorePHPExtension(x middlewareDirective, dir, resolved string, src SourceScope, verify shared.PkgFileVerifier) (int, string) {
+	status := shared.PkgUnknown
 	var detail, format string
-	if filepath.IsAbs(resolved) && !dbNonlocalPath(resolved) {
+	if filepath.IsAbs(resolved) && !database.NonlocalPath(resolved) {
 		status = verify(resolved, src)
-		if data, ok := readIntegrityLibrary(resolved, src); ok {
-			format, detail = describeIntegrityLibrary(data)
+		if data, ok := database.ReadIntegrityLibrary(resolved, src); ok {
+			format, detail = database.DescribeIntegrityLibrary(data)
 		}
 	} else {
 		src.NoPermission("PHP 扩展: "+x.path+": "+x.value, "无法在本机解析扩展文件")
 	}
 	score, reason := 0, ""
 	switch {
-	case status == pkgModified:
+	case status == shared.PkgModified:
 		score, reason = 75, "PHP 扩展与软件包校验和不符，疑似被篡改"
-	case status == pkgUnowned:
+	case status == shared.PkgUnowned:
 		score, reason = 65, "PHP 扩展未归属任何系统软件包，需核验来源"
 	case suspiciousMiddlewareName(filepath.Base(x.value)):
 		score, reason = 65, "PHP 扩展名称命中已知后门特征"
 	case detail != "" && format == "":
 		score, reason = 65, "PHP 扩展缺少有效的 ELF/PE 标识"
-	case status != pkgVerified && resolved != "" && !standardMiddlewareModule("php", resolved):
+	case status != shared.PkgVerified && resolved != "" && !standardMiddlewareModule("php", resolved):
 		score, reason = 65, "PHP 扩展路径不在标准目录或指向用户/临时目录"
 		if fi, err := os.Stat(resolved); err == nil && fi.Mode().IsRegular() &&
 			fi.ModTime().After(time.Now().AddDate(0, 0, -30)) {
@@ -314,14 +317,14 @@ func hexString(s string) bool {
 }
 
 func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
-	return auditMiddlewareWithIntegrity(d, SourceScope{}, newPackageVerifier())
+	return auditMiddlewareWithIntegrity(d, SourceScope{}, shared.NewPackageVerifier())
 }
 
-func auditMiddlewareWithIntegrity(d middlewareDiscovery, src SourceScope, verify pkgFileVerifier) []PersistenceItem {
+func auditMiddlewareWithIntegrity(d middlewareDiscovery, src SourceScope, verify shared.PkgFileVerifier) []PersistenceItem {
 	return auditMiddlewareWithPHPPaths(d, src, verify, []string{"/usr/lib/php/*", "/usr/lib64/php/modules", "/usr/lib/php8/modules", "/usr/local/lib/php/extensions/*", "/usr/lib64/php-zts/modules"})
 }
 
-func auditMiddlewareWithPHPPaths(d middlewareDiscovery, src SourceScope, verify pkgFileVerifier, phpPatterns []string) []PersistenceItem {
+func auditMiddlewareWithPHPPaths(d middlewareDiscovery, src SourceScope, verify shared.PkgFileVerifier, phpPatterns []string) []PersistenceItem {
 	phpExtDirs := map[string]string{}
 	for _, x := range d.directives {
 		if x.kind == "php" && x.name == "extension_dir" {

@@ -5,6 +5,8 @@ package collector
 import (
 	"path/filepath"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 // CollectPrivEsc 采集本地提权/后门面（并入「自启/持久化」维度）：PAM 认证后门、危险文件 capabilities。
@@ -53,7 +55,7 @@ func collectPamBackdoor() []PersistenceItem {
 	// PAM 模块文件近期被修改（认证后门常替换/新增 .so）。
 	for _, d := range []string{"/lib/security", "/lib64/security", "/usr/lib/security", "/usr/lib/x86_64-linux-gnu/security"} {
 		for _, p := range globFiles(d) {
-			mt, _, ok := fileTimes(p)
+			mt, _, ok := shared.FileTimes(p)
 			if !ok {
 				continue
 			}

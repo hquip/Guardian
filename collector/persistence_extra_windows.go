@@ -3,24 +3,10 @@
 package collector
 
 import (
-	"bytes"
 	"encoding/json"
 	"strings"
 	"time"
 )
-
-// jsonArrayBytes 把 PowerShell ConvertTo-Json 对单元素返回的对象 {} 兜底包成数组 []。
-func jsonArrayBytes(data []byte) []byte {
-	t := bytes.TrimSpace(data)
-	if len(t) > 0 && t[0] == '{' {
-		out := make([]byte, 0, len(t)+2)
-		out = append(out, '[')
-		out = append(out, t...)
-		out = append(out, ']')
-		return out
-	}
-	return t
-}
 
 // collectWMIPersistence 检测 WMI 事件订阅持久化（无文件持久化，MITRE T1546.003）：
 // __EventFilter（触发条件）+ CommandLineEventConsumer/ActiveScriptEventConsumer（执行体）+ 绑定。

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 const bootFileLimit = 1 << 20
@@ -111,7 +113,7 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			if !typeWide && !strings.HasSuffix(name, ".service") && !strings.HasSuffix(name, ".timer") {
 				return nil
 			}
-			body, hitLimit, err := readLinuxSnapshotFile(p, bootFileLimit)
+			body, hitLimit, err := shared.ReadLinuxSnapshotFile(p, bootFileLimit)
 			limited = limited || hitLimit
 			denied = denied || errors.Is(err, os.ErrPermission)
 			if err != nil {
@@ -161,7 +163,7 @@ func scanSystemdRoots(roots []systemdRoot, src SourceScope) []PersistenceItem {
 			seenTargets[unit.target] = true
 			out = append(out, unit.items...)
 		}
-		recordLinuxSnapshot(src, root.path, count, limited, denied)
+		shared.RecordLinuxSnapshot(src, root.path, count, limited, denied)
 	}
 	return out
 }
@@ -234,7 +236,7 @@ func scanSysV(dirs []string, src SourceScope) []PersistenceItem {
 				continue
 			}
 			path := filepath.Join(dir, e.Name())
-			body, state, _ := readLinuxSnapshot(path, bootFileLimit)
+			body, state, _ := shared.ReadLinuxSnapshot(path, bootFileLimit)
 			limited = limited || state == SourceHitLimit
 			denied = denied || state == SourceNoPermission
 			if state != SourceRead && state != SourceHitLimit {
@@ -255,7 +257,7 @@ func scanSysV(dirs []string, src SourceScope) []PersistenceItem {
 				out = append(out, item)
 			}
 		}
-		recordLinuxSnapshot(src, dir, count, limited, denied)
+		shared.RecordLinuxSnapshot(src, dir, count, limited, denied)
 	}
 	return out
 }

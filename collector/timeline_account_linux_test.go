@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"guardian/collector/forensics"
 )
 
 func TestLinuxTimelineHighRiskNeedsIndependentEvidence(t *testing.T) {
@@ -36,7 +38,7 @@ func TestLinuxTimelineHighRiskNeedsIndependentEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			item, ok := scoreTimelineFile(path, info, now, now.AddDate(0, 0, -timelineRecentDays), map[string]string{})
+			item, ok := forensics.ScoreTimelineFile(path, info, now, now.AddDate(0, 0, -forensics.TimelineRecentDays), map[string]string{})
 			if !ok || item.RiskLevel != tt.want || item.Timestomp != tt.usesTrustedTime || (item.TrustUnix != 0) != tt.usesTrustedTime {
 				t.Fatalf("got %+v (included=%v), want %s, trusted time=%v", item, ok, tt.want, tt.usesTrustedTime)
 			}
@@ -74,7 +76,7 @@ func TestLinuxTimelineCapRetainsStrongerDemotedEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		item, ok := scoreTimelineFile(path, info, now, now.AddDate(0, 0, -timelineRecentDays), map[string]string{})
+		item, ok := forensics.ScoreTimelineFile(path, info, now, now.AddDate(0, 0, -forensics.TimelineRecentDays), map[string]string{})
 		if !ok {
 			t.Fatalf("missing timeline evidence for %s", name)
 		}
@@ -86,12 +88,12 @@ func TestLinuxTimelineCapRetainsStrongerDemotedEvidence(t *testing.T) {
 	if newer.RiskLevel != RiskMedium || older.RiskLevel != RiskMedium || high.RiskLevel != RiskHigh {
 		t.Fatalf("unexpected pre-sort levels: %s, %s, %s", newer.RiskLevel, older.RiskLevel, high.RiskLevel)
 	}
-	items := make([]FileTimelineItem, timelineMaxItems)
+	items := make([]FileTimelineItem, forensics.TimelineMaxItems)
 	for i := range items {
 		items[i] = newer
 	}
-	got := rankAndCapTimeline(append(items, older, high), timelineRecentDays)
-	if len(got) != timelineMaxItems+1 || got[1].Name != high.Name || got[2].Name != older.Name {
+	got := forensics.RankAndCapTimeline(append(items, older, high), forensics.TimelineRecentDays)
+	if len(got) != forensics.TimelineMaxItems+1 || got[1].Name != high.Name || got[2].Name != older.Name {
 		t.Fatalf("expected high-risk and older stronger evidence at the start of the capped timeline")
 	}
 }

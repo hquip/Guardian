@@ -86,3 +86,5 @@ func SourceFor(dim, part string) SourceScope { return shared.SourceFor(dim, part
 func RecordSource(s SourceStatus) { shared.RecordSource(s) }
 
 func WithSourceTracker(t *SourceTracker, fn func()) { shared.WithSourceTracker(t, fn) }
+
+func ContainsIP(text, ip string) bool { return shared.ContainsIP(text, ip) }

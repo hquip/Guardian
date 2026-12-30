@@ -1,6 +1,9 @@
 package collector
 
-import "guardian/collector/shared"
+import (
+	"guardian/collector/forensics"
+	"guardian/collector/shared"
+)
 
 // 「近 N 天」快速路径：只重采按天数过滤的那几个维度，其余沿用上一次完整扫描的结果。
 //
@@ -53,10 +56,10 @@ type rescanFuncs struct {
 // 「runPart 被拆掉了」「resetAbort 没了」这三种改动就没有任何东西能拦住，而它们都不会
 // 让别的测试变红，也都不是能靠读代码看出来的那种错。
 var rescanSrc = rescanFuncs{
-	fileTimeline: CollectFileTimeline,
+	fileTimeline: func(days int) []FileTimelineItem { return forensics.CollectFileTimeline(days, CollectConfigTimeline) },
 	eventLogs:    CollectEventLogs,
 	webSrvLogs:   CollectWebServerLogs,
-	browserHist:  CollectBrowserHistory,
+	browserHist:  forensics.CollectBrowserHistory,
 	webAccessLog: CollectWebAccessLog,
 }
 
@@ -82,14 +85,14 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 	var ft []FileTimelineItem
 	if !opt.SkipFileTimeline {
 		setProgress("扫描文件时间线…")
-		ft = runPart(tr, dimFileTimeline, partFileWalk, slowPartMult,
+		ft = runPart(tr, dimFileTimeline, shared.PartFileWalk, slowPartMult,
 			func() []FileTimelineItem { return src.fileTimeline(days) })
 	}
 
 	var el []EventLogItem
 	if !opt.SkipEventLogs {
 		setProgress("采集日志审计…")
-		el = runPart(tr, dimLogAudit, partSysLog, slowPartMult,
+		el = runPart(tr, dimLogAudit, shared.PartSysLog, slowPartMult,
 			func() []EventLogItem { return src.eventLogs(days) })
 		el = append(el, runPart(tr, dimLogAudit, partWebSrvLog, slowPartMult,
 			func() []EventLogItem { return src.webSrvLogs(days) })...)

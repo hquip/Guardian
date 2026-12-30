@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/forensics"
+	"guardian/collector/shared"
 )
 
 // 本文件是 Windows 侧的敏感配置变更时间线，与 conffiles_linux.go 对称。
@@ -261,11 +264,11 @@ func CollectConfigTimeline(days int) []FileTimelineItem {
 			continue
 		}
 
-		var r riskAccumulator
+		var r shared.RiskAccumulator
 		if recent {
-			r.add(40, spec.label+" 近 "+strconv.Itoa(days)+" 天被修改(mtime "+fmtTime(mt)+")，重点核实改动内容")
+			r.Add(40, spec.label+" 近 "+strconv.Itoa(days)+" 天被修改(mtime "+fmtTime(mt)+")，重点核实改动内容")
 		} else {
-			r.add(8, spec.label+"（改动时间基线 mtime "+fmtTime(mt)+"）")
+			r.Add(8, spec.label+"（改动时间基线 mtime "+fmtTime(mt)+"）")
 		}
 		sha := ""
 		if fi.Size() < 2*1024*1024 {
@@ -277,10 +280,10 @@ func CollectConfigTimeline(days int) []FileTimelineItem {
 			Dir:     filepath.Dir(p),
 			Ext:     strings.ToLower(filepath.Ext(p)),
 			Size:    fi.Size(),
-			Owner:   fileOwner(fi),
+			Owner:   forensics.FileOwner(fi),
 			ModTime: fmtTime(mt),
 			ModUnix: mt.Unix(),
-			Age:     humanAge(time.Since(mt)),
+			Age:     forensics.HumanAge(time.Since(mt)),
 			SHA256:  sha,
 		}
 		// 时间戳判据走全项目共用的那套，而不是在这里另写一版「mtime 早于创建时间」：
@@ -289,8 +292,8 @@ func CollectConfigTimeline(days int) []FileTimelineItem {
 		//
 		// pkgManaged 传 false：那个参数是给 Linux 包管理器目录降权用的，Windows 上
 		// 这批路径没有对应概念。
-		applyTimestompSignals(&item, &r, statTimes(fi), now, false)
-		item.RiskLevel, item.RiskScore, item.RiskReasons = r.result()
+		forensics.ApplyTimestompSignals(&item, &r, forensics.StatTimes(fi), now, false)
+		item.RiskLevel, item.RiskScore, item.RiskReasons = r.Result()
 		out = append(out, item)
 	}
 	if taskReadErrs > 0 {

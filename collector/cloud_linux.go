@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 const (
@@ -101,7 +103,7 @@ func collectCloudProcEnv(root string, maxHits int, inv *runtimeAttribution) []Pe
 	var out []PersistenceItem
 	for _, entry := range entries {
 		pid := entry.Name()
-		if !entry.IsDir() || !isAllDigitsStr(pid) {
+		if !entry.IsDir() || !shared.IsAllDigitsStr(pid) {
 			continue
 		}
 		if ScanAborted() {

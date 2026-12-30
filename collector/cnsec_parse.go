@@ -3,6 +3,8 @@ package collector
 import (
 	"sort"
 	"strings"
+
+	"guardian/collector/forensics"
 )
 
 // 国产化 Linux 自研安全模块的识别与判定：银河麒麟 KYSEC、统信 UOS 签名校验、
@@ -493,7 +495,7 @@ func kysecVerdict(runtime kysecState, confStatus string, confFound bool,
 		// 认不出的行要说出来，不能咽掉：这个模块没有实机验证过，
 		// 「本工具没看懂这几行」和「这台机器没这些功能」必须能被区分。
 		f.Reasons = append(f.Reasons, "getstatus 输出中有 "+itoa(len(runtime.Unparsed))+
-			" 行本工具未能识别（"+truncText(strings.Join(runtime.Unparsed, " | "), 160)+
+			" 行本工具未能识别（"+forensics.TruncText(strings.Join(runtime.Unparsed, " | "), 160)+
 			"），如涉及关键开关请人工执行 getstatus 复核")
 	}
 	return f

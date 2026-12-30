@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/forensics"
+	"guardian/collector/shared"
 )
 
 // sensitiveConfigSpecs 列出应急排查重点关注的敏感配置文件（账号/SSH/sudo/持久化/PAM/DNS/环境）。
@@ -83,11 +86,11 @@ func CollectConfigTimeline(days int) []FileTimelineItem {
 		mt := fi.ModTime()
 		label := sensitiveLabel(p)
 
-		var r riskAccumulator
+		var r shared.RiskAccumulator
 		if withinDays(mt, days) {
-			r.add(40, label+" 近 "+strconv.Itoa(days)+" 天被修改(mtime "+fmtTime(mt)+")，重点核实改动内容")
+			r.Add(40, label+" 近 "+strconv.Itoa(days)+" 天被修改(mtime "+fmtTime(mt)+")，重点核实改动内容")
 		} else {
-			r.add(8, label+"（改动时间基线 mtime "+fmtTime(mt)+"）")
+			r.Add(8, label+"（改动时间基线 mtime "+fmtTime(mt)+"）")
 		}
 
 		sha := ""
@@ -100,10 +103,10 @@ func CollectConfigTimeline(days int) []FileTimelineItem {
 			Dir:     filepath.Dir(p),
 			Ext:     strings.ToLower(filepath.Ext(p)),
 			Size:    fi.Size(),
-			Owner:   fileOwner(fi),
+			Owner:   forensics.FileOwner(fi),
 			ModTime: fmtTime(mt),
 			ModUnix: mt.Unix(),
-			Age:     humanAge(time.Since(mt)),
+			Age:     forensics.HumanAge(time.Since(mt)),
 			SHA256:  sha,
 		}
 		// 时间戳判据走全项目共用的那套。这里原先自己写了一版「ctime 在窗口内且与 mtime
@@ -131,8 +134,8 @@ func CollectConfigTimeline(days int) []FileTimelineItem {
 		// 传 true 后这一条降到 10 分且不置 modUntrusted，其余判据照常生效——而它们
 		// 才是这个维度真正要抓的：mtime 位于未来(50)、被清为纪元值(45)、mtime 晚于
 		// ctime 的逆序(45)。逆序恰恰是 tar 解包不会产生的形态。
-		applyTimestompSignals(&item, &r, statTimes(fi), time.Now(), true)
-		item.RiskLevel, item.RiskScore, item.RiskReasons = r.result()
+		forensics.ApplyTimestompSignals(&item, &r, forensics.StatTimes(fi), time.Now(), true)
+		item.RiskLevel, item.RiskScore, item.RiskReasons = r.Result()
 		out = append(out, item)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

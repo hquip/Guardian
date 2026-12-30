@@ -34,6 +34,8 @@ import (
 	"guardian/assets"
 	"guardian/buildinfo"
 	"guardian/collector"
+	"guardian/collector/ad"
+	"guardian/collector/forensics"
 	"guardian/feed"
 	"guardian/ioc"
 	"guardian/recovery"
@@ -122,8 +124,8 @@ func main() {
 		}
 		return
 	}
-	collector.SetMFTFullScan(*mftFull)
-	collector.SetADRemote(*adRemote, *adAuthProbe)
+	forensics.SetMFTFullScan(*mftFull)
+	ad.SetADRemote(*adRemote, *adAuthProbe)
 	collector.SetMemScanLimitMB(*memScanMB)
 	collector.SetJVMAttach(*jvmAttach)
 	if *jvmRetransform {

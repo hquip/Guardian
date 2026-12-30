@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"guardian/collector/shared"
 )
 
 // 平台断言与真实实现的一致性检查：读本包的源码，把「这项能力只有 X 平台有」这类话
@@ -106,9 +108,13 @@ func platOther(p string) string {
 // 直接印到用户屏幕上，两者错了的后果不同，报错也得分开说。
 func platParsePackage(t *testing.T) []platSrcFile {
 	t.Helper()
-	paths, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatalf("列不出本包的源码文件：%v", err)
+	var paths []string
+	for _, pattern := range []string{"*.go", "ad/*.go", "database/*.go", "forensics/*.go", "shared/*.go"} {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatalf("列不出本包的源码文件：%v", err)
+		}
+		paths = append(paths, matches...)
 	}
 	fset := token.NewFileSet()
 	var out []platSrcFile
@@ -385,7 +391,7 @@ func TestPlatClaimDetectorCatchesTheOriginalBug(t *testing.T) {
 // 机器。这也是它替换掉「仅支持 Linux」的全部理由——后者不但少说了一半，剩下那一半
 // 还是错的。
 func TestUnsupportedOnThisPlatformNamesWhereItWorks(t *testing.T) {
-	got := unsupportedOnThisPlatform("证据采集")
+	got := shared.UnsupportedOnThisPlatform("证据采集")
 
 	if !strings.Contains(got, "证据采集") {
 		t.Errorf("没说是哪项能力：%s", got)

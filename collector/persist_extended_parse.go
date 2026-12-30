@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"guardian/collector/forensics"
 )
 
 type winTaskExec = struct {
@@ -20,7 +22,7 @@ func scoreWinTaskActions(actions []winTaskExec, relative, filename string) []Per
 			continue
 		}
 		item := newPersistItem("计划任务", relative, cmd, filename, "")
-		if hit := matchAttackTool(winEvidenceBase(strings.Trim(action.Command, `"`))); hit != "" && item.RiskScore == 0 {
+		if hit := forensics.MatchAttackTool(winEvidenceBase(strings.Trim(action.Command, `"`))); hit != "" && item.RiskScore == 0 {
 			item = bump(item, 70, "执行可疑工具: "+hit)
 		}
 		if item.RiskScore == 0 && winExtSuspiciousCommand(cmd) {

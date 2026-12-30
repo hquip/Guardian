@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"guardian/collector/forensics"
 )
 
 func TestPowerShellObfuscationRule(t *testing.T) {
@@ -45,7 +47,7 @@ func TestFileEntropy(t *testing.T) {
 	if err := os.WriteFile(lowp, make([]byte, 8192), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if e, ok := fileEntropy(lowp, 8192); !ok || e > 1.0 {
+	if e, ok := forensics.FileEntropy(lowp, 8192); !ok || e > 1.0 {
 		t.Fatalf("全零文件应接近 0 熵, got=%v ok=%v", e, ok)
 	}
 	hi := make([]byte, 8192)
@@ -56,7 +58,7 @@ func TestFileEntropy(t *testing.T) {
 	if err := os.WriteFile(hip, hi, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if e, ok := fileEntropy(hip, 8192); !ok || e < 7.9 {
+	if e, ok := forensics.FileEntropy(hip, 8192); !ok || e < 7.9 {
 		t.Fatalf("均匀分布文件应接近 8 熵, got=%v ok=%v", e, ok)
 	}
 }

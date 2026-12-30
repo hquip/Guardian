@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"guardian/collector/forensics"
 )
 
 // ScanRule 一条轻量规则：多模式（字符串/hex/正则）+ 命中阈值（命中 >= Threshold 个模式即判定）。
@@ -175,7 +177,7 @@ str:iex (
 `
 
 func ruleScanExt(ext string) bool {
-	return timelineScriptExt[ext] || timelineExecExt[ext] || disguiseExt[ext] || obfScriptExt[ext]
+	return forensics.TimelineScriptExt[ext] || forensics.TimelineExecExt[ext] || disguiseExt[ext] || obfScriptExt[ext]
 }
 
 // obfScriptExt 脚本宿主类后缀（混淆/下载执行规则的作用范围）。含 .js/.hta/.wsf 等
@@ -245,7 +247,7 @@ func matchDiskRule(content []byte, low, ext string, r ScanRule) (int, []string) 
 			return 0, nil
 		}
 	case ruleDiskScript:
-		if !timelineScriptExt[ext] && !obfScriptExt[ext] && !bytes.HasPrefix(content, []byte("#!")) {
+		if !forensics.TimelineScriptExt[ext] && !obfScriptExt[ext] && !bytes.HasPrefix(content, []byte("#!")) {
 			return 0, nil
 		}
 	}
@@ -260,7 +262,7 @@ func CollectRuleHits(rules []ScanRule) []RuleHitItem {
 	var out []RuleHitItem
 	seen := map[string]bool{}
 	cnt := 0
-	for _, root := range timelineDirs() {
+	for _, root := range forensics.TimelineDirs() {
 		fi, err := os.Stat(root)
 		if err != nil || !fi.IsDir() {
 			continue
@@ -270,7 +272,7 @@ func CollectRuleHits(rules []ScanRule) []RuleHitItem {
 				return nil
 			}
 			if info.IsDir() {
-				if timelineSkipDirNames[strings.ToLower(info.Name())] {
+				if forensics.TimelineSkipDirNames[strings.ToLower(info.Name())] {
 					return filepath.SkipDir
 				}
 				return nil
