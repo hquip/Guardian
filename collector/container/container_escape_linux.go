@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"guardian/collector/shared"
 	"guardian/model"
@@ -217,8 +218,13 @@ func (s RuntimeSources) collectReleaseAgents(inv *RuntimeAttribution) (out []mod
 			dir = filepath.Dir(dir)
 		}
 	}
+	verify := shared.NewPackageVerifier()
 	for dir, a := range agents {
 		r := releaseAgentRisk(a.enabled)
+		if stockSystemdReleaseAgent(dir, a.path, s.Path, verify, s.src) {
+			r = shared.RiskAccumulator{}
+			r.Add(0, "systemd 层级使用经软件包校验的系统 release agent")
+		}
 		if owner := releaseAgentRuntime(a.path, inv.layers); owner != "" {
 			r.Add(0, "release_agent 路径关联 "+owner)
 		}
@@ -247,6 +253,29 @@ func (s RuntimeSources) collectReleaseAgents(inv *RuntimeAttribution) (out []mod
 		s.src.Read(root, 0, "cgroup 目录为空")
 	}
 	return out
+}
+
+func stockSystemdReleaseAgent(dir, path string, localPath func(string) string, verify shared.PkgFileVerifier, src model.SourceScope) bool {
+	if dir != "systemd" || path != "/usr/lib/systemd/systemd-cgroups-agent" {
+		return false
+	}
+	target := localPath(path)
+	real, err := filepath.EvalSymlinks(target)
+	if err != nil || real != target {
+		return false
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && verifiedReleaseAgent(info.Mode(), st.Uid, st.Gid, func() shared.PkgFileStatus {
+		return verify(target, src)
+	})
+}
+
+func verifiedReleaseAgent(mode os.FileMode, uid, gid uint32, verify func() shared.PkgFileStatus) bool {
+	return mode == 0755 && uid == 0 && gid == 0 && verify() == shared.PkgVerified
 }
 
 func (s RuntimeSources) collectHostContainerPersistence(inv *RuntimeAttribution) (out []model.PersistenceItem) {

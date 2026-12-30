@@ -20,6 +20,30 @@ import (
 	"guardian/model"
 )
 
+func TestVerifiedReleaseAgent(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		mode os.FileMode
+		uid  uint32
+		pkg  shared.PkgFileStatus
+		want bool
+	}{
+		{"stock", 0755, 0, shared.PkgVerified, true},
+		{"modified binary", 0755, 0, shared.PkgModified, false},
+		{"unowned binary", 0755, 0, shared.PkgUnowned, false},
+		{"unverified binary", 0755, 0, shared.PkgUnknown, false},
+		{"writable", 0775, 0, shared.PkgVerified, false},
+		{"non-root owner", 0755, 1000, shared.PkgVerified, false},
+		{"setuid", 0755 | os.ModeSetuid, 0, shared.PkgVerified, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := verifiedReleaseAgent(tt.mode, tt.uid, 0, func() shared.PkgFileStatus { return tt.pkg }); got != tt.want {
+				t.Errorf("verified release agent = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func runtimeTestFile(t *testing.T, root, name, data string, mode os.FileMode) {
 	t.Helper()
 	p := filepath.Join(root, name)
