@@ -85,7 +85,16 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 			b.unread[inv.prefix] = issue
 		}
 	}
-	b.Fingerprints = baselineComparable(BaselineFingerprints(r), b.unread)
+	blocked := b.unread
+	if b.unread["PERSIST"].State == string(SourceMissingDep) {
+		blocked = make(map[string]BaselineInventoryIssue, len(b.unread))
+		for prefix, issue := range b.unread {
+			if prefix != "PERSIST" {
+				blocked[prefix] = issue
+			}
+		}
+	}
+	b.Fingerprints = baselineComparable(BaselineFingerprints(r), blocked)
 	return b
 }
 
@@ -120,16 +129,23 @@ func baselineDimensionIssue(r *ScanResult, hostOS, dim string) BaselineInventory
 		required = "网络连接表"
 	}
 	readRequired := false
+	var missing BaselineInventoryIssue
 	for _, src := range r.Sources {
 		if src.Dimension != dim || (dim == DimPersistence && (src.Part == kernelBaselinePart || src.Part == "eBPF")) {
 			continue
 		}
-		if src.Incomplete() || (required != "" && src.Source == required && src.Status == SourceNotFound) {
+		if src.Status == SourceMissingDep && missing.State == "" {
+			missing = BaselineInventoryIssue{string(src.Status), src.Source + "：" + src.Detail}
+		}
+		if (src.Incomplete() && src.Status != SourceMissingDep) || (required != "" && src.Source == required && src.Status == SourceNotFound) {
 			return BaselineInventoryIssue{string(src.Status), src.Source + "：" + src.Detail}
 		}
 		if src.Source == required && src.Status == SourceRead {
 			readRequired = true
 		}
+	}
+	if missing.State != "" {
+		return missing
 	}
 	if required != "" && readRequired || required == "" && executed {
 		return BaselineInventoryIssue{}
@@ -231,7 +247,9 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	addGap := func(prefix string, old, now BaselineInventoryIssue) {
 		if old.State != "" || now.State != "" {
 			result.Uncompared = append(result.Uncompared, BaselineInventoryGap{prefix, old, now})
-			blocked[prefix] = BaselineInventoryIssue{}
+			if prefix != "PERSIST" || old.State != string(SourceMissingDep) || now.State != string(SourceMissingDep) {
+				blocked[prefix] = BaselineInventoryIssue{}
+			}
 		}
 	}
 	for _, inv := range baselineDimensions {

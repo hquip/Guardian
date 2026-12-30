@@ -120,20 +120,73 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 	clean := collector.CaptureBaseline(&scan)
 	got := VerifyBaseline(clean, scan)
 	if !got.Passed || len(got.IncompleteSources) != 1 || got.IncompleteSources[0] != limit ||
-		!strings.Contains(got.Summary, "1 个执行痕迹采集源触发上限，不影响复核") {
+		!strings.Contains(got.Summary, "1 个因缺少依赖或执行痕迹/文件时间线触发上限，不影响复核") {
 		t.Fatalf("execution-history limit should be reported without blocking verification: %+v", got)
 	}
 
-	for _, source := range []collector.SourceStatus{
-		{Dimension: collector.DimAccounts, Source: "/etc/shadow", Status: collector.SourceNoPermission},
-		{Dimension: collector.DimExecArtifacts, Source: "/proc/1/exe", Status: collector.SourceNoPermission},
-		{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep},
-		{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceHitLimit},
+	for _, tc := range []struct {
+		source collector.SourceStatus
+		pass   bool
+	}{
+		{collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/shadow", Status: collector.SourceNoPermission}, false},
+		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "/proc/1/exe", Status: collector.SourceNoPermission}, false},
+		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep}, true},
+		{collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceHitLimit}, false},
 	} {
-		scan = baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit, source}})
-		if got := VerifyBaseline(clean, scan); got.Passed || len(got.IncompleteSources) != 2 {
-			t.Errorf("source %+v must still block verification: %+v", source, got)
+		scan = baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit, tc.source}})
+		if got := VerifyBaseline(clean, scan); got.Passed != tc.pass || len(got.IncompleteSources) != 2 {
+			t.Errorf("source %+v: want pass=%t, got %+v", tc.source, tc.pass, got)
 		}
+	}
+}
+
+func TestVerifyBaselineWithOptionalGaps(t *testing.T) {
+	missing := collector.SourceStatus{Dimension: collector.DimPersistence, Source: "redis-cli", Status: collector.SourceMissingDep}
+	limit := collector.SourceStatus{Dimension: collector.DimFileTimeline, Source: "/home", Status: collector.SourceHitLimit}
+	before := baselineReady(collector.ScanResult{
+		Sources:     []collector.SourceStatus{missing},
+		Connections: []collector.Connection{{LocalPort: 32768, Status: "LISTEN"}},
+	})
+	clean := collector.ParseBaseline(strings.Join(collector.CaptureBaseline(&before).Lines(), "\n"))
+	after := baselineReady(collector.ScanResult{
+		Sources:     []collector.SourceStatus{missing, limit},
+		Connections: []collector.Connection{{LocalPort: 60999, Status: "LISTEN"}},
+	})
+	got := VerifyBaseline(clean, after)
+	if !got.Passed || !slices.Equal(got.IncompleteSources, []collector.SourceStatus{missing, limit}) ||
+		len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != "PERSIST" ||
+		!slices.Equal(got.Added.ListeningPorts, []string{"LISTEN|60999"}) ||
+		!slices.Equal(got.Removed.ListeningPorts, []string{"LISTEN|32768"}) ||
+		!strings.Contains(got.Summary, "2 项临时端口变化不影响复核") {
+		t.Fatalf("non-blocking conditions should remain visible: %+v", got)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*collector.ScanResult)
+	}{
+		{"account", func(s *collector.ScanResult) { s.Accounts = []collector.AccountItem{{Username: "residue"}} }},
+		{"persistence", func(s *collector.ScanResult) {
+			s.Persistence = []collector.PersistenceItem{{Category: "cron", Name: "residue"}}
+		}},
+		{"listener", func(s *collector.ScanResult) {
+			s.Connections = []collector.Connection{{LocalPort: 19999, Status: "LISTEN"}}
+		}},
+		{"permission denied", func(s *collector.ScanResult) {
+			s.Sources = append(s.Sources, collector.SourceStatus{Dimension: collector.DimPersistence, Source: "protected", Status: collector.SourceNoPermission})
+		}},
+		{"one-sided gap", func(s *collector.ScanResult) { s.Sources = s.Sources[1:] }},
+		{"high risk", func(s *collector.ScanResult) {
+			s.Processes = []collector.ProcessInfo{{Name: "residue", RiskLevel: collector.RiskHigh}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scan := after
+			scan.Sources = slices.Clone(after.Sources)
+			tc.edit(&scan)
+			if result := VerifyBaseline(clean, scan); result.Passed {
+				t.Fatalf("blocking condition passed: %+v", result)
+			}
+		})
 	}
 }
 

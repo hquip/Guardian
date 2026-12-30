@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"guardian/internal/collector"
@@ -79,32 +80,57 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 		IncompleteSources: scan.IncompleteSources(),
 		Uncompared:        diff.Uncompared,
 	}
-	nonBlockingLimits := 0
+	nonBlockingSources := 0
 	for _, source := range r.IncompleteSources {
-		if source.Dimension == collector.DimExecArtifacts && source.Status == collector.SourceHitLimit {
-			nonBlockingLimits++
+		if source.Status == collector.SourceMissingDep || (source.Status == collector.SourceHitLimit &&
+			(source.Dimension == collector.DimExecArtifacts || source.Dimension == collector.DimFileTimeline)) {
+			nonBlockingSources++
 		}
 	}
-	r.Passed = r.AddedCount == 0 && r.RemovedCount == 0 && len(r.RemainingHighRisk) == 0 &&
-		len(r.Uncompared) == 0 && len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingLimits
+	nonBlockingGaps := 0
+	for _, gap := range r.Uncompared {
+		if gap.Baseline.State == string(collector.SourceMissingDep) && gap.Current.State == string(collector.SourceMissingDep) {
+			nonBlockingGaps++
+		}
+	}
+	portDrift := ephemeralPortCount(r.Added.ListeningPorts) + ephemeralPortCount(r.Removed.ListeningPorts)
+	r.Passed = r.AddedCount+r.RemovedCount == portDrift && len(r.RemainingHighRisk) == 0 &&
+		len(r.Uncompared) == nonBlockingGaps && len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingSources
 	status := "未通过"
 	if r.Passed {
 		status = "通过"
 	}
 	r.Summary = fmt.Sprintf("恢复基线复核%s：新增 %d，消失 %d，剩余高危 %d", status, r.AddedCount, r.RemovedCount, len(r.RemainingHighRisk))
+	if portDrift > 0 {
+		r.Summary += fmt.Sprintf("（其中 %d 项临时端口变化不影响复核）", portDrift)
+	}
 	if len(r.Uncompared) > 0 {
 		r.Summary += fmt.Sprintf("，%d 类清单未比对", len(r.Uncompared))
+		if nonBlockingGaps > 0 {
+			r.Summary += fmt.Sprintf("（其中 %d 类在基线和复扫时均缺少依赖，不影响复核）", nonBlockingGaps)
+		}
 	}
 	if len(r.Timeouts) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集片段超时或中止", len(r.Timeouts))
 	}
 	if len(r.IncompleteSources) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集源未完整读取", len(r.IncompleteSources))
-		if nonBlockingLimits > 0 {
-			r.Summary += fmt.Sprintf("（其中 %d 个执行痕迹采集源触发上限，不影响复核）", nonBlockingLimits)
+		if nonBlockingSources > 0 {
+			r.Summary += fmt.Sprintf("（其中 %d 个因缺少依赖或执行痕迹/文件时间线触发上限，不影响复核）", nonBlockingSources)
 		}
 	}
 	return r
+}
+
+func ephemeralPortCount(fingerprints []string) int {
+	count := 0
+	for _, fp := range fingerprints {
+		port, err := strconv.ParseUint(strings.TrimPrefix(fp, "LISTEN|"), 10, 16)
+		if err == nil && port >= 32768 && port <= 60999 {
+			count++
+		}
+	}
+	return count
 }
 
 func categorizeDrift(fingerprints []string) BaselineDrift {
