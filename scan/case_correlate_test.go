@@ -1060,4 +1060,50 @@ func TestCorrelateCase_WindowsMojibake4625SprayAndDesktopIniFilter(t *testing.T)
 	if !foundPlanted {
 		t.Fatalf("planted UpdateHelperBackdoor task under Tasks\\Microsoft\\Windows must correlate as shared file_hash, got %+v", plantedRes.SharedIndicators)
 	}
+
+	// An attacker task named like ShellExperienceHost / ExploitGuard, or tampering with the exact
+	// built-in ExploitGuard task (flagged by Persistence), must also correlate and never be hidden by name.
+	spoofHash := strings.Repeat("b", 64)
+	tamperHash := strings.Repeat("c", 64)
+	s1 := makeClean("WIN-WEB-01", "10.220.10.11")
+	s2 := makeClean("WIN-APP-01", "10.220.10.12")
+	spoofItem := model.FileTimelineItem{
+		Path:        `C:\Windows\System32\Tasks\Microsoft\Windows\ShellExperienceHost`,
+		SHA256:      spoofHash,
+		RiskLevel:   model.RiskMedium,
+		RiskReasons: []string{"文件名含可疑关键词: shell", "24 小时内创建/修改"},
+	}
+	tamperPath := `C:\Windows\System32\Tasks\Microsoft\Windows\ExploitGuard\ExploitGuard MDM policy Refresh`
+	tamperItem := model.FileTimelineItem{
+		Path:        tamperPath,
+		SHA256:      tamperHash,
+		RiskLevel:   model.RiskMedium,
+		RiskReasons: []string{"文件名含可疑关键词: exploit"},
+	}
+	tamperPersist := model.PersistenceItem{
+		Category:  "计划任务",
+		Name:      `Microsoft\Windows\ExploitGuard\ExploitGuard MDM policy Refresh`,
+		Command:   "powershell.exe -NoP -W Hidden -Enc ZQBjAGgAbwA=",
+		Location:  tamperPath,
+		RiskLevel: model.RiskHigh,
+	}
+	s1.Result.FileTimeline = append(s1.Result.FileTimeline, spoofItem, tamperItem)
+	s2.Result.FileTimeline = append(s2.Result.FileTimeline, spoofItem, tamperItem)
+	s1.Result.Persistence = append(s1.Result.Persistence, tamperPersist)
+	s2.Result.Persistence = append(s2.Result.Persistence, tamperPersist)
+	spoofRes := CorrelateCase([]LoadedScan{s1, s2}, nil, CaseOptions{Window: 24 * time.Hour})
+	foundSpoof, foundTamper := false, false
+	for _, ind := range spoofRes.SharedIndicators {
+		if ind.Kind == model.IndicatorFileHash && len(ind.HostIDs) == 2 {
+			if ind.Value == spoofHash {
+				foundSpoof = true
+			}
+			if ind.Value == tamperHash {
+				foundTamper = true
+			}
+		}
+	}
+	if !foundSpoof || !foundTamper {
+		t.Fatalf("spoofed ShellExperienceHost (%v) and tampered ExploitGuard (%v) tasks must correlate; got %+v", foundSpoof, foundTamper, spoofRes.SharedIndicators)
+	}
 }

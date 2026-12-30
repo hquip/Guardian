@@ -1159,11 +1159,15 @@ func riskRank(l model.RiskLevel) int {
 	}
 }
 
+func normalizeFilePathKey(raw string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), `\`, `/`))
+}
+
 // isCorrelatableFileHash 判断 FileTimeline 条目的 SHA256 是否适合作为跨主机共享恶意哈希指标。
 // 同镜像/同发行版主机的包管理解包、/etc/skel 复制或 Windows 内置系统任务/AppRepository 会产生完全相同的系统文件哈希，
 // 仅保留高危文件（内置系统目录需具备明确恶意信号），或非系统目录且非纯时间戳倒挂的可疑落地文件（如 /tmp/implant.sh）。
 func isCorrelatableFileHash(f model.FileTimelineItem) bool {
-	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(f.Path), `\`, `/`))
+	p := normalizeFilePathKey(f.Path)
 	for _, builtinPrefix := range []string{
 		"c:/windows/system32/tasks/microsoft/windows/",
 		"c:/windows/winsxs/",
@@ -1231,10 +1235,13 @@ func isBuiltinWindowsFilenameKeywordFP(normalizedPath, reason string) bool {
 		return false
 	}
 	lowReason := strings.ToLower(reason)
-	if strings.Contains(lowReason, "shell") && (strings.Contains(normalizedPath, "shellexperiencehost") || strings.Contains(normalizedPath, "powershell") || strings.Contains(normalizedPath, "microsoft.windows.shell")) {
+	if strings.Contains(lowReason, "shell") &&
+		strings.HasPrefix(normalizedPath, "c:/programdata/microsoft/windows/apprepository/microsoft.windows.shellexperiencehost_") &&
+		strings.HasSuffix(normalizedPath, ".xml") {
 		return true
 	}
-	if strings.Contains(lowReason, "exploit") && strings.Contains(normalizedPath, "/exploitguard/") {
+	if strings.Contains(lowReason, "exploit") &&
+		normalizedPath == "c:/windows/system32/tasks/microsoft/windows/exploitguard/exploitguard mdm policy refresh" {
 		return true
 	}
 	return false
@@ -1714,8 +1721,17 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 	// 不把 Process.SHA256 纳入此集合，避免 curl/bash/python 等系统解释器因可疑命令行被标高危后污染文件哈希匹配。
 	correlatableHashes := make(map[string]bool)
 	for _, c := range ctxs {
+		riskyPersistPaths := make(map[string]bool)
+		for _, p := range c.res.Persistence {
+			if !isCaseRisk(p.RiskLevel) {
+				continue
+			}
+			if loc := normalizeFilePathKey(p.Location); loc != "" {
+				riskyPersistPaths[loc] = true
+			}
+		}
 		for _, f := range c.res.FileTimeline {
-			if !isCorrelatableFileHash(f) {
+			if !riskyPersistPaths[normalizeFilePathKey(f.Path)] && !isCorrelatableFileHash(f) {
 				continue
 			}
 			if h := strings.ToLower(strings.TrimSpace(f.SHA256)); reSHA256.MatchString(h) {
