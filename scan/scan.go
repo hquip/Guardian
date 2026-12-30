@@ -19,6 +19,7 @@ import (
 	"guardian/collector/perimeter"
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
+	"guardian/collector/supplychain"
 	"guardian/collector/vmware"
 	"guardian/model"
 	"guardian/rules"
@@ -212,6 +213,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, host.CollectDefenseEvasion)...)
 		persist = append(persist, runPart(tr, dim, database.Part, slowPartMult, database.CollectDatabaseCompromise)...)
 		persist = append(persist, runPart(tr, dim, mail.Part, slowPartMult, mail.CollectMailCompromise)...)
+		persist = append(persist, runPart(tr, dim, supplychain.Part, slowPartMult, supplychain.CollectSupplyChain)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, host.CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, persistence.CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
