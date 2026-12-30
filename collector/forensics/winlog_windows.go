@@ -72,6 +72,9 @@ func CollectEventLogsObserved(days int, observe rules.SigmaObserver) []model.Eve
 func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func() []model.EventLogItem, loggingNotice func(int) (model.EventLogItem, bool)) []model.EventLogItem {
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
+		if e.Channel == rules.SigmaWindowsPowerShellCore && e.ID == psEventScriptBlock {
+			continue
+		}
 		byID[e.ID] = append(byID[e.ID], e)
 	}
 
@@ -281,22 +284,52 @@ func runWinEventQuery(days int, includeSigmaFields bool) []rawWinEvent {
 	// 4104（脚本块日志）单独一套查询函数：它不在 Security/System 通道，且正文可能几十 KB，
 	// 必须在 PowerShell 侧截断——否则一次扫描回传的 JSON 能到几十 MB。
 	// _len 带回截断前的真实长度，让判定侧能如实声明「只看了前 N 字符」而不是假装看了全文。
-	psFns := fmt.Sprintf(`function _qps($lvl,$max){ _query @{LogName='%s'; Id=4104; Level=$lvl} $max }
+	psFns := fmt.Sprintf(`function _qps($log,$lvl,$max){ _query @{LogName=$log; Id=%d; Level=$lvl} $max }
 function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Length; if($t.Length -gt %d){ $d['%s']=$t.Substring(0,%d) }; $d['%s']=$lv; _emit $e $d }
-`, psOperationalChannel, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel)
+function _emitpsdata($e){ $d=_nd $e; foreach($key in @('Data','ContextInfo','Payload')){ $t=[string]$d[$key]; if($t.Length -gt %d){ $d[$key]=$t.Substring(0,%d) } }; _emit $e $d }
+`, psEventScriptBlock, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel, psScriptTextLimit, psScriptTextLimit)
 
 	// Warning 与 Verbose 分两次查、各拿各自的配额，而不是一次 Level=@(3,5)。
 	// 理由：开了 ScriptBlockLogging 的机器上 Verbose 记录能有几万条，合并查询时
 	// MaxEvents 会被最近的 Verbose 占满，而 Warning 那批恰恰是 Windows 自己判定可疑的，
 	// 信息密度最高、量最小，绝不能被挤掉。
-	psQueries := fmt.Sprintf("_qps %d %d | %%{ _emitps $_ '%d' }\n_qps %d %d | %%{ _emitps $_ '%d' }\n",
-		psLevelWarning, psMaxWarningEvents, psLevelWarning,
-		psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
+	names := []string{"Security", "System", psOperationalChannel}
+	psChannels := []string{psOperationalChannel}
+	if includeSigmaFields {
+		names = append(names, rules.SigmaWindowsPowerShellCore, rules.SigmaWindowsPowerShellClassic)
+		psChannels = append(psChannels, rules.SigmaWindowsPowerShellCore)
+	}
+	var psQueries strings.Builder
+	for _, channel := range psChannels {
+		fmt.Fprintf(&psQueries, "_qps '%s' %d %d | %%{ _emitps $_ '%d' }\n_qps '%s' %d %d | %%{ _emitps $_ '%d' }\n",
+			channel, psLevelWarning, psMaxWarningEvents, psLevelWarning,
+			channel, psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
+		if includeSigmaFields {
+			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emitpsdata $_ }\n", channel, rules.SigmaPowerShellModuleID, psMaxVerboseEvents)
+		}
+	}
+	if includeSigmaFields {
+		for _, id := range rules.SigmaPowerShellClassicIDs() {
+			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emitpsdata $_ }\n", rules.SigmaWindowsPowerShellClassic, id, psMaxVerboseEvents)
+		}
+	}
 
 	body := gstart + fmt.Sprintf("$includeSigmaFields=$%t\n", includeSigmaFields) + `
 $out = New-Object System.Collections.ArrayList
 $coverage=@{}
-function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][@Name]")){ $d[$n.GetAttribute('Name')]=$n.InnerText } }catch{}; return $d }
+function _nd($e){
+    $d=@{}
+    try {
+        $x=[xml]$e.ToXml()
+        $nodes=$x.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']")
+        foreach($n in $nodes){ if($n.HasAttribute('Name')){ $d[$n.GetAttribute('Name')]=$n.InnerText } }
+        if($e.LogName -eq 'Windows PowerShell'){
+            $data=@(foreach($n in $nodes){ $n.InnerText })
+            if($data.Count -gt 0){ $d['Data']=$data -join [Environment]::NewLine }
+        }
+    }catch{}
+    return $d
+}
 function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; recordId=$e.RecordId; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
 function _query($filter,$max){
     $name=$filter.LogName
@@ -324,7 +357,7 @@ function _query($filter,$max){
     } finally { $c.Count += [Math]::Min($n,$max) }
 }
 function _q($log,$ids,$max){ _query @{LogName=$log; Id=$ids} $max }
-` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{
+` + psFns + psQueries.String() + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{
     if($includeSigmaFields -or $_.Id -in @(4720,4728,4756)){ _emit $_ (_nd $_) } else { _emit $_ @{} }
 }
 _q 'Security' @(4732) 300 | %{ _emit $_ (_nd $_) }
@@ -355,7 +388,7 @@ $json = ConvertTo-Json -InputObject $results -Compress -Depth 6`
 
 	var events []rawWinEvent
 	scope := shared.SourceFor(model.DimLogAudit, "Windows 事件日志")
-	for _, result := range shared.ReadWinExtSources[rawWinEvent](scope, []string{"Security", "System", psOperationalChannel}, body, 120*time.Second) {
+	for _, result := range shared.ReadWinExtSources[rawWinEvent](scope, names, body, 120*time.Second) {
 		shared.RecordWinExtSource(scope, result)
 		events = append(events, result.Rows...)
 	}

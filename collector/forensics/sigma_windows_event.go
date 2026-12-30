@@ -17,6 +17,17 @@ func sigmaWindowsEvent(channel, time, msg, provider string, id int, recordID uin
 	if provider != "" {
 		fields["provider_name"] = provider
 	}
+	if strings.EqualFold(channel, rules.SigmaWindowsPowerShellClassic) {
+		for line := range strings.SplitSeq(fields["data"], "\n") {
+			name, value, ok := strings.Cut(strings.TrimSpace(line), "=")
+			switch name = strings.ToLower(name); name {
+			case "hostname", "hostapplication", "hostversion", "engineversion", "providername":
+				if ok && value != "" && fields[name] == "" {
+					fields[name] = value
+				}
+			}
+		}
+	}
 	if id == 4688 && strings.EqualFold(channel, "Security") {
 		for name, mapped := range map[string]string{
 			"image": "newprocessname", "parentimage": "parentprocessname", "processid": "newprocessid",

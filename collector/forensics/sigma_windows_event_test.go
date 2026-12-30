@@ -2,6 +2,7 @@ package forensics
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"guardian/rules"
@@ -46,6 +47,38 @@ detection:
 	})
 	if len(list) != 1 || len(skipped) != 0 || !list[0].Matches(e) {
 		t.Fatalf("rules=%v skipped=%v event=%+v", list, skipped, e)
+	}
+}
+
+func TestSigmaWindowsPowerShellChannels(t *testing.T) {
+	for _, tc := range []struct {
+		logsource, channel, selection string
+		id                            int
+		fields                        map[string]string
+	}{
+		{"category: ps_classic_start", rules.SigmaWindowsPowerShellClassic,
+			`Data|contains: 'HostApplication=fixture.exe', HostApplication: 'fixture.exe'`, 400,
+			map[string]string{"Data": "EngineVersion=5.1\r\nHostApplication=fixture.exe"}},
+		{"service: powershell-classic", rules.SigmaWindowsPowerShellClassic,
+			`Data|contains: 'ProviderName=WSMan'`, 600, map[string]string{"Data": "ProviderName=WSMan"}},
+		{"category: ps_script", rules.SigmaWindowsPowerShellCore,
+			`ScriptBlockText|contains: 'Get-Date'`, 4104, map[string]string{"ScriptBlockText": "Get-Date"}},
+		{"category: ps_module", rules.SigmaWindowsPowerShellCore,
+			`Payload|contains: 'Get-Date', ContextInfo|contains: 'ConsoleHost'`, 4103,
+			map[string]string{"Payload": "Get-Date", "ContextInfo": "HostName=ConsoleHost"}},
+	} {
+		t.Run(tc.logsource, func(t *testing.T) {
+			input := "title: PS fixture\nlogsource: {product: windows, " + tc.logsource + "}\ndetection: {selection: {" + tc.selection + "}, condition: selection}"
+			list, skipped := rules.ParseSigma("ps.yml", []byte(input))
+			e := sigmaWindowsEvent(tc.channel, "", "", "", tc.id, 1, tc.fields)
+			if len(list) != 1 || len(skipped) != 0 || !list[0].Matches(e) {
+				t.Fatalf("rules=%v skipped=%v event=%+v", list, skipped, e)
+			}
+			e.EventID = 1
+			if strings.HasPrefix(tc.logsource, "category:") && list[0].Matches(e) {
+				t.Fatalf("unexpected match for wrong EventID: %+v", e)
+			}
+		})
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // PowerShell 4104 脚本块内容的判定逻辑。不带平台标签，便于用真实脚本样本验证。
@@ -27,9 +28,9 @@ import (
 // 查询串（winlog_windows.go）和判定侧引用同一份定义——字段名写错的后果是静默拿到空串，
 // 判定会一路正常跑完并得出「这台机器没有可疑脚本」，是最难发现的一类错。
 const (
-	psOperationalChannel = "Microsoft-Windows-PowerShell/Operational"
+	psOperationalChannel = rules.SigmaWindowsPowerShell
 	psChannelLabel       = "PowerShell/Operational" // 报告里的显示名，全称太长会挤掉表格其它列
-	psEventScriptBlock   = 4104
+	psEventScriptBlock   = rules.SigmaPowerShellScriptID
 
 	psFieldScriptText = "ScriptBlockText"
 	psFieldPath       = "Path"

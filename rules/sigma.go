@@ -170,18 +170,16 @@ func sigmaStream(product, service, category string) string {
 		if service == "" && category == "process_creation" {
 			return SigmaWindowsProcess
 		}
-		if service == "" && category == "ps_script" {
-			return "windows/ps_script"
-		}
 		if category == "" {
 			switch service {
-			case "security", "system", "sysmon", "powershell", "application", "windefend", "taskscheduler", "wmi":
+			case "security", "system", "sysmon", "powershell", "powershell-classic", "application", "windefend", "taskscheduler", "wmi":
 				return "windows/" + service
 			}
 		}
 		if service == "" {
 			switch category {
-			case "process_access", "network_connection", "image_load", "create_remote_thread", "file_event", "registry_set", "registry_event", "dns_query", "wmi_event":
+			case "process_access", "network_connection", "image_load", "create_remote_thread", "file_event", "registry_set", "registry_event", "dns_query", "wmi_event",
+				"ps_script", "ps_module", "ps_classic_start", "ps_classic_provider_start", "ps_classic_script":
 				return "windows/" + category
 			}
 		}
@@ -240,8 +238,21 @@ func sigmaEventStreams(e SigmaEvent) []string {
 		}
 	case "microsoft-windows-powershell/operational", "powershellcore/operational":
 		channel = "powershell"
-		if e.EventID == 4104 {
+		switch e.EventID {
+		case SigmaPowerShellScriptID:
 			category = "ps_script"
+		case SigmaPowerShellModuleID:
+			category = "ps_module"
+		}
+	case "windows powershell":
+		channel = "powershell-classic"
+		switch e.EventID {
+		case 400:
+			category = "ps_classic_start"
+		case 600:
+			category = "ps_classic_provider_start"
+		case 800:
+			category = "ps_classic_script"
 		}
 	case "microsoft-windows-windows defender/operational":
 		channel = "windefend"
