@@ -109,6 +109,11 @@ func TestPerimeterWindowsGroupAccountNames(t *testing.T) {
 		{"alice", `CORP\alice`, 1},
 		{"alice@corp.local", `CORP\alice`, 1},
 		{`CORP\alice`, "alice@corp.local", 1},
+		{`CORP\alice`, `OTHER\alice`, 0},
+		{"alice@corp.local", "CN=alice,DC=other,DC=local", 0},
+		{"alice@corp.local", "CN=alice,DC=corp,DC=example", 0},
+		{"alice@corp.local", "CN=alice,DC=CORP,DC=local", 1},
+		{`CORP\alice`, "alice", 1},
 		{"alice", "CN=malice,CN=Users,DC=corp,DC=local", 0},
 		{"alice", "CN=,CN=Users,DC=corp,DC=local", 0},
 		{"", `CORP\alice`, 0},
@@ -128,5 +133,22 @@ func TestPerimeterWindowsGroupAccountNames(t *testing.T) {
 				t.Fatalf("got %d account correlations, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPerimeterWindowsGroupAccountMultipleDomains(t *testing.T) {
+	r := model.ScanResult{EventLogs: []model.EventLogItem{
+		{Channel: perimeter.VPN, Time: "2026-01-02T15:04:05Z", Detail: `src=- dst=- user="CORP\\alice"`},
+		{Channel: perimeter.VPN, Time: "2026-01-03T15:04:05Z", Detail: `src=- dst=- user="OTHER\\alice"`},
+		{Channel: "Security", EventID: 4732, Category: "加入本地组", Detail: `账户 CORP\alice 加入本地组 Administrators（操作者 bob，4732）`},
+	}}
+	var times []string
+	for _, e := range CollectCorrelations(&r) {
+		if e.Category == "边界账号与主机行为关联" {
+			times = append(times, e.Time)
+		}
+	}
+	if len(times) != 1 || times[0] != r.EventLogs[0].Time {
+		t.Fatalf("correlation times %v, want only %s", times, r.EventLogs[0].Time)
 	}
 }

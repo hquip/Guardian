@@ -363,7 +363,7 @@ var (
 
 func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 	ips := map[netip.Addr]model.EventLogItem{}
-	users := map[string]model.EventLogItem{}
+	users := map[string]map[string]model.EventLogItem{}
 	for _, event := range r.EventLogs {
 		src, dst, user := perimeter.EventIdentity(event)
 		for _, ip := range []netip.Addr{src, dst} {
@@ -371,9 +371,12 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 				ips[ip] = event
 			}
 		}
-		user = perimeterAccountName(user)
+		domain, user := perimeterAccountIdentity(user)
 		if (event.Channel == perimeter.VPN || event.Channel == perimeter.Bastion) && usablePerimeterUser(user) {
-			users[user] = event
+			if users[user] == nil {
+				users[user] = map[string]model.EventLogItem{}
+			}
+			users[user][domain] = event
 		}
 	}
 	if len(ips) == 0 && len(users) == 0 {
@@ -392,13 +395,31 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 				"边界日志与主机侧记录包含同一个外部 IP；核实两条活动是否相关")
 		}
 	}
-	matchUser := func(user, hostSource string) {
-		user = perimeterAccountName(user)
-		if event, ok := users[user]; ok {
-			delete(users, user)
-			emit(event, "边界账号与主机行为关联", fmt.Sprintf("账号 %q 同时出现在 %s 和 %s", user, event.Channel, hostSource),
-				"边界认证或审计记录与主机登录、提权或建号记录包含同名账号；核实是否为同一主体")
+	matchUser := func(account, hostSource string) {
+		domain, user := perimeterAccountIdentity(account)
+		candidates := users[user]
+		matchedDomain := domain
+		event, found := candidates[domain]
+		if !found {
+			for candidate, item := range candidates {
+				if !perimeterDomainsMatch(domain, candidate) {
+					continue
+				}
+				if found {
+					return
+				}
+				matchedDomain, event, found = candidate, item, true
+			}
 		}
+		if !found {
+			return
+		}
+		delete(candidates, matchedDomain)
+		if len(candidates) == 0 {
+			delete(users, user)
+		}
+		emit(event, "边界账号与主机行为关联", fmt.Sprintf("账号 %q 同时出现在 %s 和 %s", user, event.Channel, hostSource),
+			"边界认证或审计记录与主机登录、提权或建号记录包含同名账号；核实是否为同一主体")
 	}
 	for _, event := range r.EventLogs {
 		switch event.Channel {
@@ -445,17 +466,33 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 	return out
 }
 
-func perimeterAccountName(user string) string {
+func perimeterAccountIdentity(user string) (domain, name string) {
 	user = strings.TrimSpace(user)
 	if len(user) >= 3 && strings.EqualFold(user[:3], "CN=") {
-		name, _, _ := strings.Cut(user[3:], ",")
-		return strings.TrimSpace(name)
+		name, rest, _ := strings.Cut(user[3:], ",")
+		var labels []string
+		for _, part := range strings.Split(rest, ",") {
+			key, value, _ := strings.Cut(strings.TrimSpace(part), "=")
+			if strings.EqualFold(key, "DC") && value != "" {
+				labels = append(labels, value)
+			}
+		}
+		return strings.ToLower(strings.Join(labels, ".")), strings.TrimSpace(name)
 	}
-	if _, name, ok := strings.Cut(user, "\\"); ok {
-		user = name
+	if domain, name, ok := strings.Cut(user, "\\"); ok {
+		return strings.ToLower(domain), name
 	}
-	name, _, _ := strings.Cut(user, "@")
-	return name
+	name, domain, _ = strings.Cut(user, "@")
+	return strings.ToLower(domain), name
+}
+
+func perimeterDomainsMatch(a, b string) bool {
+	if a == "" || b == "" || a == b {
+		return true
+	}
+	aLabel, _, aQualified := strings.Cut(a, ".")
+	bLabel, _, bQualified := strings.Cut(b, ".")
+	return aQualified != bQualified && aLabel == bLabel
 }
 
 func usablePerimeterUser(user string) bool {
