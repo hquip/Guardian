@@ -9,6 +9,81 @@ import (
 	"guardian/model"
 )
 
+func TestIntrusionPathExtendsAnchoredWebEvidence(t *testing.T) {
+	stamp := int64(1767348000)
+	info, high := model.RiskInfo, model.RiskHigh
+	res := model.ScanResult{
+		Host: model.HostInfo{OS: "linux"},
+		Processes: []model.ProcessInfo{
+			{Name: "php-fpm8.3", PID: 10, Username: "www-data", RiskLevel: info},
+			{Name: "php-fpm8.3", PID: 11, PPID: 10, Cwd: "/var/www/html", CreateTime: stamp * 1000, Username: "www-data", RiskLevel: info},
+			{Name: "launcher", PID: 12, PPID: 11, CreateTime: stamp * 1000, RiskLevel: info},
+			{Name: "python3", PID: 42, PPID: 12, Cwd: "/var/www/html", Username: "www-data", Exe: "/usr/bin/python3.12",
+				Cmdline: "python3 /tmp/worker.py", CreateTime: (stamp + 1) * 1000, RiskLevel: info},
+			{Name: "unrelated", PID: 43, PPID: 1, Cwd: "/var/www/html", Username: "root", CreateTime: (stamp + 1) * 1000, RiskLevel: info},
+			{Name: "other-site", PID: 44, PPID: 11, Cwd: "/var/www/html-old", CreateTime: (stamp + 1) * 1000, RiskLevel: info},
+			{Name: "older-worker", PID: 45, PPID: 11, Cwd: "/var/www/html", CreateTime: (stamp - 1) * 1000, RiskLevel: info},
+			{Name: "python3", PID: 46, PPID: 1, Cwd: "/var/www/html", Cmdline: "python3 -m jobs", CreateTime: (stamp + 1) * 1000, RiskLevel: info},
+		},
+		Persistence: []model.PersistenceItem{
+			{Name: "worker.service", Category: "systemd", Command: "ExecStart=/usr/bin/python3 /tmp/worker.py", Location: "/etc/systemd/system/worker.service", ModUnix: stamp + 2, RiskLevel: info},
+			{Name: "ssh.service", Category: "systemd", Command: "ExecStart=/usr/bin/python3.12 /opt/unrelated.py", Location: "/etc/systemd/system/ssh.service", User: "root", ModUnix: stamp + 2, RiskLevel: info},
+		},
+		Connections: []model.Connection{
+			{Proto: "tcp", PID: 42, RemoteAddr: "127.0.0.1", RemotePort: 37445, Status: "ESTABLISHED", RiskLevel: info},
+			{Proto: "tcp", PID: 42, LocalAddr: "127.0.0.1", LocalPort: 38445, Status: "LISTEN", RiskLevel: model.RiskLow},
+			{Proto: "tcp", PID: 43, RemoteAddr: "127.0.0.1", RemotePort: 37445, RiskLevel: info},
+			{Proto: "tcp", PID: 42, LocalAddr: "127.0.0.1", LocalPort: 39445, Status: "CLOSE", RiskLevel: info},
+			{Proto: "tcp", RemoteAddr: "127.0.0.1", RemotePort: 40445, RiskLevel: info},
+		},
+	}
+	if g := BuildIntrusionPath(&res); len(g.Chains) != 0 || len(g.Nodes) != 0 || len(g.Edges) != 0 {
+		t.Fatalf("unanchored info was retained: %+v", g)
+	}
+	res.WebLogs = []model.WebLogItem{{SamplePath: "/example.php", RiskLevel: high}}
+	res.Persistence = append(res.Persistence, model.PersistenceItem{Category: "Webshell", Name: "example.php",
+		Command: "/var/www/html/example.php", User: "www-data", ModUnix: stamp, RiskLevel: high})
+	g := BuildIntrusionPath(&res)
+	if len(g.Nodes) != 6 || len(g.Chains) != 1 || len(g.Chains[0].NodeIDs) != 4 || len(g.Chains[0].Branches) != 2 {
+		t.Fatalf("expected entry, payload, worker and three linked sinks only: %+v", g)
+	}
+	want := map[string]int{"web-file": 1, "web-child-process": 1, "persistence-process": 1, "process-connection": 2}
+	for _, e := range g.Edges {
+		want[e.Relation]--
+		if e.Context || e.Confidence != model.PathEvidenced || len(e.Evidence) < 2 {
+			t.Errorf("expected evidence on each branch: %+v", e)
+		}
+		if e.Relation == "web-child-process" && (!strings.Contains(e.Reason, "PID 11") || !strings.Contains(e.Reason, "/var/www/html")) {
+			t.Errorf("missing ancestry and cwd in evidence: %+v", e)
+		}
+	}
+	for relation, count := range want {
+		if count != 0 {
+			t.Errorf("unexpected number of %s edges: %d remaining", relation, count)
+		}
+	}
+
+	res.Processes[3].PPID = 1
+	res.Persistence[0].Command = "ExecStart=/opt/start"
+	res.Persistence[0].User = "www-data"
+	g = BuildIntrusionPath(&res)
+	for _, want := range []string{"web-cwd-process", "time-window"} {
+		if !slices.ContainsFunc(g.Edges, func(e model.PathEdge) bool {
+			return e.Relation == want && !e.Context && e.Confidence == model.PathInferred && len(e.Evidence) == 2
+		}) {
+			t.Errorf("missing inferred %q edge: %+v", want, g.Edges)
+		}
+	}
+
+	res.Processes[3].CreateTime = (stamp + pathWindow + 1) * 1000
+	g = BuildIntrusionPath(&res)
+	if len(g.Nodes) != 2 || len(g.Edges) != 1 || !slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool {
+		return gap.Stage == model.PathExecution
+	}) {
+		t.Fatalf("stale attribution did not leave an execution gap: %+v", g)
+	}
+}
+
 func TestBuildIntrusionPathDirectEvidence(t *testing.T) {
 	high := model.RiskHigh
 	res := model.ScanResult{

@@ -50,6 +50,19 @@ func TestScanSystemdRoots(t *testing.T) {
 	if len(items) != 8 {
 		t.Fatalf("findings: %+v", items)
 	}
+	addPersistenceModTimes(items)
+	for _, item := range items {
+		if item.ModUnix != oldFixtureTime.Unix() {
+			t.Errorf("%s mtime = %d, want %d", item.Location, item.ModUnix, oldFixtureTime.Unix())
+		}
+	}
+	missingItem := []model.PersistenceItem{{Location: missing}, {Location: vendor}}
+	addPersistenceModTimes(missingItem)
+	for _, item := range missingItem {
+		if item.ModUnix != 0 {
+			t.Errorf("%s unexpectedly has a file mtime: %d", item.Location, item.ModUnix)
+		}
+	}
 	want := map[string]string{
 		"quiet.service": "ExecStart=/usr/bin/true",
 		"quiet.timer":   "OnBootSec=10m; Unit=quiet.service",

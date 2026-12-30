@@ -21,10 +21,32 @@ func CollectPersistence() []model.PersistenceItem {
 	items = append(items, collectRcLocal()...)
 	items = append(items, collectProfiles()...)
 	items = append(items, collectSuid()...)
+	addPersistenceModTimes(items)
 	if items == nil {
 		items = []model.PersistenceItem{}
 	}
 	return shared.SortPersistence(items)
+}
+
+func addPersistenceModTimes(items []model.PersistenceItem) {
+	times := make(map[string]int64)
+	for i := range items {
+		p := &items[i]
+		file := p.Location
+		if (p.Category == "cron" || p.Category == "SUID/SGID") && filepath.Dir(p.Command) == file {
+			file = p.Command
+		}
+		if stamp, ok := times[file]; ok {
+			p.ModUnix = stamp
+			continue
+		}
+		if filepath.IsAbs(file) {
+			if info, err := os.Stat(file); err == nil && info.Mode().IsRegular() {
+				p.ModUnix = info.ModTime().Unix()
+			}
+		}
+		times[file] = p.ModUnix
+	}
 }
 
 func persistenceLines(src model.SourceScope, path string) []string {

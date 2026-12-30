@@ -8,10 +8,12 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"guardian/collector/forensics"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -149,6 +151,7 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 			}
 
 			item := shared.NewPersistItem("Webshell", filepath.Base(path), path, filepath.Dir(path), "")
+			setWebshellFileMetadata(&item, info)
 			if ok {
 				item = shared.BumpPersistence(item, 60, "Web 脚本含 Webshell 危险特征: "+strings.TrimSpace(hit))
 			}
@@ -277,8 +280,19 @@ func scanWebshellArchive(path string, modTime, cutoff time.Time, src model.Sourc
 	if findings == 0 {
 		return item, false
 	}
+	setWebshellFileMetadata(&item, info)
 	item = shared.BumpPersistence(item, maxScore, fmt.Sprintf("疑似 Webshell：归档中 %d 个条目命中", findings))
 	return item, true
+}
+
+func setWebshellFileMetadata(item *model.PersistenceItem, info fs.FileInfo) {
+	item.ModUnix = info.ModTime().Unix()
+	item.User = forensics.FileOwner(info)
+	if uid, ok := strings.CutPrefix(item.User, "uid="); ok {
+		if owner, err := user.LookupId(uid); err == nil {
+			item.User = owner.Username
+		}
+	}
 }
 
 func webshellClassHit(data []byte, recent bool) (int, string) {

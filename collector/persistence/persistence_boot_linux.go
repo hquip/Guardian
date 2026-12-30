@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,17 +23,32 @@ type systemdRoot struct {
 func collectSystemd() []model.PersistenceItem {
 	src := shared.SourceFor(model.DimPersistence, "systemd")
 	homes := shared.LinuxHomeDirs()
+	homeUsers := make(map[string]string)
 	for _, line := range shared.ReadLinuxLines("/etc/passwd") {
 		fields := strings.Split(line, ":")
 		if len(fields) == 7 && filepath.IsAbs(fields[5]) && fields[5] != "/" && fields[5] != "/nonexistent" {
 			homes = append(homes, fields[5])
+			homeUsers[filepath.Clean(fields[5])] = fields[0]
 		}
 	}
 	roots := systemdRoots(homes)
+	for i := range roots {
+		root := &roots[i]
+		if root.user != "" && (strings.HasSuffix(root.path, "/.config/systemd/user") || strings.HasSuffix(root.path, "/.local/share/systemd/user")) {
+			home := filepath.Dir(filepath.Dir(filepath.Dir(root.path)))
+			if username := homeUsers[home]; username != "" {
+				root.user = username
+			}
+		}
+	}
 	if entries, err := os.ReadDir("/run/user"); err == nil {
 		for _, e := range entries {
 			if e.IsDir() {
-				roots = append(roots, systemdRoot{path: filepath.Join("/run/user", e.Name(), "systemd/user"), user: e.Name()})
+				username := e.Name()
+				if account, err := user.LookupId(username); err == nil {
+					username = account.Username
+				}
+				roots = append(roots, systemdRoot{path: filepath.Join("/run/user", e.Name(), "systemd/user"), user: username})
 			}
 		}
 		src.Read("/run/user", len(entries), "")

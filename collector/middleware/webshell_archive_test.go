@@ -70,6 +70,9 @@ func TestWebshellArchiveFindings(t *testing.T) {
 		if item.Category != "Webshell" {
 			t.Errorf("unexpected category: %q", item.Category)
 		}
+		if info, err := os.Stat(item.Command); err != nil || item.ModUnix != info.ModTime().Unix() {
+			t.Errorf("archive mtime not retained: %+v, stat error: %v", item, err)
+		}
 		found[item.Command] = strings.Join(item.RiskReasons, " ")
 	}
 	if !strings.Contains(found[war], "public/fragment.jspf") || !strings.Contains(found[jar], "常量池") {
