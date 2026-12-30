@@ -431,3 +431,23 @@ func TestCorrelateCase_WindowExceededDowngradesConfidence(t *testing.T) {
 		t.Errorf("edge confidence = %s, want inferred when timestamps exceed 24h window", res.LateralEdges[0].Confidence)
 	}
 }
+
+func TestBuildLateralChains_RejectsBackwardTimeOrder(t *testing.T) {
+	hosts := []model.CaseHost{
+		{ID: "H1", Hostname: "web-01"},
+		{ID: "H2", Hostname: "app-01"},
+		{ID: "H3", Hostname: "db-01"},
+	}
+	t12 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC).Unix()
+	t10 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC).Unix()
+	edges := []model.LateralEdge{
+		{ID: "E1", FromID: "H1", FromLabel: "web-01", ToID: "H2", ToLabel: "app-01", Technique: "SSH", Confidence: model.PathEvidenced, RiskLevel: model.RiskHigh, FirstUnix: t12, LastUnix: t12},
+		{ID: "E2", FromID: "H2", FromLabel: "app-01", ToID: "H3", ToLabel: "db-01", Technique: "SSH", Confidence: model.PathEvidenced, RiskLevel: model.RiskHigh, FirstUnix: t10, LastUnix: t10},
+	}
+	chains := buildLateralChains(hosts, edges)
+	for _, c := range chains {
+		if len(c.NodeIDs) == 3 {
+			t.Fatalf("unexpected backward-in-time 3-node chain: %+v", c)
+		}
+	}
+}

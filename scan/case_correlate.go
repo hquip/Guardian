@@ -1658,12 +1658,24 @@ func buildLateralChains(hosts []model.CaseHost, edges []model.LateralEdge) []mod
 		nexts := adj[cur]
 		extended := false
 		if len(pathEdges) < maxLateralChainDepth {
+			var prevStart int64
+			if len(pathEdges) > 0 {
+				prevStart = edges[pathEdges[len(pathEdges)-1]].FirstUnix
+			}
+			skewSec := int64(clockSkewAlertThreshold.Seconds())
 			for _, ei := range nexts {
 				if len(raw) >= maxLateralChainCandidates {
 					return
 				}
 				e := edges[ei]
 				if visited[e.ToID] {
+					continue
+				}
+				nextEnd := e.LastUnix
+				if nextEnd == 0 {
+					nextEnd = e.FirstUnix
+				}
+				if prevStart > 0 && nextEnd > 0 && nextEnd < prevStart-skewSec {
 					continue
 				}
 				extended = true
