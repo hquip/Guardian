@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 
+	"guardian/collector/shared"
 	"guardian/model"
 )
 
@@ -94,7 +95,7 @@ func parseFSEvents(r io.Reader, limit int, emit func(fsEvent)) (int, error) {
 func fsEventWritableRoot(p string) bool {
 	p = strings.ToLower(path.Clean("/" + strings.TrimPrefix(p, "/")))
 	p = strings.TrimPrefix(strings.TrimPrefix(p, "/system/volumes/data"), "/private")
-	return strings.HasPrefix(p, "/tmp/") || strings.HasPrefix(p, "/var/tmp/") || strings.HasPrefix(p, "/users/shared/")
+	return strings.HasPrefix(p, "/tmp/") || strings.HasPrefix(p, "/var/tmp/") || strings.HasPrefix(p, "/users/shared/") || shared.MacUserTempPath(p)
 }
 
 func fseventFinding(e fsEvent, mtime string, executable bool) (model.EventLogItem, bool) {

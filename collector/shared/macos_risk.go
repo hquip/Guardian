@@ -11,7 +11,19 @@ var macPathPattern = regexp.MustCompile("[^[:space:]\x22';&|<>:=()]+")
 
 const MacRiskyPathReason = "命令引用临时、共享或隐藏路径"
 
+func MacUserTempPath(p string) bool {
+	p = strings.ToLower(path.Clean(p))
+	p = strings.TrimPrefix(strings.TrimPrefix(p, "/system/volumes/data/"), "/")
+	p = strings.TrimPrefix(p, "private/")
+	rest, ok := strings.CutPrefix(p, "var/folders/")
+	parts := strings.SplitN(rest, "/", 4)
+	return ok && len(parts) >= 3 && parts[2] == "t"
+}
+
 func MacRiskyExecutionPath(p string) bool {
+	if MacUserTempPath(p) {
+		return true
+	}
 	p = path.Clean(p)
 	p = strings.TrimPrefix(p, "/System/Volumes/Data")
 	for _, root := range []string{"/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Users/Shared"} {

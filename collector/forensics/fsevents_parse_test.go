@@ -23,6 +23,17 @@ func fsTestPage(magic, name string, width int) []byte {
 	return data
 }
 
+func TestFSEventsUserTemp(t *testing.T) {
+	for _, root := range []string{"var/folders", "private/var/folders", "System/Volumes/Data/private/var/folders"} {
+		if _, ok := fseventFinding(fsEvent{Path: root + "/ab/userhash/T/script.sh"}, "", false); !ok {
+			t.Errorf("missed temporary script under %s", root)
+		}
+		if _, ok := fseventFinding(fsEvent{Path: root + "/ab/userhash/C/script.sh"}, "", false); ok {
+			t.Errorf("reported cached script under %s", root)
+		}
+	}
+}
+
 func TestFSEventsZshenv(t *testing.T) {
 	for _, p := range []string{"etc/zshenv", "private/etc/zshenv", "Users/test/.zshenv"} {
 		item, ok := fseventFinding(fsEvent{Path: p}, "", false)
