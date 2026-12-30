@@ -8,7 +8,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"guardian/collector/shared"
 	"guardian/model"
 )
 
@@ -146,6 +148,11 @@ func scoreOARoute(uri, query, product string, code int) (oaRoute, int) {
 
 // ScanOAAccessLog checks a product access log using the same parsers as reverse-proxy logs.
 func ScanOAAccessLog(path, product string, scope model.SourceScope) []OAAccessIndicator {
+	return ScanOAAccessLogSince(path, product, scope, time.Time{})
+}
+
+// ScanOAAccessLogSince excludes entries with a known timestamp before cutoff.
+func ScanOAAccessLogSince(path, product string, scope model.SourceScope, cutoff time.Time) []OAAccessIndicator {
 	rc, err := openWebLog(path)
 	if err != nil {
 		recordOAAccessError(scope, path, err)
@@ -212,6 +219,11 @@ func ScanOAAccessLog(path, product string, scope model.SourceScope) []OAAccessIn
 			continue
 		}
 		parsed++
+		if !cutoff.IsZero() {
+			if t, ok := shared.ParseFlexTime(h.tm); ok && t.Before(cutoff) {
+				continue
+			}
+		}
 		route, score := matchOAAccess(h.path, h.status, product)
 		if score == 0 {
 			continue

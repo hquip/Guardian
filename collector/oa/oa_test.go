@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"guardian/model"
 )
@@ -198,6 +199,35 @@ func TestOACustomResinHome(t *testing.T) {
 	}
 	if !paths[conf] || !paths[log] {
 		t.Fatalf("Resin home configuration or log skipped: %+v", c.items)
+	}
+}
+
+func TestOALogLookback(t *testing.T) {
+	base := t.TempDir()
+	writeFixture(t, base, "WEB-INF/web.xml", "<web-app/>")
+	row := func(when time.Time, endpoint string) string {
+		return `192.0.2.1 - - [` + when.Format("02/Jan/2006:15:04:05 -0700") + `] "GET ` + endpoint + ` HTTP/1.1" 200 13` + "\n"
+	}
+	now := time.Now()
+	log := writeFixture(t, base, "logs/access.log",
+		row(now.AddDate(0, 0, -14), "/weaver/bsh.servlet.BshServlet")+
+			row(now, "/weaver/weaver.common.Ctrl"))
+	t.Setenv("ECOLOGY_HOME", base)
+	local := func(items []model.PersistenceItem) []model.PersistenceItem {
+		var hits []model.PersistenceItem
+		for _, item := range items {
+			if item.Location == log {
+				hits = append(hits, item)
+			}
+		}
+		return hits
+	}
+	if hits := local(CollectOACompromiseWithin(1)); len(hits) != 1 ||
+		!strings.Contains(strings.Join(hits[0].RiskReasons, " "), "weaver.common.ctrl") {
+		t.Fatalf("expected only the recent hit: %+v", hits)
+	}
+	if hits := local(CollectOACompromise()); len(hits) != 2 {
+		t.Fatalf("expected both hits without a lookback: %+v", hits)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"guardian/collector/middleware"
 	"guardian/collector/shared"
@@ -23,16 +24,24 @@ const (
 )
 
 type oaCheck struct {
-	src     model.SourceScope
-	items   []model.PersistenceItem
-	seen    map[string]bool
-	entries int
-	configs int
-	logs    int
+	src       model.SourceScope
+	items     []model.PersistenceItem
+	seen      map[string]bool
+	entries   int
+	configs   int
+	logs      int
+	logCutoff time.Time
 }
 
 func CollectOACompromise() []model.PersistenceItem {
+	return CollectOACompromiseWithin(0)
+}
+
+func CollectOACompromiseWithin(days int) []model.PersistenceItem {
 	c := newCheck(shared.SourceFor(model.DimPersistence, Part))
+	if days := shared.EffectiveDays(days, 0); days > 0 {
+		c.logCutoff = time.Now().AddDate(0, 0, -days)
+	}
 	c.collect(discoverDefault(c))
 	return c.items
 }
@@ -90,7 +99,7 @@ func (c *oaCheck) collect(installs []installation) {
 					case !fi.Mode().IsRegular():
 						c.src.NoPermission(path, "不是可读取的常规日志文件")
 					default:
-						for _, hit := range middleware.ScanOAAccessLog(path, app.product.name, c.src) {
+						for _, hit := range middleware.ScanOAAccessLogSince(path, app.product.name, c.src, c.logCutoff) {
 							c.finding(app, path, "敏感端点访问", "请求命中 "+hit.Path+"；HTTP 状态不代表入侵成功", hit.Score)
 						}
 					}
