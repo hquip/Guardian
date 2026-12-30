@@ -24,6 +24,24 @@ const (
 
 type winRootThumbprints map[string]bool
 
+// Windows Server 2022 ships these roots outside AuthRoot. These fingerprints
+// identify stock entries, not certificates to install or use for validation.
+// References: https://www.microsoft.com/pkiops/docs/repository.htm and https://isc.sans.edu/diary/23030
+var winBuiltinMicrosoftRoots = winRootThumbprints{
+	"CDD4EEAE6000AC7F40C3802C171E30148030C072": true, // Microsoft Root Certificate Authority
+	"A43489159A520F0D93D032CCAF37E7FE20A8B419": true, // Microsoft Root Authority
+	"7F88CD7223F3C813818C994614A89C99FA3B5247": true, // Microsoft Authenticode Root Authority
+	"245C97DF7514E7CF2DF8BE72AE957B9E04741E85": true, // Microsoft Time Stamping Service Root
+	"18F7C1FCC3090203FD5BAA2F861A754976C8DD25": true, // VeriSign Time Stamping Service Root
+	"BE36A4562FB2EE05DBB3D32323ADF445084ED656": true, // Thawte Timestamping CA
+	"8F43288AD272F3103B6FB1428485EA3014C0BCFE": true, // Microsoft Root Certificate Authority 2011
+	"3B1EFD3A66EA28B16697394703A72CA340A05BD5": true, // Microsoft Root Certificate Authority 2010
+	"31F9FC8BA3805986B721EA7295C65B3A44534274": true, // Microsoft ECC TS Root Certificate Authority 2018
+	"06F1AA330B927B753A40E68CDF22E34BCBEF3352": true, // Microsoft ECC Product Root Certificate Authority 2018
+	"0119E81BE9A14CD8E22F40AC118C687ECBA3F4D8": true, // Microsoft Time Stamp Root Certificate Authority 2014
+	"92B46C76E13054E104F230517E6E504D43AB10B5": true, // Symantec Enterprise Mobile Root for Microsoft
+}
+
 func normalizeWinRootThumbprint(raw string, digits int) string {
 	normalized := strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || r == ':' || r == '-' || r == '\u200e' || r == '\u200f' {

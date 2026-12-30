@@ -134,6 +134,30 @@ func TestWinPersistRootTrust(t *testing.T) {
 	}
 }
 
+func TestWinPersistBuiltinMicrosoftRoots(t *testing.T) {
+	const subject = "CN=Microsoft Root Certificate Authority"
+	const thumbprint = "CDD4EEAE6000AC7F40C3802C171E30148030C072"
+	for _, tc := range []struct {
+		name, thumb, registryThumb string
+		score                      int
+	}{
+		{name: "expired stock root", thumb: "cd:d4:" + thumbprint[4:]},
+		{name: "same name and same prefix, different thumbprint", thumb: thumbprint[:39] + "3", score: 85},
+		{name: "unverified registry key does not establish trust", registryThumb: thumbprint, score: 45},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := winPersistRecord{Kind: "root", Thumbprint: tc.thumb, RegistryThumbprint: tc.registryThumb}
+			if tc.thumb != "" {
+				root.Subject, root.Issuer, root.Expired = subject, subject, true
+			}
+			got := scoreWinPersistRecords([]winPersistRecord{root}, nil, false, nil, true)
+			if tc.score == 0 && len(got) != 0 || tc.score > 0 && (len(got) != 1 || got[0].RiskScore != tc.score) {
+				t.Fatalf("want score %d, got %+v", tc.score, got)
+			}
+		})
+	}
+}
+
 func TestLoadWinOrgRoots(t *testing.T) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

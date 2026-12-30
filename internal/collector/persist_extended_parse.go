@@ -150,7 +150,7 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 			if hit := winInterceptionRoot(row.Subject, row.Issuer); hit != "" {
 				risk.add(80, "根证书名称命中已知不安全或可用于 TLS 拦截的 CA 特征: "+hit+"；请核对指纹和授权")
 			}
-			if authSHA256[sha256] || authSHA1[sha1] {
+			if authSHA256[sha256] || authSHA1[sha1] || winBuiltinMicrosoftRoots[sha1] {
 				break
 			}
 			switch {
@@ -158,9 +158,9 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 				value += "；注册表键=" + row.RegistryThumbprint
 				risk.add(45, "无法从根证书内容取得指纹，需核实注册表记录")
 			case !authRootRead:
-				risk.add(max(0, 65-risk.score), "未匹配组织信任基线，且 Microsoft AuthRoot 参考未完整读取")
+				risk.add(max(0, 65-risk.score), "未匹配 Windows 内置根证书参考或组织信任基线，且 Microsoft AuthRoot 参考未完整读取")
 			default:
-				risk.add(max(0, 65-risk.score), "根证书指纹未匹配 Microsoft AuthRoot 或组织信任基线")
+				risk.add(max(0, 65-risk.score), "根证书指纹未匹配 Microsoft AuthRoot、Windows 内置根证书参考或组织信任基线")
 			}
 			if authRootRead && row.Subject != "" && strings.EqualFold(row.Subject, row.Issuer) {
 				risk.add(10, "证书主体与签发者相同；可能为自签名的私有根证书")
