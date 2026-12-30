@@ -4,9 +4,11 @@ package persistence
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -200,6 +202,7 @@ func sshConfigFileTimes(days int) []model.PersistenceItem {
 	}
 
 	seen := map[string]bool{}
+	lookupSSHKeysGroup := sync.OnceValues(func() (*user.Group, error) { return user.LookupGroup("ssh_keys") })
 	var files []sshConfigFileTime
 	for _, p := range paths {
 		if seen[p] {
@@ -215,11 +218,15 @@ func sshConfigFileTimes(days int) []model.PersistenceItem {
 			continue
 		}
 		f := sshConfigFileTime{path: p, mtime: mt, ctime: ct}
-		if p == "/etc/ssh/sshd_config" || isSSHHostPrivateKey(p) {
+		privateKey := isSSHHostPrivateKey(p)
+		if p == "/etc/ssh/sshd_config" || privateKey {
 			st, ok := fi.Sys().(*syscall.Stat_t)
-			f.unsafe = !ok || !fi.Mode().IsRegular() || st.Uid != 0 ||
-				fi.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky|0022) != 0 ||
-				isSSHHostPrivateKey(p) && fi.Mode().Perm()&0077 != 0
+			sshKeysGroup := false
+			if ok && privateKey && fi.Mode() == 0640 && st.Uid == 0 {
+				group, err := lookupSSHKeysGroup()
+				sshKeysGroup = err == nil && group.Gid == strconv.FormatUint(uint64(st.Gid), 10)
+			}
+			f.unsafe = !ok || unsafeSSHFileMode(fi.Mode(), st.Uid, privateKey, sshKeysGroup)
 			if !f.unsafe {
 				n, err := unix.Lgetxattr(p, "security.kysec", nil)
 				f.labeled = err == nil && n > 0
@@ -257,6 +264,13 @@ type sshConfigFileTime struct {
 func isSSHHostPrivateKey(path string) bool {
 	base := filepath.Base(path)
 	return filepath.Dir(path) == "/etc/ssh" && strings.HasPrefix(base, "ssh_host_") && strings.HasSuffix(base, "_key")
+}
+
+func unsafeSSHFileMode(mode os.FileMode, uid uint32, privateKey, sshKeysGroup bool) bool {
+	if !mode.IsRegular() || uid != 0 || mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky|0022) != 0 {
+		return true
+	}
+	return privateKey && mode.Perm()&0077 != 0 && !(mode == 0640 && sshKeysGroup)
 }
 
 func sshBootTimes(body string) (boots []time.Time) {

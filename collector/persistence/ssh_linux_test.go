@@ -3,9 +3,36 @@
 package persistence
 
 import (
+	"os"
 	"testing"
 	"time"
 )
+
+func TestUnsafeSSHFileMode(t *testing.T) {
+	for _, tt := range []struct {
+		name                  string
+		mode                  os.FileMode
+		uid                   uint32
+		privateKey, keysGroup bool
+		unsafe                bool
+	}{
+		{"stock ssh_keys", 0640, 0, true, true, false},
+		{"stock owner-only", 0600, 0, true, false, false},
+		{"unknown group", 0640, 0, true, false, true},
+		{"non-root owner", 0640, 1000, true, true, true},
+		{"group writable", 0660, 0, true, true, true},
+		{"group executable", 0650, 0, true, true, true},
+		{"world readable", 0644, 0, true, true, true},
+		{"symlink", 0640 | os.ModeSymlink, 0, true, true, true},
+		{"public configuration", 0644, 0, false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := unsafeSSHFileMode(tt.mode, tt.uid, tt.privateKey, tt.keysGroup); got != tt.unsafe {
+				t.Errorf("unsafe = %t, want %t", got, tt.unsafe)
+			}
+		})
+	}
+}
 
 func TestSSHConfigTimeRiskRelabel(t *testing.T) {
 	boot := time.Now().Truncate(time.Second).Add(-time.Hour)
