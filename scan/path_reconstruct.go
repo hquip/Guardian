@@ -374,12 +374,14 @@ func directPathLink(a, b pathFinding, ips []string, windows bool) (string, strin
 			return "payload-process", "进程命令行或可执行文件引用载荷：" + name
 		}
 	case (a.Kind == "Process" || a.Kind == "CmdHistory") && b.stage == pathPersistence:
-		values := []string{b.file, b.command, b.Label}
+		values := []string{b.file, b.command}
 		if b.Kind == "Account" {
 			values = []string{b.user}
 			if !pathAccountCommand(a, windows) {
 				break
 			}
+		} else if pathNormalize(b.Label, windows) != pathNormalize(b.user, windows) {
+			values = append(values, b.Label)
 		}
 		for _, value := range values {
 			if pathToken(a.command, value, windows) || pathToken(a.file, value, windows) {

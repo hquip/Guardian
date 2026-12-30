@@ -370,6 +370,23 @@ func TestIntrusionPathPrefersTimeCandidateInItsOwnEvidenceGroup(t *testing.T) {
 	assertInference(1, true)
 }
 
+func TestIntrusionPathCronOwnerIsNotACommandReference(t *testing.T) {
+	cron := pathFinding{PathNode: model.PathNode{Kind: "Persistence", Label: "operator"}, stage: pathPersistence,
+		file: "/var/spool/cron/crontabs/operator", command: "0 3 * * * /opt/backup", user: "operator"}
+	for _, execution := range []pathFinding{
+		{PathNode: model.PathNode{Kind: "Process"}, file: "/usr/local/bin/operator"},
+		{PathNode: model.PathNode{Kind: "CmdHistory"}, command: "id operator"},
+	} {
+		if relation, reason := directPathLink(execution, cron, nil, false); relation != "" {
+			t.Errorf("%s linked to unrelated crontab: %s (%s)", execution.Kind, relation, reason)
+		}
+	}
+	execution := pathFinding{PathNode: model.PathNode{Kind: "Process"}, command: "file /var/spool/cron/crontabs/operator"}
+	if relation, _ := directPathLink(execution, cron, nil, false); relation != "command-persistence" {
+		t.Errorf("explicit crontab path did not match: %q", relation)
+	}
+}
+
 func TestIntrusionPathLinksHistoricalExecution(t *testing.T) {
 	r := model.ScanResult{
 		FileTimeline: []model.FileTimelineItem{{Path: "/srv/marker", RiskLevel: model.RiskHigh}},
