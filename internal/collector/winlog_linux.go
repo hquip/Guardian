@@ -3,6 +3,7 @@
 package collector
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -49,6 +50,7 @@ func CollectEventLogs(days int) []EventLogItem {
 // collectAuthLog 解析 SSH/sudo 认证日志：登录成功、登录失败（聚合判爆破）、sudo 提权、新建用户。
 // days 控制回溯时间窗：仅统计最近 days 天内的事件（兼容 ISO8601 与传统 syslog 时间戳）。
 func collectAuthLog(days int) []EventLogItem {
+	src := SourceFor(DimLogAudit, partSysLog)
 	files := []string{
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
@@ -58,9 +60,21 @@ func collectAuthLog(days int) []EventLogItem {
 	failCount := 0
 	var lastFailTime, lastFailDetail string
 	var success, sudoN, userN int
+	readAny := false
 
 	for _, f := range files {
-		for _, line := range readLines(f) {
+		fp, err := os.Open(f)
+		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(f, "无权限读取认证日志："+err.Error())
+			}
+			continue
+		}
+		fp.Close()
+		readAny = true
+		lines := readLines(f)
+		src.Read(f, len(lines), "")
+		for _, line := range lines {
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
 				continue
@@ -98,6 +112,9 @@ func collectAuthLog(days int) []EventLogItem {
 		}
 	}
 
+	if !readAny {
+		src.NotFound("文本认证日志(/var/log/auth.log, /var/log/secure)", "本机未发现文本认证日志或均无权限读取")
+	}
 	if failCount > 0 {
 		var r riskAccumulator
 		switch {

@@ -2,6 +2,7 @@ package collector
 
 import (
 	"encoding/xml"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,30 +134,62 @@ func collectScheduledTasks() []PersistenceItem {
 	if root == `System32\Tasks` {
 		root = `C:\Windows\System32\Tasks`
 	}
+	return collectScheduledTasksAt(root, SourceFor(DimPersistence, "计划任务"))
+}
+
+func collectScheduledTasksAt(root string, scope SourceScope) []PersistenceItem {
 	var out []PersistenceItem
-	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	var read, denied, failed, malformed int
+	countError := func(err error) {
+		if os.IsPermission(err) {
+			denied++
+		} else {
+			failed++
+		}
+	}
+	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			if path == root {
+				return err
+			}
+			countError(err)
+			return nil
+		}
+		if info.IsDir() {
 			return nil
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			countError(err)
 			return nil
 		}
+		read++
 		var t taskXML
-		if xml.Unmarshal(data, &t) != nil || len(t.Actions.Exec) == 0 {
+		if xml.Unmarshal(data, &t) != nil {
+			malformed++
 			return nil
 		}
 		rel, _ := filepath.Rel(root, path)
-		cmd := strings.TrimSpace(t.Actions.Exec[0].Command + " " + t.Actions.Exec[0].Arguments)
-
-		_, suspicious := matchAny(strings.ToLower(cmd), append(append([]string{}, suspiciousCmd...), minerNames...))
-		isMS := strings.HasPrefix(strings.ToLower(rel), "microsoft"+string(os.PathSeparator))
-		if isMS && !suspicious && !inTempDir(cmd) {
-			return nil // 跳过微软内置任务，聚焦第三方/异常项
-		}
-		out = append(out, newPersistItem("计划任务", rel, cmd, path, ""))
+		out = append(out, scoreWinTaskActions(t.Actions.Exec, rel, path)...)
 		return nil
 	})
+	if err != nil {
+		if scope.RecordFileErr(root, err, "") {
+			return out
+		}
+		countError(err)
+	}
+	detail := fmt.Sprintf("已读 %d 个任务文件，权限失败 %d，其他读取失败 %d，XML 解析失败 %d", read, denied, failed, malformed)
+	switch {
+	case denied > 0:
+		scope.Record(root, SourceNoPermission, read, detail)
+	case malformed > 0:
+		scope.HitLimit(root, read-malformed, detail)
+	case failed > 0:
+		scope.HitLimit(root, read, detail)
+	default:
+		scope.Read(root, read, detail)
+	}
 	return out
 }
 

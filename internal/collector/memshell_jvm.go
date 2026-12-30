@@ -55,19 +55,21 @@ func extractAgentJar() string {
 }
 
 // jvmAttachScan 用 Attach API 把 agent 注入目标 JVM，枚举「无磁盘 class 来源」的 Filter/Servlet
-// (= 运行时动态注入的内存马，与是否加密无关)。仅在 -jvm-attach 开启且能定位 java+tools.jar 时执行；
-// 任何失败都静默返回 nil（不影响主扫描）。
-func jvmAttachScan(pid int32, javaExe string) []string {
-	if !jvmAttachOn.Load() || len(jvmAgentJar) == 0 {
-		return nil
+// (= 运行时动态注入的内存马，与是否加密无关)。仅在 -jvm-attach 开启且能定位 java+tools.jar 时执行。
+func jvmAttachScan(pid int32, javaExe string) ([]string, SourceState, string) {
+	if !jvmAttachOn.Load() {
+		return nil, "", ""
+	}
+	if len(jvmAgentJar) == 0 {
+		return nil, SourceMissingDep, "内置 JVM agent.jar 为空"
 	}
 	java, tools := locateJavaTools(javaExe)
 	if java == "" || tools == "" {
-		return nil
+		return nil, SourceMissingDep, "未找到 JDK java 或 lib/tools.jar，无法执行 -jvm-attach"
 	}
 	jarPath := extractAgentJar()
 	if jarPath == "" {
-		return nil
+		return nil, SourceNoPermission, "无法在临时目录释放内置 JVM agent.jar"
 	}
 	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("guardian-ms-%d.json", pid))
 	_ = os.Remove(outPath)
@@ -77,11 +79,14 @@ func jvmAttachScan(pid int32, javaExe string) []string {
 	defer cancel()
 	cp := jarPath + string(os.PathListSeparator) + tools
 	cmd := exec.CommandContext(ctx, java, "-cp", cp, "GuardianMemShellAgent", strconv.Itoa(int(pid)), outPath)
-	_ = cmd.Run() // 结果以 outPath 文件为准
+	runErr := cmd.Run() // 结果以 outPath 文件为准
 
 	data, err := os.ReadFile(outPath)
 	if err != nil || len(data) == 0 {
-		return nil
+		if runErr != nil {
+			return nil, SourceNoPermission, fmt.Sprintf("JVM attach 执行失败（可能权限不足或目标开启 DisableAttachMechanism）：%v", runErr)
+		}
+		return nil, SourceNotFound, "JVM attach 未产出结果文件"
 	}
 	var arr []struct {
 		Class  string `json:"class"`
@@ -89,13 +94,13 @@ func jvmAttachScan(pid int32, javaExe string) []string {
 		Loader string `json:"loader"`
 	}
 	if json.Unmarshal(data, &arr) != nil {
-		return nil
+		return nil, SourceNotFound, "JVM attach 输出 JSON 解析失败"
 	}
 	var out []string
 	for _, e := range arr {
 		out = append(out, e.Kind+" 动态注入(无磁盘 class): "+e.Class)
 	}
-	return out
+	return out, SourceRead, ""
 }
 
 // locateJavaTools 定位可用的 java 与 tools.jar（JDK 才有 tools.jar）。优先用目标进程自带的 java

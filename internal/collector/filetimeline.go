@@ -85,6 +85,7 @@ func timelineDirs() []string {
 //
 //	find / -type f -mtime -1 \( -name "*.php" -o -name "*.sh" -o -name "*.so" \) -printf '%TY-%Tm-%Td %TH:%TM:%S %p\n'
 func CollectFileTimeline(days int) []FileTimelineItem {
+	src := SourceFor(DimFileTimeline, partFileWalk)
 	// 默认仍是 timelineRecentDays（7 天，窗口直接反映为遍历时长），但命令行 -days 设了
 	// 全局口径时要跟着走。原先这里自己判 days <= 0 直接落到 7，是 -days 在这个维度上
 	// 完全失效的原因：用户把窗口拉到 90 天，文件时间线仍只看 7 天，报告里也没有一句话
@@ -95,15 +96,31 @@ func CollectFileTimeline(days int) []FileTimelineItem {
 	seen := map[string]bool{}
 	hashCache := map[string]string{}
 	var out []FileTimelineItem
+	foundDir := false
 
 	for _, root := range timelineDirs() {
 		fi, err := os.Stat(root)
-		if err != nil || !fi.IsDir() {
+		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(root, "无权限访问目录："+err.Error())
+			}
 			continue
 		}
+		if !fi.IsDir() {
+			continue
+		}
+		foundDir = true
 		count := 0
+		hitLimit := false
+		permDenied := 0
 		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info == nil {
+			if err != nil {
+				if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+					permDenied++
+				}
+				return nil
+			}
+			if info == nil {
 				return nil
 			}
 			if info.IsDir() {
@@ -114,6 +131,7 @@ func CollectFileTimeline(days int) []FileTimelineItem {
 			}
 			count++
 			if count > timelineMaxFilesPerDir {
+				hitLimit = true
 				return filepath.SkipDir
 			}
 			if info.ModTime().Before(cutoff) && !recentByTrustedTime(info, cutoff) {
@@ -134,6 +152,17 @@ func CollectFileTimeline(days int) []FileTimelineItem {
 			out = append(out, item)
 			return nil
 		})
+		switch {
+		case hitLimit:
+			src.HitLimit(root, count, "单目录遍历达到上限 "+itoa(timelineMaxFilesPerDir)+" 文件，已截断")
+		case permDenied > 0:
+			src.NoPermission(root, "遍历时有 "+itoa(permDenied)+" 个子路径无权限读取")
+		default:
+			src.Read(root, count, "")
+		}
+	}
+	if !foundDir {
+		src.NotFound("常见落地目录", "候选遍历目录在本机均不存在")
 	}
 
 	out = append(out, CollectConfigTimeline(days)...) // 敏感配置文件变更时间线（红队改账号/SSH/sudo/PAM 的取证）
@@ -159,6 +188,11 @@ func applyTimelineCap(out []FileTimelineItem, days int) []FileTimelineItem {
 	}
 	dropped := len(out) - timelineMaxItems
 	out = out[:timelineMaxItems]
+	SourceFor(DimFileTimeline, partFileWalk).HitLimit(
+		"文件时间线上报汇总",
+		len(out),
+		"上报条数达到上限 "+itoa(timelineMaxItems)+"，已丢弃 "+itoa(dropped)+" 条低风险条目",
+	)
 	// 声明放在最前面，而且必须在截断之后构造。
 	//
 	// 之后构造：否则它自己会被截掉，而那正是它要报告的那件事。

@@ -17,8 +17,12 @@ const cpuSampleInterval = 400 * time.Millisecond
 
 // CollectProcesses 枚举全部进程并做可疑度评分，按风险分降序返回。
 func CollectProcesses() []ProcessInfo {
+	src := SourceFor(DimProcess, "进程列表")
 	procs, err := process.Processes()
 	if err != nil {
+		if !src.RecordFileErr("进程枚举", err, "") {
+			src.NoPermission("进程枚举", err.Error())
+		}
 		return []ProcessInfo{}
 	}
 
@@ -59,6 +63,7 @@ func CollectProcesses() []ProcessInfo {
 
 	annotateMemAnomaly(out)
 	annotateProcessTree(out)
+	src.Read("进程枚举", len(out), "")
 
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
@@ -143,11 +148,20 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 // annotateMemAnomaly 的系统性降级)，并返回每个被扫描进程的结果(含未命中)供「内存马」标签页展示。
 // 局限：抓已知工具/未加密内存马；完全自定义加密的需 JVM-attach 枚举 Filter(见 README Option B)。
 func collectMemShell(procs []ProcessInfo) []MemShellItem {
+	src := SourceFor(DimMemShell, "中间件内存马扫描")
 	const workers = 6
+	type helperRes struct {
+		label  string
+		status SourceState
+		detail string
+		hits   int
+	}
 	type scanRes struct {
 		hits    []string
 		attach  []string
 		dyn     int
+		diag    memScanDiag
+		helpers []helperRes
 		scanned bool
 	}
 	results := make([]scanRes, len(procs))
@@ -162,15 +176,24 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		go func(idx int, pid int32, name, exe string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			h, d := scanMemShell(pid)
+			h, d, diag := scanMemShell(pid)
 			var att []string
+			var helpers []helperRes
 			if isJVMProc(name) {
-				att = jvmAttachScan(pid, exe) // 仅 -jvm-attach 开启时真正执行
+				jh, jst, jdet := jvmAttachScan(pid, exe) // 仅 -jvm-attach 开启时真正执行
+				att = append(att, jh...)
+				if jst != "" {
+					helpers = append(helpers, helperRes{label: "JVM attach", status: jst, detail: jdet, hits: len(jh)})
+				}
 			}
 			if isDotNetProc(name) {
-				att = append(att, clrScan(pid)...) // 仅 -clr-scan 开启时真正执行
+				ch, cst, cdet := clrScan(pid) // 仅 -clr-scan 开启时真正执行
+				att = append(att, ch...)
+				if cst != "" {
+					helpers = append(helpers, helperRes{label: "CLR scan", status: cst, detail: cdet, hits: len(ch)})
+				}
 			}
-			results[idx] = scanRes{hits: h, attach: att, dyn: d, scanned: true}
+			results[idx] = scanRes{hits: h, attach: att, dyn: d, diag: diag, helpers: helpers, scanned: true}
 		}(i, procs[i].PID, procs[i].Name, procs[i].Exe)
 	}
 	wg.Wait()
@@ -181,6 +204,15 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			continue
 		}
 		p := &procs[i]
+		diag := results[i].diag
+		srcName := fmt.Sprintf("%s(pid=%d) 内存扫描", p.Name, p.PID)
+		if diag.status != "" {
+			src.Record(srcName, diag.status, len(results[i].hits), diag.detail)
+		}
+		for _, hr := range results[i].helpers {
+			src.Record(fmt.Sprintf("%s(pid=%d) %s", p.Name, p.PID, hr.label), hr.status, hr.hits, hr.detail)
+		}
+
 		hits := append(append([]string{}, results[i].hits...), results[i].attach...)
 		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: results[i].dyn}
 		if len(hits) > 0 {
@@ -190,15 +222,29 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			p.RiskLevel = levelFromScore(p.RiskScore)
 			it.RiskLevel = RiskHigh
 			if len(results[i].attach) > 0 {
-				it.Note = "JVM-attach 确认：存在无磁盘来源的动态注入组件(内存马)"
+				it.Note = "JVM-attach/CLR 确认：存在无磁盘来源的动态注入组件(内存马)"
 			} else {
 				it.Note = "疑似内存马，建议结合 JVM-attach(-jvm-attach)深查并清除"
 			}
 		} else {
 			it.RiskLevel = RiskInfo
-			it.Note = "已扫描，未发现已知内存马家族特征"
+			switch diag.status {
+			case SourceNoPermission:
+				it.Note = "无权限读取进程内存，未完成内存特征扫描（" + diag.detail + "）"
+			case SourceMissingDep:
+				it.Note = "缺少所需依赖，未完成内存特征扫描（" + diag.detail + "）"
+			case SourceNotFound:
+				it.Note = "未能打开目标进程，未完成内存特征扫描（" + diag.detail + "）"
+			case SourceHitLimit:
+				it.Note = "已扫描至内存上限，未发现已知内存马家族特征（" + diag.detail + "）"
+			default:
+				it.Note = "已扫描，未发现已知内存马家族特征"
+			}
 		}
 		items = append(items, it)
+	}
+	if len(items) == 0 {
+		src.NotFound("中间件进程", "未发现运行中的 Java/PHP/.NET/Node 等中间件进程")
 	}
 	return items
 }
