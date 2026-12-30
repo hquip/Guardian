@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -13,9 +14,10 @@ import (
 )
 
 func TestLoginCorrelationSourceFormats(t *testing.T) {
-	data := make([]byte, utmpRecordSize)
+	layout, _ := loginLayouts(runtime.GOARCH)
+	data := make([]byte, layout.recordSize)
 	copy(data[76:332], "reverse-dns.example")
-	copy(data[348:364], net.ParseIP("203.0.113.9").To4())
+	copy(data[layout.addrOffset:layout.addrOffset+16], net.ParseIP("203.0.113.9").To4())
 	path := filepath.Join(t.TempDir(), "wtmp")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)

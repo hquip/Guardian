@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"time"
@@ -15,9 +16,37 @@ import (
 	"guardian/model"
 )
 
-// utmp 记录解析（Linux x86_64，glibc struct utmp = 384 字节，小端）。
-// 用于纯 Go 还原 last(成功登录/wtmp) 与 lastb(失败登录/btmp)，无需调用系统命令。
-const utmpRecordSize = 384
+type utmpLayout struct {
+	recordSize  int
+	tvSecOffset int
+	timeSize    int
+	addrOffset  int
+}
+
+type lastlogLayout struct {
+	recordSize int
+	timeSize   int
+	lineOffset int
+	hostOffset int
+}
+
+func loginLayouts(goarch string) (utmpLayout, lastlogLayout) {
+	switch goarch {
+	case "arm64", "loong64", "riscv64", "mips64", "mips64le":
+		return utmpLayout{recordSize: 400, tvSecOffset: 344, timeSize: 8, addrOffset: 360},
+			lastlogLayout{recordSize: 296, timeSize: 8, lineOffset: 8, hostOffset: 40}
+	default:
+		return utmpLayout{recordSize: 384, tvSecOffset: 340, timeSize: 4, addrOffset: 348},
+			lastlogLayout{recordSize: 292, timeSize: 4, lineOffset: 4, hostOffset: 36}
+	}
+}
+
+func loginSeconds(raw []byte) int64 {
+	if len(raw) == 8 {
+		return int64(binary.LittleEndian.Uint64(raw))
+	}
+	return int64(binary.LittleEndian.Uint32(raw))
+}
 
 // utmp ut_type 取值（仅用到登录相关）。
 const (
@@ -46,22 +75,27 @@ func utmpStr(b []byte) string {
 // parseUtmp 解析一个 wtmp/btmp/utmp 文件为记录切片。
 func parseUtmp(path string) []utmpEntry {
 	data, err := os.ReadFile(path)
-	if err != nil || len(data) < utmpRecordSize {
+	if err != nil {
 		return nil
 	}
+	layout, _ := loginLayouts(runtime.GOARCH)
+	return parseUtmpData(data, layout)
+}
+
+func parseUtmpData(data []byte, layout utmpLayout) []utmpEntry {
 	var out []utmpEntry
-	for off := 0; off+utmpRecordSize <= len(data); off += utmpRecordSize {
-		rec := data[off : off+utmpRecordSize]
+	for off := 0; off+layout.recordSize <= len(data); off += layout.recordSize {
+		rec := data[off : off+layout.recordSize]
 		var t time.Time
-		if sec := binary.LittleEndian.Uint32(rec[340:344]); sec > 0 {
-			t = time.Unix(int64(sec), 0)
+		if sec := loginSeconds(rec[layout.tvSecOffset : layout.tvSecOffset+layout.timeSize]); sec != 0 {
+			t = time.Unix(sec, 0)
 		}
 		out = append(out, utmpEntry{
 			typ:  binary.LittleEndian.Uint16(rec[0:2]),
 			line: utmpStr(rec[8:40]),
 			user: utmpStr(rec[44:76]),
 			host: utmpStr(rec[76:332]),
-			addr: utmpAddress(rec[348:364]),
+			addr: utmpAddress(rec[layout.addrOffset : layout.addrOffset+net.IPv6len]),
 			tv:   t,
 		})
 	}
@@ -115,20 +149,25 @@ func CollectLoginSessions(days int) []model.EventLogItem {
 	return out
 }
 
-// CollectLastlog 解析 /var/log/lastlog（按 UID 索引的每用户最后登录，每条 292 字节），补全登录画像。
+// CollectLastlog 解析 /var/log/lastlog（按 UID 索引的每用户最后登录），补全登录画像。
 func CollectLastlog() []model.EventLogItem {
 	data, err := os.ReadFile("/var/log/lastlog")
 	if err != nil {
 		return nil
 	}
-	const rec = 292
 	// 解析挪到 trash_parse.go 的 passwdUIDNames：那边同样要把 uid 还原成账号名
 	// （挂载点回收站目录名是 .Trash-<uid>），而两份 /etc/passwd 解析将来只会有一份被改。
 	uidName := PasswdUIDNames(shared.ReadLinuxLines("/etc/passwd"))
+	_, layout := loginLayouts(runtime.GOARCH)
+	return parseLastlogData(data, uidName, layout)
+}
+
+func parseLastlogData(data []byte, uidName map[int]string, layout lastlogLayout) []model.EventLogItem {
 	var out []model.EventLogItem
-	for uid := 0; (uid+1)*rec <= len(data); uid++ {
-		off := uid * rec
-		t := binary.LittleEndian.Uint32(data[off : off+4])
+	for uid := 0; (uid+1)*layout.recordSize <= len(data); uid++ {
+		off := uid * layout.recordSize
+		rec := data[off : off+layout.recordSize]
+		t := loginSeconds(rec[:layout.timeSize])
 		if t == 0 {
 			continue
 		}
@@ -136,14 +175,14 @@ func CollectLastlog() []model.EventLogItem {
 		if name == "" {
 			continue
 		}
-		host := utmpStr(data[off+36 : off+292])
-		line := utmpStr(data[off+4 : off+36])
+		host := utmpStr(rec[layout.hostOffset:])
+		line := utmpStr(rec[layout.lineOffset:layout.hostOffset])
 		var r shared.RiskAccumulator
 		r.Add(5, "账号最后登录："+name)
 		if loginIsPublicIP(host) {
 			r.Add(20, "最后一次从公网 IP 登录："+host)
 		}
-		it := model.EventLogItem{Time: shared.FmtTime(time.Unix(int64(t), 0)), Channel: "lastlog", Category: "账号最后登录", Detail: name + " @ " + host + " (" + line + ")"}
+		it := model.EventLogItem{Time: shared.FmtTime(time.Unix(t, 0)), Channel: "lastlog", Category: "账号最后登录", Detail: name + " @ " + host + " (" + line + ")"}
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.Result()
 		out = append(out, it)
 	}
