@@ -124,7 +124,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		out = append(out, f)
 	}
 	for _, w := range r.WebLogs {
-		if pathRisk(w.RiskLevel) {
+		if pathRisk(w.RiskLevel) && shared.WebFloodReason(w.RiskReasons) == "" {
 			source := firstPathValue(w.SampleSource, w.Source)
 			f := pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath), iisTimes: w.IISRequestTimes}
 			if len(f.iisTimes) != 0 {

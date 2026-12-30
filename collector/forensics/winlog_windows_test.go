@@ -2,6 +2,7 @@ package forensics
 
 import (
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -78,6 +79,20 @@ detection:
 				t.Fatalf("channels = %v, want %v", channels, tc.channels)
 			}
 		})
+	}
+}
+
+func TestWindowsTrafficQuotaPreservesSuspiciousCommands(t *testing.T) {
+	var events []rawWinEvent
+	for i := range 65 {
+		events = append(events, rawWinEvent{ID: 4688, Data: map[string]string{
+			"CommandLine": fmt.Sprintf("scp export-%d.zip backup@example.com:/archives/", i),
+		}})
+	}
+	events = append(events, rawWinEvent{ID: 4688, Data: map[string]string{"CommandLine": "mimikatz"}})
+	got := wlDetectProcCmdline(events)
+	if len(got) != 21 || got[0].RiskLevel != model.RiskHigh {
+		t.Fatalf("got %d items; missing high-risk command or incorrect traffic cap", len(got))
 	}
 }
 

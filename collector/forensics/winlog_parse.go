@@ -262,6 +262,7 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 	out = append(out, wlDetectSensitivePriv(byID[4672])...)
 	out = append(out, wlDetectDCSync(byID[4662])...)
 	out = append(out, wlDetectLSASS(wlConcat(byID[4663], byID[4656]))...)
+	out = append(out, wlDetectRemovableWrites(byID[4663])...)
 	out = append(out, wlDetectAdminShare(wlConcat(byID[5145], byID[5140]))...)
 	out = append(out, wlDetectSIDHistory(wlConcat(byID[4765], byID[4766]))...)
 	out = append(out, wlDetectADObjMod(byID[5136])...)

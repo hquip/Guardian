@@ -3,6 +3,7 @@ package forensics
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"guardian/collector/shared"
@@ -70,6 +71,30 @@ func wlConcat(a, b []rawWinEvent) []rawWinEvent {
 	out := make([]rawWinEvent, 0, len(a)+len(b))
 	out = append(out, a...)
 	out = append(out, b...)
+	return out
+}
+
+func wlDetectRemovableWrites(events []rawWinEvent) []model.EventLogItem {
+	var out []model.EventLogItem
+	seen := make(map[string]bool)
+	for _, event := range events {
+		task := strings.ToLower(wlData(event, "AuditTask"))
+		if task != "removable storage" && task != "可移动存储" {
+			continue
+		}
+		mask, err := strconv.ParseUint(strings.ToLower(wlData(event, "AccessMask")), 0, 32)
+		name := wlData(event, "ObjectName")
+		if err != nil || mask&0x6 == 0 || !strings.EqualFold(wlData(event, "ObjectType"), "File") || name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		it := wlItem(event, shared.USBWriteCategory, 20, "4663 记录到可移动存储上的写入/追加访问，不代表完整文件已拷贝")
+		it.Detail = shared.CleanLine(name)
+		out = append(out, it)
+		if len(out) >= 60 {
+			break
+		}
+	}
 	return out
 }
 
@@ -559,12 +584,16 @@ func wlDetectAdminGroupAdd(evts []rawWinEvent) []model.EventLogItem {
 // ── 4688：进程创建命令行恶意签名（结构化 CommandLine 优先，兜底通用特征）──
 func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 	var out []model.EventLogItem
+	const trafficLimit = 20
+	var trafficItems []model.EventLogItem
 	seen := map[string]bool{}
 	for _, e := range evts {
 		text := strings.TrimSpace(wlData(e, "NewProcessName") + " " + wlData(e, "CommandLine"))
 		if text == "" {
 			text = e.Msg
 		}
+		command := strings.TrimSpace(wlData(e, "CommandLine"))
+		traffic := shared.TrafficCommandReasons(command)
 		matchedSig := false
 		for _, s := range wlCmdSigs {
 			if !s.re.MatchString(text) {
@@ -574,10 +603,12 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			key := s.label + "|" + wlTrim(text, 120)
 			if !seen[key] {
 				if wlFindingLimit(len(out), 60, "可疑进程创建") {
-					return out
+					return append(out, trafficItems...)
 				}
 				seen[key] = true
-				out = append(out, wlItem(e, "可疑进程创建", s.score, s.label+"（进程创建 4688，"+s.mitre+"）"))
+				it := wlItem(e, "可疑进程创建", s.score, s.label+"（进程创建 4688，"+s.mitre+"）")
+				it.RiskReasons = append(it.RiskReasons, traffic...)
+				out = append(out, it)
 			}
 			break
 		}
@@ -591,6 +622,14 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			hit, ok = shared.MatchAny(low, shared.MinerNames)
 		}
 		if !ok {
+			key := "traffic|" + wlTrim(command, 120)
+			if len(traffic) > 0 && len(trafficItems) < trafficLimit && !seen[key] {
+				seen[key] = true
+				it := wlItem(e, "数据归集、传输或洪泛命令", 15, traffic[0])
+				it.Detail = "进程创建事件 (4688)"
+				it.RiskReasons = traffic
+				trafficItems = append(trafficItems, it)
+			}
 			continue
 		}
 		key := "generic|" + wlTrim(text, 120)
@@ -601,7 +640,9 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			break
 		}
 		seen[key] = true
-		out = append(out, wlItem(e, "可疑进程创建", 60, "进程创建命令行含高危特征: "+strings.TrimSpace(hit)))
+		it := wlItem(e, "可疑进程创建", 60, "进程创建命令行含高危特征: "+strings.TrimSpace(hit))
+		it.RiskReasons = append(it.RiskReasons, traffic...)
+		out = append(out, it)
 	}
-	return out
+	return append(out, trafficItems...)
 }

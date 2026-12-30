@@ -144,6 +144,55 @@ type cloudAuditResult struct {
 	maxFindings      int
 	records          int
 	invalid, clipped bool
+	objectReads      map[cloudObjectReadKey]*cloudObjectReads
+}
+
+type cloudObjectReadKey struct {
+	provider, account, principal, ip, bucket string
+	window                                   int64
+}
+
+type cloudObjectReads struct {
+	names map[string]struct{}
+}
+
+func (r *cloudAuditResult) countObjectRead(record cloudAuditObject, provider string, at time.Time) {
+	if at.IsZero() || r.clipped || record.text("errorCode", "errorMessage") != "" {
+		return
+	}
+	params := record.object("requestParameters", "request", "requestParams", "requestParam")
+	bucket, name := params.text("bucketName", "bucket"), params.text("key", "objectName", "objectKey")
+	ip := record.text("sourceIPAddress", "sourceIp", "clientIp", "remoteIp")
+	principal := record.principal()
+	identity := record.object("userIdentity", "user", "identity")
+	account := identity.text("accountId")
+	if account == "" && provider == "AWS CloudTrail" {
+		arn := strings.SplitN(identity.text("arn"), ":", 6)
+		if len(arn) == 6 && arn[0] == "arn" {
+			account = arn[4]
+		}
+	}
+	if bucket == "" || name == "" || len(bucket) > 256 || len(name) > 2048 ||
+		principal == "-" || !shared.IsPublicIP(ip) {
+		return
+	}
+	if r.objectReads == nil {
+		r.objectReads = make(map[cloudObjectReadKey]*cloudObjectReads)
+	}
+	key := cloudObjectReadKey{provider, account, principal, ip, bucket, at.Unix() / 300}
+	group := r.objectReads[key]
+	if group == nil {
+		group = &cloudObjectReads{names: make(map[string]struct{})}
+		r.objectReads[key] = group
+	}
+	if len(group.names) >= 100 {
+		return
+	}
+	group.names[name] = struct{}{}
+	if len(group.names) == 100 {
+		item := record.finding(cloudAuditRule{event: shared.CloudBulkReadCategory, reason: "同一主体和外部来源在五分钟窗口内读取至少 100 个对象", technique: "T1530", score: 55}, provider, at)
+		r.addFinding(item)
+	}
 }
 
 func (r *cloudAuditResult) read(rd io.Reader, jsonl bool) {
@@ -297,15 +346,15 @@ func (r *cloudAuditResult) parseRecord(record cloudAuditObject, provider string)
 	if !r.countRecord() {
 		return nil
 	}
-	rule, ok := cloudAuditRules[strings.ToLower(name)]
-	if !ok {
-		return nil
-	}
 	timestamp := cloudAuditTime(record.text("eventTime", "traceTime", "recordTime", "time", "timestamp"))
 	if !r.cutoff.IsZero() && !timestamp.IsZero() && timestamp.Before(r.cutoff) {
 		return nil
 	}
-	r.addFinding(record.finding(rule, provider, timestamp))
+	if strings.EqualFold(name, "GetObject") {
+		r.countObjectRead(record, provider, timestamp)
+	} else if rule, ok := cloudAuditRules[strings.ToLower(name)]; ok {
+		r.addFinding(record.finding(rule, provider, timestamp))
+	}
 	return nil
 }
 

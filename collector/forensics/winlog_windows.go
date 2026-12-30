@@ -160,7 +160,7 @@ _q 'Security' @(4738,4742) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4648) 400 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4672) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4662) 300 | %{ _emit $_ (_nd $_) }
-_q 'Security' @(4663,4656) 400 | %{ _emit $_ (_nd $_) }
+_q 'Security' @(4663,4656) 400 | %{ $d=_nd $_; if($_.Id -eq 4663){ $d['AuditTask']=[string]$_.TaskDisplayName }; _emit $_ $d }
 _q 'Security' @(5145,5140) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4765,4766) 200 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5136) 400 | %{ _emit $_ (_nd $_) }

@@ -492,14 +492,32 @@ func collectAuditLog(days int, observe rules.SigmaObserver) []model.EventLogItem
 
 func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.EventLogItem {
 	var out []model.EventLogItem
+	const trafficLimit = 20
+	var trafficItems []model.EventLogItem
+	trafficLimited := false
 	for _, e := range events {
 		var r shared.RiskAccumulator
 		cat := ""
+		trafficOnly := false
 		command, userCommand := e.command(), decodeAuditValue(e.user["cmd"])
 		if e.exec || e.userType == "USER_CMD" {
-			if hit, ok := shared.MatchAny(strings.ToLower(command+" "+userCommand), shared.SuspiciousCmd); ok {
-				r.Add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
+			traffic := append(shared.TrafficCommandReasons(command), shared.TrafficCommandReasons(userCommand)...)
+			lower := strings.ToLower(command + " " + userCommand)
+			for _, sig := range shared.SuspiciousCmd {
+				if len(traffic) > 0 && (sig == "curl " || sig == "wget ") || !strings.Contains(lower, sig) {
+					continue
+				}
+				r.Add(40, "auditd execve 含高危特征: "+strings.TrimSpace(sig))
 				cat = "可疑 execve"
+				break
+			}
+			if len(traffic) > 0 {
+				if cat == "" {
+					trafficOnly = true
+					cat = "数据归集、传输或洪泛命令"
+					r.Add(15, "")
+				}
+				r.Merge(0, traffic)
 			}
 		}
 		if e.userType == "ADD_USER" && e.addsUser && e.user["res"] == "success" {
@@ -514,7 +532,11 @@ func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.Eve
 		if cat == "" {
 			continue
 		}
-		if len(out) >= 80 {
+		if trafficOnly && len(trafficItems) >= trafficLimit {
+			trafficLimited = true
+			continue
+		}
+		if !trafficOnly && len(out) >= 80 {
 			scope.HitLimit("auditd", len(out), fmt.Sprintf("高危事件展示上限: %d", len(out)))
 			break
 		}
@@ -527,7 +549,14 @@ func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.Eve
 		}
 		it.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(hidden...))
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.Result()
-		out = append(out, it)
+		if trafficOnly {
+			trafficItems = append(trafficItems, it)
+		} else {
+			out = append(out, it)
+		}
 	}
-	return out
+	if trafficLimited {
+		scope.HitLimit("auditd 流量取证", trafficLimit, "流量取证命令达到独立上报上限")
+	}
+	return append(out, trafficItems...)
 }

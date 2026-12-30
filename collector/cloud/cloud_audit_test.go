@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,50 @@ import (
 	"guardian/collector/shared"
 	"guardian/model"
 )
+
+func TestCloudAuditBulkObjectReads(t *testing.T) {
+	for _, tc := range []struct {
+		name, ip, errorCode string
+		distinct, want      int
+	}{
+		{"bulk", "8.8.8.8", "", 100, 1},
+		{"retries", "8.8.8.8", "", 5, 0},
+		{"denied", "8.8.8.8", "AccessDenied", 100, 0},
+		{"private", "10.1.2.3", "", 100, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data strings.Builder
+			for i := range 120 {
+				fmt.Fprintf(&data, `{"eventName":"GetObject","eventTime":"2026-01-01T00:00:00Z","eventSource":"s3.amazonaws.com","errorCode":%q,"sourceIPAddress":%q,"userIdentity":{"userName":"local-fixture"},"requestParameters":{"bucketName":"example","key":"sample-%d"}}`+"\n", tc.errorCode, tc.ip, i%tc.distinct)
+			}
+			log := putCloudAuditTestFile(t, t.TempDir(), "reads.jsonl", data.String())
+			got := CollectAudit(log, 0)
+			if len(got) != tc.want || tc.want == 1 && got[0].Category != shared.CloudBulkReadCategory {
+				t.Fatalf("bulk evidence: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCloudAuditBulkObjectReadsSeparateAccounts(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			var records strings.Builder
+			for i := range 100 {
+				account := "111111111111"
+				if split && i%2 == 0 {
+					account = "222222222222"
+				}
+				fmt.Fprintf(&records, `{"eventName":"GetObject","eventTime":"2026-01-01T00:00:00Z","eventSource":"s3.amazonaws.com","sourceIPAddress":"8.8.8.8","userIdentity":{"accountId":%q,"userName":"reader"},"requestParameters":{"bucketName":"example","key":"sample-%d"}}`+"\n", account, i)
+			}
+			log := putCloudAuditTestFile(t, t.TempDir(), "reads.jsonl", records.String())
+			got := CollectAudit(log, 0)
+			if split && len(got) != 0 || !split && (len(got) != 1 || got[0].Category != shared.CloudBulkReadCategory) {
+				t.Fatalf("unexpected account grouping: %+v", got)
+			}
+		})
+	}
+}
 
 func putCloudAuditTestFile(t *testing.T, dir, name, body string) string {
 	t.Helper()
