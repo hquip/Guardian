@@ -14,12 +14,20 @@
     else if (!hits.includes(msg)) hits.push(msg);
   };
   const visit = () => ++steps <= 4096 || (limited = true, false);
-  const dangerous = /\b(?:child_process|execSync|execFile(?:Sync)?|exec|spawn(?:Sync)?|eval|Function)\s*(?:\(|['"])|\bvm\s*\.\s*runIn/;
+  const dangerous = /\b(?:child_process|execSync|execFile(?:Sync)?|spawn(?:Sync)?|eval|Function)\s*(?:\(|['"])|\bvm\s*\.\s*runIn/;
+  const callsExec = (source) => {
+    for (const match of source.matchAll(/\bexec\s*\(/g)) {
+      const prefix = source.slice(0, match.index).trimEnd();
+      if (!prefix.endsWith('.') || /(?:^|[^\w$.])(?:child_process|childProcess)\s*\??\.$/.test(prefix)) return true;
+    }
+    return false;
+  };
   const check = (fn, role) => {
     if (typeof fn !== 'function') return;
     const source = src(fn);
     if (source.length > 65536) limited = true;
-    if (dangerous.test(source.slice(0, 65536)) || /^function anonymous\s*\(/.test(source)) {
+    const sample = source.slice(0, 65536);
+    if (dangerous.test(sample) || callsExec(sample) || /^function anonymous\s*\(/.test(source)) {
       add(role + ': ' + (data(fn, 'name') || '<anonymous>'));
     }
   };
