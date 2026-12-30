@@ -58,6 +58,7 @@ func RunOffline(opts OfflineOptions) *model.ScanResult {
 	}
 	if opts.EVTXPath != "" {
 		rows, sources := offline.AnalyzeEVTX(opts.EVTXPath, opts.TimelineDays)
+		done[model.DimLogAudit] = true
 		merge(opts.EVTXPath, model.ScanResult{EventLogs: rows, Sources: sources})
 	}
 	if opts.DiskPath != "" {

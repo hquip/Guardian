@@ -82,6 +82,21 @@ func TestRunOfflineMergeAndPolicy(t *testing.T) {
 	}
 }
 
+func TestRunOfflineEVTXDirectoryCoverage(t *testing.T) {
+	root := t.TempDir()
+	writeOfflineTestFile(t, filepath.Join(root, "nested", "corrupt.evtx"), "not an EVTX file")
+	r := RunOffline(OfflineOptions{EVTXPath: root})
+	for _, c := range r.Coverage {
+		if c.Dimension == model.DimLogAudit {
+			if c.Status != model.CoverageDone || c.SourceIssues != 1 {
+				t.Fatalf("directory coverage = %+v, sources = %+v", c, r.Sources)
+			}
+			return
+		}
+	}
+	t.Fatal("missing log coverage")
+}
+
 func TestRunOfflineWithoutInputs(t *testing.T) {
 	r := RunOffline(OfflineOptions{})
 	if len(r.Sources) != 0 || len(r.Findings) != 0 || r.Summary.HighCount != 0 || len(r.Coverage) == 0 {
