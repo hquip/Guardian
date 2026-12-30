@@ -2,8 +2,10 @@ package forensics
 
 import (
 	"fmt"
+	"maps"
 	"net"
 	"path"
+	"slices"
 	"strings"
 
 	"guardian/collector/shared"
@@ -14,6 +16,7 @@ const (
 	winExtLSM      = "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"
 	winExtRCM      = "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational"
 	winExtRDP      = "Microsoft-Windows-TerminalServices-RDPClient/Operational"
+	winExtWinRM    = "Microsoft-Windows-WinRM/Operational"
 	winExtSysmon   = "Microsoft-Windows-Sysmon/Operational"
 	winExtDefender = "Microsoft-Windows-Windows Defender/Operational"
 	winExtTasks    = "Microsoft-Windows-TaskScheduler/Operational"
@@ -43,6 +46,11 @@ var winExtFindings = map[string]map[int]winExtFinding{
 	},
 	winExtRCM: {1149: {"RDP 身份验证", 25, ""}},
 	winExtRDP: {1024: {"RDP 客户端连接尝试", 25, ""}},
+	winExtWinRM: {
+		6:   {"WinRM 客户端创建 WSMan 会话", 20, ""},
+		91:  {"WinRM 服务端创建 WSMan Shell", 20, ""},
+		169: {"WinRM 服务端用户认证", 20, ""},
+	},
 	winExtDefender: {
 		1116: {"Defender 检测到威胁", 85, "Defender 报告威胁"},
 		1117: {"Defender 威胁处置", 40, ""},
@@ -255,7 +263,11 @@ func scoreWinExtEvents(events []winExtEvent) []model.EventLogItem {
 		}
 		detail := strings.TrimSpace(strings.NewReplacer("\r\n", " | ", "\n", " | ", "\r", " | ").Replace(e.Msg))
 		var fields []string
-		for _, key := range []string{"TargetDomainName", "TargetUserName", "ServiceName", "IpAddress", "TicketEncryptionType", "User", "Address", "SessionID", "Param1", "Param2", "Param3", "TaskName", "ActionName", "Image", "ImageLoaded", "SourceImage", "TargetImage", "TargetObject", "TargetFilename", "DestinationIp", "QueryName"} {
+		keys := []string{"TargetDomainName", "TargetUserName", "ServiceName", "IpAddress", "TicketEncryptionType", "User", "Address", "SessionID", "Param1", "Param2", "Param3", "TaskName", "ActionName", "Image", "ImageLoaded", "SourceImage", "TargetImage", "TargetObject", "TargetFilename", "DestinationIp", "QueryName"}
+		if e.Channel == winExtWinRM {
+			keys = slices.Sorted(maps.Keys(e.Data))
+		}
+		for _, key := range keys {
 			if val := e.Data[key]; val != "" {
 				fields = append(fields, key+"="+val)
 			}

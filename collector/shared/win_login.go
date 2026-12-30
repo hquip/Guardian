@@ -19,7 +19,12 @@ func EventCategoryContains(category string, values ...string) bool {
 }
 
 func WinLogonIdentity(detail string) (account string, ip netip.Addr) {
-	for _, field := range strings.SplitN(detail, "；", 3) {
+	fields := strings.SplitN(detail, "；", 3)
+	if strings.HasPrefix(detail, "来源IP=") {
+		fields = strings.SplitN(detail, "；", 4)
+		fields = fields[:min(len(fields), 3)]
+	}
+	for _, field := range fields {
 		if value, ok := strings.CutPrefix(field, "登录账号="); ok {
 			account = strings.ToLower(strings.TrimSpace(value))
 		}

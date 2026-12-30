@@ -116,6 +116,9 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 			var r shared.RiskAccumulator
 			score, reason := meta.score, meta.reason
 			switch id {
+			case 7045:
+				item.Detail = winEventDetail(item.Detail,
+					"服务名", wlData(e, "ServiceName"), "路径", wlData(e, "ImagePath"), "账号", wlData(e, "AccountName"))
 			case 4720:
 				if wlLocalSystem(e) {
 					score, reason = 35, "本地 SYSTEM 创建了用户账户（4720），需核实是否为部署或维护"
@@ -350,6 +353,23 @@ func cleanWinMsg(s string) string {
 	s = strings.ReplaceAll(s, "\n", " | ")
 	s = strings.ReplaceAll(s, "\r", " | ")
 	return strings.TrimSpace(s)
+}
+
+func winEventDetail(detail string, fields ...string) string {
+	var b strings.Builder
+	for i := 0; i < len(fields); i += 2 {
+		b.WriteString(fields[i])
+		b.WriteByte('=')
+		b.WriteString(strings.Map(func(r rune) rune {
+			if r == '；' || r < ' ' {
+				return -1
+			}
+			return r
+		}, fields[i+1]))
+		b.WriteString("；")
+	}
+	b.WriteString(detail)
+	return b.String()
 }
 
 func winLogonDetail(account, ip, detail string) string {
