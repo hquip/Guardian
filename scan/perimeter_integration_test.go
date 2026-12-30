@@ -73,6 +73,9 @@ func TestPerimeterHostCorrelation(t *testing.T) {
 			model.EventLogItem{Channel: "Security", EventID: 4624, Category: "RDP 远程登录", Detail: "登录账号=bob；来源IP=；"},
 			model.EventLogItem{Channel: "auditd", Category: "新建用户", Detail: "op=adding-user acct=\"alice\" addr=?"},
 		)}, 0, 2},
+		{"windows local group addition", model.ScanResult{EventLogs: append(append([]model.EventLogItem{}, boundary...),
+			model.EventLogItem{Channel: "Security", EventID: 4732, Category: "加入本地组", Detail: "账户 alice 加入本地组 Administrators（操作者 bob，4732）"},
+		)}, 0, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ip, user := 0, 0

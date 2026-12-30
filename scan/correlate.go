@@ -356,8 +356,9 @@ chain:
 }
 
 var (
-	perimeterHostIP  = regexp.MustCompile("[a-zA-Z0-9_.:%-]+")
-	perimeterAccount = regexp.MustCompile("(?i)(?:^|[\\s,;；])(?:TargetUserName|SubjectUserName|actor|acct|user|name|登录账号|账号|账户)\\s*[=:：]\\s*(\"[^\"]*\"|[^\\s,;；]+)")
+	perimeterHostIP       = regexp.MustCompile("[a-zA-Z0-9_.:%-]+")
+	perimeterAccount      = regexp.MustCompile("(?i)(?:^|[\\s,;；])(?:TargetUserName|SubjectUserName|actor|acct|user|name|登录账号|账号|账户)\\s*[=:：]\\s*(\"[^\"]*\"|[^\\s,;；]+)")
+	perimeterGroupAccount = regexp.MustCompile("(?:^|\\s)账户 (.+?) 加入本地组 |（操作者 ([^，]+)，4732）")
 )
 
 func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
@@ -425,6 +426,13 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 		for _, field := range perimeterAccount.FindAllStringSubmatch(event.Detail, -1) {
 			matchUser(strings.Trim(field[1], "\"'"), hostSource)
 		}
+		if event.EventID == 4732 && corrWindowsChannel(event.Channel) {
+			for _, group := range perimeterGroupAccount.FindAllStringSubmatch(event.Detail, -1) {
+				for _, account := range group[1:] {
+					matchUser(account, hostSource)
+				}
+			}
+		}
 	}
 	for _, w := range r.WebLogs {
 		matchIP(shared.CorrelationIP(w.ClientIP), "主机 Web 访问日志")
@@ -441,7 +449,7 @@ func usablePerimeterUser(user string) bool {
 
 func hostAccountActivity(event model.EventLogItem) bool {
 	switch event.EventID {
-	case 4624, 4625, 4672, 4720:
+	case 4624, 4625, 4672, 4720, 4732:
 		return corrWindowsChannel(event.Channel)
 	}
 	return shared.EventCategoryContains(event.Category, "登录", "提权", "新建用户", "创建用户", "login", "logon", "sudo", "account creation")
