@@ -428,6 +428,13 @@ func recoveryEvidence(res model.ScanResult) []RecoveryEvidence {
 			add("日志", fmt.Sprintf("%s/%d", e.Channel, e.EventID), e.Category+" "+e.Detail, e.RiskLevel)
 		}
 	}
+	if res.Industrial != nil {
+		for _, finding := range res.Industrial.Findings {
+			if isRisk(finding.RiskLevel) {
+				add(model.DimIndustrial, finding.Target, finding.Category+" "+finding.Detail, finding.RiskLevel)
+			}
+		}
+	}
 	return out
 }
 
