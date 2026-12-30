@@ -53,3 +53,31 @@ func TestIntrusionPathReports(t *testing.T) {
 		})
 	}
 }
+
+func TestIntrusionPathDiagramPrioritizesMultiStageRoutes(t *testing.T) {
+	graph := &model.IntrusionPathGraph{
+		Nodes: []model.PathNode{
+			{ID: "unrelated", Stage: model.PathExecution}, {ID: "other", Stage: model.PathExecution},
+			{ID: "entry", Stage: model.PathEntry}, {ID: "payload", Stage: model.PathPayload},
+			{ID: "process", Stage: model.PathExecution}, {ID: "persistence", Stage: model.PathPersistence},
+			{ID: "connection", Stage: model.PathImpact},
+		},
+		Chains: []model.IntrusionChain{
+			{NodeIDs: []string{"unrelated", "other"}},
+			{NodeIDs: []string{"entry", "payload", "process", "persistence"}},
+			{NodeIDs: []string{"entry", "payload", "process", "connection"}},
+		},
+		Edges: []model.PathEdge{{From: "process", To: "connection"}},
+	}
+	layout := layoutIntrusionPath(graph)
+	row := make(map[string]int)
+	for _, n := range layout.Nodes {
+		row[n.ID] = n.Y
+	}
+	if row["process"] != row["entry"] || row["process"] >= row["unrelated"] {
+		t.Fatalf("primary route not visible at the top: %v", row)
+	}
+	if !strings.Contains(layout.Edges[0].D, "V16 H") {
+		t.Fatalf("cross-stage edge does not route above intervening nodes: %s", layout.Edges[0].D)
+	}
+}

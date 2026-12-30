@@ -3,6 +3,7 @@ package report
 import (
 	"fmt"
 	"html/template"
+	"sort"
 	"strings"
 
 	"guardian/model"
@@ -32,8 +33,8 @@ func layoutIntrusionPath(g *model.IntrusionPathGraph) pathDiagram {
 	}
 	rows := map[string]int{}
 	nodes := make(map[string]pathDiagramNode, len(g.Nodes))
-	for _, n := range g.Nodes {
-		cell := pathDiagramNode{PathNode: n, X: 12 + 200*stageIndex[n.Stage], Y: 12 + 72*rows[n.Stage], Text: n.Label}
+	for _, n := range orderPathDiagramNodes(g) {
+		cell := pathDiagramNode{PathNode: n, X: 12 + 200*stageIndex[n.Stage], Y: 24 + 72*rows[n.Stage], Text: n.Label}
 		if text := []rune(cell.Text); len(text) > 22 {
 			cell.Text = string(text[:21]) + "…"
 		}
@@ -53,10 +54,49 @@ func layoutIntrusionPath(g *model.IntrusionPathGraph) pathDiagram {
 		curve := fmt.Sprintf("M%d,%d C%d,%d %d,%d %d,%d", x1, y1, mid, y1, mid, y2, x2, y2)
 		if a.X == b.X {
 			curve = fmt.Sprintf("M%d,%d C%d,%d %d,%d %d,%d", x1, y1, x1+29, y1, x1+29, y2, x1+4, y2)
+		} else if b.X-a.X > 200 {
+			lane := min(a.Y, b.Y) - 8
+			curve = fmt.Sprintf("M%d,%d H%d V%d H%d V%d H%d", x1, y1, x1+12, lane, x2-12, y2, x2)
 		}
 		d.Edges = append(d.Edges, pathDiagramEdge{PathEdge: e, D: curve})
 	}
 	return d
+}
+
+func orderPathDiagramNodes(g *model.IntrusionPathGraph) []model.PathNode {
+	stageByID := make(map[string]string, len(g.Nodes))
+	for _, n := range g.Nodes {
+		stageByID[n.ID] = n.Stage
+	}
+	type rankedChain struct {
+		ids    []string
+		stages int
+	}
+	ordered := make([]rankedChain, 0, len(g.Chains))
+	for _, chain := range g.Chains {
+		stages := make(map[string]bool)
+		for _, id := range chain.NodeIDs {
+			stages[stageByID[id]] = true
+		}
+		ordered = append(ordered, rankedChain{chain.NodeIDs, len(stages)})
+	}
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].stages > ordered[j].stages })
+	rank := make(map[string]int)
+	for i, chain := range ordered {
+		for _, id := range chain.ids {
+			if _, found := rank[id]; !found {
+				rank[id] = i
+			}
+		}
+	}
+	for _, n := range g.Nodes {
+		if _, found := rank[n.ID]; !found {
+			rank[n.ID] = len(ordered)
+		}
+	}
+	result := append([]model.PathNode(nil), g.Nodes...)
+	sort.SliceStable(result, func(i, j int) bool { return rank[result[i].ID] < rank[result[j].ID] })
+	return result
 }
 
 // AddIntrusionPathTemplate registers the shared inline report section.
