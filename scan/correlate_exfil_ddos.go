@@ -140,7 +140,7 @@ func (e *trafficEvidence) collect(r *model.ScanResult) {
 		}
 		switch event.Category {
 		case shared.CloudBulkReadCategory:
-			e.outbound = append(e.outbound, transferEvidence{event.Category + "：" + corrSample(event.Detail), trafficFile(event.Detail), at, true})
+			e.outbound = append(e.outbound, transferEvidence{event.Category + "：" + corrSample(event.Detail), "", at, true})
 		case shared.USBWriteCategory:
 			e.outbound = append(e.outbound, transferEvidence{event.Category + "：" + corrSample(event.Detail), trafficFile(event.Detail), at, false})
 		case "对象存储公开授权", "实时对象存储公开授权":
@@ -246,6 +246,9 @@ func (e trafficEvidence) exfilConclusion(active string, add func(int, string, st
 	var standalone string
 	for _, transfer := range e.outbound {
 		for _, stage := range e.stage {
+			if stage.file != "" && transfer.file != "" && stage.file != transfer.file {
+				continue
+			}
 			matchedFile := stage.file != "" && stage.file == transfer.file
 			knownTimes := !stage.at.IsZero() && !transfer.at.IsZero()
 			nearby := knownTimes && !transfer.at.Before(stage.at) && transfer.at.Sub(stage.at) <= time.Hour

