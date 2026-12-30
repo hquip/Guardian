@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"strings"
+	"sync/atomic"
 )
 
 type memRuntime uint8
@@ -15,6 +16,40 @@ const (
 	memRuntimeNode
 	memRuntimePython
 )
+
+var runtimeAttachOn atomic.Bool
+
+func SetRuntimeAttach(on bool) { runtimeAttachOn.Store(on) }
+
+type runtimeEvidence struct {
+	hits   []string
+	state  SourceState
+	detail string
+}
+
+func (e runtimeEvidence) record(src SourceScope, source string) string {
+	src.Record(source, e.state, len(e.hits), e.detail)
+	if e.state == SourceRead {
+		return ""
+	}
+	return fmt.Sprintf("%s 未完整检查（%s）：%s", source, e.state, e.detail)
+}
+
+func runtimeAttachScan(src SourceScope, pid int32, rt memRuntime, args, env []string) ([]string, string) {
+	if rt == memRuntimeOther {
+		return nil, ""
+	}
+	if !runtimeAttachOn.Load() {
+		return nil, "未执行运行时深度枚举（-runtime-attach 未开启）"
+	}
+	var e runtimeEvidence
+	if rt == memRuntimePHP {
+		e = runtimeEvidence{state: SourceUnsupported, detail: "PHP 没有安全的远程运行时枚举接口；仅检查进程内存与文件描述符"}
+	} else {
+		e = inspectRuntime(pid, rt, args, env)
+	}
+	return e.hits, e.record(src, fmt.Sprintf("PID %d 运行时深度枚举", pid))
+}
 
 func memRuntimeFor(name string) memRuntime {
 	n := strings.ToLower(name)
@@ -141,8 +176,17 @@ func runtimeMemoryHits(rt memRuntime, low []byte) []string {
 	var hits []string
 	switch rt {
 	case memRuntimePHP:
-		if nearMemoryMarkers(low, "php://input", "eval(", "assert(") {
-			hits = append(hits, "PHP 内存中输入流与动态执行特征相邻")
+		if nearMemoryMarkers(low, "php://input", phpExecMarkers...) {
+			hits = append(hits, phpInputExecSignal)
+		}
+		for _, hook := range phpHooks {
+			if nearMemoryMarkers(low, hook, phpExecMarkers...) {
+				hits = append(hits, phpHookExecSignal)
+				break
+			}
+		}
+		if nearMemoryMarkerGroups(low, "ignore_user_abort(", 1024, []string{"unlink("}, []string{"file_put_contents("}) {
+			hits = append(hits, phpSelfModifySignal)
 		}
 		if nearMemoryMarkers(low, "auto_prepend_file", "php://input", "opcache_invalidate", "opcache_compile_file") {
 			hits = append(hits, "PHP 内存含可疑自动前置脚本/OPcache 特征")
@@ -160,22 +204,106 @@ func runtimeMemoryHits(rt memRuntime, low []byte) []string {
 	return hits
 }
 
+const (
+	phpInputExecSignal  = "PHP 内存中输入流与动态执行特征相邻"
+	phpHookExecSignal   = "PHP 内存中回调与动态执行特征相邻"
+	phpSelfModifySignal = "PHP 内存中发现疑似自删除并重写的脚本"
+)
+
+var phpExecMarkers = []string{"eval(", "assert(", "system(", "shell_exec(", "passthru(", "exec(", "proc_open("}
+var phpHooks = []string{"register_shutdown_function(", "set_error_handler(", "ob_start("}
+
+func phpMemoryBackdoorHit(low []byte) bool {
+	for _, input := range []string{"'php://input'", `"php://input"`} {
+		if nearMemoryMarkerGroups(low, input, 512, []string{"file_get_contents(", "fopen("}, []string{"eval("}) {
+			return true
+		}
+		if nearMemoryMarkerGroups(low, input, 512, phpHooks, phpExecMarkers) {
+			return true
+		}
+	}
+	return false
+}
+
+func phpScriptFD(target string) (hit string, deleted bool) {
+	file, deleted := strings.CutSuffix(target, " (deleted)")
+	if !strings.HasPrefix(file, "/") || !strings.EqualFold(path.Ext(file), ".php") {
+		return "", false
+	}
+	if deleted {
+		return fmt.Sprintf("PHP 持有已删除的脚本：%q", file), true
+	}
+	for _, dir := range []string{"/tmp/", "/var/tmp/", "/dev/shm/"} {
+		if strings.HasPrefix(path.Clean(file), dir) {
+			return fmt.Sprintf("PHP 持有临时目录中的脚本：%q", file), false
+		}
+	}
+	return "", false
+}
+
 const memMarkerDistance = 4096
 
 func nearMemoryMarkers(buf []byte, anchor string, markers ...string) bool {
+	return nearMemoryMarkerGroups(buf, anchor, memMarkerDistance, markers)
+}
+
+func nearMemoryMarkerGroups(buf []byte, anchor string, distance int, groups ...[]string) bool {
 	for base := 0; base < len(buf); {
 		i := bytes.Index(buf[base:], []byte(anchor))
 		if i < 0 {
 			return false
 		}
 		i += base
-		window := buf[max(0, i-memMarkerDistance):min(len(buf), i+len(anchor)+memMarkerDistance)]
-		for _, marker := range markers {
-			if bytes.Contains(window, []byte(marker)) {
-				return true
+		start, end := max(0, i-distance), min(len(buf), i+len(anchor)+distance)
+		matched := true
+		for _, group := range groups {
+			found := false
+			for _, marker := range group {
+				if containsMemoryMarker(buf, start, end, marker) {
+					found = true
+					break
+				}
 			}
+			if !found {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
 		}
 		base = i + len(anchor)
 	}
 	return false
+}
+
+func containsMemoryMarker(buf []byte, start, end int, marker string) bool {
+	needle := []byte(marker)
+	if marker != "exec(" {
+		return bytes.Contains(buf[start:end], needle)
+	}
+	for start < end {
+		off := bytes.Index(buf[start:end], needle)
+		if off < 0 {
+			return false
+		}
+		pos := start + off
+		if phpBareExec(buf[:pos]) {
+			return true
+		}
+		start = pos + len(needle)
+	}
+	return false
+}
+
+func phpBareExec(prefix []byte) bool {
+	if len(prefix) == 0 {
+		return true
+	}
+	b := prefix[len(prefix)-1]
+	if b >= 0x80 || b == '_' || b == '$' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' {
+		return false
+	}
+	prefix = bytes.TrimRight(prefix, " \t\r\n")
+	return !bytes.HasSuffix(prefix, []byte("->")) && !bytes.HasSuffix(prefix, []byte("::"))
 }

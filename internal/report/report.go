@@ -564,7 +564,7 @@ const reportHTML = `<!DOCTYPE html>
 
   {{if .Res.Sources}}
   <h2>采集源读取明细（{{len .Res.Sources}} 个来源）</h2>
-  {{if .Res.SourceHeadline}}<p style="color:#f59e0b;line-height:1.7;margin:0 0 8px">{{.Res.SourceHeadline}}。下列标为「无权限」「依赖缺失」「触发上限」的来源对应的空白或低计数不代表无异常。</p>{{end}}
+  {{if .Res.SourceHeadline}}<p style="color:#f59e0b;line-height:1.7;margin:0 0 8px">{{.Res.SourceHeadline}}。未完整读取的来源对应的空白或低计数不代表无异常。</p>{{end}}
   <table><thead><tr><th>维度</th><th>片段</th><th>采集源</th><th>状态</th><th>计数</th><th>说明</th></tr></thead><tbody>
   {{range .Res.Sources}}<tr>
     <td>{{.Dimension}}</td>
