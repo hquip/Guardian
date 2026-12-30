@@ -53,3 +53,13 @@ func TestWindowsPathEvidenceProjection(t *testing.T) {
 		t.Fatalf("raw command leaked into JSON: %s (%v)", data, err)
 	}
 }
+
+func TestWindowsAccountCreationProjectsTargetSID(t *testing.T) {
+	const sid = "S-1-5-21-1-2-3-1002"
+	w := windowsPathEvidence("Security", 4720, map[string]string{
+		"TargetUserName": "operator", "TargetDomainName": "LAB", "TargetSid": sid,
+	})
+	if w == nil || w.SID != sid {
+		t.Fatalf("account creation did not retain the target SID: %+v", w)
+	}
+}

@@ -43,9 +43,11 @@ func windowsPathEvidence(channel string, id int, data map[string]string) *model.
 				w.User, w.Domain, w.SID = field("SubjectUserName"), field("SubjectDomainName"), field("SubjectUserSid")
 				w.LogonID = field("SubjectLogonId")
 			}
-		case 4624, 4625, 4720:
+		case 4624, 4625:
 			w.User, w.Domain, w.SID = field("TargetUserName"), field("TargetDomainName"), field("TargetUserSid")
 			w.LogonID = field("TargetLogonId")
+		case 4720:
+			w.User, w.Domain, w.SID = field("TargetUserName"), field("TargetDomainName"), field("TargetSid")
 		case 4732:
 			w.User, w.SID = field("MemberName"), field("MemberSid")
 		case 4698, 4702:
