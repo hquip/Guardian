@@ -20,6 +20,7 @@ import java.security.MessageDigest;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -116,7 +117,8 @@ public class GuardianMemShellAgent {
                 } catch (Exception | LinkageError ignored) {
                 }
             }
-            if (bytecode.isEmpty() && GuardianFrameworkRegistry.origin(c) == null) {
+            if (bytecode.isEmpty() && (GuardianFrameworkRegistry.generatedProxySubclass(c)
+                    || GuardianFrameworkRegistry.origin(c) == null)) {
                 continue;
             }
             for (Map.Entry<String, Set<String>> finding : entry.getValue().entrySet()) {
@@ -206,7 +208,8 @@ public class GuardianMemShellAgent {
         if (bytes == null) return new BytecodeFinding("", "", "");
         GuardianClassFile live = GuardianClassFile.read(bytes);
         GuardianClassFile disk = diskClassFile(c, location(c));
-        Set<String> changed = live.changedBodies(disk);
+        Set<String> changed = GuardianFrameworkRegistry.generatedProxySubclass(c)
+                ? Collections.<String>emptySet() : live.changedBodies(disk);
         if (disk != null) live.calls.removeAll(disk.calls);
         if (changed.isEmpty() && live.calls.isEmpty()) return new BytecodeFinding("", "", "");
 

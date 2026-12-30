@@ -63,5 +63,13 @@ final class GuardianProxyTest {
         if (!findings.isEmpty()) throw new AssertionError("clean CGLIB callback flagged: " + findings);
         finding.invoke(registry, new DiskAction$$SpringCGLIB$$0(memoryAction), "Struts2 Action 注册表", "", "", Collections.emptyList());
         if (!findings.containsKey(memory)) throw new AssertionError("diskless CGLIB callback missed: " + findings);
+        if (findings.containsKey(DiskAction$$SpringCGLIB$$0.class)) throw new AssertionError("unexpected proxy origin finding");
+        Object bytecodeRegistry = create.newInstance(true);
+        finding.invoke(bytecodeRegistry, new DiskAction$$SpringCGLIB$$0(disk),
+                "Struts2 Action 注册表", "", "", Collections.emptyList());
+        Map<?, ?> targets = (Map<?, ?>) results.get(bytecodeRegistry);
+        if (!targets.containsKey(DiskAction$$SpringCGLIB$$0.class) || !targets.containsKey(DiskAction.class)) {
+            throw new AssertionError("proxy override or target lost from bytecode inspection: " + targets);
+        }
     }
 }

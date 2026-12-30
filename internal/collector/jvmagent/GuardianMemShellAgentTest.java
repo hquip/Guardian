@@ -24,12 +24,25 @@ final class GuardianMemShellAgentTest {
         int service(int x) { return Math.abs(x); }
     }
 
+    static class ProxyParent {
+        int service(int x) { return x; }
+    }
+
+    static final class Proxy$$SpringCGLIB$$0 extends ProxyParent {
+        int service(int x) { return -x; }
+    }
+
+    static final class ObservedDangerous {
+        Object service(javax.naming.InitialContext ctx, String name) throws Exception { return ctx.lookup(name); }
+    }
+
     public static void main(String[] args) throws Exception {
         byte[] transformer = bytes(Transformer.class);
         Class<?> memory = new ClassLoader(Transformer.class.getClassLoader()) {
             Class<?> define() { return defineClass(Transformer.class.getName(), transformer, 0, transformer.length); }
         }.define();
         byte[] captured = bytes(Observed.class);
+        byte[][] observed = {captured};
         Class<?>[] loaded = {Transformer.class, memory, Baseline.class};
         ClassFileTransformer[] observer = {null};
         Instrumentation inst = (Instrumentation) Proxy.newProxyInstance(Instrumentation.class.getClassLoader(),
@@ -39,8 +52,9 @@ final class GuardianMemShellAgentTest {
                         case "isRetransformClassesSupported": case "isModifiableClass": return true;
                         case "addTransformer": observer[0] = (ClassFileTransformer) parameters[0]; return null;
                         case "retransformClasses":
-                            observer[0].transform(Baseline.class.getClassLoader(), Baseline.class.getName(),
-                                    Baseline.class, Baseline.class.getProtectionDomain(), captured);
+                            Class<?> target = ((Class<?>[]) parameters[0])[0];
+                            observer[0].transform(target.getClassLoader(), target.getName(),
+                                    target, target.getProtectionDomain(), observed[0]);
                             return null;
                         case "removeTransformer": observer[0] = null; return true;
                         default: throw new AssertionError(method.getName());
@@ -73,6 +87,14 @@ final class GuardianMemShellAgentTest {
         Path saved = java.nio.file.Paths.get(dump.group(1));
         if (!saved.getFileName().toString().endsWith("." + dump.group(2).substring(0, 12) + ".class")
                 || !Arrays.equals(captured, Files.readAllBytes(saved)) || observer[0] != null) throw new AssertionError(report);
+
+        Object proxy = inspect.invoke(null, inst, Proxy$$SpringCGLIB$$0.class, loaded, attribution, null);
+        if (!"".equals(detail.invoke(proxy))) throw new AssertionError("benign generated proxy flagged");
+        observed[0] = bytes(ObservedDangerous.class);
+        proxy = inspect.invoke(null, inst, Proxy$$SpringCGLIB$$0.class, loaded, attribution, null);
+        if (!((String) detail.invoke(proxy)).contains("javax.naming.InitialContext.lookup")) {
+            throw new AssertionError("dangerous generated override missed");
+        }
     }
 
     private static byte[] bytes(Class<?> type) throws Exception {

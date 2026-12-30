@@ -496,6 +496,16 @@ final class GuardianFrameworkRegistry {
         return "；实际执行方法: " + method.getDeclaringClass().getName() + "#" + method.getName();
     }
 
+    private static boolean generatedProxyName(String name) {
+        return name.contains("$$EnhancerBy") || name.contains("$$SpringCGLIB$$")
+                || name.contains("$ByteBuddy$") || name.contains("_$$_jvst");
+    }
+
+    static boolean generatedProxySubclass(Class<?> type) {
+        Class<?> parent = type.getSuperclass();
+        return parent != null && parent != Object.class && generatedProxyName(type.getName());
+    }
+
     private final class Dispatch {
         private final String label, registration;
         private final Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
@@ -528,8 +538,7 @@ final class GuardianFrameworkRegistry {
                 }
             }
             if (type.getClassLoader() == null) return;
-            if (name.contains("$$EnhancerBy") || name.contains("$$SpringCGLIB$$")
-                    || name.contains("$ByteBuddy$") || name.contains("_$$_jvst")) {
+            if (generatedProxyName(name)) {
                 for (int i = 0; i <= 5; i++) callback(field(value, "CGLIB$CALLBACK_" + i), method, depth + 1);
                 for (String member : new String[]{"handler", "delegate", "interceptor", "$handler", "methodHandler"}) {
                     callback(field(value, member), method, depth + 1);
@@ -537,6 +546,7 @@ final class GuardianFrameworkRegistry {
                 Class<?> parent = type.getSuperclass();
                 if (parent != null && parent != Object.class) {
                     resolve(parent, method, depth + 1);
+                    if (inspectBytecode) record(type, label, method + registration);
                     return;
                 }
             }
