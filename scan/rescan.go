@@ -4,6 +4,7 @@ import (
 	"guardian/collector/cloud"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
+	"guardian/collector/mail"
 	"guardian/collector/middleware"
 	"guardian/collector/shared"
 	"guardian/model"
@@ -48,6 +49,7 @@ type rescanFuncs struct {
 	fileTimeline func(days int) []model.FileTimelineItem
 	eventLogs    func(days int) []model.EventLogItem
 	webSrvLogs   func(days int) []model.EventLogItem
+	mailLogs     func(days int) []model.EventLogItem
 	browserHist  func() []model.EventLogItem
 	webAccessLog func(days int) []model.WebLogItem
 }
@@ -65,6 +67,7 @@ var rescanSrc = rescanFuncs{
 	},
 	eventLogs:    forensics.CollectEventLogs,
 	webSrvLogs:   middleware.CollectWebServerLogs,
+	mailLogs:     mail.CollectMailLogs,
 	browserHist:  forensics.CollectBrowserHistory,
 	webAccessLog: middleware.CollectWebAccessLog,
 }
@@ -102,6 +105,8 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			func() []model.EventLogItem { return src.eventLogs(days) })
 		el = append(el, runPart(tr, model.DimLogAudit, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return src.webSrvLogs(days) })...)
+		el = append(el, runPart(tr, model.DimLogAudit, mail.PartLog, slowPartMult,
+			func() []model.EventLogItem { return src.mailLogs(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, partBrowserHist, 1, src.browserHist)...)
 		if opt.CloudAuditPath != "" {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,

@@ -12,6 +12,7 @@ import (
 	"guardian/collector/database"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
+	"guardian/collector/mail"
 	"guardian/collector/memshell"
 	"guardian/collector/middleware"
 	"guardian/collector/persistence"
@@ -182,6 +183,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, host.CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, host.CollectDefenseEvasion)...)
 		persist = append(persist, runPart(tr, dim, database.Part, slowPartMult, database.CollectDatabaseCompromise)...)
+		persist = append(persist, runPart(tr, dim, mail.Part, slowPartMult, mail.CollectMailCompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, host.CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, persistence.CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
@@ -206,6 +208,8 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 			func() []model.EventLogItem { return forensics.CollectEventLogs(opt.TimelineDays) })
 		eventLogs = append(eventLogs, runPart(tr, dim, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return middleware.CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
+		eventLogs = append(eventLogs, runPart(tr, dim, mail.PartLog, slowPartMult,
+			func() []model.EventLogItem { return mail.CollectMailLogs(opt.TimelineDays) })...)
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, forensics.CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
 		if opt.CloudAuditPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartAudit, 1,
