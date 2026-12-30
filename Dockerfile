@@ -22,6 +22,7 @@ COPY model ./model
 COPY oscodec ./oscodec
 COPY recovery ./recovery
 COPY report ./report
+COPY rules ./rules
 COPY scan ./scan
 COPY web ./web
 COPY --from=clragent /out/ ./agents/clr/publish/
