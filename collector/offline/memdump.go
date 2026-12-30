@@ -251,6 +251,9 @@ func windowsRuntimeModule(name string) bool {
 		return false
 	}
 	p = path.Clean(p[2:])
+	if strings.HasSuffix(p, ".dll") && windowsFrameworkAssemblyPath(p) {
+		return true
+	}
 	switch path.Base(p) {
 	case "mscorlib.dll", "mscorlib.ni.dll", "clr.dll", "coreclr.dll", "mscorwks.dll", "mscoree.dll", "clrjit.dll", "system.private.corelib.dll":
 		return strings.HasPrefix(p, "/windows/system32/") ||
@@ -259,6 +262,23 @@ func windowsRuntimeModule(name string) bool {
 			strings.HasPrefix(p, "/windows/assembly/") ||
 			strings.HasPrefix(p, "/program files/dotnet/") ||
 			strings.HasPrefix(p, "/program files (x86)/dotnet/")
+	}
+	return false
+}
+
+func windowsFrameworkAssemblyPath(p string) bool {
+	if strings.HasPrefix(p, "/windows/microsoft.net/framework/") ||
+		strings.HasPrefix(p, "/windows/microsoft.net/framework64/") {
+		return true
+	}
+	for _, root := range []string{"/windows/microsoft.net/assembly/", "/windows/assembly/"} {
+		if relative, ok := strings.CutPrefix(p, root); ok {
+			cache, _, _ := strings.Cut(relative, "/")
+			switch cache {
+			case "gac", "gac_32", "gac_64", "gac_msil":
+				return true
+			}
+		}
 	}
 	return false
 }

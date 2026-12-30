@@ -160,6 +160,35 @@ func TestMinidumpRuntimeTokensAndCrossRangeMatches(t *testing.T) {
 	}
 }
 
+func TestMinidumpFrameworkAssemblyLocation(t *testing.T) {
+	data := []byte("deflatestream frombase64string gzipstream")
+	for _, name := range []string{
+		`C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System\v4.0_4.0.0.0__b77a5c561934e089\System.dll`,
+		`C:\Windows\assembly\GAC_MSIL\System\2.0.0.0__b77a5c561934e089\System.dll`,
+		`C:\Windows\Microsoft.NET\Framework\v4.0.30319\System.dll`,
+		`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.dll`,
+	} {
+		out, status := dumpAnalyzeFixture(t, minidumpFixture(name, data, nil), nil)
+		if status.Status != model.SourceRead || len(out.RuleHits) != 0 {
+			t.Errorf("%s: hits=%+v status=%+v", name, out.RuleHits, status)
+		}
+	}
+	for _, name := range []string{
+		`C:\Users\Public\System.dll`,
+		`C:\Users\Public\Windows\Microsoft.NET\assembly\GAC_MSIL\System.dll`,
+		`C:\Windows\Microsoft.NET\assembly\GAC_MSIL_fake\System.dll`,
+	} {
+		out, status := dumpAnalyzeFixture(t, minidumpFixture(name, data, nil), nil)
+		if status.Status != model.SourceRead || len(out.RuleHits) != 1 || out.RuleHits[0].Rule != "PowerShell_Obfuscation" {
+			t.Errorf("%s: hits=%+v status=%+v", name, out.RuleHits, status)
+		}
+		if strings.HasPrefix(name, `C:\Users\Public\`) &&
+			(len(out.Findings) != 1 || out.Findings[0].Title != "writable-module-path") {
+			t.Errorf("%s: writable-module finding missing: %+v", name, out.Findings)
+		}
+	}
+}
+
 func TestAnalyzeMemoryDumpClean(t *testing.T) {
 	pe := dumpFixturePE()
 	exe := elfDumpFixture(diskLE, "/usr/bin/fixture", []byte("not an executable payload"))
