@@ -470,7 +470,7 @@ func evidenceNamedNetNS(root string, scope SourceScope, run evidenceCommand, out
 	const namespaces = "命名网络命名空间"
 	data := run(scope, list, 64<<10, "ip", "netns", "list")
 	if len(data) == 0 {
-		for _, s := range scope.tracker.List() {
+		for _, s := range scope.RecordedSources() {
 			if s.Source == list && s.Status == SourceRead {
 				scope.NotFound(namespaces, "没有命名网络命名空间")
 			}

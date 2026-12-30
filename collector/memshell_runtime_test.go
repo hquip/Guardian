@@ -88,7 +88,7 @@ func TestRuntimeAttachScope(t *testing.T) {
 	status := tr.List()
 	if len(hits) > 0 || !strings.Contains(note, "不支持") || len(status) != 1 ||
 		status[0].Status != SourceUnsupported || !status[0].Incomplete() ||
-		!strings.Contains(sourceHeadline(status), "1 项不支持") {
+		!strings.Contains((ScanResult{Sources: status}).SourceHeadline(), "1 项不支持") {
 		t.Fatalf("PHP unsupported coverage: hits=%v note=%q statuses=%+v", hits, note, status)
 	}
 }

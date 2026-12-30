@@ -156,7 +156,7 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 				score = 50
 			}
 			it := EventLogItem{Time: lastSeen[kv.k], Channel: "Security", EventID: 4625, Category: "爆破来源 IP",
-				Detail: winLogonDetail("", kv.k, fmt.Sprintf("来源 %s 共 %d 次登录失败", kv.k, kv.n)), winFailures: times}
+				Detail: winLogonDetail("", kv.k, fmt.Sprintf("来源 %s 共 %d 次登录失败", kv.k, kv.n)), WinFailures: times}
 			var rr riskAccumulator
 			rr.add(score, fmt.Sprintf("疑似爆破源 %s：%d 次失败登录", kv.k, kv.n))
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
@@ -172,7 +172,7 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 				score = 40
 			}
 			it := EventLogItem{Time: lastAcct[kv.k], Channel: "Security", EventID: 4625, Category: "被爆破账号",
-				Detail: winLogonDetail(kv.k, "", fmt.Sprintf("账号 %s 被尝试 %d 次", kv.k, kv.n)), winFailures: times}
+				Detail: winLogonDetail(kv.k, "", fmt.Sprintf("账号 %s 被尝试 %d 次", kv.k, kv.n)), WinFailures: times}
 			var rr riskAccumulator
 			rr.add(score, fmt.Sprintf("账号 %s 遭 %d 次口令尝试", kv.k, kv.n))
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()

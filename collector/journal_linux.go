@@ -62,7 +62,7 @@ func CollectJournalAuth(days int) []EventLogItem {
 			r.add(15, strconv.Itoa(failCount)+" 次登录失败(journal)")
 		}
 		event := newJournalEvent(lastFail, "登录失败/爆破", r)
-		event.loginFailures = failures.bursts()
+		event.LoginFailures = failures.bursts()
 		out = append(out, event)
 	}
 

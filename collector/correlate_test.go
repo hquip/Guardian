@@ -167,7 +167,7 @@ func TestWindowsLogonMatchesBurstBeforeSuccessDespiteLaterFailure(t *testing.T) 
 		Time: "2026-01-01 09:07:00", Detail: "登录账号=user",
 	}
 	for _, stamp := range []string{"08:55:00", "08:56:00", "08:57:00", "08:58:00", "08:59:00", "09:07:00"} {
-		failure.winFailures = append(failure.winFailures, winLogonTime("2026-01-01 "+stamp))
+		failure.WinFailures = append(failure.WinFailures, winLogonTime("2026-01-01 "+stamp))
 	}
 	success := EventLogItem{Channel: "Security", EventID: 4624, Time: "2026-01-01 09:00:00", Detail: "登录账号=user"}
 	if first, _, score := corrLogonPair([]EventLogItem{failure}, []EventLogItem{success}); score != 80 || first.Time != "2026-01-01 08:59:00" {
@@ -233,7 +233,7 @@ func TestAuthFailureBurstNotMixedAcrossAccountsOrDates(t *testing.T) {
 	}
 	f.add(id, at.Add(4*time.Minute))
 	r := &ScanResult{EventLogs: []EventLogItem{
-		{Time: fmtTime(at), Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
+		{Time: fmtTime(at), Channel: "auth.log", Category: "登录失败 / 爆破", LoginFailures: f.bursts()},
 		{Time: fmtTime(at.Add(5 * time.Minute)), Channel: "wtmp", Category: "登录成功会话", Detail: "root @ 203.0.113.9 (pts/2)"},
 	}}
 	if got := CollectCorrelations(r); len(got) != 1 || got[0].Category != "研判:疑似爆破成功入侵" {
@@ -262,7 +262,7 @@ func TestCorrelationsRequireQualifiedFailureBurst(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			at := tt.at.Format(time.RFC3339)
 			r := &ScanResult{EventLogs: []EventLogItem{
-				{Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
+				{Channel: "auth.log", Category: "登录失败 / 爆破", LoginFailures: f.bursts()},
 				{Time: at, Channel: "wtmp", Category: "登录成功会话", Detail: "root @ 203.0.113.9 (pts/2)"},
 				{Time: at, Channel: "auth.log", Category: "新建用户", Detail: "new user: name=operator, actor=root"},
 			}}
@@ -307,7 +307,7 @@ func TestBruteForceLoginCreationChain(t *testing.T) {
 			scan := &ScanResult{EventLogs: []EventLogItem{
 				{Time: start.Add(tt.createOffset).Format(time.RFC3339), Channel: "auth.log", Category: "新建用户", Detail: tt.created},
 				{Time: loginTime, Channel: "wtmp", Category: "登录成功会话", Detail: tt.login},
-				{Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
+				{Channel: "auth.log", Category: "登录失败 / 爆破", LoginFailures: f.bursts()},
 			}, Accounts: []AccountItem{{Username: "root", UID: 0}}}
 			score, pair := 0, false
 			for _, e := range CollectCorrelations(scan) {

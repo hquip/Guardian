@@ -1,7 +1,7 @@
-package collector
+package model
 
 import (
-	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -24,18 +24,18 @@ type CoverageItem struct {
 // 给出方法而不是让调用方比对 Status 字面量：状态串同时被 Web 模板、HTML 报告模板和
 // 统计代码消费，散落三处的 == "已执行" 会在措辞调整时静默失效——而失效的方向是
 // 把未执行的维度显示成已执行，正好是这份清单要防的那件事。
-func (c CoverageItem) Ran() bool { return c.Status == coverageDone }
+func (c CoverageItem) Ran() bool { return c.Status == CoverageDone }
 
 const (
-	coverageDone    = "已执行"
-	coverageSkipped = "已跳过"
-	coverageNoPlat  = "本平台不支持"
-	// coverageTimeout 该维度有采集片段没在时限内返回。
+	CoverageDone        = "已执行"
+	CoverageSkipped     = "已跳过"
+	CoverageUnsupported = "本平台不支持"
+	// CoverageTimeout 该维度有采集片段没在时限内返回。
 	//
 	// 单列一档而不是归进「已执行」，是因为这两者的差别恰恰是这份清单存在的理由：
 	// 一个跑完了的空维度意味着「干净」，一个卡住的空维度意味着「不知道」。都标成
 	// 「已执行 0 条」，读的人没有任何办法把它们分开。
-	coverageTimeout  = "超时中止"
+	CoverageTimeout  = "超时中止"
 	platAll          = "all"
 	noteSkippedByOpt = "本次扫描通过参数显式跳过该维度"
 )
@@ -56,7 +56,7 @@ var coverageDims = []coverageDim{
 	{name: "中间件内存马", plats: []string{platAll}},
 	{name: "网络连接", plats: []string{platAll}},
 	{
-		name:  dimPersist,
+		name:  DimPersistence,
 		plats: []string{platAll},
 		// 这句说明的存在理由：国产化环境里主力防护往往不是 SELinux 而是 KYSEC，
 		// 而一台 KYSEC 被关掉的麒麟，如果报告里对此只字不提，读的人无从知道
@@ -69,7 +69,7 @@ var coverageDims = []coverageDim{
 	},
 	{name: "账号安全", plats: []string{"windows", "linux"}},
 	{
-		name:  dimLogAudit,
+		name:  DimLogAudit,
 		plats: []string{"windows", "linux"},
 		note: "Windows 侧含事件日志、PowerShell 脚本块正文（4104，未开启 ScriptBlockLogging 时" +
 			"本维度会给出取证盲区声明）、USBSTOR/WPD 外接设备接入历史，以及回收站 $I 删除记录" +
@@ -96,8 +96,8 @@ var coverageDims = []coverageDim{
 			"另外本维度的条目数有上限（事件日志本身能有几万条），触顶时按风险排序保留高分项" +
 			"并插入一条截断声明——此时这里显示的条数是「呈现了多少」而不是「发现了多少」",
 	},
-	{name: dimFileTimeline, plats: []string{platAll}},
-	{name: dimWebLog, plats: []string{platAll}},
+	{name: DimFileTimeline, plats: []string{platAll}},
+	{name: DimWebLog, plats: []string{platAll}},
 	{name: "命令历史", plats: []string{platAll}},
 	{
 		name:  "系统命令完整性",
@@ -125,31 +125,10 @@ func (d coverageDim) supportedOn(goos string) bool {
 	return false
 }
 
-// buildCoverage 汇总本次扫描的维度覆盖情况。
-func buildCoverage(opt ScanOptions, r *ScanResult) []CoverageItem {
-	return buildCoverageFor(runtime.GOOS, opt, r)
-}
-
-// buildCoverageFor 按指定平台汇总覆盖情况。
-// goos 作为参数传入而非直接读 runtime.GOOS，这样「Linux 上执行痕迹应标为不支持」
-// 这类断言可以在任意开发机上验证，不必凑齐所有目标平台才能测。
-func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageItem {
+// BuildCoverage 汇总指定平台、跳过设置和持久化检查说明对应的覆盖情况。
+func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persistenceNotes []string) []CoverageItem {
 	if r == nil {
 		return nil
-	}
-	// skipped/count 与 coverageDims 按维度名对齐。
-	skipped := map[string]bool{
-		"进程":       opt.SkipProcess,
-		"中间件内存马":   opt.SkipProcess, // 内存马扫描建立在进程列表上，跳过进程即跳过它
-		"网络连接":     opt.SkipNetwork,
-		"自启/持久化":   opt.SkipPersistence,
-		"账号安全":     opt.SkipAccounts,
-		"日志审计":     opt.SkipEventLogs,
-		"文件时间线":    opt.SkipFileTimeline,
-		"Web 访问日志": opt.SkipWebLog,
-		"命令历史":     opt.SkipCmdHistory,
-		"系统命令完整性":  opt.SkipIntegrity,
-		"规则引擎":     opt.SkipRules,
 	}
 	count := map[string]int{
 		"进程":       len(r.Processes),
@@ -182,13 +161,13 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 		note := d.note
 		srcIssues := 0
 		if d.supportedOn(goos) {
-			note = mergeGapNote(note, gaps[d.name])
+			note = MergeGapNote(note, gaps[d.name])
 			if !skipped[d.name] {
-				note, srcIssues = mergeSourceGapNote(note, srcs[d.name])
+				note, srcIssues = MergeSourceGapNote(note, srcs[d.name])
 			}
 		}
-		if d.name == dimPersist && !skipped[d.name] {
-			for _, n := range OptInNotes(goos) {
+		if d.name == DimPersistence && !skipped[d.name] {
+			for _, n := range persistenceNotes {
 				if note != "" {
 					note += "；"
 				}
@@ -200,10 +179,10 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 		case !d.supportedOn(goos):
 			// 平台不支持优先于「已跳过」：即便用户加了 -skip，事实仍是这个平台没有这项能力，
 			// 报成「已跳过」会让人以为去掉参数就能查到。
-			it.Status = coverageNoPlat
+			it.Status = CoverageUnsupported
 			it.Count = 0
 		case skipped[d.name]:
-			it.Status = coverageSkipped
+			it.Status = CoverageSkipped
 			it.Count = 0
 			if it.Note == "" {
 				it.Note = noteSkippedByOpt
@@ -211,10 +190,10 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 		case len(timedOut[d.name]) > 0:
 			// Count 照实保留，不清零：这个维度可能由多个子采集拼成，卡住一个不代表
 			// 另外几个没采到东西。清零会把已经拿到的证据一起抹掉，而那些是真的。
-			it.Status = coverageTimeout
+			it.Status = CoverageTimeout
 			it.Note = mergeTimeoutNote(it.Note, timedOut[d.name], it.Count)
 		default:
-			it.Status = coverageDone
+			it.Status = CoverageDone
 		}
 		out = append(out, it)
 	}
@@ -228,7 +207,7 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 // 「这次差了哪一块」。
 func mergeTimeoutNote(base string, parts []string, count int) string {
 	n := "以下采集未在时限内返回，本次已放弃等待：" + strings.Join(parts, "、") +
-		"。该维度当前的 " + itoa(count) + " 条结果是不完整的——这里的空或少是「没查完」，不是「没发现」；" +
+		"。该维度当前的 " + strconv.Itoa(count) + " 条结果是不完整的——这里的空或少是「没查完」，不是「没发现」；" +
 		"可用 -timeout 调大单项上限后重扫，或先确认对应的磁盘/网络挂载点是否正常"
 	if base == "" {
 		return n

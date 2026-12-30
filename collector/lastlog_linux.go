@@ -255,7 +255,7 @@ func analyzeBtmp(cutoff time.Time) []EventLogItem {
 			if bySource[src] == nil {
 				bySource[src] = failureTimes{}
 			}
-			bySource[src].add(loginIdentity{correlationIP(src), e.user}, e.tv)
+			bySource[src].add(loginIdentity{IP: correlationIP(src), User: e.user}, e.tv)
 			a := ipAgg[src]
 			if a == nil {
 				a = &ipStat{users: map[string]bool{}}
@@ -307,7 +307,7 @@ func analyzeBtmp(cutoff time.Time) []EventLogItem {
 			r.add(10, "公网来源")
 		}
 		it := EventLogItem{Time: fmtTime(e.st.last), Channel: "btmp", Category: "失败登录来源(爆破)", Detail: e.ip + " 失败 " + strconv.Itoa(e.st.count) + " 次"}
-		it.loginFailures = bySource[e.ip].bursts()
+		it.LoginFailures = bySource[e.ip].bursts()
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 		out = append(out, it)
 	}
