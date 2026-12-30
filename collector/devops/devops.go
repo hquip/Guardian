@@ -391,6 +391,7 @@ func authBurst(content string, failure func(string) bool) bool {
 type devopsProcess struct {
 	args []string
 	cwd  string
+	home string
 }
 
 func (p devopsProcess) arg(key string) string {

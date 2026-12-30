@@ -210,21 +210,29 @@ func TestDevOpsSourceErrorsAndBounds(t *testing.T) {
 
 func TestJenkinsStandaloneDefaultHome(t *testing.T) {
 	t.Setenv("JENKINS_HOME", "")
+	scannerHome := t.TempDir()
+	t.Setenv("HOME", scannerHome)
+	t.Setenv("USERPROFILE", scannerHome)
+	unrelated := putFile(t, scannerHome, ".jenkins/config.xml", "<jenkins><useSecurity>false</useSecurity></jenkins>", 0600)
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
 	path := putFile(t, home, ".jenkins/config.xml", "<jenkins><useSecurity>false</useSecurity></jenkins>", 0600)
 	workdir := t.TempDir()
 	war := filepath.Join(t.TempDir(), "jenkins.war")
 	items := collectJenkins(model.NewSourceTracker().Scope(model.DimPersistence, Part), []devopsProcess{
-		{args: []string{"java", "-jar", war}, cwd: workdir},
+		{args: []string{"java", "-jar", war}, cwd: workdir, home: home},
 	})
+	found := false
 	for _, item := range items {
+		if item.Location == unrelated {
+			t.Errorf("read scanner home instead of standalone Jenkins home")
+		}
 		if item.Location == path && item.RiskLevel == model.RiskHigh {
-			return
+			found = true
 		}
 	}
-	t.Fatalf("standalone Jenkins home config not reported: %+v", items)
+	if !found {
+		t.Fatalf("standalone Jenkins home config not reported: %+v", items)
+	}
 }
 
 func TestXXLJobReadsNewestLogsAtLimit(t *testing.T) {
