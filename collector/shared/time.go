@@ -15,14 +15,19 @@ var flexTimeLayouts = []string{
 
 // ParseFlexTime 尝试用多种常见格式解析时间字符串；syslog 等无年份格式补为当年。
 func ParseFlexTime(s string) (time.Time, bool) {
+	return ParseFlexTimeInLocation(s, time.UTC)
+}
+
+// ParseFlexTimeInLocation uses loc when the timestamp has no explicit zone.
+func ParseFlexTimeInLocation(s string, loc *time.Location) (time.Time, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}, false
 	}
 	for _, l := range flexTimeLayouts {
-		if t, err := time.Parse(l, s); err == nil {
+		if t, err := time.ParseInLocation(l, s, loc); err == nil {
 			if t.Year() == 0 {
-				t = t.AddDate(time.Now().Year(), 0, 0)
+				t = t.AddDate(time.Now().In(loc).Year(), 0, 0)
 			}
 			return t, true
 		}

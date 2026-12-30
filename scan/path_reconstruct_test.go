@@ -149,6 +149,25 @@ func TestIntrusionPathRebuiltAfterRescanAndRiskChanges(t *testing.T) {
 	}
 }
 
+func TestIntrusionPathParsesUnzonedTimesAsLocal(t *testing.T) {
+	previous := time.Local
+	time.Local = time.FixedZone("test-east", 8*60*60)
+	t.Cleanup(func() { time.Local = previous })
+
+	r := model.ScanResult{
+		EventLogs:    []model.EventLogItem{{Category: "登录", Time: "2026-01-02 18:00:00", RiskLevel: model.RiskHigh}},
+		FileTimeline: []model.FileTimelineItem{{Path: "/srv/artifact.php", ModUnix: time.Date(2026, 1, 2, 10, 10, 0, 0, time.UTC).Unix(), RiskLevel: model.RiskHigh}},
+		CmdHistory:   []model.CmdHistoryItem{{Time: "2026-01-02 18:20:00", RiskLevel: model.RiskHigh}},
+		WebLogs:      []model.WebLogItem{{SampleTime: "2026-01-02T10:20:00Z", RiskLevel: model.RiskHigh}},
+	}
+	g := BuildIntrusionPath(&r)
+	at := func(hour, min int) int64 { return time.Date(2026, 1, 2, hour, min, 0, 0, time.UTC).Unix() }
+	if g.Nodes[0].Unix != at(10, 20) || g.Nodes[1].Unix != at(10, 0) || g.Nodes[3].Unix != at(10, 20) ||
+		len(g.Edges) != 2 || g.Edges[0].From != g.Nodes[1].ID || g.Edges[1].To != g.Nodes[3].ID {
+		t.Fatalf("local and zoned times did not align: %+v %+v", g.Nodes, g.Edges)
+	}
+}
+
 func TestIntrusionPathRejectsConflictingAbsolutePayloadReferences(t *testing.T) {
 	for _, tc := range []struct {
 		os, payload, executable, command string

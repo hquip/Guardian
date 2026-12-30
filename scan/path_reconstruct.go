@@ -74,7 +74,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 	var out []pathFinding
 	add := func(f pathFinding, kind, label, timestamp string, unix int64, risk model.RiskLevel, source, detail string, reasons []string) {
 		if unix == 0 {
-			if t, ok := shared.ParseFlexTime(timestamp); ok {
+			if t, ok := shared.ParseFlexTimeInLocation(timestamp, time.Local); ok {
 				unix = t.Unix()
 			}
 		} else if timestamp == "" {
