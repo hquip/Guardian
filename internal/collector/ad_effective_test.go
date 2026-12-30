@@ -1,0 +1,71 @@
+package collector
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestADEffectiveRights(t *testing.T) {
+	const user, group, edit, dacl = "S-1-5-21-1-2-3-1100", "S-1-5-21-1-2-3-1200", 0x20, 0x40000
+	const attr = "f30e3bbe-9ff0-11d1-b603-0000f80367c1"
+	token := map[string]bool{user: true, group: true}
+	cases := []struct {
+		name  string
+		acl   []adACE
+		owner string
+		want  uint32
+	}{
+		{"group allow", []adACE{{SID: group, Rights: edit, Allow: true}}, "", edit},
+		{"deny before allow", []adACE{{SID: user, Rights: edit}, {SID: group, Rights: edit, Allow: true}}, "", 0},
+		{"allow before deny", []adACE{{SID: group, Rights: edit, Allow: true}, {SID: user, Rights: edit}}, "", edit},
+		{"object deny is scoped", []adACE{{SID: user, Rights: edit, ObjectType: attr}, {SID: group, Rights: edit, Allow: true}}, "", edit},
+		{"full deny covers object allow", []adACE{{SID: user, Rights: edit}, {SID: group, Rights: edit, ObjectType: attr, Allow: true}}, "", 0},
+		{"generic write", []adACE{{SID: user, Rights: adGenericWrite, Allow: true}}, "", edit},
+		{"owner", nil, group, dacl},
+		{"owner rights limits owner", []adACE{{SID: adOwnerRights, Rights: 0x20000, Allow: true}}, user, 0},
+		{"other principal", []adACE{{SID: "S-1-5-21-1-2-3-9", Rights: edit, Allow: true}}, "", 0},
+	}
+	for _, c := range cases {
+		if got := adDirectoryRights.effective(c.acl, c.owner, token); got != c.want {
+			t.Errorf("%s: got %#x want %#x", c.name, got, c.want)
+		}
+	}
+}
+
+func TestADGPOEffectiveAndCrossDomain(t *testing.T) {
+	const child = "S-1-5-21-9-9-9"
+	const helpdesk, denied, foreign = adTestDomain + "-1200", adTestDomain + "-1201", child + "-1300"
+	const remote = "CN={BBBBBBBB-0000-0000-0000-000000000000},CN=Policies,CN=System,DC=child,DC=corp,DC=test"
+	snap := adSnapshot{DomainSID: adTestDomain, ForestSID: adTestDomain}
+	snap.DomainDN = "DC=corp,DC=test"
+	const local = "CN={AAAAAAAA-0000-0000-0000-000000000000},CN=Policies,CN=System,DC=corp,DC=test"
+	snap.GPOs = []adGPO{
+		{Name: "Local", DN: local,
+			ACL:       []adACE{{SID: denied, Rights: 0x20}, {SID: denied, Rights: 0x20, Allow: true}},
+			SYSVOLACL: []adACE{{SID: helpdesk, Rights: 0x1301BF, Allow: true}}},
+		{Name: "Child", DN: remote, DomainSID: child, ForeignPath: true, SYSVOL: `\\evil\share`,
+			ACL: []adACE{{SID: child + "-512", Rights: 0xF01FF, Allow: true}, {SID: foreign, Rights: 0x20, Allow: true}}},
+	}
+	snap.GPLinks = []adGPLink{{DN: snap.DomainDN, Links: "[LDAP://" + remote + ";2]"}}
+	snap.Principals = []adPrincipal{{SID: helpdesk, Resolved: true, Members: []string{"alice"}}}
+	snap.MissingGPOs = []string{"CN={C},CN=Policies,CN=System,DC=gone,DC=test"}
+	var all []string
+	for _, item := range adGPOFindings(snap, true, adTestNow) {
+		all = append(all, item.Name+"|"+item.User+"|"+string(item.RiskLevel)+"|"+strings.Join(item.RiskReasons, ";"))
+	}
+	text := strings.Join(all, "\n")
+	for _, want := range []string{
+		"Local|" + helpdesk + "|", "有效权限：SYSVOL 文件可写", "组内成员：alice",
+		"Child|" + foreign + "|high|", "生效链接范围：DC=corp,DC=test", "主体组成员关系未解析",
+		"所属域 SYSVOL 之外", "跨域链接目标在所属域中不存在",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+	for _, unwanted := range []string{denied, child + "-512"} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("unexpected %q in\n%s", unwanted, text)
+		}
+	}
+}

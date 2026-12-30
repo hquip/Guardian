@@ -99,6 +99,12 @@ func main() {
 	// 一部分维度成立。而半真的默认值比不写更容易误导——读的人会据此推断「20 天前的事
 	// 没出现是因为超出了窗口」，从而放弃一条本该查下去的线索。
 	days := flag.Int("days", 0, "时间相关维度的回溯天数(文件时间线/事件日志/Web 日志/持久化取证)：0 表示各维度用自己的默认(文件时间线 7 天、取证类 30 天、Web/事件日志不设窗口)，上限 3650；入侵发生在更早时需调大，代价是扫描更慢")
+	mftExport := flag.String("mft-export", "", "把完整的原始 $MFT 写入指定文件（不覆盖已有文件；Windows 需管理员），不做扫描")
+	mftCSV := flag.String("mft-csv", "", "把全部 $MFT 记录清单写为 CSV（含已删除记录），不做扫描")
+	mftSource := flag.String("mft-source", "", "-mft-export / -mft-csv 的来源：盘符、卷影副本设备路径、NTFS 卷镜像或已导出的原始 $MFT（仅 -mft-csv）；Windows 默认系统盘")
+	mftFull := flag.Bool("mft-full", false, "扫描时读完整个系统卷 $MFT（默认最多读 64 MiB / 15 秒，仍受 -timeout 限制）")
+	adRemote := flag.Bool("ad-remote", false, "域控检查时访问其他主机：跨域 GPO 与 SYSVOL、远程 CA EditFlags、远程 IIS 配置(管理共享)、注册端点 GET 实测")
+	adAuthProbe := flag.Bool("ad-auth-probe", false, "在 -ad-remote 基础上用当前账户向注册端点做 NTLM 握手实测 EPA（会向目标主机发送当前账户的认证凭证）")
 	showVersion := flag.Bool("version", false, "打印版本号、构建信息与运行平台后退出")
 	flag.Parse()
 
@@ -107,6 +113,14 @@ func main() {
 		fmt.Println(buildinfo.Full())
 		return
 	}
+	if *mftExport != "" || *mftCSV != "" {
+		if !runMFTExport(*mftSource, *mftExport, *mftCSV) {
+			os.Exit(1)
+		}
+		return
+	}
+	collector.SetMFTFullScan(*mftFull)
+	collector.SetADRemote(*adRemote, *adAuthProbe)
 	collector.SetMemScanLimitMB(*memScanMB)
 	collector.SetJVMAttach(*jvmAttach)
 	if *jvmRetransform {

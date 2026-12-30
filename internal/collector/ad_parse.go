@@ -25,6 +25,11 @@ const (
 	adServices  = "ADCS 注册服务"
 	adEditFlags = "ADCS EditFlags 注册表"
 	adWeb       = "ADCS 本机 Web 注册"
+	adGPORemote = "跨域 GPO 链接目标"
+	adGPOAccess = "GPO 有效访问（权限与主体解析）"
+	adRemoteCA  = "远程 CA EditFlags"
+	adRemoteWeb = "远程 IIS 配置"
+	adProbe     = "ADCS HTTP 端点实测"
 )
 
 type adSnapshot struct {
@@ -47,6 +52,10 @@ type adSnapshot struct {
 	Templates []adTemplate
 	Services  []adEnrollmentService
 	CAs       []adCA
+
+	Principals []adPrincipal
+	// MissingGPOs 是已确认在目标域不存在的跨域链接目标。
+	MissingGPOs []string
 }
 
 type adSource struct {
@@ -93,6 +102,13 @@ type adGPO struct {
 	Name, DN, SYSVOL string
 	ChangedUnix      int64
 	ACL              []adACE
+	Owner            string
+	SYSVOLACL        []adACE
+	SYSVOLOwner      string
+	// DomainSID 仅跨域 GPO 填写。
+	DomainSID string
+	// ForeignPath 表示 gPCFileSysPath 不在所属域的 SYSVOL 内。
+	ForeignPath bool
 }
 
 type adGPLink struct {
@@ -114,11 +130,19 @@ type adEnrollmentService struct {
 	LocalIIS              bool
 	WindowsAuthEnabled    *bool
 	ExtendedProtection    string
+	// Host 仅远程读取的 IIS 配置填写。
+	Host      string
+	ProbeURLs []string
+	// ConfigNotes 记录 web.config 覆盖与锁定情况。
+	ConfigNotes []string
+	// CES 表示 WCF 注册服务应用，ServiceModelEPA 是其 extendedProtectionPolicy。
+	CES             bool
+	ServiceModelEPA string
 }
 
 type adCA struct {
-	Name, Path string
-	EditFlags  uint32
+	Name, Path, Host string
+	EditFlags        uint32
 }
 
 func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatus) {
@@ -139,7 +163,8 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 			"host": adHost, "directory": adDirectory, "groups": adGroups, "krbtgt": adKrbtgt,
 			"holder": adHolder, "domainACL": adDomainACL, "dsrm": adDSRM, "trusts": adTrusts,
 			"sysvol": adSYSVOL, "templates": adTemplates, "services": adServices, "editFlags": adEditFlags, "web": adWeb,
-			"gpos": adGPOs, "gpLinks": adGPLinks,
+			"gpos": adGPOs, "gpLinks": adGPLinks, "gpoRemote": adGPORemote, "gpoAccess": adGPOAccess,
+			"remoteCA": adRemoteCA, "remoteWeb": adRemoteWeb,
 		}
 	}
 	states := map[string]SourceState{
@@ -296,7 +321,11 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 	}
 	for _, ca := range snap.CAs {
 		if ca.EditFlags&0x40000 != 0 {
-			add("ADCS", ca.Name, ca.Path, "", 65, "ESC6 配置特征：CA 允许请求通过属性指定 SAN")
+			reason := "ESC6 配置特征：CA 允许请求通过属性指定 SAN"
+			if ca.Host != "" {
+				reason += "；CA 主机：" + ca.Host
+			}
+			add("ADCS", ca.Name, ca.Path, "", 65, reason)
 		}
 	}
 	for _, service := range snap.Services {
@@ -309,6 +338,9 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 		}
 		if service.WindowsAuthEnabled != nil && !*service.WindowsAuthEnabled {
 			continue
+		}
+		if service.CES && service.WindowsAuthEnabled != nil && !strings.EqualFold(service.ServiceModelEPA, "Always") {
+			add("ADCS", service.Name, service.DN, "", 35, "CES/CEP 应用的 web.config 未将 WCF extendedProtectionPolicy 设为 Always（仅配置 IIS 扩展保护不足）")
 		}
 		var httpsHost string
 		hasHTTP := false
@@ -338,6 +370,9 @@ func parseADTriage(data []byte, now time.Time) ([]PersistenceItem, []SourceStatu
 				if service.WindowsAuthEnabled == nil {
 					reason += "；Windows 身份验证状态未知"
 				}
+				for _, note := range service.ConfigNotes {
+					reason += "；" + note
+				}
 				add("ADCS", service.Name, service.DN, "", 65, reason)
 			}
 		}
@@ -358,6 +393,10 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 	}
 	domain := strings.ToLower(snap.DomainDN)
 	localSuffix := ",cn=policies,cn=system," + domain
+	principals := make(map[string]adPrincipal, len(snap.Principals))
+	for _, p := range snap.Principals {
+		principals[p.SID] = p
+	}
 	known := make(map[string]bool, len(snap.GPOs))
 	for _, gpo := range snap.GPOs {
 		known[strings.ToLower(gpo.DN)] = true
@@ -368,10 +407,11 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 		critical := scope == domain || scope == "ou=domain controllers,"+domain || adSiteScopePattern.MatchString(link.DN)
 		for _, match := range adLinkPattern.FindAllStringSubmatch(link.Links, -1) {
 			target := strings.ToLower(match[1])
-			if domain == "" || !strings.HasSuffix(target, localSuffix) {
+			local := strings.HasSuffix(target, localSuffix)
+			if domain == "" || !local && !known[target] {
 				continue
 			}
-			if !known[target] && inventoryRead {
+			if local && !known[target] && inventoryRead {
 				add("悬空 GPO 链接", link.DN, "", 35, "链接目标在本域已读取的 GPO 清单中不存在："+match[1])
 			}
 			flags, err := strconv.ParseUint(match[2], 10, 32)
@@ -380,8 +420,10 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 			}
 		}
 	}
+	for _, missing := range snap.MissingGPOs {
+		add("悬空 GPO 链接", missing, "", 35, "跨域链接目标在所属域中不存在")
+	}
 	for _, gpo := range snap.GPOs {
-		writers := make(map[string]bool)
 		critical := criticalLinks[strings.ToLower(gpo.DN)]
 		reason := "非默认主体的 ACE 授予 GPO 目录对象写入或权限修改权"
 		score := 35
@@ -389,11 +431,15 @@ func adGPOFindings(snap adSnapshot, inventoryRead bool, now time.Time) []Persist
 			score = 65
 			reason += "；生效链接范围：" + strings.Join(critical, "、")
 		}
-		for _, ace := range gpo.ACL {
-			if adWriteACE(ace) && !writers[ace.SID] && !adDefaultACL(ace.SID, snap.DomainSID, snap.ForestSID, false) && ace.SID != "S-1-3-0" {
-				add(gpo.Name, gpo.DN, ace.SID, score, reason)
-				writers[ace.SID] = true
-			}
+		domainSID := snap.DomainSID
+		if gpo.DomainSID != "" {
+			domainSID = gpo.DomainSID
+		}
+		for _, grant := range adEffectiveWriters(gpo, principals, domainSID, snap.ForestSID) {
+			add(gpo.Name, gpo.DN, grant.SID, score, reason+"；"+grant.describe(principals))
+		}
+		if gpo.ForeignPath {
+			add(gpo.Name, gpo.DN, "", 65, "gPCFileSysPath 指向所属域 SYSVOL 之外（未访问该路径）："+gpo.SYSVOL)
 		}
 		age := now.Sub(time.Unix(gpo.ChangedUnix, 0))
 		if len(critical) != 0 && gpo.ChangedUnix > 0 && age >= 0 && age <= 30*24*time.Hour {

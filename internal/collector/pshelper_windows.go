@@ -17,6 +17,15 @@ import (
 // 代码页（中文 Windows 为 GBK）输出 stdout，被 Go 当 UTF-8 读取会把中文（如事件消息、账号描述）
 // 变成乱码。写文件用 .NET UTF8Encoding($false) 明确编码，彻底绕开控制台/管道编码问题。
 func psRunJSON(body string, timeout time.Duration) []byte {
+	return runPSJSON(body, timeout, false)
+}
+
+// psRunJSONStdin 经标准输入传递脚本，用于超过命令行长度上限 (32767) 的脚本。
+func psRunJSONStdin(body string, timeout time.Duration) []byte {
+	return runPSJSON(body, timeout, true)
+}
+
+func runPSJSON(body string, timeout time.Duration, stdin bool) []byte {
 	tmp, err := os.CreateTemp("", "guardian-ps-*.json")
 	if err != nil {
 		return nil
@@ -32,7 +41,14 @@ func psRunJSON(body string, timeout time.Duration) []byte {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
+	command := script
+	if stdin {
+		command = ". ([ScriptBlock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd()))"
+	}
+	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", command)
+	if stdin {
+		cmd.Stdin = strings.NewReader(script)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	_ = cmd.Run()                                                                       // 结果写入临时文件，无需 stdout
 
