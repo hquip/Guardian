@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,8 @@ import (
 var clrPublishFS embed.FS
 
 var clrScanOn atomic.Bool
+
+var errCLRAgentNotBundled = errors.New("CLR agent not bundled")
 
 type memHelperStderr struct{ text []byte }
 
@@ -47,6 +50,18 @@ func isDotNetProc(name string) bool {
 }
 
 func prepareCLRScanFiles() (helper, output string, err error) {
+	return prepareCLRScanFilesFrom(clrPublishFS)
+}
+
+func prepareCLRScanFilesFrom(fsys fs.FS) (helper, output string, err error) {
+	const publishDir = "clragent/publish"
+	st, err := fs.Stat(fsys, publishDir+"/clrscan.dll")
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && st.IsDir()) {
+		return "", "", errCLRAgentNotBundled
+	}
+	if err != nil {
+		return "", "", err
+	}
 	dir, err := os.MkdirTemp("", "guardian-clr-*")
 	if err != nil {
 		return "", "", err
@@ -56,15 +71,15 @@ func prepareCLRScanFiles() (helper, output string, err error) {
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	entries, err := clrPublishFS.ReadDir("clragent/publish")
+	entries, err := fs.ReadDir(fsys, publishDir)
 	if err != nil {
 		return "", "", err
 	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Name() == ".gitkeep" {
 			continue
 		}
-		data, err := clrPublishFS.ReadFile("clragent/publish/" + e.Name())
+		data, err := fs.ReadFile(fsys, publishDir+"/"+e.Name())
 		if err != nil {
 			return "", "", err
 		}
@@ -73,9 +88,6 @@ func prepareCLRScanFiles() (helper, output string, err error) {
 		}
 	}
 	helper = filepath.Join(dir, "clrscan.dll")
-	if _, err := os.Stat(helper); err != nil {
-		return "", "", err
-	}
 	output, err = createMemShellTempFile(dir, "result-*.json", nil)
 	if err != nil {
 		return "", "", err
@@ -89,15 +101,19 @@ func clrScan(pid int32) ([]string, SourceState, string) {
 	if !clrScanOn.Load() {
 		return nil, "", ""
 	}
-	dotnet := locateDotnet()
-	if dotnet == "" {
-		return nil, SourceMissingDep, "未找到 dotnet 运行时，无法执行 -clr-scan"
-	}
 	helper, out, err := prepareCLRScanFiles()
+	if errors.Is(err, errCLRAgentNotBundled) {
+		return nil, SourceMissingDep, "此 Guardian 未内置 ClrMD helper，请先运行 make build-clr-agent 再重新构建 Guardian"
+	}
 	if err != nil {
 		return nil, SourceNoPermission, "无法在临时目录释放内置 ClrMD helper: " + err.Error()
 	}
 	defer os.RemoveAll(filepath.Dir(helper))
+
+	dotnet := locateDotnet()
+	if dotnet == "" {
+		return nil, SourceMissingDep, "未找到 dotnet 运行时，无法执行 -clr-scan"
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()

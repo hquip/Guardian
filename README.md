@@ -47,6 +47,8 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 
 ## 构建
 
+需要内置可选的 .NET 内存检查（`-clr-scan`）时，先按下文运行 `make build-clr-agent`，再编译 Go 二进制。仅用 Go 可构建不带 CLR 辅助程序的版本。
+
 ```bash
 # 本机
 go build -o bin/guardian .
@@ -75,17 +77,17 @@ docker run --rm guardian -version
 
 ### 仓库中的二进制资源
 
-- `internal/collector/clragent/publish/` 中的 DLL、`clrscan.deps.json` 和 `clrscan.runtimeconfig.json` 是嵌入 Go 二进制的 .NET 8 辅助程序。
-  开启 `-clr-scan` 后，Guardian 解包这些文件，通过宿主的 `dotnet clrscan.dll` 启动辅助程序；
-  `clrscan.dll` 编自 `internal/collector/clragent/Program.cs`，其余 DLL 是项目文件声明的 NuGet 运行时依赖。
-  不需要原生 apphost（`clrscan.exe`）或调试符号（`clrscan.pdb`）。
-  用 .NET 8 SDK 从项目文件重新发布：
+- `internal/collector/clragent/publish/` 不再跟踪预编译 DLL 和 JSON。使用 `internal/collector/clragent/global.json` 指定的 .NET 8 SDK，
+  从仓库源码构建 `clrscan.dll`；第三方 DLL 从官方 NuGet 源还原，并由 `packages.lock.json` 锁定版本及 SHA-512 内容哈希。
+  CI 和 Docker 构建会先生成辅助程序，再将其嵌入 Go 二进制。本地构建和验证（Linux 或 WSL）：
 
   ```bash
-  dotnet publish internal/collector/clragent/clrscan.csproj -c Release --self-contained false \
-    -p:UseAppHost=false -p:DebugType=None -p:DebugSymbols=false \
-    -o internal/collector/clragent/publish
+  make build-clr-agent
+  make verify-clr-agent
   ```
+
+  `verify-clr-agent` 在独立的临时目录构建两次，逐文件比较 SHA-256；如本地已生成待嵌入的文件，也一并比较。
+  开启 `-clr-scan` 后，Guardian 通过宿主的 .NET 8 运行时启动辅助程序；未内置辅助程序时会报告缺少依赖，不会报告为检查正常。
 
 - `internal/collector/jvmagent/agent.jar` 是 JVM 现场扫描用的嵌入式 Java agent，源代码和入口清单与 JAR 同目录。
   例如用 JDK 17 重建 Java 8 字节码的 JAR（Attach API 不在 `--release 8` 的 API 列表中）：

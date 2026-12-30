@@ -16,6 +16,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: internal/collector/clragent/global.json
+
+      - name: Build and verify the CLR agent
+        run: make build-clr-agent verify-clr-agent
 
       - name: Check formatting
         run: |
