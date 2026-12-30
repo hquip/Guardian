@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"golang.org/x/sys/windows/registry"
 
@@ -21,7 +22,13 @@ import (
 func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 	blocks := make([]psScriptBlock, 0, len(evts))
 	for _, e := range evts {
-		script := wlData(e, psFieldScriptText)
+		script := e.Data[psFieldScriptText]
+		if len(script) > psScriptTextLimit {
+			if units := utf16.Encode([]rune(script)); len(units) > psScriptTextLimit {
+				script = string(utf16.Decode(units[:psScriptTextLimit]))
+			}
+		}
+		script = strings.TrimSpace(script)
 		if script == "" {
 			continue
 		}

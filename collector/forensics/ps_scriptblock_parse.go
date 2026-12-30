@@ -47,8 +47,7 @@ const (
 
 	psMaxWarningEvents = 200
 	psMaxVerboseEvents = 300
-	// psScriptTextLimit 单条事件回传的正文上限（字符）。4104 的正文可达几十 KB，
-	// 不截断则一次扫描的 JSON 能到几十 MB。
+	// psScriptTextLimit 内置检测的单条 4104 正文上限（UTF-16 码元）。
 	psScriptTextLimit = 4000
 	// psScriptMergedLimit 分片合并后的总长上限，防止一个超大脚本吃掉整份报告。
 	psScriptMergedLimit = 12000

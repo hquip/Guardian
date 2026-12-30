@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,6 +111,30 @@ func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
 				t.Fatalf("channels = %v, want %v", channels, tt.want)
 			}
 		})
+	}
+}
+
+func TestCollectEventLogsPowerShellFragmentBudgetWithFullText(t *testing.T) {
+	const signature = "VirtualAlloc"
+	events := []rawWinEvent{
+		{ID: psEventScriptBlock, Channel: psOperationalChannel, Data: map[string]string{
+			psFieldBlockID: "fixture", psFieldMsgNum: "2", psFieldMsgTotal: "2",
+			psFieldScriptText: signature,
+		}},
+		{ID: psEventScriptBlock, Channel: psOperationalChannel, Data: map[string]string{
+			psFieldBlockID: "fixture", psFieldMsgNum: "1", psFieldMsgTotal: "2",
+			psFieldScriptText: strings.Repeat("x", psScriptMergedLimit+1),
+		}},
+	}
+	empty := func() []model.EventLogItem { return nil }
+	items := collectEventLogs(events, empty, empty, empty, func(int) (model.EventLogItem, bool) {
+		return model.EventLogItem{}, false
+	})
+	if len(items) != 1 || !strings.Contains(strings.Join(items[0].RiskReasons, " "), "T1055") {
+		t.Fatalf("built-in detector missed the signature in the later fragment: %+v", items)
+	}
+	if len(events[1].Data[psFieldScriptText]) != psScriptMergedLimit+1 {
+		t.Fatal("built-in detector mutated the full event")
 	}
 }
 
