@@ -202,10 +202,14 @@ func TestCloudLiveAliyun(t *testing.T) {
 			}
 			switch action {
 			case "DescribeInstances":
-				fmt.Fprint(w, `{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-ali-fixture","Status":"Running","PublicIpAddress":{"IpAddress":["198.51.100.20"]},"VpcAttributes":{"VpcId":"vpc-fixture","VSwitchId":"vsw-fixture"},"SecurityGroupIds":{"SecurityGroupId":["sg-fixture"]},"NetworkInterfaces":{"NetworkInterface":[{"Type":"Primary","Ipv6Sets":{"Ipv6Set":[{"Ipv6Address":"2001:db8::20"}]}}]}}]}}`)
+				fmt.Fprint(w, `{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-ali-fixture","Status":"Running","PublicIpAddress":{"IpAddress":["198.51.100.20"]},"VpcAttributes":{"VpcId":"vpc-fixture","VSwitchId":"vsw-fixture"},"SecurityGroupIds":{"SecurityGroupId":["sg-fixture"]},"NetworkInterfaces":{"NetworkInterface":[{"Type":"Primary","Ipv6Sets":{"Ipv6Set":[{"Ipv6Address":"2001:db8::20"}]}},{"Type":"Secondary","NetworkInterfaceId":"eni-ali-fixture","VSwitchId":"vsw-second","SecurityGroupIds":{"SecurityGroupId":["sg-second"]},"PrivateIpSets":{"PrivateIpSet":[{"AssociatedPublicIp":{"PublicIpAddress":"198.51.100.21"}}]}}]}}]}}`)
 			case "DescribeIpv6Addresses":
 				fmt.Fprint(w, `{"Ipv6Addresses":{"Ipv6Address":[{"Ipv6Address":"2001:db8::20","Ipv6InternetBandwidth":{"Ipv6InternetBandwidthId":"ipv6bw-fixture","BusinessStatus":"Normal","Bandwidth":10}}]}}`)
 			case "DescribeSecurityGroupAttribute":
+				if q.Get("SecurityGroupId") == "sg-second" {
+					fmt.Fprint(w, `{"Permissions":{"Permission":[{"SourceCidrIp":"0.0.0.0/0","IpProtocol":"TCP","PortRange":"8443/8443","Policy":"Accept","Priority":"1"}]}}`)
+					return
+				}
 				fmt.Fprint(w, `{"Permissions":{"Permission":[{"SourceCidrIp":"0.0.0.0/0","Ipv6SourceCidrIp":"::/0","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","Priority":"1"},{"SourceCidrIp":"0.0.0.0/0","IpProtocol":"TCP","PortRange":"443/443","Policy":"Drop","Priority":2}]}}`)
 			case "DescribeVSwitchAttributes":
 				fmt.Fprint(w, `{"VSwitchId":"vsw-fixture","RouteTable":{"RouteTableId":"rtb-fixture"},"NetworkAclId":"acl-fixture"}`)
@@ -247,8 +251,10 @@ func TestCloudLiveAliyun(t *testing.T) {
 	WithSourceTracker(tr, func() {
 		findings = CollectCloudLive(ScanOptions{CloudLive: true, CloudProvider: "aliyun", CloudEndpoint: server.URL})
 	})
-	if len(findings) != 3 || !strings.Contains(findings[0].Detail, "TCP/443") ||
-		!strings.Contains(findings[1].Detail, "ipv6gw-fixture") || !strings.Contains(findings[2].Detail, "test.txt") {
+	if len(findings) != 4 || !strings.Contains(findings[0].Detail, "eni-ali-fixture") ||
+		!strings.Contains(findings[0].Detail, "TCP/8443") || !strings.Contains(findings[0].Detail, "vsw-second") ||
+		!strings.Contains(findings[1].Detail, "TCP/443") || !strings.Contains(findings[2].Detail, "ipv6gw-fixture") ||
+		!strings.Contains(findings[3].Detail, "test.txt") {
 		t.Fatalf("incorrect Aliyun findings: %+v", findings)
 	}
 	for _, s := range tr.List() {

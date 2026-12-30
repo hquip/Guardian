@@ -265,7 +265,13 @@ type cloudAliECS struct {
 	SecurityGroupIds   struct{ SecurityGroupId []string }
 	NetworkInterfaces  struct {
 		NetworkInterface []struct {
-			Type     string
+			Type, NetworkInterfaceId, VSwitchId, SecurityGroupId string
+			SecurityGroupIds                                     struct{ SecurityGroupId []string }
+			PrivateIpSets                                        struct {
+				PrivateIpSet []struct {
+					AssociatedPublicIp struct{ PublicIpAddress string }
+				}
+			}
 			Ipv6Sets struct {
 				Ipv6Set []struct{ Ipv6Address string }
 			}
@@ -300,13 +306,29 @@ func (c cloudLiveClient) aliNetwork() []EventLogItem {
 			w := cloudWorkload{id: i.InstanceId, vpc: i.VpcAttributes.VpcId, subnet: i.VpcAttributes.VSwitchId,
 				ipv4: len(i.PublicIpAddress.IpAddress) > 0 || i.EipAddress.IpAddress != "", groups: i.SecurityGroupIds.SecurityGroupId}
 			for _, eni := range i.NetworkInterfaces.NetworkInterface {
-				if eni.Type != "Primary" {
+				target := &w
+				if strings.EqualFold(eni.Type, "Secondary") {
+					target = &cloudWorkload{id: eni.NetworkInterfaceId, vpc: w.vpc, subnet: eni.VSwitchId, groups: eni.SecurityGroupIds.SecurityGroupId}
+					if len(target.groups) == 0 && eni.SecurityGroupId != "" {
+						target.groups = []string{eni.SecurityGroupId}
+					}
+					for _, ip := range eni.PrivateIpSets.PrivateIpSet {
+						target.ipv4 = target.ipv4 || ip.AssociatedPublicIp.PublicIpAddress != ""
+					}
+				} else if !strings.EqualFold(eni.Type, "Primary") {
 					continue
 				}
 				for _, address := range eni.Ipv6Sets.Ipv6Set {
 					if cloudPublicIPv6(address.Ipv6Address) {
-						w.ipv6 = c.aliPublicIPv6(address.Ipv6Address) || w.ipv6
+						target.ipv6 = c.aliPublicIPv6(address.Ipv6Address) || target.ipv6
 					}
+				}
+				if target != &w && (target.ipv4 || target.ipv6) {
+					if target.id == "" || target.subnet == "" || len(target.groups) == 0 {
+						c.scope.MissingDep("aliyun ecs "+i.InstanceId, "公网辅助网卡缺少标识、子网或安全组，暴露状态未核实")
+						continue
+					}
+					workloads = append(workloads, *target)
 				}
 			}
 			workloads = append(workloads, w)
