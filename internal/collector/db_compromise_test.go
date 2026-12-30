@@ -490,6 +490,30 @@ func TestMySQLRuntimeRequiresClientOnlyWhenAvailableOrServerDetected(t *testing.
 	dbAssertState(t, states, "mysql CLI: mysql.func", SourceMissingDep)
 }
 
+func TestDBSQLServerODBCUnavailable(t *testing.T) {
+	dbCLIStub(t, "sqlcmd", `message='Sqlcmd: Error: A network-related error occurred. Server is not found or not accessible.'
+if [ "$GUARDIAN_ODBC_STDERR" = 1 ]; then printf '%s\n' "$message" >&2; else printf '%s\n' "$message"; fi
+exit 1`)
+	for _, stream := range []string{"stdout", "stderr"} {
+		t.Run(stream, func(t *testing.T) {
+			if stream == "stderr" {
+				t.Setenv("GUARDIAN_ODBC_STDERR", "1")
+			} else {
+				t.Setenv("GUARDIAN_ODBC_STDERR", "0")
+			}
+			items, states := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlRuntime)
+			if len(items) != 0 || len(states) != 5 {
+				t.Fatalf("unexpected unavailable-instance result: %+v / %+v", items, states)
+			}
+			for _, state := range states {
+				if state.Status != SourceNotFound {
+					t.Errorf("connection failure misclassified: %+v", state)
+				}
+			}
+		})
+	}
+}
+
 func TestDBRuntimeCLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture clients use POSIX shell scripts")
@@ -521,6 +545,7 @@ esac`,
 esac`,
 		"sqlcmd": `case "$*" in
 *"sys.assemblies"*) printf 'A 6100 5800 UNSAFE\n' ;;
+*"msdb.dbo.sysjobsteps"*) printf '4a00 5300 43006d0064004500780065006300 -\n' ;;
 *) printf '1\n' ;;
 esac`,
 		"psql": `case "$*" in
@@ -742,11 +767,68 @@ func TestDBLibraryBoundaries(t *testing.T) {
 	dbAssertEvidence(t, items, windowsLib, "格式：PE", fmt.Sprintf("%x", sha256.Sum256(pe)))
 }
 
+func TestDBMSSQLAgentJobs(t *testing.T) {
+	jobRow := func(job, step, subsystem, command string) string {
+		encode := func(value string) string {
+			var hex strings.Builder
+			for _, unit := range utf16.Encode([]rune(value)) {
+				fmt.Fprintf(&hex, "%02x%02x", byte(unit), byte(unit>>8))
+			}
+			return hex.String()
+		}
+		if command == "" {
+			command = "-"
+		} else {
+			command = encode(command)
+		}
+		return strings.Join([]string{encode(job), encode(step), encode(subsystem), command}, " ") + "\n"
+	}
+	dbCLIStub(t, "sqlcmd", `case "$*" in
+*"SELECT TOP (33)"*"DATALENGTH(s.command) BETWEEN 2 AND 1024"*"msdb.dbo.sysjobs"*) printf '%s' "$GUARDIAN_JOB_ROWS" ;;
+*) exit 1 ;;
+esac`)
+	const source = "sqlcmd: SQL Agent Jobs"
+	for _, tc := range []struct {
+		name, rows, evidence string
+		want                 SourceState
+	}{
+		{"built-in", jobRow(mssqlPolicyJob, mssqlPolicyStep, "PowerShell",
+			"\r\n  "+strings.ReplaceAll(strings.ToUpper(mssqlPolicyCommand), "\n", "\r\n\t")+"\r\n"), "", SourceRead},
+		{"modified command", jobRow(mssqlPolicyJob, mssqlPolicyStep, "PowerShell", mssqlPolicyCommand+"; Write-Output "+dbFixtureSecret),
+			mssqlPolicyJob + " / " + mssqlPolicyStep + " (PowerShell)", SourceRead},
+		{"different step", jobRow(mssqlPolicyJob, "Custom step", "PowerShell", mssqlPolicyCommand),
+			mssqlPolicyJob + " / Custom step (PowerShell)", SourceRead},
+		{"different subsystem", jobRow(mssqlPolicyJob, mssqlPolicyStep, "CmdExec", mssqlPolicyCommand),
+			mssqlPolicyJob + " / " + mssqlPolicyStep + " (CmdExec)", SourceRead},
+		{"oversized command", jobRow(mssqlPolicyJob, mssqlPolicyStep, "PowerShell", ""),
+			mssqlPolicyJob + " / " + mssqlPolicyStep + " (PowerShell)", SourceRead},
+		{"custom job", jobRow("排查作业", "Test step", "CmdExec", ""), "排查作业 / Test step (CmdExec)", SourceRead},
+		{"empty", "", "", SourceRead},
+		{"malformed", "invalid\n", "", SourceNoPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GUARDIAN_JOB_ROWS", tc.rows)
+			items, states := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlJobs)
+			dbAssertState(t, states, source, tc.want)
+			if tc.evidence == "" {
+				if len(items) != 0 {
+					t.Fatalf("unexpected SQL Agent findings: %+v", items)
+				}
+				return
+			}
+			dbAssertEvidence(t, items, source, tc.evidence)
+			if len(items) != 1 || items[0].RiskScore != 60 {
+				t.Fatalf("unexpected SQL Agent finding: %+v", items)
+			}
+		})
+	}
+}
+
 func TestDBMSSQLCrossDatabaseAssemblies(t *testing.T) {
 	dbCLIStub(t, "sqlcmd", `case "$*" in
-*"sys.databases WHERE state = 0"*"QUOTENAME(@db)"*"permission_set IN (2,3)"*)
+*"sys.databases WHERE state = 0"*"QUOTENAME(@db)"*"permission_set IN (1,2,3)"*)
   if [ "$GUARDIAN_DB_EMPTY" = 1 ]; then exit 0; fi
-  printf 'A 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\n';;
+  printf 'A 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\nA 6400 5700 SAFE_ACCESS\nA 6400 5600 SAFE\n';;
 *) exit 1;;
 esac`)
 	const source = "sqlcmd: CLR Assemblies"
@@ -756,6 +838,17 @@ esac`)
 	dbAssertEvidence(t, items, source, "a.X (EXTERNAL_ACCESS)")
 	dbAssertEvidence(t, items, source, "c.Y (UNSAFE)")
 	dbAssertEvidence(t, items, source, "d.Z (UNSAFE_ACCESS)")
+	dbAssertEvidence(t, items, source, "d.W (SAFE_ACCESS)")
+	dbAssertEvidence(t, items, source, "d.V (SAFE)")
+	for _, item := range items {
+		score := 60
+		if strings.Contains(strings.Join(item.RiskReasons, " "), "(SAFE") {
+			score = 35
+		}
+		if item.RiskScore != score {
+			t.Errorf("unexpected CLR finding score: %+v", item)
+		}
+	}
 	t.Setenv("GUARDIAN_DB_EMPTY", "1")
 	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
 	dbAssertState(t, states, source, SourceRead)
@@ -983,6 +1076,12 @@ func TestDBPostgresHBALoopbackTrust(t *testing.T) {
 }
 
 func TestDBSQLServerClientPaths(t *testing.T) {
+	if got := mssqlAddress("windows"); got != "lpc:." {
+		t.Errorf("unexpected Windows SQL Server address: %s", got)
+	}
+	if got := mssqlAddress("linux"); got != "tcp:127.0.0.1" {
+		t.Errorf("unexpected Linux SQL Server address: %s", got)
+	}
 	if got := strings.Join(mssqlClients("linux"), " "); got != "sqlcmd /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd" {
 		t.Errorf("unexpected Linux search order: %s", got)
 	}

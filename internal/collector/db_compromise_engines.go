@@ -79,7 +79,6 @@ func (d *dbCheck) mssqlRuntime() {
 		{"xp_cmdshell", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'xp_' + 'cmdshell' AND value_in_use = 1", "实例启用了操作系统命令执行功能", 65},
 		{"CLR", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'clr ' + 'enabled' AND value_in_use = 1", "实例启用了用户 CLR 代码执行", 40},
 		{"OLE Automation", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'Ole Automation ' + 'Procedures' AND value_in_use = 1", "实例启用了 OLE 自动化过程", 50},
-		{"SQL Agent Jobs", "SELECT COUNT(*) FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps s ON s.job_id = j.job_id WHERE s.subsystem IN ('Cmd'+'Exec','Power'+'Shell','Active'+'Scripting') OR LOWER(s.command) LIKE '%xp_'+'cmdshell%' OR LOWER(s.command) LIKE '%sp_'+'oacreate%'", "作业步骤存在命令执行子系统或高风险过程调用", 60},
 	}
 	for _, q := range queries {
 		source := "sqlcmd: " + q.name
@@ -87,13 +86,21 @@ func (d *dbCheck) mssqlRuntime() {
 			d.countFinding(source, q.name, q.reason, q.score, output)
 		}
 	}
+	d.mssqlJobs()
 	d.mssqlAssemblies()
 }
 
 func (d *dbCheck) sqlcmd(source, sql string) (string, bool) {
-	args := []string{"-S", "tcp:127.0.0.1", "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-w", "2048",
+	args := []string{"-S", mssqlAddress(runtime.GOOS), "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-w", "4096",
 		"-Q", "SET NOCOUNT ON; " + sql}
 	return d.cli(source, mssqlClients(runtime.GOOS), args, []string{"SQLCMD"})
+}
+
+func mssqlAddress(goos string) string {
+	if goos == "windows" {
+		return "lpc:."
+	}
+	return "tcp:127.0.0.1"
 }
 
 func mssqlClients(goos string) []string {
@@ -101,6 +108,54 @@ func mssqlClients(goos string) []string {
 		return []string{"sqlcmd"}
 	}
 	return []string{"sqlcmd", "/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd"}
+}
+
+const mssqlPolicyJob = "syspolicy_purge_history"
+const mssqlPolicyStep = "Erase Phantom System Health Records."
+const mssqlPolicyCommand = `if ('$(ESCAPE_SQUOTE(INST))' -eq 'MSSQLSERVER') {$a = '\DEFAULT'} ELSE {$a = ''};
+(Get-Item SQLSERVER:\SQLPolicy\$(ESCAPE_NONE(SRVR))$a).EraseSystemHealthPhantomRecords()`
+
+func (d *dbCheck) mssqlJobs() {
+	const source = "sqlcmd: SQL Agent Jobs"
+	sql := fmt.Sprintf(`
+SELECT TOP (%d) CONVERT(varchar(512), CONVERT(varbinary(256), j.name), 2)
+    + ' ' + CONVERT(varchar(512), CONVERT(varbinary(256), s.step_name), 2)
+    + ' ' + CONVERT(varchar(160), CONVERT(varbinary(80), CONVERT(nvarchar(40), s.subsystem)), 2)
+    + ' ' + CASE WHEN j.name = '%s' AND s.step_name = '%s'
+        AND s.subsystem = 'Power'+'Shell' AND DATALENGTH(s.command) BETWEEN 2 AND 1024
+        THEN CONVERT(varchar(2048), CONVERT(varbinary(1024), s.command), 2) ELSE '-' END
+FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps s ON s.job_id = j.job_id
+WHERE s.subsystem IN ('Cmd'+'Exec','Power'+'Shell','Active'+'Scripting')
+    OR LOWER(s.command) LIKE '%%xp_'+'cmdshell%%' OR LOWER(s.command) LIKE '%%sp_'+'oacreate%%'
+ORDER BY j.name, j.job_id, s.step_id;`, dbInventoryLimit+1, mssqlPolicyJob, mssqlPolicyStep)
+	output, ok := d.sqlcmd(source, sql)
+	if !ok {
+		return
+	}
+	d.inventory(source, output, dbInventoryLimit, func(row string) bool {
+		fields := strings.Fields(row)
+		if len(fields) != 4 {
+			return false
+		}
+		job, jobOK := dbUTF16HexText(fields[0])
+		step, stepOK := dbUTF16HexText(fields[1])
+		subsystem, subsystemOK := dbUTF16HexText(fields[2])
+		if !jobOK || !stepOK || !subsystemOK {
+			return false
+		}
+		if fields[3] != "-" {
+			command, ok := dbUTF16HexText(fields[3])
+			if !ok {
+				return false
+			}
+			if job == mssqlPolicyJob && step == mssqlPolicyStep && strings.EqualFold(subsystem, "PowerShell") &&
+				strings.EqualFold(strings.Join(strings.Fields(command), " "), strings.Join(strings.Fields(mssqlPolicyCommand), " ")) {
+				return true
+			}
+		}
+		d.finding(source, "SQL Agent Jobs", dbDisplay(job)+" / "+dbDisplay(step)+" ("+dbDisplay(subsystem)+")", 60)
+		return true
+	})
 }
 
 func (d *dbCheck) mssqlAssemblies() {
@@ -116,7 +171,7 @@ BEGIN
         SET @sql = N'SELECT TOP (@remaining) ''A '' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2)
                + '' '' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + '' '' + permission_set_desc
             FROM ' + QUOTENAME(@db) +
-            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (2,3) ORDER BY name;
+            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (1,2,3) ORDER BY name;
             SET @read = @@ROWCOUNT;';
         EXEC sys.sp_executesql @sql, N'@db sysname, @remaining int, @read int OUTPUT', @db, @remaining, @read OUTPUT;
         SET @remaining = @remaining - @read;
@@ -145,7 +200,16 @@ DEALLOCATE databases;`
 	}
 	d.inventory(source, strings.Join(rows, "\n"), dbInventoryLimit, func(row string) bool {
 		fields := strings.Fields(row)
-		if len(fields) != 4 || fields[0] != "A" || (fields[3] != "EXTERNAL_ACCESS" && fields[3] != "UNSAFE_ACCESS" && fields[3] != "UNSAFE") {
+		if len(fields) != 4 || fields[0] != "A" {
+			return false
+		}
+		var score int
+		switch fields[3] {
+		case "SAFE_ACCESS", "SAFE":
+			score = 35
+		case "EXTERNAL_ACCESS", "UNSAFE_ACCESS", "UNSAFE":
+			score = 60
+		default:
 			return false
 		}
 		db, dbOK := dbUTF16HexText(fields[1])
@@ -153,7 +217,7 @@ DEALLOCATE databases;`
 		if !dbOK || !assemblyOK {
 			return false
 		}
-		d.finding(source, "CLR Assemblies", dbDisplay(db)+"."+dbDisplay(assembly)+" ("+fields[3]+")", 60)
+		d.finding(source, "CLR Assemblies", dbDisplay(db)+"."+dbDisplay(assembly)+" ("+fields[3]+")", score)
 		return true
 	})
 }
