@@ -37,6 +37,7 @@ var winExtLogQueries = []struct {
 	{winExtLSM, winExtIDFilters(21, 22, 23, 24, 25)},
 	{winExtRCM, winExtIDFilters(1149)},
 	{winExtRDP, winExtIDFilters(1024)},
+	{winExtWinRM, winExtIDFilters(6, 91, 169)},
 	{winExtSysmon, winExtIDFilters(1, 3, 7, 8, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22)},
 	{winExtDefender, winExtIDFilters(1116, 1117, 5001, 5007)},
 	{winExtTasks, winExtIDFilters(106, 140, 200)},

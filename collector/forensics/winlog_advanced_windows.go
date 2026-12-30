@@ -183,8 +183,10 @@ func wlDetectExplicitCred(evts []rawWinEvent, host string) []model.EventLogItem 
 			continue
 		}
 		seen[key] = true
-		out = append(out, wlItem(e, "跨主机显式凭据", 60,
-			"跨主机显式凭据登录：以 "+tgt+" 连 "+server+"（发起者 "+subj+"，T1021 横向移动）"))
+		it := wlItem(e, "跨主机显式凭据", 60,
+			"跨主机显式凭据登录：以 "+tgt+" 连 "+server+"（发起者 "+subj+"，T1021 横向移动）")
+		it.Detail = winEventDetail(it.Detail, "目标主机", server, "目标账号", tgt, "发起者", subj)
+		out = append(out, it)
 		if len(out) >= 40 {
 			break
 		}
@@ -315,7 +317,16 @@ func wlDetectAdminShare(evts []rawWinEvent) []model.EventLogItem {
 			desc += " 来自 " + ip
 		}
 		desc += "（T1021.002 横向移动）"
-		out = append(out, wlItem(e, "管理共享访问", score, desc))
+		it := wlItem(e, "管理共享访问", score, desc)
+		source := ""
+		if addr := shared.CorrelationIP(ip); addr.IsValid() {
+			source = addr.String()
+		}
+		if tgt != "" {
+			it.Detail = winEventDetail(it.Detail, "相对目标", tgt)
+		}
+		it.Detail = winEventDetail(it.Detail, "来源IP", source, "共享", share, "登录账号", wlData(e, "SubjectUserName"))
+		out = append(out, it)
 		if len(out) >= 40 {
 			break
 		}
