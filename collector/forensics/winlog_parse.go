@@ -90,7 +90,10 @@ func ScoreOfflineWindowsEvents(events []WindowsLogEvent, computer string) []mode
 		}
 	}
 	out, candidates, _ := scoreWinEvents(core, strings.ToUpper(strings.TrimSpace(computer)))
-	return finalizeWinEvents(append(out, scoreWinExtEvents(extended)...), candidates, core)
+	out = finalizeWinEvents(append(out, scoreWinExtEvents(extended)...), candidates, nil)
+	return slices.DeleteFunc(out, func(e model.EventLogItem) bool {
+		return e.RiskLevel == model.RiskInfo && e.WindowsEvidence != nil
+	})
 }
 
 func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []model.EventLogItem, scriptBlockCount int) {

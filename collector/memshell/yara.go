@@ -63,7 +63,7 @@ func IsSimplifiedRuleText(text string) bool {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		return strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && len(parseRules(text)) != 0
+		return strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && len(ParseRules(text)) != 0
 	}
 	return false
 }

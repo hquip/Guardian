@@ -5,7 +5,12 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
+
+func CollectEventLogsObserved(days int, _ rules.SigmaObserver) []model.EventLogItem {
+	return CollectEventLogs(days)
+}
 
 func CollectEventLogs(days int) []model.EventLogItem {
 	src := shared.SourceFor(model.DimLogAudit, shared.PartSysLog)
