@@ -2,6 +2,9 @@ package collector
 
 import (
 	"bytes"
+	"fmt"
+	"sort"
+	"strings"
 	"sync/atomic"
 )
 
@@ -60,12 +63,22 @@ var memShellSigs = []memShellSig{
 	{[]byte("expressmemshell"), "Node/Express 内存马"},
 }
 
+// memScanDiag 描述一次进程内存扫描的实际读取状态，用于避免把「无权限读内存」误报为「已扫描无特征」。
+type memScanDiag struct {
+	status SourceState
+	detail string
+	bytes  int64
+}
+
 // searchMemShellSigs 在一段进程内存里大小写不敏感匹配内存马签名，返回命中标签（去重由调用方做）。
 func searchMemShellSigs(buf []byte) []string {
 	if len(buf) == 0 {
 		return nil
 	}
-	low := bytes.ToLower(buf)
+	return memShellFamilyHits(bytes.ToLower(buf))
+}
+
+func memShellFamilyHits(low []byte) []string {
 	var out []string
 	for _, s := range memShellSigs {
 		if bytes.Contains(low, s.pat) {
@@ -73,4 +86,67 @@ func searchMemShellSigs(buf []byte) []string {
 		}
 	}
 	return out
+}
+
+func memReadOpenError(err error) memScanDiag {
+	if state, ok := ClassifyFileErr(err); ok {
+		return memScanDiag{status: state, detail: err.Error()}
+	}
+	return memScanDiag{status: SourceNoPermission, detail: "无法打开进程内存: " + err.Error()}
+}
+
+func memReadResult(scanned, maxScan int64, cappedRegions int, regionLimit bool, readErr error) memScanDiag {
+	status := SourceRead
+	details := []string{fmt.Sprintf("已读 %d 字节", scanned)}
+	if scanned >= maxScan {
+		status = SourceHitLimit
+		details = append(details, "达到单进程内存扫描上限（可用 -mem-limit 调大）")
+	}
+	if cappedRegions > 0 {
+		status = SourceHitLimit
+		details = append(details, fmt.Sprintf("有 %d 个内存区超过单区 128MB 上限，尾部未扫描", cappedRegions))
+	}
+	if regionLimit {
+		status = SourceHitLimit
+		details = append(details, "达到内存区遍历上限")
+	}
+	if scanned == 0 || readErr != nil {
+		if status != SourceHitLimit {
+			status = SourceNoPermission
+			if state, ok := ClassifyFileErr(readErr); scanned == 0 && ok {
+				status = state
+			}
+		}
+		if readErr != nil {
+			details = append(details, "无法完整读取进程内存: "+readErr.Error())
+		} else {
+			details = append(details, "未读取到可扫描的内存")
+		}
+	}
+	return memScanDiag{status: status, detail: strings.Join(details, "；"), bytes: scanned}
+}
+
+func scanMemShell(pid int32, rt memRuntime) (families, heuristics []string, dyn int, coverage memScanDiag) {
+	family, heuristic := map[string]bool{}, map[string]bool{}
+	coverage = forProcMemChunks(pid, func(buf []byte, private bool) {
+		low := bytes.ToLower(buf)
+		for _, lbl := range memShellFamilyHits(low) {
+			family[lbl] = true
+		}
+		for _, lbl := range runtimeMemoryHits(rt, low) {
+			heuristic[lbl] = true
+		}
+		if private {
+			dyn += bytes.Count(buf, cafeMagic)
+		}
+	})
+	for hit := range family {
+		families = append(families, hit)
+	}
+	for hit := range heuristic {
+		heuristics = append(heuristics, hit)
+	}
+	sort.Strings(families)
+	sort.Strings(heuristics)
+	return
 }

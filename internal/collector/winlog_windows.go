@@ -3,8 +3,8 @@
 package collector
 
 import (
-	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -48,17 +48,18 @@ type rawWinEvent struct {
 // CollectEventLogs 审计 Windows 事件日志，提取攻击者高相关的关键事件并评分。
 // 读取安全日志通常需要管理员权限；无权限时静默返回已能读到的部分（或空）。
 func CollectEventLogs(days int) []EventLogItem {
-	raw := runWinEventQuery(days)
-	if len(raw) == 0 {
-		return []EventLogItem{}
-	}
+	return collectEventLogs(runWinEventQuery(days), func() []EventLogItem {
+		return CollectExtendedWinEventLogs(days)
+	}, CollectUSBHistory, CollectRecycleBin, psLoggingNotice)
+}
 
+func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func() []EventLogItem, loggingNotice func(int) (EventLogItem, bool)) []EventLogItem {
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
 		byID[e.ID] = append(byID[e.ID], e)
 	}
 
-	var out []EventLogItem
+	out := []EventLogItem{}
 
 	// 普通关键事件：按 ID 映射评分，每类最多保留 40 条（Get-WinEvent 已按时间倒序）。
 	for id, meta := range winEventMeta {
@@ -75,13 +76,26 @@ func CollectEventLogs(days int) []EventLogItem {
 				Detail:   cleanWinMsg(e.Msg),
 			}
 			var r riskAccumulator
-			r.add(meta.score, meta.reason)
+			score, reason := meta.score, meta.reason
+			switch id {
+			case 4720:
+				if wlLocalSystem(e) {
+					score, reason = 35, "本地 SYSTEM 创建了用户账户（4720），需核实是否为部署或维护"
+				}
+			case 4728, 4756:
+				if !wlAdminGroupSID(wlData(e, "TargetSid")) && !wlAdminGroupRE.MatchString(wlData(e, "TargetUserName")) {
+					score, reason = 35, "用户加入安全组，未发现已知特权组标识"
+					item.Category = "加入安全组"
+				}
+			}
+			r.add(score, reason)
 			item.RiskLevel, item.RiskScore, item.RiskReasons = r.result()
 			out = append(out, item)
 		}
 	}
 
 	// 4625 登录失败：聚合为一条，按次数判定爆破强度。
+	var logonCandidates []EventLogItem
 	if fails := byID[4625]; len(fails) > 0 {
 		cnt := len(fails)
 		var r riskAccumulator
@@ -107,18 +121,34 @@ func CollectEventLogs(days int) []EventLogItem {
 		byIP := map[string]int{}
 		byAcct := map[string]int{}
 		lastSeen := map[string]string{}
+		lastAcct := map[string]string{}
+		ipFailures := map[string][]time.Time{}
+		accountFailures := map[string][]time.Time{}
 		for _, e := range fails {
+			at := winLogonTime(e.Time)
 			if ip := strings.TrimSpace(e.Data["IpAddress"]); ip != "" && ip != "-" {
 				byIP[ip]++
+				if !at.IsZero() {
+					ipFailures[ip] = append(ipFailures[ip], at)
+				}
 				if lastSeen[ip] == "" {
 					lastSeen[ip] = e.Time
 				}
 			}
 			if acct := strings.TrimSpace(e.Data["TargetUserName"]); acct != "" && acct != "-" {
+				acct = strings.ToLower(acct)
 				byAcct[acct]++
+				if !at.IsZero() {
+					accountFailures[acct] = append(accountFailures[acct], at)
+				}
+				if lastAcct[acct] == "" {
+					lastAcct[acct] = e.Time
+				}
 			}
 		}
 		for _, kv := range topNCounts(byIP, 10) {
+			times := ipFailures[kv.k]
+			sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
 			score := 30
 			if kv.n >= 20 {
 				score = 75
@@ -126,25 +156,49 @@ func CollectEventLogs(days int) []EventLogItem {
 				score = 50
 			}
 			it := EventLogItem{Time: lastSeen[kv.k], Channel: "Security", EventID: 4625, Category: "爆破来源 IP",
-				Detail: fmt.Sprintf("来源 %s 共 %d 次登录失败", kv.k, kv.n)}
+				Detail: winLogonDetail("", kv.k, fmt.Sprintf("来源 %s 共 %d 次登录失败", kv.k, kv.n)), winFailures: times}
 			var rr riskAccumulator
 			rr.add(score, fmt.Sprintf("疑似爆破源 %s：%d 次失败登录", kv.k, kv.n))
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
 			out = append(out, it)
 		}
 		for _, kv := range topNCounts(byAcct, 10) {
+			times := accountFailures[kv.k]
+			sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
 			score := 25
 			if kv.n >= 20 {
 				score = 55
 			} else if kv.n >= 5 {
 				score = 40
 			}
-			it := EventLogItem{Time: fails[0].Time, Channel: "Security", EventID: 4625, Category: "被爆破账号",
-				Detail: fmt.Sprintf("账号 %s 被尝试 %d 次", kv.k, kv.n)}
+			it := EventLogItem{Time: lastAcct[kv.k], Channel: "Security", EventID: 4625, Category: "被爆破账号",
+				Detail: winLogonDetail(kv.k, "", fmt.Sprintf("账号 %s 被尝试 %d 次", kv.k, kv.n)), winFailures: times}
 			var rr riskAccumulator
 			rr.add(score, fmt.Sprintf("账号 %s 遭 %d 次口令尝试", kv.k, kv.n))
 			it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
 			out = append(out, it)
+		}
+		for _, e := range byID[4624] {
+			acct, ip := wlData(e, "TargetUserName"), wlData(e, "IpAddress")
+			if wlMachineAcct(acct) {
+				continue
+			}
+			addr, err := netip.ParseAddr(ip)
+			if err != nil || addr.IsLoopback() || addr.IsUnspecified() || byIP[ip] == 0 && byAcct[strings.ToLower(acct)] == 0 {
+				continue
+			}
+			var category string
+			switch wlData(e, "LogonType") {
+			case "3":
+				category = "网络登录成功"
+			case "10":
+				category = "RDP 远程登录"
+			default:
+				continue
+			}
+			it := wlItem(e, category, 0, "与失败登录共享来源或账户的登录样本（4624）")
+			it.Detail = winLogonDetail(acct, ip, it.Detail)
+			logonCandidates = append(logonCandidates, it)
 		}
 	}
 
@@ -169,6 +223,7 @@ func CollectEventLogs(days int) []EventLogItem {
 	// 入口命令往往干净得像正常运维（powershell -File update.ps1），恶意逻辑全在脚本体内。
 	out = append(out, wlDetectScriptBlock(byID[psEventScriptBlock])...)
 
+	out = append(out, extended()...)
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
@@ -176,19 +231,20 @@ func CollectEventLogs(days int) []EventLogItem {
 		return out[i].Time > out[j].Time
 	})
 	out = applyEventLogCap(out, eventLogMaxWindows)
+	out = append(out, relatedWindowsLogons(out, logonCandidates)...)
 	// 注册表取证产物在上面的条数上限之外追加。
 	// 这类证据条目数量有限（不像事件日志能有几万条），混进去参与排序截断会被
 	// 爆破日志之类的高分噪声挤掉——而「U 盘在事发时间点插过」恰恰是量最小、
 	// 又最难替代的那种证据：它是数据外带的唯一物证，设备拔走后别处都查不到。
-	out = append(out, CollectUSBHistory()...)
+	out = append(out, usbHistory()...)
 	// 回收站删除记录同理：条目数天然很少（只报命中判定的那几条），混进上面的排序
 	// 会被爆破日志整批挤掉——而「哪个账号在事发时段删掉了哪个工具」是收尾动作的
 	// 物证，$R 内容还在时甚至能把文件原样取回，这在别处补不回来。
-	out = append(out, CollectRecycleBin()...)
+	out = append(out, recycleBin()...)
 	// 脚本块日志未开启的声明同样放在截断之外，理由是同一条：它只有 30 分，
 	// 在一台正被爆破的机器上必然被挤掉——而「这个维度查不到东西是因为日志没开」
 	// 恰恰是使用者最需要先知道的一句话，晚一步看到就已经按「没有可疑脚本」定案了。
-	if n, ok := psLoggingNotice(len(byID[psEventScriptBlock])); ok {
+	if n, ok := loggingNotice(len(byID[psEventScriptBlock])); ok {
 		out = append(out, n)
 	}
 	return out
@@ -196,7 +252,7 @@ func CollectEventLogs(days int) []EventLogItem {
 
 // runWinEventQuery 调用 PowerShell Get-WinEvent 拉取关键事件。
 // 除渲染消息外，还从事件 XML 提取 EventData 命名字段（data），供语言无关的高级检测使用：
-//   - 高量、模板稳定的 4624 用位置化 Properties 快速过滤 LogonType=10（免逐条 XML 开销）；
+//   - 高量、模板稳定的 4624 用位置化 Properties 快速过滤网络/RDP 登录（免逐条 XML 开销）；
 //   - 其余高级事件（4662/4663/5145/5136/4738… 多需高级审计策略，通常事件量很少）走 XML 命名字段。
 func runWinEventQuery(days int) []rawWinEvent {
 	// fallback 传 0：事件日志默认不按时间限制，改用「最近 N 条」控制量。命令行 -days
@@ -209,7 +265,7 @@ func runWinEventQuery(days int) []rawWinEvent {
 	// 4104（脚本块日志）单独一套查询函数：它不在 Security/System 通道，且正文可能几十 KB，
 	// 必须在 PowerShell 侧截断——否则一次扫描回传的 JSON 能到几十 MB。
 	// _len 带回截断前的真实长度，让判定侧能如实声明「只看了前 N 字符」而不是假装看了全文。
-	psFns := fmt.Sprintf(`function _qps($lvl,$max){ $ht=@{LogName='%s'; Id=4104; Level=$lvl}; if($gstart){ $ht['StartTime']=$gstart }; return Get-WinEvent -FilterHashtable $ht -MaxEvents $max }
+	psFns := fmt.Sprintf(`function _qps($lvl,$max){ _query @{LogName='%s'; Id=4104; Level=$lvl} $max }
 function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Length; if($t.Length -gt %d){ $d['%s']=$t.Substring(0,%d) }; $d['%s']=$lv; _emit $e $d }
 `, psOperationalChannel, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel)
 
@@ -221,12 +277,40 @@ function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Le
 		psLevelWarning, psMaxWarningEvents, psLevelWarning,
 		psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
 
-	body := gstart + `$ErrorActionPreference='SilentlyContinue'
+	body := gstart + `
 $out = New-Object System.Collections.ArrayList
+$coverage=@{}
 function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.Event.EventData.Data){ if($n.Name){ $d[[string]$n.Name]=[string]$n.'#text' } } }catch{}; return $d }
-function _emit($e,$d){ $m=''; if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) }; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d }) }
-function _q($log,$ids,$max){ $ht=@{LogName=$log; Id=$ids}; if($gstart){ $ht['StartTime']=$gstart }; return Get-WinEvent -FilterHashtable $ht -MaxEvents $max }
-` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{ _emit $_ @{} }
+function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d }) }
+function _query($filter,$max){
+    $name=$filter.LogName
+    if(-not $coverage.ContainsKey($name)){
+        $coverage[$name]=@{State='absent';Detail='没有匹配事件';Count=0;Rank=0}
+    }
+    $c=$coverage[$name]
+    if($gstart){ $filter['StartTime']=$gstart }
+    $n=0
+    try {
+        Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop | ForEach-Object {
+            $n++
+            if($n -le $max){ $_ }
+        }
+        if($n -gt 0 -and $c.Rank -lt 1){ $c.State='read'; $c.Detail=''; $c.Rank=1 }
+        if($n -gt $max -and $c.Rank -lt 2){ $c.State='incomplete'; $c.Detail="单个查询超过 $max 条"; $c.Rank=2 }
+    } catch {
+        $state=SourceError $_
+        $rank=2
+        if($state -eq 'denied' -or $state -eq 'dep'){ $rank=3 }
+        if($state -eq 'absent'){ $rank=0 }
+        if($state -ne 'read' -and $rank -ge $c.Rank){
+            $c.State=$state; $c.Detail=$_.FullyQualifiedErrorId; $c.Rank=$rank
+        }
+    } finally { $c.Count += [Math]::Min($n,$max) }
+}
+function _q($log,$ids,$max){ _query @{LogName=$log; Id=$ids} $max }
+` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{
+    if($_.Id -in @(4720,4728,4756)){ _emit $_ (_nd $_) } else { _emit $_ @{} }
+}
 _q 'Security' @(4732) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4738,4742) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4648) 400 | %{ _emit $_ (_nd $_) }
@@ -236,24 +320,21 @@ _q 'Security' @(4663,4656) 400 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5145,5140) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4765,4766) 200 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5136) 400 | %{ _emit $_ (_nd $_) }
-_q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 8 -and ([string]$_.Properties[8].Value) -eq '10' } | %{ $ip=''; if($_.Properties.Count -gt 18){ $ip=[string]$_.Properties[18].Value }; $tu=''; if($_.Properties.Count -gt 5){ $tu=[string]$_.Properties[5].Value }; _emit $_ @{ LogonType='10'; TargetUserName=$tu; IpAddress=$ip } }
+_q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 18 -and ([string]$_.Properties[8].Value) -in '3','10' } | %{ $lt=[string]$_.Properties[8].Value; $ip=[string]$_.Properties[18].Value; $tu=[string]$_.Properties[5].Value; _emit $_ @{ LogonType=$lt; TargetUserName=$tu; IpAddress=$ip } }
 _q 'Security' @(4625) 1500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4688) 500 | %{ _emit $_ (_nd $_) }
 _q 'System' @(7045,104) 300 | %{ _emit $_ (_nd $_) }
-$json = ConvertTo-Json -InputObject @($out) -Compress -Depth 5`
-
-	data := psRunJSON(body, 120*time.Second)
-	if len(data) == 0 {
-		return nil
-	}
-	text := string(data)
-	if strings.HasPrefix(text, "{") { // 单条事件时 ConvertTo-Json 不会包成数组
-		text = "[" + text + "]"
-	}
+$results=@(foreach($name in $coverage.Keys){
+    $c=$coverage[$name]
+    [pscustomobject]@{Source=$name;State=$c.State;Detail=$c.Detail;Count=$c.Count;Rows=@($out.ToArray() | Where-Object { $_.Channel -eq $name })}
+})
+$json = ConvertTo-Json -InputObject $results -Compress -Depth 6`
 
 	var events []rawWinEvent
-	if err := json.Unmarshal([]byte(text), &events); err != nil {
-		return nil
+	scope := SourceFor(DimLogAudit, "Windows 事件日志")
+	for _, result := range readWinExtSources[rawWinEvent](scope, []string{"Security", "System", psOperationalChannel}, body, 120*time.Second) {
+		recordWinExtSource(scope, result)
+		events = append(events, result.Rows...)
 	}
 	return events
 }
@@ -286,4 +367,22 @@ func cleanWinMsg(s string) string {
 	s = strings.ReplaceAll(s, "\n", " | ")
 	s = strings.ReplaceAll(s, "\r", " | ")
 	return strings.TrimSpace(s)
+}
+
+func winLogonDetail(account, ip, detail string) string {
+	account = strings.Map(func(r rune) rune {
+		if r == '；' || r < ' ' {
+			return -1
+		}
+		return r
+	}, account)
+	if account == "-" {
+		account = ""
+	}
+	addr, err := netip.ParseAddr(ip)
+	ip = ""
+	if err == nil {
+		ip = addr.Unmap().String()
+	}
+	return "登录账号=" + account + "；来源IP=" + ip + "；" + detail
 }

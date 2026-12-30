@@ -46,10 +46,7 @@ func YaraScanDir(root string) []RuleHitItem {
 		}
 		low := strings.ToLower(string(content))
 		for _, r := range rules {
-			if !ruleAppliesToExt(r, ext) {
-				continue
-			}
-			if h, what := matchRule(content, low, r); h >= r.Threshold {
+			if h, what := matchDiskRule(content, low, ext, r); h >= r.Threshold {
 				seen[path] = true
 				fam := ""
 				if r.Family != "" {

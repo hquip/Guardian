@@ -26,20 +26,19 @@ type winAccts struct {
 // CollectAccounts 枚举 Windows 本地账号并做安全评分：来宾启用、隐藏账号($结尾)、
 // 非内置账号属于 Administrators、无需密码（可空口令）等。
 func CollectAccounts() []AccountItem {
+	src := SourceFor(DimAccounts, "账号")
 	body := `$ErrorActionPreference='SilentlyContinue'
 $admins=@(Get-LocalGroupMember -Group 'Administrators' | ForEach-Object { ($_.Name -split '\\')[-1] })
-$users=Get-LocalUser | ForEach-Object { [pscustomobject]@{ name=$_.Name; enabled=[bool]$_.Enabled; sid=$_.SID.Value; pwReq=[bool]$_.PasswordRequired; desc=$_.Description } }
+$users=Get-LocalUser -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ name=$_.Name; enabled=[bool]$_.Enabled; sid=$_.SID.Value; pwReq=[bool]$_.PasswordRequired; desc=$_.Description } }
 $json=ConvertTo-Json -InputObject @{ users=@($users); admins=@($admins) } -Compress -Depth 4`
 
 	data := psRunJSON(body, 30*time.Second)
-	if len(data) == 0 {
-		return []AccountItem{}
-	}
-
 	var parsed winAccts
-	if json.Unmarshal(data, &parsed) != nil {
+	if json.Unmarshal(data, &parsed) != nil || parsed.Users == nil {
+		src.HitLimit("Get-LocalUser", 0, "未取得有效的本地账号清单")
 		return []AccountItem{}
 	}
+	src.Read("Get-LocalUser", len(parsed.Users), "")
 	adminSet := map[string]bool{}
 	for _, a := range parsed.Admins {
 		adminSet[strings.ToLower(strings.TrimSpace(a))] = true

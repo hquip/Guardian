@@ -4,6 +4,8 @@ package collector
 
 import (
 	"fmt"
+	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -13,6 +15,7 @@ import (
 const (
 	memCommit            = 0x1000
 	memPrivate           = 0x20000
+	memImage             = 0x1000000
 	pageExecute          = 0x10
 	pageExecuteRead      = 0x20
 	pageExecuteReadWrite = 0x40
@@ -36,8 +39,11 @@ type memoryBasicInformation struct {
 }
 
 var (
-	modKernel32        = windows.NewLazySystemDLL("kernel32.dll")
-	procVirtualQueryEx = modKernel32.NewProc("VirtualQueryEx")
+	modKernel32           = windows.NewLazySystemDLL("kernel32.dll")
+	procVirtualQueryEx    = modKernel32.NewProc("VirtualQueryEx")
+	memPSAPI              = windows.NewLazySystemDLL("psapi.dll")
+	procMappedFileName    = memPSAPI.NewProc("GetMappedFileNameW")
+	procInspectWorkingSet = memPSAPI.NewProc("QueryWorkingSetEx")
 )
 
 // scanMemAnomaly 用 VirtualQueryEx 遍历进程私有可执行内存区，并读取其首字节判定是否为
@@ -56,6 +62,14 @@ func scanMemAnomaly(pid int32) ([]string, int) {
 	var mbi memoryBasicInformation
 	var addr uintptr
 	peCount := 0
+	images := map[uintptr]*ModuleStompHit{}
+	var imageOrder []*ModuleStompHit
+	var mappedPath [1024]uint16
+	checkImages := procMappedFileName.Find() == nil
+	checkPrivate := checkImages && procInspectWorkingSet.Find() == nil
+	pageSize := uintptr(os.Getpagesize())
+	pageBudget := 4096
+	jit := false
 	for i := 0; i < 200000; i++ {
 		ret, _, _ := procVirtualQueryEx.Call(uintptr(h), addr, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
 		if ret == 0 || mbi.RegionSize == 0 {
@@ -75,17 +89,85 @@ func scanMemAnomaly(pid int32) ([]string, int) {
 			isPrivatePEImage(h, mbi.BaseAddress, mbi.RegionSize) {
 			peCount++
 		}
-		next := addr + mbi.RegionSize
+		prot := mbi.Protect & 0xff
+		if checkImages && mbi.State == memCommit && mbi.Type == memImage && mbi.Protect&0x100 == 0 &&
+			(prot == pageExecute || prot == pageExecuteRead || prot == pageExecuteReadWrite) {
+			img, seen := images[mbi.AllocationBase]
+			if !seen && len(images) < 2048 {
+				n, _, _ := procMappedFileName.Call(uintptr(h), mbi.BaseAddress,
+					uintptr(unsafe.Pointer(&mappedPath[0])), uintptr(len(mappedPath)))
+				if n > 0 && n < uintptr(len(mappedPath)) {
+					path := windows.UTF16ToString(mappedPath[:n])
+					switch strings.ToLower(winBase(path)) {
+					case "clr.dll", "coreclr.dll", "mscorwks.dll", "jvm.dll", "jsc.dll", "chakra.dll", "jscript9.dll",
+						"chrome.dll", "msedge.dll", "libcef.dll", "xul.dll", "mozjs.dll", "node.dll":
+						jit = true
+					}
+					if winSuffix(path) == ".dll" {
+						img = &ModuleStompHit{ModulePath: path, BaseAddr: uint64(mbi.AllocationBase)}
+						imageOrder = append(imageOrder, img)
+					}
+				}
+				images[mbi.AllocationBase] = img
+			}
+			if img != nil {
+				if prot == pageExecuteReadWrite {
+					img.Reason = "MEM_IMAGE 映射 DLL 存在 RWX 执行区"
+				} else if checkPrivate && !jit && pageBudget > 0 && img.TotalExecPages < 64 {
+					sample := min(pageBudget, 64-img.TotalExecPages)
+					private, valid, scanned := countPrivateImagePages(h, mbi.BaseAddress, mbi.RegionSize, pageSize, sample)
+					img.PrivateExecPages += private
+					img.TotalExecPages += valid
+					pageBudget -= scanned
+				}
+			}
+		}
+		next := mbi.BaseAddress + mbi.RegionSize
 		if next <= addr {
 			break
 		}
 		addr = next
 	}
 
-	if peCount > 0 {
-		return []string{fmt.Sprintf("私有 RWX 内存中发现 PE 镜像(%d 处)：反射注入/shellcode 落地的典型特征", peCount)}, 65
+	var hits []ModuleStompHit
+	for _, img := range imageOrder {
+		if img.Reason != "" || !jit && img.PrivateExecPages >= 8 {
+			hits = append(hits, *img)
+		}
 	}
-	return nil, 0
+	reasons, score := AnalyzeModuleStomping(hits)
+	if peCount > 0 {
+		reasons = append(reasons, fmt.Sprintf("私有 RWX 内存中发现 PE 镜像(%d 处)：反射注入/shellcode 落地的典型特征", peCount))
+		score = max(score, 65)
+	}
+	return reasons, score
+}
+
+func countPrivateImagePages(h windows.Handle, base, length, pageSize uintptr, limit int) (private, valid, scanned int) {
+	type wsInfo struct{ addr, flags uintptr }
+	var buf [64]wsInfo
+	pages := length / pageSize
+	count := min(uintptr(limit), pages, uintptr(len(buf)))
+	if count == 0 {
+		return 0, 0, 0
+	}
+	step := max(uintptr(1), pages/count)
+	for i := uintptr(0); i < count; i++ {
+		buf[i].addr = base + i*step*pageSize
+	}
+	ok, _, _ := procInspectWorkingSet.Call(uintptr(h), uintptr(unsafe.Pointer(&buf[0])), count*unsafe.Sizeof(buf[0]))
+	if ok == 0 {
+		return 0, 0, int(count)
+	}
+	for _, page := range buf[:count] {
+		if page.flags&1 != 0 { // PSAPI_WORKING_SET_EX_BLOCK.Valid
+			valid++
+			if page.flags&(1<<15) == 0 { // Shared is clear on private COW pages.
+				private++
+			}
+		}
+	}
+	return private, valid, int(count)
 }
 
 // isPrivatePEImage 校验私有可执行内存起始处是否为「真正的 PE 镜像」。

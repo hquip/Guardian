@@ -1,0 +1,404 @@
+package collector
+
+import (
+	"archive/zip"
+	"encoding/xml"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const partMiddlewareAudit = "中间件配置与模块审计"
+
+// CollectMiddlewareAudit 检查中间件加载项及高风险配置。
+func CollectMiddlewareAudit() []PersistenceItem {
+	scope := SourceFor(DimPersistence, partMiddlewareAudit)
+	d := discoverMiddleware(defaultMiddlewareConfigs(), scope)
+	return auditMiddleware(d)
+}
+
+func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) {
+	users := middlewareConfig{c.kind, filepath.Join(dir, "tomcat-users.xml"), c.base}
+	r.readConfig(users.path, func(data []byte) error {
+		var config struct {
+			XMLName xml.Name `xml:"tomcat-users"`
+			Users   []struct {
+				Name     string `xml:"username,attr"`
+				Legacy   string `xml:"name,attr"`
+				Password string `xml:"password,attr"`
+				Roles    string `xml:"roles,attr"`
+			} `xml:"user"`
+		}
+		if err := xml.Unmarshal(data, &config); err != nil {
+			return err
+		}
+		for _, u := range config.Users {
+			name := u.Name
+			if name == "" {
+				name = u.Legacy
+			}
+			for _, role := range strings.Split(u.Roles, ",") {
+				switch strings.TrimSpace(role) {
+				case "manager-gui", "manager-script", "admin-gui", "admin-script":
+					switch {
+					case weakTomcatPassword(name, u.Password):
+						r.directive(users, "弱口令管理账号", name)
+					case !encodedTomcatPassword(u.Password) && !(strings.HasPrefix(u.Password, "${") && strings.HasSuffix(u.Password, "}")):
+						r.directive(users, "疑似明文口令管理账号", name)
+					}
+					goto nextUser
+				}
+			}
+		nextUser:
+		}
+		return nil
+	})
+
+	r.readTomcatWebXML(middlewareConfig{c.kind, filepath.Join(dir, "web.xml"), c.base}, false)
+}
+
+func (r *middlewareReader) readTomcatWebXML(web middlewareConfig, app bool) {
+	r.readConfig(web.path, func(data []byte) error { return r.parseTomcatWebXML(web, data, app) })
+}
+
+func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
+	const descriptor = "WEB-INF/web.xml"
+	web := middlewareConfig{c.kind, path + "!/" + descriptor, c.base}
+	key := webLogPathKey(path) + "!/" + descriptor
+	if r.seen[key] {
+		return
+	}
+	if len(r.seen) >= middlewareMaxConfigs {
+		r.scope.HitLimit(partMiddlewareAudit, len(r.seen), "配置文件扫描达到上限")
+		return
+	}
+	r.seen[key] = true
+	info, err := os.Stat(path)
+	if err != nil {
+		r.scope.RecordFileErr(web.path, err, "无法读取 Tomcat WAR")
+		return
+	}
+	if !info.Mode().IsRegular() {
+		r.scope.HitLimit(web.path, 0, "WAR 不是常规文件")
+		return
+	}
+	war, err := zip.OpenReader(path)
+	if err != nil {
+		if err == zip.ErrFormat {
+			r.scope.HitLimit(web.path, 0, "WAR 格式无效")
+		} else {
+			r.scope.RecordFileErr(web.path, err, "无法打开 Tomcat WAR")
+		}
+		return
+	}
+	defer war.Close()
+	for _, entry := range war.File {
+		if entry.Name != descriptor {
+			continue
+		}
+		if !entry.Mode().IsRegular() || entry.UncompressedSize64 > middlewareConfigSize {
+			r.scope.HitLimit(web.path, 0, "WAR 内的配置不是常规文件或过大")
+			return
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			r.scope.HitLimit(web.path, 0, "无法打开 WAR 内的配置")
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, middlewareConfigSize+1))
+		rc.Close()
+		if err != nil || len(data) > middlewareConfigSize || r.parseTomcatWebXML(web, data, true) != nil {
+			r.scope.HitLimit(web.path, 0, "WAR 内的配置未完整读取或解析")
+			return
+		}
+		r.scope.Read(web.path, 1, "WAR 内的中间件配置已解析")
+		return
+	}
+	r.scope.NotFound(web.path, "WAR 不含应用部署描述符")
+}
+
+func (r *middlewareReader) parseTomcatWebXML(web middlewareConfig, data []byte, app bool) error {
+	var config struct {
+		XMLName xml.Name `xml:"web-app"`
+		Filters []struct {
+			Name  string `xml:"filter-name"`
+			Class string `xml:"filter-class"`
+		} `xml:"filter"`
+		Mappings []struct {
+			Name     string   `xml:"filter-name"`
+			Patterns []string `xml:"url-pattern"`
+		} `xml:"filter-mapping"`
+		Servlets []struct {
+			Name  string `xml:"servlet-name"`
+			Class string `xml:"servlet-class"`
+		} `xml:"servlet"`
+		Listeners []string `xml:"listener>listener-class"`
+	}
+	if err := xml.Unmarshal(data, &config); err != nil {
+		return err
+	}
+	wildcard := map[string]bool{}
+	for _, m := range config.Mappings {
+		for _, p := range m.Patterns {
+			if strings.TrimSpace(p) == "/*" {
+				wildcard[strings.TrimSpace(m.Name)] = true
+			}
+		}
+	}
+	add := func(name, class string, extra bool) {
+		class = strings.TrimSpace(class)
+		if class != "" && (!app || extra || suspiciousMiddlewareName(class)) {
+			if app {
+				name = "WEB-INF " + name
+			}
+			r.directive(web, name, class)
+		}
+	}
+	for _, f := range config.Filters {
+		add("filter-class", f.Class, wildcard[strings.TrimSpace(f.Name)] && !strings.Contains(strings.TrimSpace(f.Class), "."))
+	}
+	for _, s := range config.Servlets {
+		class := strings.TrimSpace(s.Class)
+		add("servlet-class", class, class != "org.apache.jasper.servlet.JspServlet" &&
+			(strings.EqualFold(strings.TrimSpace(s.Name), "jsp") || strings.HasSuffix(class, ".JspServlet")))
+	}
+	for _, l := range config.Listeners {
+		add("listener-class", l, false)
+	}
+	return nil
+}
+
+func suspiciousMiddlewareName(name string) bool {
+	low := strings.ToLower(name)
+	for _, indicator := range []string{"behinder", "godzilla", "suo5", "regeorg", "neoreg", "webshell", "memshell",
+		"cmdshell", "shellfilter", "shellservlet", "shelllistener", "cmdfilter", "cmdservlet", "execfilter", "execservlet",
+		"processbuilder", "scriptengine"} {
+		if strings.Contains(low, indicator) {
+			return true
+		}
+	}
+	return false
+}
+
+func phpExtensionPath(x middlewareDirective, dir string) string {
+	if strings.ContainsAny(x.value, "/\\:$%") {
+		return middlewarePath(x.base, x.value)
+	}
+	name := x.value
+	if ext := strings.ToLower(filepath.Ext(name)); ext != ".so" && ext != ".dll" {
+		if runtime.GOOS == "windows" {
+			name += ".dll"
+			if !strings.HasPrefix(strings.ToLower(name), "php_") {
+				name = "php_" + name
+			}
+		} else {
+			name += ".so"
+		}
+	}
+	if dir != "" {
+		base := middlewarePath(x.base, dir)
+		if base != "" {
+			if fi, err := os.Stat(filepath.Join(base, x.value)); err == nil && fi.Mode().IsRegular() {
+				return filepath.Join(base, x.value)
+			}
+			return filepath.Join(base, name)
+		}
+		return ""
+	}
+	patterns := []string{"/usr/lib/php/*", "/usr/lib64/php/modules", "/usr/lib/php8/modules", "/usr/local/lib/php/extensions/*", "/usr/lib64/php-zts/modules"}
+	if runtime.GOOS == "windows" {
+		patterns = []string{filepath.Join(x.base, "ext")}
+	}
+	for _, pattern := range patterns {
+		for _, candidate := range expandLogGlobs([]string{filepath.Join(pattern, name)}) {
+			if fi, err := os.Stat(candidate); err == nil && fi.Mode().IsRegular() {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+func weakTomcatPassword(name, password string) bool {
+	p := strings.ToLower(strings.TrimSpace(password))
+	if p == strings.ToLower(name) {
+		return true
+	}
+	switch p {
+	case "", "admin", "admin123", "administrator", "tomcat", "tomcat123", "manager", "changeme", "password", "password123", "123456", "12345678", "root", "s3cret", "secret":
+		return true
+	}
+	return false
+}
+
+func encodedTomcatPassword(password string) bool {
+	// Tomcat 支持十六进制摘要、LDAP 摘要前缀及 salt$iterations$digest。
+	for _, prefix := range []string{"{MD5}", "{SHA}", "{SSHA}", "{SSHA256}"} {
+		if strings.HasPrefix(password, prefix) && len(password) > len(prefix) {
+			return true
+		}
+	}
+	parts := strings.Split(password, "$")
+	if len(parts) == 3 && hexString(parts[0]) && hexString(parts[2]) && parts[1] != "" &&
+		strings.Trim(parts[1], "0123456789") == "" {
+		return true
+	}
+	switch len(password) {
+	case 32, 40, 64, 96, 128:
+		return hexString(password)
+	}
+	return false
+}
+
+func hexString(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789abcdefABCDEF") == ""
+}
+
+func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
+	phpExtDirs := map[string]string{}
+	for _, x := range d.directives {
+		if x.kind == "php" && x.name == "extension_dir" {
+			phpExtDirs[x.base] = x.value
+		}
+	}
+	var out []PersistenceItem
+	seen := map[[3]string]bool{}
+	for _, x := range d.directives {
+		score, reason := 0, ""
+		value := x.value
+		switch x.kind {
+		case "nginx", "apache", "iis":
+			if value == "" {
+				continue
+			}
+			resolved := middlewarePath(x.base, value)
+			if !standardMiddlewareModule(x.kind, resolved) {
+				score, reason = 65, "模块路径不在标准安装目录或指向用户/临时目录"
+				if resolved == "" {
+					value = "（路径无法静态解析）"
+				}
+			}
+		case "php":
+			switch x.name {
+			case "extension_dir":
+				continue
+			case "extension", "zend_extension":
+				dir := phpExtDirs[x.base]
+				resolved := phpExtensionPath(x, dir)
+				switch {
+				case suspiciousMiddlewareName(filepath.Base(value)):
+					score, reason = 65, "PHP 扩展名称命中已知后门特征"
+				case resolved != "" && !standardMiddlewareModule("php", resolved):
+					score, reason = 65, "PHP 扩展路径不在标准目录或指向用户/临时目录"
+					if fi, err := os.Stat(resolved); err == nil && fi.Mode().IsRegular() &&
+						fi.ModTime().After(time.Now().AddDate(0, 0, -30)) {
+						reason += "，文件近 30 天有修改"
+					}
+				case resolved == "" && (dir != "" || strings.ContainsAny(value, "/\\:$%")):
+					score, reason = 65, "PHP 扩展路径无法静态解析，需核实来源"
+				}
+				if resolved != "" {
+					value = resolved
+				}
+			default:
+				score, reason = 70, "PHP 配置为每个请求自动加载文件"
+				if middlewarePath(x.base, value) == "" {
+					value = "（路径无法静态解析）"
+				}
+			}
+		case "tomcat":
+			switch x.name {
+			case "弱口令管理账号", "疑似明文口令管理账号":
+				score, reason = 65, "Tomcat 高权限管理账号配置了"+strings.TrimSuffix(x.name, "管理账号")
+			case "Valve":
+				if !standardTomcatClass(value, false) {
+					score, reason = 65, "非标准 Tomcat Valve，需核实来源"
+				}
+			default:
+				if strings.HasPrefix(x.name, "WEB-INF ") {
+					score, reason = 65, "应用 WEB-INF/web.xml 注册可疑 Web 组件，需核实来源"
+				} else if !standardTomcatClass(value, true) {
+					score, reason = 55, "全局 web.xml 注册非标准 Web 组件，需核实来源"
+				}
+			}
+		}
+		key := [3]string{x.path, x.name, x.value}
+		if score == 0 || seen[key] {
+			continue
+		}
+		seen[key] = true
+		item := PersistenceItem{Category: partMiddlewareAudit, Name: x.kind + " " + x.name, Command: value, Location: x.path}
+		if x.kind == "tomcat" && strings.HasSuffix(x.name, "管理账号") {
+			item.Command, item.User = "", value
+		}
+		var risk riskAccumulator
+		risk.add(score, reason)
+		item.RiskLevel, item.RiskScore, item.RiskReasons = risk.result()
+		out = append(out, item)
+	}
+	return out
+}
+
+func standardTomcatClass(class string, web bool) bool {
+	return strings.HasPrefix(class, "org.apache.catalina.") || strings.HasPrefix(class, "org.apache.tomcat.") ||
+		(web && (strings.HasPrefix(class, "org.apache.jasper.") || strings.HasPrefix(class, "jakarta.") || strings.HasPrefix(class, "javax.")))
+}
+
+func standardMiddlewareModule(kind, path string) bool {
+	if path == "" {
+		return false
+	}
+	path = filepath.Clean(path)
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		real = path
+	}
+	if runtime.GOOS == "windows" {
+		volume := filepath.VolumeName(path)
+		systemRoot := os.Getenv("SystemRoot")
+		if systemRoot == "" {
+			systemRoot = `C:\Windows`
+		}
+		var roots []string
+		switch kind {
+		case "iis":
+			roots = []string{filepath.Join(systemRoot, "System32", "inetsrv"), filepath.Join(systemRoot, "SysWOW64", "inetsrv"),
+				volume + `\Program Files`, volume + `\Program Files (x86)`}
+		case "nginx":
+			roots = []string{volume + `\nginx\modules`, volume + `\openresty\nginx\modules`}
+		case "apache":
+			roots = []string{volume + `\Apache24\modules`, volume + `\xampp\apache\modules`}
+		case "php":
+			roots = []string{volume + `\php\ext`, volume + `\xampp\php\ext`}
+		}
+		if volume == "" || strings.HasPrefix(volume, `\\`) {
+			return false
+		}
+		return withinMiddlewareDirs(path, roots) && withinMiddlewareDirs(real, roots)
+	}
+	var roots []string
+	switch kind {
+	case "nginx":
+		roots = []string{"/usr/lib/nginx/modules", "/usr/lib64/nginx/modules", "/usr/share/nginx/modules", "/usr/local/nginx/modules",
+			"/usr/local/openresty/nginx/modules", "/etc/nginx/modules", "/www/server/nginx/modules"}
+	case "apache":
+		roots = []string{"/usr/lib/apache2/modules", "/usr/lib64/httpd/modules", "/usr/lib/httpd/modules", "/etc/httpd/modules",
+			"/usr/local/apache2/modules", "/www/server/apache/modules"}
+	case "php":
+		roots = []string{"/usr/lib/php", "/usr/lib64/php", "/usr/lib/php8/modules", "/usr/local/lib/php/extensions", "/usr/lib64/php-zts/modules", "/www/server/php"}
+	}
+	return withinMiddlewareDirs(path, roots) && withinMiddlewareDirs(real, roots)
+}
+
+func withinMiddlewareDirs(path string, roots []string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(pathKey(root), pathKey(path))
+		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}

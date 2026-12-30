@@ -36,6 +36,7 @@ type Options struct {
 	GuardianPath  string `json:"guardianPath"`
 	WorkDir       string `json:"workDir"`
 	HostsFile     string `json:"hostsFile"`
+	BaselinePath  string `json:"baselinePath,omitempty"`
 }
 
 type Plan struct {
@@ -48,6 +49,7 @@ type Plan struct {
 	Provider      string             `json:"provider"`
 	BackupSource  string             `json:"backupSource,omitempty"`
 	RestoreTarget string             `json:"restoreTarget,omitempty"`
+	BaselinePath  string             `json:"baselinePath,omitempty"`
 	GuardianPath  string             `json:"guardianPath"`
 	WorkDir       string             `json:"workDir"`
 	ProviderSteps []string           `json:"providerSteps"`
@@ -122,6 +124,9 @@ func BuildPlan(res collector.ScanResult, opt Options) Plan {
 		ProviderSteps: providerSteps(opt),
 		Capabilities:  DetectCapabilities(strings.ToLower(opt.OS)),
 		IOC:           firstIOCs(res, 30),
+	}
+	if plan.OS == "linux" {
+		plan.BaselinePath = opt.BaselinePath
 	}
 	plan.Actions = plannedActions(res, plan)
 	if opt.HostsFile != "" {
@@ -200,8 +205,9 @@ func GenerateScript(plan Plan) ([]byte, string, error) {
 		tmpl = linuxScript
 	}
 	t, err := template.New("script").Funcs(template.FuncMap{
-		"quote": shellQuote,
-		"psq":   psQuote,
+		"quote":   shellQuote,
+		"psq":     psQuote,
+		"comment": scriptComment,
 	}).Parse(tmpl)
 	if err != nil {
 		return nil, "", err
@@ -299,6 +305,9 @@ func plannedActions(scan collector.ScanResult, plan Plan) []PlannedAction {
 		add("restore", "枚举 Linux 备份/快照工具", "automatic", "restic snapshots / borg list / timeshift --list / snapper list", "low", "定位可用恢复点", true)
 		add("restore", "从 restic/borg/rsync/timeshift/snapper 恢复", "confirmed-external", "see generated script", "high", "需要确认仓库、快照 ID 和恢复目录", true)
 		add("reinstall", "生成 Linux 重装后恢复脚本", "manual-console", "PXE/镜像重装后运行恢复脚本", "critical", "系统级篡改或勒索后建议重装再恢复数据", true)
+	}
+	if plan.OS == "linux" && plan.BaselinePath != "" {
+		add("verify", "使用干净基线复核恢复结果", "post-restore", shellQuote(plan.GuardianPath)+" -recover-baseline "+shellQuote(plan.BaselinePath), "low", "恢复并启动目标主机后复扫，检查指纹漂移和剩余高危项", true)
 	}
 	if plan.Provider != "auto" {
 		add("provider", "备份平台适配: "+plan.Provider, "confirmed-external", "see providerSteps", "high", "平台凭据、恢复点和目标需要在备份/虚拟化平台确认", true)
@@ -528,7 +537,19 @@ func shellQuote(s string) string {
 }
 
 func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	return "'" + psSingleQuotes.Replace(s) + "'"
+}
+
+var psSingleQuotes = strings.NewReplacer("'", "''", "‘", "‘‘", "’", "’’", "‚", "‚‚", "‛", "‛‛")
+
+func scriptComment(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\r', '\n':
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 func batchRunbook(plan Plan) string {
@@ -552,8 +573,8 @@ func batchRunbook(plan Plan) string {
 }
 
 const windowsScript = `# Guardian Windows Recovery Script
-# Generated: {{.Generated}}
-# Incident: {{.IncidentLevel}} / Confidence: {{.Confidence}}
+# Generated: {{comment .Generated}}
+# Incident: {{comment .IncidentLevel}} / Confidence: {{comment .Confidence}}
 # Confirm destructive steps manually before running.
 
 $ErrorActionPreference = "Stop"
@@ -569,12 +590,12 @@ if (Get-Command vssadmin -ErrorAction SilentlyContinue) { vssadmin list shadows 
 if (Get-Command wbadmin -ErrorAction SilentlyContinue) { wbadmin get versions | Out-File (Join-Path $WorkDir "wbadmin-versions.txt") }
 
 Write-Host "[2/6] Containment candidates"
-{{range .Actions}}{{if eq .Stage "contain"}}Write-Host " - {{.Name}} ({{.Mode}}): {{.Reason}}"
+{{range .Actions}}{{if eq .Stage "contain"}}Write-Host {{psq (printf " - %s (%s): %s" .Name .Mode .Reason)}}
 {{end}}{{end}}
 
 Write-Host "[3/6] Restore guidance"
-Write-Host "Recommended mode: {{.RestoreMode}}"
-Write-Host "Provider: {{.Provider}}"
+Write-Host {{psq (printf "Recommended mode: %s" .RestoreMode)}}
+Write-Host {{psq (printf "Provider: %s" .Provider)}}
 {{range .ProviderSteps}}Write-Host {{psq .}}
 {{end}}
 Write-Host "For wbadmin restore, choose a clean version from wbadmin-versions.txt, then run:"
@@ -590,19 +611,26 @@ Write-Host "Import guardian-ioc.txt to other hosts and verify no high-risk items
 
 const linuxScript = `#!/bin/sh
 # Guardian Linux Recovery Script
-# Generated: {{.Generated}}
-# Incident: {{.IncidentLevel}} / Confidence: {{.Confidence}}
+# Generated: {{comment .Generated}}
+# Incident: {{comment .IncidentLevel}} / Confidence: {{comment .Confidence}}
 # Confirm destructive steps manually before running.
 set -eu
 
 WORKDIR={{quote .WorkDir}}
 GUARDIAN={{quote .GuardianPath}}
-mkdir -p "$WORKDIR"
-chmod 700 "$WORKDIR"
+mkdir -p -- "$WORKDIR"
+chmod 700 -- "$WORKDIR"
+{{if .BaselinePath}}
+BASELINE={{quote .BaselinePath}}
+if [ "${1:-}" = verify ]; then
+  "$GUARDIAN" -recover-baseline "$BASELINE" > "$WORKDIR/guardian-baseline-verify.json"
+  exit
+fi
+{{end}}
 
 echo "[0/6] Preserve evidence"
-$GUARDIAN -evidence auto || true
-$GUARDIAN -json > "$WORKDIR/guardian-scan.json" || true
+"$GUARDIAN" -evidence auto || true
+"$GUARDIAN" -json > "$WORKDIR/guardian-scan.json" || true
 journalctl --no-pager > "$WORKDIR/journalctl.txt" 2>/dev/null || true
 
 echo "[1/6] Inventory backup/snapshots"
@@ -612,13 +640,13 @@ command -v timeshift >/dev/null 2>&1 && timeshift --list > "$WORKDIR/timeshift-l
 command -v snapper >/dev/null 2>&1 && snapper list > "$WORKDIR/snapper-list.txt" || true
 
 echo "[2/6] Containment candidates"
-{{range .Actions}}{{if eq .Stage "contain"}}echo " - {{.Name}} ({{.Mode}}): {{.Reason}}"
+{{range .Actions}}{{if eq .Stage "contain"}}printf '%s\n' {{quote (printf " - %s (%s): %s" .Name .Mode .Reason)}}
 {{end}}{{end}}
 
 echo "[3/6] Restore guidance"
-echo "Recommended mode: {{.RestoreMode}}"
-echo "Provider: {{.Provider}}"
-{{range .ProviderSteps}}echo {{quote .}}
+printf '%s\n' {{quote (printf "Recommended mode: %s" .RestoreMode)}}
+printf '%s\n' {{quote (printf "Provider: %s" .Provider)}}
+{{range .ProviderSteps}}printf '%s\n' {{quote .}}
 {{end}}
 cat <<'EOF'
 Restic example:
@@ -640,6 +668,11 @@ echo "[4/6] Rebuild guidance"
 echo "For ransomware/rootkit/system tamper: reinstall OS from trusted media/PXE, patch, rotate credentials, then restore business data."
 
 echo "[5/6] Post-restore verification"
-$GUARDIAN -json > "$WORKDIR/guardian-post-restore.json" || true
+{{if .BaselinePath}}
+echo 'After restoring and booting the target, rerun this script with the verify argument.'
+echo 'See guardian-baseline-verify.json in the work directory for drift and remaining high-risk findings.'
+{{else}}
+"$GUARDIAN" -json > "$WORKDIR/guardian-post-restore.json" || true
+{{end}}
 echo "Import guardian-ioc.txt to other hosts and verify no high-risk items remain."
 `

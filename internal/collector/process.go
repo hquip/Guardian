@@ -2,6 +2,7 @@ package collector
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,8 +18,12 @@ const cpuSampleInterval = 400 * time.Millisecond
 
 // CollectProcesses 枚举全部进程并做可疑度评分，按风险分降序返回。
 func CollectProcesses() []ProcessInfo {
+	src := SourceFor(DimProcess, "进程列表")
 	procs, err := process.Processes()
 	if err != nil {
+		if !src.RecordFileErr("进程枚举", err, "") {
+			src.NoPermission("进程枚举", err.Error())
+		}
 		return []ProcessInfo{}
 	}
 
@@ -59,6 +64,7 @@ func CollectProcesses() []ProcessInfo {
 
 	annotateMemAnomaly(out)
 	annotateProcessTree(out)
+	src.Read("进程枚举", len(out), "")
 
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
@@ -68,6 +74,8 @@ func CollectProcesses() []ProcessInfo {
 	})
 	return out
 }
+
+const memAnomalyDowngraded = "已降级为关注"
 
 // annotateMemAnomaly 并发扫描各进程内存区（内存马/注入检测），命中即加分标注。
 // 用工作池并发，避免逐进程串行 VirtualQueryEx 拖慢整体扫描。
@@ -105,7 +113,7 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 	// 只保留少量、定向命中的高危信号。
 	anomalous := 0
 	for _, r := range results {
-		if r.score > 0 {
+		if r.score >= psRiskHighMin {
 			anomalous++
 		}
 	}
@@ -117,12 +125,15 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 			continue
 		}
 		p := &procs[i]
-		if systemic {
+		if r.score < psRiskHighMin {
+			p.RiskScore = max(p.RiskScore, r.score)
+			p.RiskReasons = append(p.RiskReasons, r.reasons...)
+		} else if systemic {
 			// 环境性广泛注入：降为「关注」并注明原因，不逐条升高危。
 			p.RiskScore += 10
 			p.RiskReasons = append(p.RiskReasons, r.reasons...)
 			p.RiskReasons = append(p.RiskReasons,
-				fmt.Sprintf("（本机共 %d 个进程存在相同内存特征，疑似安全软件/输入法/加速器等向全局注入而非定向攻击，已降级为关注）", anomalous))
+				fmt.Sprintf("（本机共 %d 个进程存在相同内存特征，疑似安全软件/输入法/加速器等向全局注入而非定向攻击，%s）", anomalous, memAnomalyDowngraded))
 		} else {
 			p.RiskScore += r.score
 			p.RiskReasons = append(p.RiskReasons, r.reasons...)
@@ -136,17 +147,29 @@ func annotateMemAnomaly(procs []ProcessInfo) {
 	}
 }
 
+func processArgsOrSnapshot(args []string, snapshot string) []string {
+	if slices.ContainsFunc(args, func(arg string) bool { return strings.TrimSpace(arg) != "" }) {
+		return args
+	}
+	return strings.Fields(snapshot)
+}
+
 // collectMemShell 只对内存马高发载体进程(java/tomcat/weblogic/jboss/w3wp/php 等)扫描内存中的
-// 「内存马家族签名」(哥斯拉/冰蝎/Suo5/蚁剑等)。命中即把对应进程标高危(家族签名低误报，不参与
-// annotateMemAnomaly 的系统性降级)，并返回每个被扫描进程的结果(含未命中)供「内存马」标签页展示。
-// 局限：抓已知工具/未加密内存马；完全自定义加密的需 JVM-attach 枚举 Filter(见 README Option B)。
+// 内存马家族签名与运行时异常，并返回每个目标进程的覆盖情况和命中。
 func collectMemShell(procs []ProcessInfo) []MemShellItem {
 	const workers = 6
+	src := SourceFor(DimMemShell, "内存马扫描")
+	jvmSource := SourceFor(DimMemShell, "JVM Attach")
+	clrSource := SourceFor(DimMemShell, "CLR Scan")
+	moduleSource := SourceFor(DimMemShell, "运行时原生模块")
 	type scanRes struct {
-		hits    []string
-		attach  []string
-		dyn     int
-		scanned bool
+		families []string
+		signals  []string
+		attach   []string
+		jvmNote  string
+		clrNote  string
+		dyn      int
+		coverage memScanDiag
 	}
 	results := make([]scanRes, len(procs))
 	sem := make(chan struct{}, workers)
@@ -157,46 +180,100 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, pid int32, name, exe string) {
+		go func(idx int, pid int32, name, cmdline string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			h, d := scanMemShell(pid)
+			rt := memRuntimeFor(name)
+			jvm := IsJVMProc(name)
+			var args []string
+			if jvm || rt != memRuntimeOther {
+				target := &process.Process{Pid: pid}
+				args, _ = target.CmdlineSlice()
+				args = processArgsOrSnapshot(args, cmdline)
+			}
+			h, signals, d, coverage := scanMemShell(pid, rt)
+			var env []string
+			if rt == memRuntimeNode || rt == memRuntimePython {
+				env = memRuntimeEnv(pid)
+			}
+			signals = append(signals, runtimeStartupHits(rt, args, env)...)
+			if rt != memRuntimeOther {
+				signals = append(signals, memRuntimeModuleHits(moduleSource, pid)...)
+			}
 			var att []string
-			if isJVMProc(name) {
-				att = jvmAttachScan(pid, exe) // 仅 -jvm-attach 开启时真正执行
+			var jvmNote string
+			var clrNote string
+			if jvm {
+				signals = append(signals, jvmStartupHits(args)...)
+				att, jvmNote = jvmAttachScan(jvmSource, pid)
 			}
 			if isDotNetProc(name) {
-				att = append(att, clrScan(pid)...) // 仅 -clr-scan 开启时真正执行
+				clrHits, state, detail := clrScan(pid) // 仅 -clr-scan 开启时真正执行
+				att = append(att, clrHits...)
+				if state != "" {
+					clrSource.Record(fmt.Sprintf("%s(pid=%d) CLR scan", name, pid), state, len(clrHits), detail)
+					if state != SourceRead {
+						clrNote = "CLR 未完成检查（" + string(state) + "）：" + detail
+					}
+				}
 			}
-			results[idx] = scanRes{hits: h, attach: att, dyn: d, scanned: true}
-		}(i, procs[i].PID, procs[i].Name, procs[i].Exe)
+			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, clrNote: clrNote, dyn: d, coverage: coverage}
+		}(i, procs[i].PID, procs[i].Name, procs[i].Cmdline)
 	}
 	wg.Wait()
 
 	var items []MemShellItem
 	for i := range procs {
-		if !results[i].scanned {
+		result := results[i]
+		if result.coverage.status == "" {
 			continue
 		}
 		p := &procs[i]
-		hits := append(append([]string{}, results[i].hits...), results[i].attach...)
-		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: results[i].dyn}
-		if len(hits) > 0 {
+		hits := append(append(result.families, result.attach...), result.signals...)
+		src.Record(fmt.Sprintf("%s(pid=%d) 内存扫描", p.Name, p.PID), result.coverage.status, len(result.families), result.coverage.detail)
+		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: result.dyn}
+		switch {
+		case len(result.families) > 0 || len(result.attach) > 0:
 			p.RiskScore += 85
 			p.RiskReasons = append(p.RiskReasons,
 				"⚠ 疑似中间件内存马("+p.Name+")：命中 "+strings.Join(hits, " / ")+"（无文件 Webshell，MITRE T1505.003）")
 			p.RiskLevel = levelFromScore(p.RiskScore)
 			it.RiskLevel = RiskHigh
-			if len(results[i].attach) > 0 {
-				it.Note = "JVM-attach 确认：存在无磁盘来源的动态注入组件(内存马)"
+			if len(result.attach) > 0 {
+				it.Note = "运行时深度检查发现可疑组件或字节码，需结合应用基线核验"
 			} else {
-				it.Note = "疑似内存马，建议结合 JVM-attach(-jvm-attach)深查并清除"
+				it.Note = "命中已知内存马家族特征，建议结合运行时取证核验"
 			}
-		} else {
+		case len(result.signals) > 0:
+			p.RiskScore += 30
+			p.RiskReasons = append(p.RiskReasons, "运行时异常线索，需核验: "+strings.Join(result.signals, " / "))
+			p.RiskLevel = levelFromScore(p.RiskScore)
+			it.RiskLevel = RiskMedium
+			it.Note = "运行时启发式线索，不代表已确认内存马"
+		default:
 			it.RiskLevel = RiskInfo
-			it.Note = "已扫描，未发现已知内存马家族特征"
+			if result.coverage.status == SourceRead {
+				it.Note = "已扫描，未发现已知内存马家族特征"
+			}
+		}
+		if result.coverage.status != SourceRead {
+			if it.Note != "" {
+				it.Note += "；"
+			}
+			it.Note += "进程内存未完整扫描（" + string(result.coverage.status) + "）：" + result.coverage.detail
+		}
+		for _, note := range []string{result.jvmNote, result.clrNote} {
+			if note != "" {
+				if it.Note != "" {
+					it.Note += "；"
+				}
+				it.Note += note
+			}
 		}
 		items = append(items, it)
+	}
+	if len(items) == 0 {
+		src.NotFound("中间件进程", "未发现运行中的 Java/PHP/.NET/Node 等中间件进程")
 	}
 	return items
 }
@@ -213,7 +290,7 @@ func isDevToolPath(exe string) bool {
 		`\appdata\local\programs\`, `\nvm\`, `\scoop\`, `\chocolatey\`, `\.cargo\`, `\go\pkg\`,
 		// 语言服务器 / 开发工具链(会索引源码，含安全特征字符串 → 自匹配误报)
 		`gopls`, `\go\bin\`, `rust-analyzer`, `\.rustup\`, `clangd`, `language-server`,
-		`\.gradle\`, `pylance`, `\jdk`, `\.dotnet\`,
+		`\.gradle\`, `pylance`, `\.dotnet\`,
 	} {
 		if strings.Contains(p, m) {
 			return true
@@ -222,8 +299,7 @@ func isDevToolPath(exe string) bool {
 	return false
 }
 
-// isMemShellTarget 内存马高发的中间件载体（比 isWebRuntime 更窄：聚焦 Java/IIS/PHP，
-// 排除 node/nginx/dotnet 等以省内存扫描开销并降误报）。
+// isMemShellTarget 内存马高发的应用运行时（不扫描反向代理等进程）。
 func isMemShellTarget(name string) bool {
 	n := strings.ToLower(name)
 	for _, w := range []string{

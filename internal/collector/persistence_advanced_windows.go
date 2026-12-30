@@ -267,8 +267,7 @@ func collectLSAPackages() []PersistenceItem {
 			continue
 		}
 		for _, v := range vals {
-			name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(v)), ".dll")
-			if name == "" || lsaKnownPackages[name] {
+			if !isUnknownLSAPackage(v) {
 				continue
 			}
 			item := newPersistItem("LSA 包劫持", c.value, v, `HKLM\...\Control\Lsa`, "")
@@ -276,4 +275,10 @@ func collectLSAPackages() []PersistenceItem {
 		}
 	}
 	return out
+}
+
+func isUnknownLSAPackage(value string) bool {
+	name := strings.TrimSpace(strings.Trim(strings.TrimSpace(value), `"`))
+	name = strings.TrimSuffix(strings.ToLower(name), ".dll")
+	return name != "" && !lsaKnownPackages[name]
 }

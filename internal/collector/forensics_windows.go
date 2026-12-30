@@ -18,7 +18,7 @@ import (
 )
 
 // CollectForensicsPersist 汇总 Windows 新增的本地提权/加固面取证，并入「自启/持久化」维度。
-func CollectForensicsPersist(days int) []PersistenceItem {
+func CollectForensicsPersist(days int) forensicsPersistSnapshot {
 	var out []PersistenceItem
 	out = append(out, CollectServicePrivEsc()...)
 	out = append(out, CollectHardeningWin()...)
@@ -27,7 +27,11 @@ func CollectForensicsPersist(days int) []PersistenceItem {
 	out = append(out, CollectNetAuditWin()...)         // D 组：网络面审计
 	out = append(out, CollectIntegrityWin()...)        // E 组：系统完整性
 	out = append(out, CollectHardeningExtraWin()...)   // F 组：加固审计扩展
-	return out
+	out = append(out, CollectNamedPipesWin()...)
+	out = append(out, CollectUnsignedDLLsWin()...)
+	out = append(out, CollectPersistExtendedWin()...)
+	out = append(out, CollectRemoteAndTunnelWin()...)
+	return forensicsPersistSnapshot{findings: out}
 }
 
 // RefreshForensicsPersist 「近 N 天」快速重扫时的刷新入口。Windows 侧这些取证项均为配置态、与日期窗

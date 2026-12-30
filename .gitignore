@@ -6,7 +6,7 @@ dist/
 *.out
 coverage.txt
 
-# 根目录常见编译输出（不忽略 go:embed 所需的 internal/collector/clragent/publish/clrscan.exe）
+# 根目录常见编译输出
 /guardian
 /guardian.exe
 /guardian-*

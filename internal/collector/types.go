@@ -2,6 +2,8 @@
 // 进程、网络连接、自启/持久化项，并对每一项做可疑度启发式评分。
 package collector
 
+import "time"
+
 // RiskLevel 风险等级（前端按它着色）。
 type RiskLevel string
 
@@ -78,14 +80,17 @@ type AccountItem struct {
 // EventLogItem 单条 Windows 事件日志的研判结果（日志审计）：
 // 日志清除、账户增删、提权组变更、登录爆破、特权登录、计划任务、服务安装、可疑进程等。
 type EventLogItem struct {
-	Time        string    `json:"time"`
-	Channel     string    `json:"channel"` // Security / System
-	EventID     int       `json:"eventId"`
-	Category    string    `json:"category"` // 事件中文含义
-	Detail      string    `json:"detail"`   // 事件消息摘要
-	RiskLevel   RiskLevel `json:"riskLevel"`
-	RiskScore   int       `json:"riskScore"`
-	RiskReasons []string  `json:"riskReasons"`
+	Time               string    `json:"time"`
+	Channel            string    `json:"channel"` // Security / System
+	EventID            int       `json:"eventId"`
+	Category           string    `json:"category"` // 事件中文含义
+	Detail             string    `json:"detail"`   // 事件消息摘要
+	RiskLevel          RiskLevel `json:"riskLevel"`
+	RiskScore          int       `json:"riskScore"`
+	RiskReasons        []string  `json:"riskReasons"`
+	loginFailures      []correlationFailure
+	winFailures        []time.Time
+	matchHiddenCommand func(string) bool
 }
 
 // FileTimelineItem 最近创建/修改的可疑「落地」文件（文件时间线取证）。
@@ -111,6 +116,8 @@ type FileTimelineItem struct {
 	RiskLevel   RiskLevel `json:"riskLevel"`
 	RiskScore   int       `json:"riskScore"`
 	RiskReasons []string  `json:"riskReasons"`
+
+	evidenceScore int
 }
 
 // WebLogItem Web 访问日志(access.log)分析出的一个可疑来源/行为：扫描器探测、目录爆破、
@@ -145,14 +152,15 @@ type TimelineEvent struct {
 // CmdHistoryItem 命令历史里命中可疑模式的一条记录（全用户 bash/zsh/PowerShell 历史）：
 // 下载执行、反弹 shell、提权后门、清除痕迹、内网横向、编码混淆等。
 type CmdHistoryItem struct {
-	User        string    `json:"user"`
-	Shell       string    `json:"shell"`
-	Command     string    `json:"command"`
-	Source      string    `json:"source"`
-	Time        string    `json:"time"` // 命令执行时间（bash HISTTIMEFORMAT 的 #epoch 行 / zsh 扩展历史），无则空
-	RiskLevel   RiskLevel `json:"riskLevel"`
-	RiskScore   int       `json:"riskScore"`
-	RiskReasons []string  `json:"riskReasons"`
+	User               string    `json:"user"`
+	Shell              string    `json:"shell"`
+	Command            string    `json:"command"`
+	Source             string    `json:"source"`
+	Time               string    `json:"time"` // 命令执行时间（bash HISTTIMEFORMAT 的 #epoch 行 / zsh 扩展历史），无则空
+	RiskLevel          RiskLevel `json:"riskLevel"`
+	RiskScore          int       `json:"riskScore"`
+	RiskReasons        []string  `json:"riskReasons"`
+	matchHiddenCommand func(string) bool
 }
 
 // IntegrityItem 系统命令完整性校验异常：关键命令(ps/ls/netstat/ss/find…)的内容/大小
@@ -255,6 +263,8 @@ type ScanResult struct {
 	Processes     []ProcessInfo      `json:"processes"`
 	Connections   []Connection       `json:"connections"`
 	Persistence   []PersistenceItem  `json:"persistence"`
+	KernelModules []string           `json:"kernelModules,omitempty"`
+	EbpfInventory []string           `json:"ebpfInventory,omitempty"`
 	Accounts      []AccountItem      `json:"accounts"`
 	EventLogs     []EventLogItem     `json:"eventLogs"`
 	FileTimeline  []FileTimelineItem `json:"fileTimeline"`
@@ -291,6 +301,11 @@ type ScanResult struct {
 	// 「本该查、这次没查完」，调大 -timeout 重扫就能补齐；这里是「本平台压根没有这项
 	// 检查」，重扫一万次也不会多出一条，能给的只有别的取证手段。
 	Unsupported []UnsupportedPart `json:"unsupported,omitempty"`
+	// Sources 本次扫描各具体采集源的实际读取状态（见 sourcestatus.go）。
+	//
+	// 第五个层级，细到单个文件、命令、进程或日志通道：每个来源显式标明
+	// 已读 / 未发现 / 无权限 / 依赖缺失 / 触发上限，避免「无告警 = 已排净」的误判。
+	Sources []SourceStatus `json:"sources,omitempty"`
 }
 
 // riskAccumulator 累加可疑分数与命中原因。

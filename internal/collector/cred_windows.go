@@ -15,6 +15,11 @@ import (
 // 凭据管理器(cmdkey)、浏览器密码库存在性。并入「自启/持久化」维度（类别标注「凭据/明文口令」）。
 func CollectCredentialExposure() []PersistenceItem {
 	var out []PersistenceItem
+	if home, err := os.UserHomeDir(); err == nil {
+		out = append(out, collectCloudCredentialFiles([]string{home}, false)...)
+	} else {
+		SourceFor(DimPersistence, partCloudFiles).NotFound("用户主目录", "无法确定当前用户主目录")
+	}
 
 	// 1. 组策略首选项 cpassword（AES 固定密钥可离线解密，T1552.006）
 	_ = filepath.Walk(`C:\ProgramData\Microsoft\Group Policy\History`, func(p string, fi os.FileInfo, err error) error {

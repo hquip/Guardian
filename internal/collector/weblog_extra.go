@@ -40,8 +40,7 @@ var middlewareLogPatterns = []string{
 // CollectWebServerLogs 分析 Web 服务器/中间件日志（error.log + Tomcat 等），并入「日志审计」维度，
 // 与已有 access.log 的来源 IP 聚合互补：error 日志更易暴露 Webshell 报错、RCE/LFI、上传与注入痕迹。
 func CollectWebServerLogs(days int) []EventLogItem {
-	var out []EventLogItem
-	out = append(out, scanLogSignatures(webErrorLogSpec(expandLogGlobs(webErrorLogPatterns)))...)
-	out = append(out, scanLogSignatures(middlewareLogSpec(expandLogGlobs(middlewareLogPatterns)))...)
-	return out
+	scope := SourceFor(DimLogAudit, partWebSrvLog)
+	return collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{}),
+		expandLogGlobs(webErrorLogPatterns), expandLogGlobs(middlewareLogPatterns), scope)
 }

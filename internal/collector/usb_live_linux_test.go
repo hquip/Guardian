@@ -274,12 +274,15 @@ func TestUSBLogFilesSortedOldestFirst(t *testing.T) {
 func TestUSBDedupLinesKeepsConnectCountHonest(t *testing.T) {
 	ref := time.Date(2026, 8, 27, 23, 0, 0, 0, time.Local)
 	// 同一次插拔，journalctl short-iso 与 kern.log syslog 两种版式各记一遍。
+	const shortISO = "2006-01-02T15:04:05-0700"
+	connected := time.Date(2026, 8, 27, 21, 47, 11, 0, ref.Location()).Format(shortISO)
+	disconnected := time.Date(2026, 8, 27, 21, 52, 30, 0, ref.Location()).Format(shortISO)
 	journal := []string{
-		"2026-08-27T21:47:11+0800 host kernel: usb 1-4: new high-speed USB device number 5 using xhci_hcd",
-		"2026-08-27T21:47:11+0800 host kernel: usb 1-4: New USB device found, idVendor=0781, idProduct=5567, bcdDevice= 1.00",
-		"2026-08-27T21:47:11+0800 host kernel: usb 1-4: SerialNumber: 4C530001111111111111",
-		"2026-08-27T21:47:11+0800 host kernel: usb-storage 1-4:1.0: USB Mass Storage device detected",
-		"2026-08-27T21:52:30+0800 host kernel: usb 1-4: USB disconnect, device number 5",
+		connected + " host kernel: usb 1-4: new high-speed USB device number 5 using xhci_hcd",
+		connected + " host kernel: usb 1-4: New USB device found, idVendor=0781, idProduct=5567, bcdDevice= 1.00",
+		connected + " host kernel: usb 1-4: SerialNumber: 4C530001111111111111",
+		connected + " host kernel: usb-storage 1-4:1.0: USB Mass Storage device detected",
+		disconnected + " host kernel: usb 1-4: USB disconnect, device number 5",
 	}
 	file := []string{
 		"Aug 27 21:47:11 host kernel: [ 100.000000] usb 1-4: new high-speed USB device number 5 using xhci_hcd",

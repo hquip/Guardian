@@ -51,7 +51,7 @@ $json=$out | ConvertTo-Json -Compress -Depth 4`
 			it := newPersistItem("可疑驱动", r.Name, "未签名/签名无效驱动: "+r.Detail, "drivers", "")
 			out = append(out, bump(it, 55, "加载了未签名/签名无效的内核驱动"))
 		case "drvname":
-			if hit, ok := matchAny(strings.ToLower(r.Name+" "+r.Detail), byovdDrivers); ok {
+			if hit := matchBYOVDDriver(r.Detail); hit != "" {
 				it := newPersistItem("可疑驱动", r.Name, "BYOVD: "+r.Detail, "drivers", "")
 				out = append(out, bump(it, 80, "已知易受攻击/被滥用驱动(BYOVD): "+hit+"，常用于关杀软/提权"))
 			}

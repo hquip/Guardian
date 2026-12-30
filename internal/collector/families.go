@@ -1,6 +1,9 @@
 package collector
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // familyTag 恶意家族命中标记前缀（summarize 统计与前端横幅靠它识别）。
 const familyTag = "疑似已知恶意家族"
@@ -20,6 +23,9 @@ var malwareFamilies = map[string][]string{
 	"FRP/内网穿透":      {"frpc.ini", "frps.ini", "[common]\nserver_addr", "frp_", "ngrok ", "nps_"},
 }
 
+var contiToken = regexp.MustCompile(`(^|[^\pL\pN])conti([^\pL\pN]|$)`)
+var cobaltStrikeArtifact = regexp.MustCompile(`(?:^|[\\/\s"'=])(artifact(?:32|64)?\.(?:exe|dll))(?:$|[\s"'])`)
+
 // AnnotateFamilies 比对常见恶意家族特征，命中项升高危并标注家族名，返回命中数。
 func AnnotateFamilies(res *ScanResult) int {
 	if res == nil {
@@ -35,7 +41,23 @@ func AnnotateFamilies(res *ScanResult) int {
 	scan := func(level *RiskLevel, score *int, reasons *[]string, hay, where string) {
 		low := strings.ToLower(hay)
 		for fam, markers := range malwareFamilies {
-			if m, ok := matchAny(low, markers); ok {
+			for _, m := range markers {
+				switch m {
+				case "conti":
+					if !contiToken.MatchString(low) {
+						continue
+					}
+				case "\\artifact":
+					match := cobaltStrikeArtifact.FindStringSubmatch(low)
+					if match == nil {
+						continue
+					}
+					m = match[1]
+				default:
+					if !strings.Contains(low, m) {
+						continue
+					}
+				}
 				mark(level, score, reasons, fam, where, m)
 				return
 			}

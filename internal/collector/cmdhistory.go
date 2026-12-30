@@ -149,6 +149,10 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 	hit(histPrivEsc, 40, "提权/后门")
 	hit(histLateral, 30, "内网横向/扫描")
 	hit(histObfuscate, 25, "编码混淆")
+	if metadata := cloudMetadataIndicator(l, true); metadata != "" {
+		sc += 65
+		rs = append(rs, "访问云元数据端点（T1552.005）: "+metadata)
+	}
 	if strings.Contains(l, "|bash") || strings.Contains(l, "| bash") ||
 		strings.Contains(l, "|sh") || strings.Contains(l, "| sh") {
 		sc += 30
@@ -159,23 +163,71 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 
 // CollectCmdHistory 解析全用户命令历史，上报命中可疑模式的命令（按风险分降序）。
 func CollectCmdHistory() []CmdHistoryItem {
+	return collectCmdHistory(cmdHistoryPaths())
+}
+
+// HiddenCommandContains reports a match without exposing the redacted command.
+func (c CmdHistoryItem) HiddenCommandContains(indicator string) bool {
+	return c.matchHiddenCommand != nil && indicator != "" && c.matchHiddenCommand(strings.ToLower(indicator))
+}
+
+// ContainsIP matches a whole address in normalized text.
+func ContainsIP(text, ip string) bool {
+	if ip == "" {
+		return false
+	}
+	v6 := strings.Contains(ip, ":")
+	ipChar := func(c byte) bool {
+		if c >= '0' && c <= '9' {
+			return true
+		}
+		if v6 {
+			return c == ':' || c >= 'a' && c <= 'f'
+		}
+		return c == '.'
+	}
+	for start := 0; start < len(text); {
+		i := strings.Index(text[start:], ip)
+		if i < 0 {
+			return false
+		}
+		i += start
+		end := i + len(ip)
+		if (i == 0 || !ipChar(text[i-1])) && (end == len(text) || !ipChar(text[end])) {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+
+func collectCmdHistory(paths []string) []CmdHistoryItem {
+	src := SourceFor(DimCmdHistory, "命令历史")
 	var out []CmdHistoryItem
 	seen := map[string]bool{}
+	readFiles := 0
+	hitItemLimit := false
 
 collect:
-	for _, fp := range cmdHistoryPaths() {
+	for _, fp := range paths {
 		f, err := os.Open(fp)
 		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(fp, "无权限读取命令历史："+err.Error())
+			}
 			continue
 		}
+		readFiles++
 		user, shell := histMeta(fp)
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		lines := 0
+		hitLineLimit := false
 		lastTS := "" // bash HISTTIMEFORMAT 的 #epoch 行作用于下一条命令
 		for sc.Scan() {
 			lines++
 			if lines > cmdHistMaxLinesPerFile {
+				hitLineLimit = true
 				break
 			}
 			line := strings.TrimSpace(sc.Text())
@@ -209,22 +261,38 @@ collect:
 				continue
 			}
 			seen[key] = true
+			command := redactCloudMetadataCommand(line)
+			var matchHidden func(string) bool
+			if command != line {
+				matchHidden = hiddenCommandMatcher(line)
+			}
 			out = append(out, CmdHistoryItem{
-				User:        user,
-				Shell:       shell,
-				Command:     line,
-				Source:      fp,
-				Time:        ts,
-				RiskLevel:   levelFromScore(score),
-				RiskScore:   score,
-				RiskReasons: reasons,
+				User:               user,
+				Shell:              shell,
+				Command:            command,
+				matchHiddenCommand: matchHidden,
+				Source:             fp,
+				Time:               ts,
+				RiskLevel:          levelFromScore(score),
+				RiskScore:          score,
+				RiskReasons:        reasons,
 			})
 			if len(out) >= cmdHistMaxItems {
+				hitItemLimit = true
 				f.Close()
+				src.HitLimit(fp, lines, "命令历史上报总条数达到上限 "+itoa(cmdHistMaxItems)+"，提前中止后续解析")
 				break collect
 			}
 		}
 		f.Close()
+		if hitLineLimit {
+			src.HitLimit(fp, cmdHistMaxLinesPerFile, "单文件解析达到上限 "+itoa(cmdHistMaxLinesPerFile)+" 行")
+		} else {
+			src.Read(fp, lines, "")
+		}
+	}
+	if readFiles == 0 && !hitItemLimit {
+		src.NotFound("用户命令历史文件", "常见 bash/zsh/PowerShell 历史文件在本机均未找到")
 	}
 
 	for i := 1; i < len(out); i++ {

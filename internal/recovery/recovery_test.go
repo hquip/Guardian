@@ -65,6 +65,56 @@ func TestGenerateScriptForWindowsAndLinux(t *testing.T) {
 	}
 }
 
+func TestGenerateScriptQuotesDynamicValues(t *testing.T) {
+	const payload = "$(calc) `id` \"; whoami # '"
+	const psPayload = "$(calc) `id` \"; whoami # ''"
+	const shPayload = "$(calc) `id` \"; whoami # '\\''"
+	scan := collector.ScanResult{
+		Accounts:    []collector.AccountItem{{Username: payload, RiskLevel: collector.RiskHigh}},
+		Connections: []collector.Connection{{RemoteAddr: "2001:db8::1", RiskLevel: collector.RiskHigh}},
+	}
+	for _, tc := range []struct {
+		os   string
+		want []string
+	}{
+		{"windows", []string{
+			"$WorkDir = 'work " + psPayload + "'\n",
+			"& 'guardian " + psPayload + "' -evidence auto\n",
+			"Write-Host ' - 禁用可疑账号 " + psPayload + " (confirmed): 防止凭据继续被使用'\n",
+			"Write-Host ' - 封禁 IP 2001:db8::1 (confirmed): 来自高危外联或 Web 攻击来源'\n",
+			"Write-Host 'Provider: provider " + psPayload + " ’’'\n",
+			"Write-Host 'Guidance " + psPayload + "'\n",
+		}},
+		{"linux", []string{
+			"WORKDIR='work " + shPayload + "'\n",
+			"GUARDIAN='guardian " + shPayload + "'\n",
+			`"$GUARDIAN" -evidence auto`,
+			`printf '%s\n' ` + "' - 禁用可疑账号 " + shPayload + " (confirmed): 防止凭据继续被使用'\n",
+			`printf '%s\n' ` + "' - 封禁 IP 2001:db8::1 (confirmed): 来自高危外联或 Web 攻击来源'\n",
+			`printf '%s\n' ` + "'Provider: provider " + shPayload + " ’'\n",
+			`printf '%s\n' ` + "'Guidance " + shPayload + "'\n",
+		}},
+	} {
+		t.Run(tc.os, func(t *testing.T) {
+			plan := BuildPlan(scan, Options{
+				OS: tc.os, Provider: "provider " + payload + " ’",
+				GuardianPath: "guardian " + payload, WorkDir: "work " + payload,
+			})
+			plan.Generated = "first\r\nsecond"
+			plan.ProviderSteps = []string{"Guidance " + payload}
+			data, _, err := GenerateScript(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range append(tc.want, "# Generated: first  second\n") {
+				if !strings.Contains(string(data), want) {
+					t.Errorf("script missing safely quoted text %q", want)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadHostsSortsByPriority(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "hosts.json")

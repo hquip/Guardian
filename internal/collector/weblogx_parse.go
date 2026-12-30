@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -84,6 +85,8 @@ type logScanSpec struct {
 	PerFile    int    // 单个文件最多报几条
 	Total      int    // 本次扫描最多报几条
 	MaxFiles   int    // 最多打开几个文件（超出时按 mtime 倒序取最新的）
+	Cutoff     time.Time
+	Scope      SourceScope
 
 	// Extra 可选的加权判据（nil 表示没有）。命中特征之后再看一眼整行，
 	// 用于把「报错里提到了 /tmp/」和「报错里在 eval」区分开。
@@ -105,35 +108,52 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 	}
 	var out []EventLogItem
 	total := 0
-	for _, path := range pickRecentLogs(spec.Paths, spec.MaxFiles) {
+	for _, path := range selectWebLogFiles(spec.Paths, spec.MaxFiles, spec.Cutoff, spec.Scope, spec.Channel) {
 		if total >= spec.Total {
+			spec.Scope.HitLimit(spec.Channel, total, "日志风险条目达到上报上限")
 			break
 		}
 		rc, err := openWebLog(path)
 		if err != nil {
+			recordWebLogError(spec.Scope, path, 0, err)
 			continue
 		}
-		perFile := 0
+		perFile, lines := 0, 0
+		var logTime time.Time
+		canBeTrace := strings.EqualFold(filepath.Ext(path), ".xml")
+		isTrace := false
+		var traceMatch *EventLogItem
+		limited := false
 		sc := bufio.NewScanner(rc)
 		// 中间件的异常栈单行可以很长（含完整类路径与参数），默认 64KB 上限会
 		// 直接判 ErrTooLong 停止扫描——那会让一个超长行之后的整个文件都被跳过。
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for sc.Scan() {
 			if perFile >= spec.PerFile || total >= spec.Total {
+				limited = true
 				break
 			}
+			lines++
 			line := strings.TrimSpace(sc.Text())
 			if line == "" {
 				continue
+			}
+			if canBeTrace && !isTrace {
+				isTrace = iisFailedRequestRoot.MatchString(strings.TrimPrefix(line, "\ufeff"))
+			}
+			if !spec.Cutoff.IsZero() {
+				if t := webServerLogTime(line); !t.IsZero() {
+					logTime = t
+				}
+				if logTime.IsZero() || logTime.Before(spec.Cutoff) {
+					continue
+				}
 			}
 			low := strings.ToLower(line)
 			hit, ok := matchAny(low, spec.Signatures)
 			if !ok {
 				continue
 			}
-			perFile++
-			total++
-
 			var r riskAccumulator
 			r.add(spec.BaseScore, spec.BaseReason+strings.TrimSpace(hit))
 			if spec.Extra != nil {
@@ -146,12 +166,127 @@ func scanLogSignatures(spec logScanSpec) []EventLogItem {
 				Category: spec.Category,
 				Detail:   "[" + filepath.Base(path) + "] " + truncate(line, 240),
 			}
+			if !logTime.IsZero() {
+				it.Time = logTime.Format(time.RFC3339)
+			}
 			it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
+			if isTrace {
+				if traceMatch == nil || it.RiskScore > traceMatch.RiskScore {
+					traceMatch = &it
+				}
+				continue
+			}
+			perFile++
+			total++
 			out = append(out, it)
+		}
+		if traceMatch != nil {
+			perFile++
+			total++
+			out = append(out, *traceMatch)
+		}
+		switch {
+		case limited:
+			spec.Scope.HitLimit(path, perFile, "日志风险条目达到上报上限")
+		case sc.Err() != nil:
+			recordWebLogError(spec.Scope, path, lines, sc.Err())
+		default:
+			spec.Scope.Read(path, lines, "Web/中间件日志已读取")
 		}
 		rc.Close()
 	}
 	return out
+}
+
+func selectWebLogFiles(paths []string, max int, cutoff time.Time, scope SourceScope, source string) []string {
+	var eligible []string
+	seen := make(map[string]bool)
+	allMissing := true
+	for _, p := range dedupPaths(paths) {
+		key := webLogPathKey(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		fi, err := os.Stat(p)
+		allMissing = allMissing && os.IsNotExist(err)
+		switch {
+		case err != nil:
+			recordWebLogError(scope, p, 0, err)
+		case !fi.Mode().IsRegular():
+			scope.HitLimit(p, 0, "日志路径不是常规文件")
+		case cutoff.IsZero() || !fi.ModTime().Before(cutoff):
+			eligible = append(eligible, p)
+		}
+	}
+	if allMissing {
+		scope.NotFound(source, "未发现日志文件")
+	}
+	if max > 0 && len(eligible) > max {
+		scope.HitLimit(source, max, "候选日志文件共 "+itoa(len(eligible))+" 个，仅解析其中 "+itoa(max)+" 个")
+	}
+	return pickRecentLogs(eligible, max)
+}
+
+func webLogPathKey(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return pathKey(path)
+}
+
+func recordWebLogError(scope SourceScope, path string, count int, err error) {
+	if !scope.RecordFileErr(path, err, "无法读取日志文件") {
+		scope.HitLimit(path, count, "日志读取未完成（格式、行长或 I/O 错误）")
+	}
+}
+
+var serverLogTimePrefix = regexp.MustCompile(`^\[?(\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)?|\d{1,2}-[A-Za-z]{3}-\d{4} \d\d:\d\d:\d\d(?:[.,]\d+)?(?: UTC)?|\d{1,2}/[A-Za-z]{3}/\d{4}:\d\d:\d\d:\d\d(?: [+-]\d{4})?|[A-Za-z]{3} [A-Za-z]{3} +\d{1,2} \d\d:\d\d:\d\d(?:[.,]\d+)? \d{4}|[A-Za-z]{3} \d{1,2}, \d{4} \d{1,2}:\d\d:\d\d [AP]M)`)
+
+var serverLogSystemTime = regexp.MustCompile(`[\t ]SystemTime[\t ]*=[\t ]*"([^"]+)"`)
+var iisFailedRequestRoot = regexp.MustCompile(`^<failedRequest(?:[ \t>]|$)`)
+
+func webServerLogTime(line string) time.Time {
+	m := serverLogTimePrefix.FindStringSubmatch(line)
+	if m == nil {
+		if strings.HasPrefix(line, "<") {
+			if attr := serverLogSystemTime.FindStringSubmatch(line); attr != nil {
+				if t, err := time.Parse(time.RFC3339Nano, attr[1]); err == nil {
+					return t
+				}
+			}
+		}
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006/01/02 15:04:05",
+		"2-Jan-2006 15:04:05 MST", "2-Jan-2006 15:04:05", "2/Jan/2006:15:04:05 -0700", "2/Jan/2006:15:04:05",
+		"Mon Jan 2 15:04:05 2006", "Jan 2, 2006 3:04:05 PM",
+	} {
+		loc := time.Local
+		if strings.HasSuffix(m[1], " UTC") {
+			loc = time.UTC
+		}
+		if t, err := time.ParseInLocation(layout, m[1], loc); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func collectWebServerLogs(days int, d middlewareDiscovery, errors, middleware []string, scope SourceScope) []EventLogItem {
+	var cutoff time.Time
+	if days = effectiveDays(days, 0); days > 0 {
+		cutoff = time.Now().AddDate(0, 0, -days)
+	}
+	errSpec := webErrorLogSpec(dedupPaths(d.errorLogs, errors))
+	midSpec := middlewareLogSpec(dedupPaths(d.tomcatLogs, middleware))
+	errSpec.Cutoff, midSpec.Cutoff = cutoff, cutoff
+	errSpec.Scope, midSpec.Scope = scope, scope
+	return append(scanLogSignatures(errSpec), scanLogSignatures(midSpec)...)
 }
 
 // pickRecentLogs 按最后修改时间倒序取前 n 个文件；n<=0 或不超量时原样返回。

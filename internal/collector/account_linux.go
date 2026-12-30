@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // interactiveShells 可交互登录 shell（出现在系统/服务账号上通常可疑）。
@@ -24,9 +23,25 @@ var sudoPrivGroups = map[string]bool{"sudo": true, "wheel": true, "admin": true}
 // 影子/克隆账号(UID=0)、空口令、用户名隐藏字符、系统账号可登录 shell、
 // sudo 提权（组 / sudoers / NOPASSWD）、SSH 免密公钥（后门）、近期创建。
 func CollectAccounts() []AccountItem {
-	passwd := readLines("/etc/passwd")
-	if len(passwd) == 0 {
+	src := SourceFor(DimAccounts, "账号与登录")
+	passwd, err := scanTextLines("/etc/passwd")
+	if err != nil {
+		collectionFileError(src, "/etc/passwd", err)
 		return []AccountItem{}
+	}
+	src.Read("/etc/passwd", len(passwd), "")
+
+	if f, err := os.Open("/etc/shadow"); err != nil {
+		src.RecordFileErr("/etc/shadow", err, "需 root 权限才能校验空口令与锁定状态")
+	} else {
+		f.Close()
+		src.Read("/etc/shadow", 0, "")
+	}
+	if f, err := os.Open("/etc/sudoers"); err != nil {
+		src.RecordFileErr("/etc/sudoers", err, "需 root 权限才能读取 sudoers 提权规则")
+	} else {
+		f.Close()
+		src.Read("/etc/sudoers", 0, "")
 	}
 
 	shadow := parseShadow()
@@ -117,17 +132,12 @@ func CollectAccounts() []AccountItem {
 		// SSH 免密公钥
 		a.SSHKeys, a.SSHKeyInfo = sshKeysFor(ra.home)
 
-		// home 目录变更时间（近似账号创建/活动时间）
-		recent := false
+		// home 目录变更时间不等同于账号创建时间。
 		if fi, err := os.Stat(ra.home); err == nil {
-			mt := fi.ModTime()
-			a.LastChange = mt.Format("2006-01-02 15:04")
-			if time.Since(mt) <= 7*24*time.Hour {
-				recent = true
-			}
+			a.LastChange = fi.ModTime().Format("2006-01-02 15:04")
 		}
 
-		scoreAccount(&a, uidCount, nopw, recent)
+		scoreAccount(&a, uidCount, nopw)
 		out = append(out, a)
 	}
 
@@ -140,7 +150,7 @@ func CollectAccounts() []AccountItem {
 	return out
 }
 
-func scoreAccount(a *AccountItem, uidCount map[int]int, nopw, recent bool) {
+func scoreAccount(a *AccountItem, uidCount map[int]int, nopw bool) {
 	var r riskAccumulator
 
 	if a.UID == 0 && a.Username != "root" {
@@ -176,10 +186,6 @@ func scoreAccount(a *AccountItem, uidCount map[int]int, nopw, recent bool) {
 		if a.UID == 0 || a.Username == "root" {
 			r.add(15, "root 账号配置了 SSH 免密公钥，风险更高")
 		}
-	}
-
-	if recent && a.UID >= 1000 {
-		r.add(20, "home 目录近 7 天创建/变更（"+a.LastChange+"），疑似新建账号")
 	}
 
 	a.RiskLevel, a.RiskScore, a.RiskReasons = r.result()

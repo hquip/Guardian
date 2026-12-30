@@ -28,4 +28,3 @@ func fileTimes(path string) (mtime, ctime time.Time, ok bool) {
 	}
 	return mtime, ctime, true
 }
-

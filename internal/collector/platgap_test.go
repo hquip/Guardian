@@ -18,7 +18,7 @@ import (
 func TestPlatformGapsDeclaredForThisBuild(t *testing.T) {
 	want := map[string][]string{
 		"windows": {partHiddenProcs, partRootkit},
-		"linux":   {partSilverFox},
+		"linux":   {partSilverFox, partADTriage},
 	}[runtime.GOOS]
 	if want == nil {
 		t.Skipf("%s 非主要支持平台", runtime.GOOS)
@@ -153,13 +153,13 @@ func TestGapNoteSurvivesTimeout(t *testing.T) {
 
 // TestGapNoteSkippedWhenDimensionUnsupported 整个维度都没有时，不再逐个片段声明。
 //
-// 「程序执行痕迹」在 Linux 上整个不支持，此时再说「其中某一项本平台没有」是废话，
+// 「程序执行痕迹」在 FreeBSD 上整个不支持，此时再说「其中某一项本平台没有」是废话，
 // 而废话会稀释真正的缺口声明。
 func TestGapNoteSkippedWhenDimensionUnsupported(t *testing.T) {
 	res := &ScanResult{
 		Unsupported: []UnsupportedPart{{Dimension: "程序执行痕迹", Part: "执行痕迹", Reason: "Prefetch 是 Windows 专有产物"}},
 	}
-	got := buildCoverageFor("linux", ScanOptions{}, res)
+	got := buildCoverageFor("freebsd", ScanOptions{}, res)
 	p, _ := findCoverage(got, "程序执行痕迹")
 	if p.Status != coverageNoPlat {
 		t.Errorf("状态 = %q，应为 %q", p.Status, coverageNoPlat)

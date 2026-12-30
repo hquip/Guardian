@@ -4,7 +4,7 @@ package collector
 
 // CollectForensicsPersist 汇总本批新增的 Linux 持久化/后门面取证项（SSH 后门、提权面、
 // 计划任务/内核、无文件/登录劫持），统一并入「自启/持久化」维度。days 控制近期改动时间窗。
-func CollectForensicsPersist(days int) []PersistenceItem {
+func CollectForensicsPersist(days int) forensicsPersistSnapshot {
 	var out []PersistenceItem
 	out = append(out, CollectSSHForensics(days)...)
 	out = append(out, CollectSSHExtra(days)...)
@@ -14,14 +14,15 @@ func CollectForensicsPersist(days int) []PersistenceItem {
 	out = append(out, CollectPersistT1()...)
 	out = append(out, CollectFirewallRules()...)
 	out = append(out, CollectContainers()...)
-	out = append(out, CollectEbpf()...)
+	ebpf, inventory := collectEbpf()
+	out = append(out, ebpf...)
 	out = append(out, CollectHiddenImmutable()...)
 	out = append(out, CollectReverseShell()...)
 	out = append(out, CollectT3()...)
 	out = append(out, CollectBackdoorVariants()...)
 	out = append(out, CollectHardening()...)
 	out = append(out, CollectCredentialExposure()...) // 凭据明文残留（对标 Windows 侧同名采集）
-	return out
+	return forensicsPersistSnapshot{findings: out, ebpfInventory: inventory}
 }
 
 // forensicsCats 本批取证项使用的 Persistence category 集合（供「近 N 天」快速重扫时定位并刷新这些项）。
@@ -32,7 +33,9 @@ func forensicsCats() map[string]bool {
 		"SSH授权审计": true, "SSH登录脚本": true, "SSHD程序": true, "SSH库劫持": true,
 		"SUID": true, "SGID": true, "PAM后门": true, "PAM模块": true, "文件能力": true,
 		"at任务": true, "systemd timer": true, "内核模块": true,
+		"防火墙规则": true, "eBPF": true,
 		"无文件进程(deleted)": true, "环境/登录劫持": true,
+		containerCategory: true, kubernetesCategory: true,
 	}
 }
 
@@ -46,6 +49,6 @@ func RefreshForensicsPersist(base []PersistenceItem, days int) []PersistenceItem
 			kept = append(kept, p)
 		}
 	}
-	kept = append(kept, CollectForensicsPersist(days)...)
+	kept = append(kept, CollectForensicsPersist(days).findings...)
 	return sortPersistence(kept)
 }

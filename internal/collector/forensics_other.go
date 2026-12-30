@@ -25,7 +25,7 @@ import "errors"
 //
 // 返回 nil 而不是报错，是因为它在扫描主流程里被调用：这个维度少一批条目，覆盖清单
 // （coverage.go）会照实反映，不需要在这里中断整次扫描。下面三个同理。
-func CollectForensicsPersist(days int) []PersistenceItem { return nil }
+func CollectForensicsPersist(days int) forensicsPersistSnapshot { return forensicsPersistSnapshot{} }
 
 // RefreshForensicsPersist 在本平台无实现，原样返回。
 func RefreshForensicsPersist(base []PersistenceItem, days int) []PersistenceItem { return base }

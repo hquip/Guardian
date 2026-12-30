@@ -16,6 +16,7 @@ func CollectPersistence() []PersistenceItem {
 	items = append(items, collectLdPreload()...)
 	items = append(items, collectCron()...)
 	items = append(items, collectSystemd()...)
+	items = append(items, collectSysV()...)
 	items = append(items, collectRcLocal()...)
 	items = append(items, collectProfiles()...)
 	items = append(items, collectSuid()...)
@@ -26,9 +27,14 @@ func CollectPersistence() []PersistenceItem {
 }
 
 func readLines(path string) []string {
+	lines, _ := scanTextLines(path)
+	return lines
+}
+
+func scanTextLines(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 	var lines []string
@@ -37,7 +43,33 @@ func readLines(path string) []string {
 	for sc.Scan() {
 		lines = append(lines, sc.Text())
 	}
+	return lines, sc.Err()
+}
+
+func persistenceLines(src SourceScope, path string) []string {
+	lines, err := scanTextLines(path)
+	if err != nil && !os.IsNotExist(err) {
+		collectionFileError(src, path, err)
+	}
 	return lines
+}
+
+func persistenceEntries(src SourceScope, dir string) []os.DirEntry {
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		collectionFileError(src, dir, err)
+	}
+	return entries
+}
+
+func persistenceFiles(src SourceScope, dir string) []string {
+	var files []string
+	for _, entry := range persistenceEntries(src, dir) {
+		if !entry.IsDir() {
+			files = append(files, filepath.Join(dir, entry.Name()))
+		}
+	}
+	return files
 }
 
 func isCommentOrBlank(line string) bool {
@@ -46,9 +78,10 @@ func isCommentOrBlank(line string) bool {
 }
 
 func collectLdPreload() []PersistenceItem {
+	src := SourceFor(DimPersistence, "ld.so.preload")
 	const path = "/etc/ld.so.preload"
 	var out []PersistenceItem
-	for _, line := range readLines(path) {
+	for _, line := range persistenceLines(src, path) {
 		if isCommentOrBlank(line) {
 			continue
 		}
@@ -61,11 +94,12 @@ func collectLdPreload() []PersistenceItem {
 }
 
 func collectCron() []PersistenceItem {
+	src := SourceFor(DimPersistence, "cron")
 	var out []PersistenceItem
 
 	// 含 user 字段的系统 cron
-	for _, path := range append([]string{"/etc/crontab"}, globFiles("/etc/cron.d")...) {
-		for _, line := range readLines(path) {
+	for _, path := range append([]string{"/etc/crontab"}, persistenceFiles(src, "/etc/cron.d")...) {
+		for _, line := range persistenceLines(src, path) {
 			if isCommentOrBlank(line) {
 				continue
 			}
@@ -75,16 +109,12 @@ func collectCron() []PersistenceItem {
 
 	// 每用户 crontab（文件名即用户名）
 	for _, base := range []string{"/var/spool/cron/crontabs", "/var/spool/cron"} {
-		entries, err := os.ReadDir(base)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
+		for _, e := range persistenceEntries(src, base) {
 			if e.IsDir() {
 				continue
 			}
 			path := filepath.Join(base, e.Name())
-			for _, line := range readLines(path) {
+			for _, line := range persistenceLines(src, path) {
 				if isCommentOrBlank(line) {
 					continue
 				}
@@ -95,43 +125,18 @@ func collectCron() []PersistenceItem {
 
 	// 周期目录里的脚本
 	for _, dir := range []string{"/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly"} {
-		for _, f := range globFiles(dir) {
+		for _, f := range persistenceFiles(src, dir) {
 			out = append(out, newPersistItem("cron", filepath.Base(f), f, dir, "system"))
 		}
 	}
 	return out
 }
 
-func collectSystemd() []PersistenceItem {
-	var out []PersistenceItem
-	for _, dir := range []string{"/etc/systemd/system", "/run/systemd/system"} {
-		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() {
-				return nil
-			}
-			ext := strings.ToLower(filepath.Ext(path))
-			if ext != ".service" && ext != ".timer" {
-				return nil
-			}
-			for _, line := range readLines(path) {
-				t := strings.TrimSpace(line)
-				if strings.HasPrefix(t, "ExecStart") {
-					if i := strings.Index(t, "="); i >= 0 {
-						cmd := strings.TrimSpace(t[i+1:])
-						out = append(out, newPersistItem("systemd", filepath.Base(path), cmd, path, ""))
-					}
-				}
-			}
-			return nil
-		})
-	}
-	return out
-}
-
 func collectRcLocal() []PersistenceItem {
+	src := SourceFor(DimPersistence, "rc.local")
 	var out []PersistenceItem
 	for _, path := range []string{"/etc/rc.local", "/etc/rc.d/rc.local"} {
-		for _, line := range readLines(path) {
+		for _, line := range persistenceLines(src, path) {
 			if isCommentOrBlank(line) {
 				continue
 			}
@@ -146,9 +151,16 @@ func collectRcLocal() []PersistenceItem {
 }
 
 func collectProfiles() []PersistenceItem {
+	src := SourceFor(DimPersistence, "profile 脚本")
 	files := []string{"/etc/profile", "/etc/bash.bashrc"}
-	files = append(files, globFiles("/etc/profile.d")...)
-	for _, home := range homeDirs() {
+	files = append(files, persistenceFiles(src, "/etc/profile.d")...)
+	homes := []string{"/root"}
+	for _, entry := range persistenceEntries(src, "/home") {
+		if entry.IsDir() {
+			homes = append(homes, filepath.Join("/home", entry.Name()))
+		}
+	}
+	for _, home := range homes {
 		for _, name := range []string{".bashrc", ".bash_profile", ".profile", ".zshrc"} {
 			files = append(files, filepath.Join(home, name))
 		}
@@ -156,7 +168,7 @@ func collectProfiles() []PersistenceItem {
 
 	var out []PersistenceItem
 	for _, path := range files {
-		for _, line := range readLines(path) {
+		for _, line := range persistenceLines(src, path) {
 			if isCommentOrBlank(line) {
 				continue
 			}
@@ -211,6 +223,7 @@ var suidShellLike = map[string]bool{
 
 // collectSuid 扫描常见目录，上报「白名单外 / 可写目录 / shell 解释器 / 全局可写」的 SUID/SGID 文件。
 func collectSuid() []PersistenceItem {
+	src := SourceFor(DimPersistence, "SUID/SGID")
 	dirs := []string{
 		"/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "/usr/local/sbin",
 		"/tmp", "/var/tmp", "/dev/shm", "/opt", "/root", "/home",
@@ -219,7 +232,13 @@ func collectSuid() []PersistenceItem {
 	seen := map[string]bool{}
 	for _, d := range dirs {
 		filepath.Walk(d, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info == nil {
+			if err != nil {
+				if !os.IsNotExist(err) {
+					collectionFileError(src, path, err)
+				}
+				return nil
+			}
+			if info == nil {
 				return nil
 			}
 			if info.IsDir() {

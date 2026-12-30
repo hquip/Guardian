@@ -11,7 +11,7 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 | 网络 | 全量连接；矿池端口、公网外联、可疑高位端口监听 |
 | 自启 / 持久化 | Linux：ld.so.preload / cron / systemd / rc.local / profile；Windows：Run 键 / Winlogon / 启动目录 / 计划任务 / 自启服务；**高级持久化**：IFEO 映像劫持（含 sethc/utilman 等辅助功能「粘滞键后门」）、SilentProcessExit 监视拉起、AppInit_DLLs / AppCertDlls 全局 DLL 注入、用户级 COM 劫持（HKCU CLSID InprocServer32 指向用户可写/脚本化加载器）、Winlogon 扩展项（Taskman / GinaDLL / AppSetup / Notify）、LSA 安全/认证/通知包劫持（凭据窃取 SSP、密码过滤器） |
 | 账号安全 | Linux：/etc/passwd·shadow·group·sudoers·authorized_keys（影子账号 UID=0、克隆账号、空口令、隐藏字符用户名、sudo 提权、SSH 免密后门、近期新建）；Windows：本地账号枚举（Guest 启用、隐藏账号 `$`、非内置管理员、无需密码） |
-| Webshell / 文件落地 | 扫描 web 根目录（/var/www、wwwroot 等）的 php/jsp/asp 脚本：Webshell 危险函数特征 + 近 30 天修改；命中可一键隔离 |
+| Webshell / 文件落地 | 扫描 Web 根目录的 PHP/JSP/ASP 等脚本以及 WAR/JAR 内的脚本、Java 类。归档扫描限制文件大小、条目数和解压量；命中可隔离脚本或整个归档 |
 | 文件时间线 / 最近落地 | 全盘排查临时目录(/tmp·/dev/shm·%TEMP%) / Web 根 / 用户目录 / 系统 bin / 计划任务目录中近 7 天创建·修改的可疑文件：脚本(php/jsp/sh…)·可执行(exe/so/elf/dll…)·临时目录落地·ELF/PE 伪装头·系统二进制被替换植入·恶意命名(shell/backdoor/frpc…)·隐藏可执行，按风险+时间排序并标注属主/大小/SHA256，命中可一键隔离（对应应急 SOP `find -mtime` 最近文件取证） |
 | Web 访问日志 | 解析 apache/nginx/IIS access.log，按来源 IP 聚合：扫描器/攻击工具 UA(sqlmap/nikto/gobuster…)、目录爆破(大量 4xx)、SQL 注入·路径穿越特征、对 Webshell/敏感路径(.env/.git/phpmyadmin)的访问；命中可一键封禁 IP（对应 SOP 查 web 日志、统计高频请求 IP） |
 | 命令历史 | 全用户 bash/zsh/PowerShell 历史，识别下载执行(wget\|bash)、反弹 shell(/dev/tcp·nc -e)、提权后门(useradd·authorized_keys)、清除痕迹(history -c)、内网横向(frpc·proxychains)、编码混淆(base64 -d) 等可疑模式 |
@@ -24,7 +24,7 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 | 日志审计 | Windows：Get-WinEvent 关键事件（1102 清日志 / 4720·4726 账户增删 / 4732 提权组 / 4625 登录爆破（**按来源 IP/账号聚合 TopN** 定位爆破源）/ 4698 计划任务 / 7045 服务安装 / 4688 可疑进程）；**攻击链中后段高级检测**（基于 EventData 结构化字段，**语言无关**、命中标注 MITRE ATT&CK）：4624(类型10) RDP 远程登录、4648 跨主机显式凭据(横向)、4672 敏感权限(SeDebug)、4662 DCSync 凭据复制(T1003.006)、4663/4656 LSASS 内存访问(转储 T1003.001)、5145/5140 管理共享访问(T1021.002)、4765/4766 SID History 注入(T1134.005)、5136 AD 对象篡改(RBCD/影子凭据/SPN/GPO/ACL DCSync)、4738/4742 账户属性高危变更(AS-REP Roast/委派/无密码)、4732 特权组用 well-known SID 判定、4688 命令行 Mimikatz/Kerberoast/Defender 关闭/AMSI 绕过/tscon 会话劫持等签名；Linux：auth.log 登录·爆破·sudo + .bash_history 可疑命令 |
 | 加固基线审计 (Windows) | Defender 实时/篡改保护、防火墙各 Profile、RDP 网络级认证(NLA)、LSA Protection(RunAsPPL，防 LSASS 转储)、SMBv1、PowerShell ScriptBlock 日志、Guest 账号等基线项评分并产出整改清单（并入「自启/持久化」维度） |
 | 服务提权面 (Windows) | 未引用服务路径(Unquoted Service Path，T1574.009 可被同级可写目录恶意 exe 劫持提权)、AlwaysInstallElevated(双键=1 时任意 MSI 以 SYSTEM 安装，本地提权) |
-| 执行痕迹深化 (Windows) | Prefetch / UserAssist + **Amcache**（离线 reg load 解析 InventoryApplicationFile，定位可疑目录/攻击工具的「曾存在·曾运行」痕迹）；ShimCache(SYSTEM hive) / SRUM(SRUDB.dat) 原始件随证据包留存供离线工具解析 |
+| 执行痕迹深化 (Windows) | 解析 Prefetch 运行次数和时间、LNK / JumpList 目标和参数、ShimCache 文件记录及可读取的 SRUM 应用和网络用量；检查下载来源标记和 USN 删除/重命名记录，对系统卷 NTFS `$MFT` 限量扫描已删除的可执行文件/脚本记录及异常时间差，辅以指定目录抽查。权限和采集上限见来源状态，原始件仍随证据包留存 |
 | 证据固定 / 内存取证 | `-evidence` 打包关键注册表(Run/Services/Winlogon/IFEO)+事件日志(.evtx)+Prefetch+原始 hive → zip + SHA256 清单；`-dump-pid` comsvcs MiniDump 进程完整内存；`-procgraph` 进程取证画像(路径/模块/连接)；Linux 同名能力对等 |
 | 持久化盲区 (Windows) | BITS Jobs(T1197) / Netsh Helper DLL(T1546.007) / Print Monitor(T1547.010) / Active Setup(T1547.014) / Time Provider(T1547.003) / 屏保劫持(T1546.002) / AppCompat Shim·.sdb(T1546.011) / Office Test 加载项(T1137.002)，仅报指向非系统目录·非默认值的可疑项 |
 | 凭据明文残留 (Windows) | GPP cpassword(T1552.006) / unattend·sysprep 应答文件口令(T1552.001) / 凭据管理器(cmdkey) / 浏览器密码库存在性(T1555.003) |
@@ -56,6 +56,49 @@ CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o bin/guardian-linux .
 # 交叉编译到 Windows
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/guardian.exe .
 ```
+
+`make build` 生成本机二进制；`make build-all GOARCH=amd64` 交叉编译 Linux、Windows 和 Darwin 到 `bin/`。
+可单独运行 `make build-linux GOARCH=arm64`、`make build-windows` 或 `make build-darwin`。
+`make test` 使用与 CI 一致的 UTC 时区，`make vet` 检查三个平台，`make fmt` 格式化 Go 文件，
+`make fmt-check` 只检查格式，`make clean` 移除以上构建产物。
+
+### 容器
+
+```bash
+docker build -t guardian .
+docker run --rm -p 127.0.0.1:8088:8088 guardian
+docker run --rm guardian -version
+```
+
+默认以非 root 用户启动 Web 界面。镜像内的扫描只看到容器可见且可读的资源，不能代替在宿主机运行 Guardian。
+容器不自带 JDK、.NET 运行时或各类可选采集命令。
+
+### 仓库中的二进制资源
+
+- `internal/collector/clragent/publish/` 中的 DLL、`clrscan.deps.json` 和 `clrscan.runtimeconfig.json` 是嵌入 Go 二进制的 .NET 8 辅助程序。
+  开启 `-clr-scan` 后，Guardian 解包这些文件，通过宿主的 `dotnet clrscan.dll` 启动辅助程序；
+  `clrscan.dll` 编自 `internal/collector/clragent/Program.cs`，其余 DLL 是项目文件声明的 NuGet 运行时依赖。
+  不需要原生 apphost（`clrscan.exe`）或调试符号（`clrscan.pdb`）。
+  用 .NET 8 SDK 从项目文件重新发布：
+
+  ```bash
+  dotnet publish internal/collector/clragent/clrscan.csproj -c Release --self-contained false \
+    -p:UseAppHost=false -p:DebugType=None -p:DebugSymbols=false \
+    -o internal/collector/clragent/publish
+  ```
+
+- `internal/collector/jvmagent/agent.jar` 是 JVM 现场扫描用的嵌入式 Java agent，源代码和入口清单与 JAR 同目录。
+  例如用 JDK 17 重建 Java 8 字节码的 JAR（Attach API 不在 `--release 8` 的 API 列表中）：
+
+  ```bash
+  classes="$(mktemp -d)"
+  javac -source 8 -target 8 -Xlint:-options -d "$classes" internal/collector/jvmagent/Guardian{MemShellAgent,ClassFile,FrameworkRegistry}.java
+  jar cfm internal/collector/jvmagent/agent.jar internal/collector/jvmagent/MANIFEST.MF -C "$classes" .
+  rm -rf "$classes"
+  ```
+
+- `internal/collector/testdata/` 的两个 SQLite 数据库是浏览器历史解析测试夹具，不嵌入发布二进制。
+  可用 `python3 internal/collector/testdata/gen_browser_fixtures.py` 重建。
 
 ### 打版本号
 
@@ -89,6 +132,7 @@ guardian -serve -no-open      # 服务器上不弹浏览器
 guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快速排查）
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
+guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
 guardian -recover recovery.html # 生成 AI 快速恢复与溯源报告（恢复优先级、根因候选、验证清单）
 guardian -recover-dir ./recovery-kit   # 生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量运行表
 guardian -recover-provider restic -backup-source sftp:repo -restore-target /mnt/recovery -recover-dir ./kit
@@ -98,7 +142,7 @@ guardian -ai-report ai-report.html     # 调用 AI 生成专家级溯源与恢�
 guardian -ai-report ai-report.json -ai-format json -ai-model gpt-5.4-mini
 guardian -ai-report ai.html -ai-base-url https://api.example.com -ai-key sk-... -ai-model gpt-5.5
 guardian -ai-report full.html -ai-include-sensitive  # 允许发送未脱敏路径/命令/主机名，生产慎用
-guardian -ioc ioc.txt         # 导入本地威胁情报后再比对（可与上述任意模式组合）
+guardian -ioc ioc.txt         # 在 Web 或一次性完整扫描中导入本地威胁情报
 guardian -feed <url>          # 从远程情报源 URL 拉取最新 IOC/银狐特征并载入
 guardian -allow allow.txt     # 导入白名单基线（路径/哈希/IP…），命中即降级为正常以压制误报
 guardian -skip weblog,filetimeline   # 跳过指定扫描维度（加速/聚焦），逗号分隔
@@ -106,7 +150,15 @@ guardian -serve -ioc silverfox-ioc-seed.txt   # 载入内置银狐 IOC 种子
 guardian -version             # 打印版本号、构建信息与运行平台
 ```
 
-可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity`。
+`-ioc` 适用于默认 Web 模式（`-serve`）和执行完整扫描的一次性模式，如 `-cli`、`-json`、`-table`、基线对比以及恢复或 AI 报告。`-watch`、`-yara-scan`、`-evidence`、`-dump-pid`、`-procgraph` 和 `-version` 不读取 `-ioc` 文件。
+
+`-evidence auto` 在 Linux 生成 `.tar.gz`，在 Windows 生成 `.zip`。
+
+`-skip` 同样适用于 Web 端的首次扫描和重扫。可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules`。
+
+JVM 内存马排查：`-jvm-attach` 向目标 JVM 加载 agent 以枚举可疑框架组件及其来源，默认不检查字节码篡改。**警告：重转换可能撤销一次性 `ClassFileTransformer` 在类加载时的修改，改变服务行为并破坏现场证据。** 仅在接受风险后才将 `-jvm-retransform` 与 `-jvm-attach` 同用。空结果不能排除字节码篡改，因为一次性转换器可能不会重新应用其修改。
+
+Attach 会尝试读取可达的框架运行时注册表，报告可疑注册名和映射；若容器未公开运行时引用或模块限制反射，则仍检查已加载的类。空结果不能证明所有注册表均已读取。启用字节码检查时，Guardian 在磁盘基线可用时比较关键方法指令，并检查实际调用危险 API 的字节码；差异是核验线索，不代表已识别修改者。
 
 「拉取最新特征」：银狐等家族的 IOC 持续轮换，可把最新清单（纯文本，每行一个：哈希/IP/域名/关键词）挂到任意 URL，用 `-feed <url>` 或 Web 端「概览 → 拉取最新特征」动态载入，无需改代码重编译。仓库内置 `silverfox-ioc-seed.txt` 可直接作起点。
 
@@ -133,10 +185,11 @@ export GUARDIAN_AI_ENDPOINT=https://api.openai.com/v1/responses
 
 默认只发送压缩后的证据摘要，并脱敏主机名、路径和长命令。需要完整现场细节时才使用 `-ai-include-sensitive` 或 Web 参数 `includeSensitive=1`。
 
-Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/allow` 导入白名单、`/feed` 拉取特征、`/report?format=html|json|ioc|recovery|recovery-plan|recovery-script|ai|ai-json` 导出、`/api/scan.json` 机读接口。
+Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/allow` 导入白名单、`/feed` 拉取特征、`/report?format=html|json|ioc|recovery|recovery-plan|recovery-script|ai|ai-json` 导出、`/api/scan.json` 机读接口。AI 专家报告导出（`/report?format=ai` 和 `/report?format=ai-json`）必须使用 `POST`；`GET` 返回 `405 Method Not Allowed`。
 
 ## 说明
 
+- **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
 - **Web 端访问控制**：无论监听地址是否为回环，启动时都会生成一次性访问 token 并打印在终端（自动打开的 URL 已带上，操作员无感）。回环不是可信边界——本机任意低权用户都能访问 `127.0.0.1:8088`，而 Web 端能杀进程、删账号、整机断网。
 - **Web 端写操作只接受同源提交**：`/action/*`、`/scan`、`/ioc`、`/feed` 等会校验浏览器的 `Sec-Fetch-Site` / `Origin`，阻断挂马页面跨站触发处置。命令行（curl / 脚本）不带来源头，仍可正常驱动，只需带 token。
 - **隔离动作只允许作用于扫描结果中出现过的路径**，避免任意路径被误传或篡改而移走关键文件。

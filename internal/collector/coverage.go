@@ -12,10 +12,11 @@ import (
 // 而结论截然相反。取证报告最不能出现的就是让人把「没查」读成「没事」，
 // 所以每次扫描都必须自带一份「我查了什么、没查什么、为什么没查」的清单。
 type CoverageItem struct {
-	Dimension string `json:"dimension"` // 维度名，与界面标签一致
-	Status    string `json:"status"`    // 已执行 / 已跳过 / 本平台不支持
-	Count     int    `json:"count"`     // 采集到的条目数
-	Note      string `json:"note"`      // 未执行的原因，或该平台上的替代覆盖途径
+	Dimension    string `json:"dimension"`              // 维度名，与界面标签一致
+	Status       string `json:"status"`                 // 已执行 / 已跳过 / 本平台不支持 / 超时中止
+	Count        int    `json:"count"`                  // 采集到的条目数
+	SourceIssues int    `json:"sourceIssues,omitempty"` // 本维度中无权限/依赖缺失/触发上限的采集源数
+	Note         string `json:"note"`                   // 未执行的原因，或该平台上的替代覆盖途径与盲区说明
 }
 
 // Ran 报告该维度本次是否真的执行过。
@@ -107,8 +108,8 @@ var coverageDims = []coverageDim{
 	{name: "规则引擎", plats: []string{platAll}},
 	{
 		name:  "程序执行痕迹",
-		plats: []string{"windows"},
-		note:  "Prefetch/UserAssist 为 Windows 专有产物，Linux 无对应机制；该平台的执行证据由「命令历史」与 auditd/journal 日志覆盖",
+		plats: []string{"windows", "linux"},
+		note:  "Windows 采集 Prefetch/UserAssist 等；Linux 采集 auditd、临时目录可执行文件、运行进程、journal 与进程记账",
 	},
 	{name: "网络现场快照", plats: []string{"windows", "linux"}},
 	{name: "攻击时间线", plats: []string{platAll}},
@@ -169,19 +170,24 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 
 	timedOut := timedOutDims(r.Timeouts)
 	gaps := unsupportedByDim(r.Unsupported)
+	srcs := sourcesByDim(r.Sources)
 
 	out := make([]CoverageItem, 0, len(coverageDims))
 	for _, d := range coverageDims {
-		// 片段级缺口先并进说明，让后面的 switch 无论走哪条分支都带着它。塞进某一条
+		// 片段级缺口与来源盲区先并进说明，让后面的 switch 无论走哪条分支都带着它。塞进某一条
 		// 分支就会被另一条吃掉，而超时那条恰恰最需要它：读的人正在逐项确认这个维度
-		// 到底缺了什么，此时「有一项没查完」和「有两项本平台压根没有」都得说。
+		// 到底缺了什么，此时「有一项没查完」「有两项本平台压根没有」「有来源无权限」都得说。
 		//
 		// 整个维度都不支持时不再合并：那时说某个片段没有是废话。
 		note := d.note
+		srcIssues := 0
 		if d.supportedOn(goos) {
 			note = mergeGapNote(note, gaps[d.name])
+			if !skipped[d.name] {
+				note, srcIssues = mergeSourceGapNote(note, srcs[d.name])
+			}
 		}
-		it := CoverageItem{Dimension: d.name, Count: count[d.name], Note: note}
+		it := CoverageItem{Dimension: d.name, Count: count[d.name], SourceIssues: srcIssues, Note: note}
 		switch {
 		case !d.supportedOn(goos):
 			// 平台不支持优先于「已跳过」：即便用户加了 -skip，事实仍是这个平台没有这项能力，

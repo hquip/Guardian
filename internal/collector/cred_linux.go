@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -20,7 +21,12 @@ import (
 // 只报「哪个文件的哪个键」，绝不回显值：这份结果会进 HTML 报告和证据包，
 // 把口令原文写进去等于用一份安全报告完成二次泄露。
 func CollectCredentialExposure() []PersistenceItem {
-	var out []PersistenceItem
+	homes := homeDirs()
+	cloudHomes := homes
+	if home, err := os.UserHomeDir(); err == nil && !slices.Contains(homes, home) {
+		cloudHomes = append(cloudHomes, home)
+	}
+	out := collectCloudCredentialFiles(cloudHomes, true)
 	add := func(score int, name, path, reason string) {
 		var r riskAccumulator
 		r.add(score, reason)
@@ -53,7 +59,7 @@ func CollectCredentialExposure() []PersistenceItem {
 		{".config/rclone/rclone.conf", 40, "rclone 远程存储凭据"},
 		{".s3cfg", 40, "s3cmd 凭据（access_key/secret_key 明文）"},
 	}
-	for _, home := range homeDirs() {
+	for _, home := range homes {
 		user := filepath.Base(home)
 		for _, cf := range credFiles {
 			p := filepath.Join(home, cf.rel)
@@ -72,7 +78,7 @@ func CollectCredentialExposure() []PersistenceItem {
 	}
 
 	// 2. 无口令保护的 SSH 私钥。
-	for _, home := range homeDirs() {
+	for _, home := range homes {
 		user := filepath.Base(home)
 		sshDir := filepath.Join(home, ".ssh")
 		entries, err := os.ReadDir(sshDir)

@@ -22,6 +22,7 @@ type ScanOptions struct {
 	SkipCmdHistory   bool
 	SkipIntegrity    bool
 	SkipRules        bool
+	CloudAuditPath   string // 离线云控制面审计日志文件或目录；留空不导入。
 	// TimelineDays 时间相关维度的采集回溯天数：文件时间线、事件日志、Web 日志、
 	// 持久化取证都按它过滤。> 0 时所有片段一致采用它（上限 timelineDaysMax）。
 	//
@@ -70,6 +71,11 @@ type runtimeEnvPair struct {
 	items []PersistenceItem
 }
 
+type forensicsPersistSnapshot struct {
+	findings      []PersistenceItem
+	ebpfInventory []string
+}
+
 // scanProgress 保存当前扫描步骤描述，供 Web 端 scanning 页实时展示。
 var scanProgress atomic.Value
 
@@ -107,6 +113,9 @@ func ScanAll() ScanResult { return ScanAllWith(ScanOptions{}) }
 func ScanAllWith(opt ScanOptions) ScanResult {
 	start := time.Now()
 	tr := newTimeoutTracker(opt.partTimeout())
+	st := NewSourceTracker()
+	prevTracker := activeSourceTracker.Swap(st)
+	defer activeSourceTracker.Store(prevTracker)
 	resetAbort() // 同一进程里可以连着扫很多次（Web 端），上一次的中断状态不能带进这一次
 
 	// 运行环境自证不受任何 -skip 影响，也不挂在某个维度下：它不是一项可选的检查，
@@ -150,6 +159,8 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	}
 
 	var persist []PersistenceItem
+	var kernelModules []string
+	var ebpfInventory []string
 	if !opt.SkipPersistence {
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
 		// 这个维度由十来个独立子采集拼成，逐个计时而不是整体包一个超时：
@@ -161,16 +172,24 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		const dim = dimPersist
 		persist = runPart(tr, dim, "自启项", 1, CollectPersistence)
 		persist = append(persist, runPart(tr, dim, partSilverFox, 1, CollectSilverFoxArtifacts)...)
+		persist = append(persist, runPart(tr, dim, partADTriage, slowPartMult, CollectADTriage)...)
 		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, CollectWebshell)...)
+		persist = append(persist, runPart(tr, dim, partMiddlewareAudit, 1, CollectMiddlewareAudit)...)
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, partHiddenProcs, 1, CollectHiddenProcs)...)
 		persist = append(persist, runPart(tr, dim, partRootkit, 1, CollectRootkitExtra)...)
+		kernelModules = runPart(tr, dim, kernelBaselinePart, 1, CollectKernelModuleNames)
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, CollectDefenseEvasion)...)
+		persist = append(persist, runPart(tr, dim, dbCompromisePart, slowPartMult, CollectDatabaseCompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, CollectBrowserExt)...)
-		persist = append(persist, runPart(tr, dim, "服务端取证补全", slowPartMult,
-			func() []PersistenceItem { return CollectForensicsPersist(opt.TimelineDays) })...) // SSH/提权/计划任务/无文件
+		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
+			func() forensicsPersistSnapshot { return CollectForensicsPersist(opt.TimelineDays) }) // SSH/提权/计划任务/无文件
+		persist = append(persist, forensics.findings...)
+		ebpfInventory = forensics.ebpfInventory
+		persist = append(persist, runPart(tr, dim, partCloudEnv, 1, collectCloudEnvironment)...)
+		persist = append(persist, runPart(tr, dim, partCloudIMDS, 1, collectCloudIMDS)...)
 		persist = append(persist, escapeItems...) // 容器逃逸面：仅当本工具正跑在容器内且命中判据时非空
 		persist = sortPersistence(persist)
 	}
@@ -188,6 +207,10 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		eventLogs = append(eventLogs, runPart(tr, dim, partWebSrvLog, slowPartMult,
 			func() []EventLogItem { return CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
+		if opt.CloudAuditPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, partCloudAudit, 1,
+				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
+		}
 	}
 	var fileTimeline []FileTimelineItem
 	if !opt.SkipFileTimeline {
@@ -239,6 +262,8 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Processes:     procs,
 		Connections:   conns,
 		Persistence:   persist,
+		KernelModules: kernelModules,
+		EbpfInventory: ebpfInventory,
 		Accounts:      accounts,
 		EventLogs:     eventLogs,
 		FileTimeline:  fileTimeline,
@@ -252,6 +277,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Runtime:       runtimeEnv,
 		Timeouts:      tr.list(),
 		Unsupported:   unsupportedList(),
+		Sources:       st.List(),
 	}
 	AnnotateSilverFox(&res)
 	AnnotateFamilies(&res)

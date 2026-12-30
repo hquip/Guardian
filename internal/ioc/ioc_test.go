@@ -1,6 +1,71 @@
 package ioc
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"guardian/internal/collector"
+)
+
+func TestMatchHiddenCommand(t *testing.T) {
+	for _, indicator := range []string{"203.0.113.9", "ioc.example", "approved-probe"} {
+		contains := func(token string) bool {
+			return strings.Contains("approved-probe curl http://169.254.169.254/ --proxy http://ioc.example:80 # 203.0.113.9", token)
+		}
+		if !matchHiddenCommand(Parse(indicator), contains) {
+			t.Errorf("missed hidden indicator %q", indicator)
+		}
+		if matchHiddenCommand(Set{}, contains) || matchHiddenCommand(Parse("missing.example"), contains) {
+			t.Fatal("unexpected hidden match")
+		}
+	}
+}
+
+func TestIPTextBoundaries(t *testing.T) {
+	set := Parse("1.2.3.4\n2001:db8::abcd")
+	for _, tc := range []struct{ text, want string }{
+		{"", ""},
+		{"1.2.3.4", "IP 1.2.3.4"},
+		{"http://1.2.3.4:8080/", "IP 1.2.3.4"},
+		{"src=1.2.3.4,dst=1.2.3.45", "IP 1.2.3.4"},
+		{"11.2.3.45", ""},
+		{"1.2.3.45", ""},
+		{"21.2.3.4", ""},
+		{"9.1.2.3.4.0", ""},
+		{"src=21.2.3.4,dst=1.2.3.4", "IP 1.2.3.4"},
+		{"2001:db8::abcd", "IP 2001:db8::abcd"},
+		{"https://[2001:DB8::ABCD]:8443/", "IP 2001:db8::abcd"},
+		{"A2001:db8::abcd", ""},
+		{"2001:db8::abcdF", ""},
+		{"1:2001:db8::abcd", ""},
+		{"2001:db8::abcd:1", ""},
+	} {
+		if got := matchText(set, tc.text); got != tc.want {
+			t.Errorf("matchText(%q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestIOCAndWhitelistRespectIPBoundaries(t *testing.T) {
+	set := Parse("1.2.3.4\n2001:db8::abcd")
+	res := collector.ScanResult{Processes: []collector.ProcessInfo{
+		{Cmdline: "src=1.2.3.4,dst=example", RiskLevel: collector.RiskMedium},
+		{Cmdline: "http://11.2.3.45/", RiskLevel: collector.RiskMedium},
+		{Cmdline: "https://[2001:DB8::ABCD]:8443/", RiskLevel: collector.RiskMedium},
+		{Cmdline: "src=2001:db8::abcde", RiskLevel: collector.RiskMedium},
+	}}
+	if got := Annotate(&res, set); got != 2 {
+		t.Errorf("IOC hits = %d, want 2", got)
+	}
+	if got := ApplyWhitelist(&res, set); got != 2 {
+		t.Errorf("whitelist matches = %d, want 2", got)
+	}
+	for i, want := range []collector.RiskLevel{collector.RiskInfo, collector.RiskMedium, collector.RiskInfo, collector.RiskMedium} {
+		if got := res.Processes[i].RiskLevel; got != want {
+			t.Errorf("risk of %q = %q, want %q", res.Processes[i].Cmdline, got, want)
+		}
+	}
+}
 
 // Clone 必须是深拷贝：这是 Web 端 copy-on-write 的前提。若 Clone 只是浅拷贝，
 // 对副本 Merge 会写穿到正在被扫描 goroutine 读取的那批 map，导致 fatal error。

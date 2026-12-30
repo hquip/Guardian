@@ -2,6 +2,12 @@
 
 package collector
 
+import (
+	"path/filepath"
+
+	"golang.org/x/sys/windows/registry"
+)
+
 // 本文件只负责「去哪里找日志」，判据（特征表、评分、上限）都在跨平台的 weblogx_parse.go。
 //
 // 这一维度原先在 Windows 上是 `return nil`，注释写的是「中间件 error 日志解析为 Linux
@@ -77,14 +83,31 @@ var winAbsErrLogPatterns = []string{
 // Web 访问日志（IIS W3C / nginx combined）由跨平台 weblog.go 负责，这里补的是
 // 错误日志与中间件日志——Webshell 报错、反序列化异常栈、内存马注入痕迹在那里才看得到。
 func CollectWebServerLogs(days int) []EventLogItem {
-	var out []EventLogItem
-	out = append(out, scanLogSignatures(webErrorLogSpec(
-		expandLogGlobs(dedupPaths(winAbsErrLogPatterns, perDrivePatterns(winErrLogPatterns))),
-	))...)
-	out = append(out, scanLogSignatures(middlewareLogSpec(
+	scope := SourceFor(DimLogAudit, partWebSrvLog)
+	return collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), SourceScope{}),
+		expandLogGlobs(dedupPaths(winHTTPErrorLogPatterns(), winAbsErrLogPatterns, perDrivePatterns(winErrLogPatterns))),
 		expandLogGlobs(perDrivePatterns(winMiddlewareLogPatterns)),
-	))...)
-	return out
+		scope)
+}
+
+func winHTTPErrorLogPatterns() []string {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\HTTP\Parameters`, registry.QUERY_VALUE)
+	if err != nil {
+		return nil
+	}
+	defer key.Close()
+	dir, _, err := key.GetStringValue("ErrorLoggingDir")
+	if err != nil {
+		return nil
+	}
+	return httpErrorLogPatterns(iisPath(dir))
+}
+
+func httpErrorLogPatterns(dir string) []string {
+	if !filepath.IsAbs(dir) {
+		return nil
+	}
+	return []string{filepath.Join(dir, "HTTPERR", "httperr*.log"), filepath.Join(dir, "httperr*.log")}
 }
 
 // perDrivePatterns 给每条相对模式补上盘符前缀，展开成逐盘的完整模式。

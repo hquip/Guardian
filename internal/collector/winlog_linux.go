@@ -3,6 +3,7 @@
 package collector
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -20,12 +21,7 @@ func CollectEventLogs(days int) []EventLogItem {
 	out = append(out, CollectLoginSessions(days)...)
 	out = append(out, CollectAuditLog(days)...)
 	out = append(out, CollectJournalAuth(days)...)
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].RiskScore != out[j].RiskScore {
-			return out[i].RiskScore > out[j].RiskScore
-		}
-		return out[i].Time > out[j].Time
-	})
+	sortLinuxEventLogs(out)
 	out = applyEventLogCap(out, eventLogMaxLinux)
 
 	// 以下两项在上面的条数上限之外追加，与 Windows 侧 CollectEventLogs 的处理一致。
@@ -46,9 +42,24 @@ func CollectEventLogs(days int) []EventLogItem {
 	return out
 }
 
+func sortLinuxEventLogs(events []EventLogItem) {
+	sort.SliceStable(events, func(i, j int) bool {
+		a, b := events[i], events[j]
+		if a.RiskScore != b.RiskScore {
+			return a.RiskScore > b.RiskScore
+		}
+		at, bt := correlationTime(EventLogItem{Time: a.Time}), correlationTime(EventLogItem{Time: b.Time})
+		if at.IsZero() && bt.IsZero() {
+			return a.Time > b.Time
+		}
+		return at.After(bt)
+	})
+}
+
 // collectAuthLog 解析 SSH/sudo 认证日志：登录成功、登录失败（聚合判爆破）、sudo 提权、新建用户。
 // days 控制回溯时间窗：仅统计最近 days 天内的事件（兼容 ISO8601 与传统 syslog 时间戳）。
 func collectAuthLog(days int) []EventLogItem {
+	src := SourceFor(DimLogAudit, partSysLog)
 	files := []string{
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
@@ -56,11 +67,24 @@ func collectAuthLog(days int) []EventLogItem {
 	cutoff := time.Now().AddDate(0, 0, -normDays(days))
 	var out []EventLogItem
 	failCount := 0
+	failures := failureTimes{}
 	var lastFailTime, lastFailDetail string
 	var success, sudoN, userN int
+	readAny := false
 
 	for _, f := range files {
-		for _, line := range readLines(f) {
+		fp, err := os.Open(f)
+		if err != nil {
+			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
+				src.NoPermission(f, "无权限读取认证日志："+err.Error())
+			}
+			continue
+		}
+		fp.Close()
+		readAny = true
+		lines := readLines(f)
+		src.Read(f, len(lines), "")
+		for _, line := range lines {
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
 				continue
@@ -80,6 +104,7 @@ func collectAuthLog(days int) []EventLogItem {
 			case strings.Contains(low, "failed password"), strings.Contains(low, "authentication failure"), strings.Contains(line, "Invalid user"):
 				failCount++
 				lastFailTime, lastFailDetail = ts, line
+				failures.add(eventLoginIdentity(line), evtTime)
 			case strings.Contains(line, "sudo:") && strings.Contains(line, "COMMAND="):
 				if sudoN < 40 {
 					var r riskAccumulator
@@ -87,7 +112,7 @@ func collectAuthLog(days int) []EventLogItem {
 					out = append(out, newAuthEvent(ts, "sudo 提权命令", line, r))
 				}
 				sudoN++
-			case strings.Contains(low, "new user"), strings.Contains(low, "useradd["):
+			case strings.Contains(low, "new user:") && strings.Contains(low, "useradd"):
 				if userN < 20 {
 					var r riskAccumulator
 					r.add(40, "auth 日志记录到新建用户/用户组")
@@ -98,6 +123,9 @@ func collectAuthLog(days int) []EventLogItem {
 		}
 	}
 
+	if !readAny {
+		src.NotFound("文本认证日志(/var/log/auth.log, /var/log/secure)", "本机未发现文本认证日志或均无权限读取")
+	}
 	if failCount > 0 {
 		var r riskAccumulator
 		switch {
@@ -108,7 +136,9 @@ func collectAuthLog(days int) []EventLogItem {
 		default:
 			r.add(15, strconv.Itoa(failCount)+" 次登录失败")
 		}
-		out = append(out, newAuthEvent(lastFailTime, "登录失败 / 爆破", lastFailDetail, r))
+		event := newAuthEvent(lastFailTime, "登录失败 / 爆破", lastFailDetail, r)
+		event.loginFailures = failures.bursts()
+		out = append(out, event)
 	}
 	return out
 }
@@ -144,7 +174,7 @@ func collectBashHistory() []EventLogItem {
 				cnt++
 				var r riskAccumulator
 				r.add(45, "历史命令含高危特征: "+strings.TrimSpace(hit))
-				it := EventLogItem{Channel: "bash_history", Category: "可疑历史命令", Detail: "[" + user + "] " + t}
+				it := EventLogItem{Channel: "bash_history", Category: "可疑历史命令", Detail: "[" + user + "] " + redactCloudMetadataCommand(t)}
 				it.RiskLevel, it.RiskScore, it.RiskReasons = r.result()
 				out = append(out, it)
 			}
@@ -166,9 +196,14 @@ func parseAuthTime(line string) (string, time.Time) {
 		if sp := strings.IndexByte(line, ' '); sp > 0 {
 			tok = line[:sp]
 		}
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05-0700"} {
 			if pt, err := time.Parse(layout, tok); err == nil {
-				return tok, pt
+				return pt.Format(time.RFC3339Nano), pt
+			}
+		}
+		for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+			if pt, err := time.ParseInLocation(layout, line[:19], time.Local); err == nil {
+				return fmtTime(pt), pt
 			}
 		}
 	}
@@ -180,7 +215,7 @@ func parseAuthTime(line string) (string, time.Time) {
 			if pt.After(now.Add(24 * time.Hour)) {
 				pt = pt.AddDate(-1, 0, 0)
 			}
-			return disp, pt
+			return fmtTime(pt), pt
 		}
 		return disp, time.Time{}
 	}
