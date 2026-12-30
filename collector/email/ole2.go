@@ -108,11 +108,13 @@ func OpenOLE2(data []byte) (*OLE2, error) {
 		fatSects = append(fatSects, s)
 	}
 
-	// Follow DIFAT chain if present.
+	// Follow DIFAT chain if present, bounded by ole2MaxSectors.
+	intsPerSect := sectorSize / 4
+	maxFATSects := (ole2MaxSectors + intsPerSect - 1) / intsPerSect
 	difSect := firstDIFATSect
 	seenDIF := make(map[uint32]bool)
-	entriesPerSect := sectorSize/4 - 1
-	for i := uint32(0); i < numDIFATSectors && difSect != ole2EndOfChain && difSect != ole2FreeSect; i++ {
+	entriesPerSect := intsPerSect - 1
+	for i := uint32(0); i < numDIFATSectors && difSect != ole2EndOfChain && difSect != ole2FreeSect && len(fatSects) < maxFATSects; i++ {
 		if seenDIF[difSect] {
 			break
 		}
@@ -121,7 +123,7 @@ func OpenOLE2(data []byte) (*OLE2, error) {
 		if !ok {
 			break
 		}
-		for j := 0; j < entriesPerSect; j++ {
+		for j := 0; j < entriesPerSect && len(fatSects) < maxFATSects; j++ {
 			s := binary.LittleEndian.Uint32(buf[j*4 : j*4+4])
 			if s != ole2FreeSect && s != ole2EndOfChain {
 				fatSects = append(fatSects, s)
@@ -132,19 +134,25 @@ func OpenOLE2(data []byte) (*OLE2, error) {
 	if numFATSectors > 0 && uint32(len(fatSects)) > numFATSectors {
 		fatSects = fatSects[:numFATSectors]
 	}
+	if len(fatSects) > maxFATSects {
+		fatSects = fatSects[:maxFATSects]
+	}
 
-	// Build FAT table.
-	intsPerSect := sectorSize / 4
-	o.fat = make([]uint32, 0, len(fatSects)*intsPerSect)
+	// Build FAT table within ole2MaxSectors budget.
+	capHint := len(fatSects) * intsPerSect
+	if capHint > ole2MaxSectors {
+		capHint = ole2MaxSectors
+	}
+	o.fat = make([]uint32, 0, capHint)
 	for _, s := range fatSects {
 		buf, ok := o.sectorBytes(s)
 		if !ok {
 			return nil, errCorruptOLE2
 		}
-		for j := 0; j < intsPerSect; j++ {
+		for j := 0; j < intsPerSect && len(o.fat) < ole2MaxSectors; j++ {
 			o.fat = append(o.fat, binary.LittleEndian.Uint32(buf[j*4:j*4+4]))
 		}
-		if len(o.fat) > ole2MaxSectors {
+		if len(o.fat) >= ole2MaxSectors {
 			break
 		}
 	}
