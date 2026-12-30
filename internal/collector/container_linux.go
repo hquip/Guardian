@@ -32,7 +32,14 @@ func (s runtimeSources) collectContainers() []PersistenceItem {
 			return s.withPart("容器宿主机取证").collectHostContainerArtifacts(layers)
 		},
 		s.withPart("容器关联宿主持久化").collectHostContainerPersistence,
-		s.collectStaticPods, s.collectKubernetesAPI, s.withPart("Kubernetes 审计").collectKubernetesAudit,
+		s.collectStaticPods,
+		func() []PersistenceItem {
+			if !k8sAPIOn.Load() {
+				return nil
+			}
+			return s.collectKubernetesAPI()
+		},
+		s.withPart("Kubernetes 审计").collectKubernetesAudit,
 	}
 	results := make([]chan []PersistenceItem, len(checks))
 	for i, check := range checks {

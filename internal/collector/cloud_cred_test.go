@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCloudCredentialFiles(t *testing.T) {
@@ -80,6 +81,8 @@ func TestCloudIMDS(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 		case "/forbidden":
 			w.WriteHeader(http.StatusForbidden)
+		case "/slow":
+			<-r.Context().Done()
 		default:
 			http.NotFound(w, r)
 		}
@@ -90,7 +93,9 @@ func TestCloudIMDS(t *testing.T) {
 
 	st := NewSourceTracker()
 	WithSourceTracker(st, func() {
-		items := probeCloudIMDS(server.Client(), []string{server.URL + "/open", server.URL + "/unauthorized", server.URL + "/forbidden", server.URL + "/unknown", closed.URL})
+		client := server.Client()
+		client.Timeout = 500 * time.Millisecond
+		items := probeCloudIMDS(client, []string{server.URL + "/open", server.URL + "/unauthorized", server.URL + "/forbidden", server.URL + "/unknown", closed.URL, server.URL + "/slow"})
 		if len(items) != 1 || items[0].Location != server.URL+"/open" {
 			t.Fatalf("unexpected IMDS findings: %v", items)
 		}
@@ -100,14 +105,57 @@ func TestCloudIMDS(t *testing.T) {
 	})
 	for _, s := range st.List() {
 		want := SourceRead
-		if s.Source == closed.URL {
-			want = SourceNotFound
+		switch s.Source {
+		case closed.URL:
+			want = SourceMissingDep
+		case server.URL + "/slow":
+			want = SourceHitLimit
 		}
 		if s.Part != partCloudIMDS || s.Status != want {
 			t.Fatalf("unexpected source status: %+v", s)
 		}
 	}
-	if len(st.List()) != 5 {
+	if len(st.List()) != 6 {
 		t.Fatalf("unexpected status count: %d", len(st.List()))
+	}
+}
+
+func TestCloudIMDSOffByDefault(t *testing.T) {
+	st := NewSourceTracker()
+	WithSourceTracker(st, func() {
+		if items := collectCloudIMDS(); len(items) != 0 {
+			t.Fatalf("unexpected findings: %v", items)
+		}
+	})
+	if got := st.List(); len(got) != 0 {
+		t.Fatalf("IMDS endpoints probed without opt-in: %+v", got)
+	}
+}
+
+func TestOptInCoverageNotes(t *testing.T) {
+	note := func(goos string, opt ScanOptions) string {
+		for _, c := range buildCoverageFor(goos, opt, &ScanResult{}) {
+			if c.Dimension == dimPersist {
+				return c.Note
+			}
+		}
+		t.Fatal("persistence coverage missing")
+		return ""
+	}
+	if got := note("linux", ScanOptions{}); !strings.Contains(got, "-cloud-imds") || !strings.Contains(got, "-k8s-api") {
+		t.Fatalf("linux note=%q", got)
+	}
+	if got := note("windows", ScanOptions{}); !strings.Contains(got, "-cloud-imds") || strings.Contains(got, "-k8s-api") {
+		t.Fatalf("windows note=%q", got)
+	}
+	if got := note("linux", ScanOptions{SkipPersistence: true}); strings.Contains(got, "默认关闭") {
+		t.Fatalf("skipped note=%q", got)
+	}
+	SetCloudIMDS(true)
+	SetK8sAPI(true)
+	defer SetCloudIMDS(false)
+	defer SetK8sAPI(false)
+	if got := note("linux", ScanOptions{}); strings.Contains(got, "默认关闭") {
+		t.Fatalf("enabled note=%q", got)
 	}
 }

@@ -187,6 +187,14 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 				note, srcIssues = mergeSourceGapNote(note, srcs[d.name])
 			}
 		}
+		if d.name == dimPersist && !skipped[d.name] {
+			for _, n := range OptInNotes(goos) {
+				if note != "" {
+					note += "；"
+				}
+				note += n
+			}
+		}
 		it := CoverageItem{Dimension: d.name, Count: count[d.name], SourceIssues: srcIssues, Note: note}
 		switch {
 		case !d.supportedOn(goos):
