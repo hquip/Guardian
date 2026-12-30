@@ -307,6 +307,11 @@ func CollectWebAccessLog(days int) []model.WebLogItem {
 	return collectWebAccessLog(days, shared.DedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots, d.accessLogHosts)
 }
 
+// ScanWebAccessLogs analyzes only the supplied access log files.
+func ScanWebAccessLogs(days int, files []string) []model.WebLogItem {
+	return collectWebAccessLog(days, files, nil, model.SourceScope{}, nil, nil)
+}
+
 func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope model.SourceScope, bindings map[string][]middlewareRoot, hosts map[string]map[string][]middlewareRoot) []model.WebLogItem {
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。

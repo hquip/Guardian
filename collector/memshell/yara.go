@@ -50,7 +50,7 @@ var (
 func SetExtraRulesText(text string) {
 	extraRulesMu.Lock()
 	defer extraRulesMu.Unlock()
-	extraRules = parseRules(text)
+	extraRules = ParseRules(text)
 }
 
 func AllRules() []ScanRule {
@@ -61,7 +61,7 @@ func AllRules() []ScanRule {
 }
 
 func builtinRules() []ScanRule {
-	rules := parseRules(builtinRulesText)
+	rules := ParseRules(builtinRulesText)
 	for i := range rules {
 		switch rules[i].Name {
 		case "Mimikatz":
@@ -79,7 +79,9 @@ func builtinRules() []ScanRule {
 //
 //	[规则名|家族|阈值]
 //	str:明文      hex:4D5A90      re:正则
-func parseRules(text string) []ScanRule {
+//
+// ParseRules parses custom rules without changing the active rules.
+func ParseRules(text string) []ScanRule {
 	var rules []ScanRule
 	var cur *ScanRule
 	flush := func() {
@@ -261,10 +263,18 @@ func CollectRuleHits(rules []ScanRule) []model.RuleHitItem {
 	if len(rules) == 0 {
 		return nil
 	}
+	return ScanRuleDirs(forensics.TimelineDirs(), rules)
+}
+
+// ScanRuleDirs scans the supplied directories using the given disk rules.
+func ScanRuleDirs(roots []string, rules []ScanRule) []model.RuleHitItem {
+	if len(rules) == 0 {
+		return nil
+	}
 	var out []model.RuleHitItem
 	seen := map[string]bool{}
 	cnt := 0
-	for _, root := range forensics.TimelineDirs() {
+	for _, root := range roots {
 		fi, err := os.Stat(root)
 		if err != nil || !fi.IsDir() {
 			continue

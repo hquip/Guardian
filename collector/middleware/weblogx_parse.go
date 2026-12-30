@@ -279,6 +279,11 @@ func webServerLogTime(line string) time.Time {
 	return time.Time{}
 }
 
+// ScanWebErrorLogs analyzes only the supplied error log files.
+func ScanWebErrorLogs(days int, files []string) []model.EventLogItem {
+	return collectWebServerLogs(days, middlewareDiscovery{}, files, nil, model.SourceScope{})
+}
+
 func collectWebServerLogs(days int, d middlewareDiscovery, errors, middleware []string, scope model.SourceScope) []model.EventLogItem {
 	var cutoff time.Time
 	if days = shared.EffectiveDays(days, 0); days > 0 {

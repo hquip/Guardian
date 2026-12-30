@@ -4,7 +4,7 @@ GOARCH ?= $(shell $(GO) env GOARCH)
 GOOS ?= $(shell $(GO) env GOOS)
 EXE = $(if $(filter windows,$(GOOS)),.exe)
 
-.PHONY: build build-all build-linux build-windows build-darwin build-clr-agent verify-clr-agent test vet fmt fmt-check clean
+.PHONY: build build-all build-linux build-windows build-darwin build-clr-agent verify-clr-agent test replay replay-live vet fmt fmt-check clean
 
 build: | bin
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -o bin/guardian$(EXE) ./cmd/guardian
@@ -31,6 +31,12 @@ bin:
 
 test:
 	TZ=UTC $(GO) test -count=1 ./...
+
+replay:
+	TZ=UTC $(GO) test -v -count=1 -run TestAttackReplaySuite ./replay
+
+replay-live:
+	$(GO) run ./cmd/replay-live
 
 vet:
 	$(GO) vet ./...
