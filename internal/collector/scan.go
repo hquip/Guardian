@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -165,9 +166,11 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	}
 
 	var persist []PersistenceItem
+	var enabledProbes []string
 	var kernelModules []string
 	var ebpfInventory []string
 	if !opt.SkipPersistence {
+		enabledProbes = enabledOptInProbes(runtime.GOOS)
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
 		// 这个维度由十来个独立子采集拼成，逐个计时而不是整体包一个超时：
 		// Webshell 扫描要遍历整个 web 目录，是最容易卡住的一个，而它卡住
@@ -272,6 +275,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Processes:     procs,
 		Connections:   conns,
 		Persistence:   persist,
+		EnabledProbes: enabledProbes,
 		KernelModules: kernelModules,
 		EbpfInventory: ebpfInventory,
 		Accounts:      accounts,

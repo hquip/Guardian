@@ -176,4 +176,10 @@ func TestOptInCoverageNotes(t *testing.T) {
 	if got := note("linux", ScanOptions{}); strings.Contains(got, "默认关闭") {
 		t.Fatalf("enabled note=%q", got)
 	}
+	if got := strings.Join(enabledOptInProbes("linux"), " "); got != "-cloud-imds -k8s-api" {
+		t.Fatalf("enabled Linux probes = %q", got)
+	}
+	if got := strings.Join(enabledOptInProbes("windows"), " "); got != "-cloud-imds" {
+		t.Fatalf("enabled Windows probes = %q", got)
+	}
 }

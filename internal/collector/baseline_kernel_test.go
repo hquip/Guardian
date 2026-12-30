@@ -221,12 +221,12 @@ func TestBaselinePreservesLocalPersistenceWithIncompleteIMDS(t *testing.T) {
 			})
 			saved := CaptureBaseline(&current)
 			gaps := saved.UnreadInventories()
-			if len(gaps) != 1 || gaps[0].Prefix != baselineIMDS || gaps[0].Baseline.State != string(state) ||
+			if len(gaps) != 1 || gaps[0].Prefix != cloudIMDSFlag || gaps[0].Baseline.State != string(state) ||
 				!slices.Equal(saved.Fingerprints, clean.Fingerprints) {
 				t.Fatalf("IMDS affected local inventory: %q; %+v", saved.Fingerprints, saved.UnreadInventories())
 			}
 			reloaded := ParseBaseline(strings.Join(saved.Lines(), "\n"))
-			if diff := CompareBaselines(clean, reloaded); len(diff.Uncompared) != 1 || diff.Uncompared[0].Prefix != baselineIMDS ||
+			if diff := CompareBaselines(clean, reloaded); len(diff.Uncompared) != 1 || diff.Uncompared[0].Prefix != cloudIMDSFlag ||
 				len(diff.Added)+len(diff.Removed) != 0 {
 				t.Fatalf("expected only an IMDS coverage gap: %+v", diff)
 			}
@@ -236,7 +236,7 @@ func TestBaselinePreservesLocalPersistenceWithIncompleteIMDS(t *testing.T) {
 		})
 	}
 	scan.Timeouts = []TimedOutPart{{Dimension: DimPersistence, Part: partCloudIMDS}}
-	if got := CaptureBaseline(&scan); len(got.UnreadInventories()) != 1 || got.UnreadInventories()[0].Prefix != baselineIMDS ||
+	if got := CaptureBaseline(&scan); len(got.UnreadInventories()) != 1 || got.UnreadInventories()[0].Prefix != cloudIMDSFlag ||
 		!slices.Equal(got.Fingerprints, clean.Fingerprints) {
 		t.Fatalf("IMDS part timeout affected local inventory: %q; %+v", got.Fingerprints, got.UnreadInventories())
 	}

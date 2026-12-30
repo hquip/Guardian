@@ -93,6 +93,42 @@ func TestVerifyBaseline(t *testing.T) {
 	}
 }
 
+func TestVerifyBaselineRejectsOmittedProbes(t *testing.T) {
+	capture := baselineReady(collector.ScanResult{EnabledProbes: []string{"-cloud-imds", "-k8s-api"}})
+	path := filepath.Join(t.TempDir(), "baseline.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(collector.CaptureBaseline(&capture).Lines(), "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name          string
+		enabled, gaps []string
+	}{
+		{"same probes", capture.EnabledProbes, nil},
+		{"omit IMDS", []string{"-k8s-api"}, []string{"-cloud-imds"}},
+		{"omit Kubernetes", []string{"-cloud-imds"}, []string{"-k8s-api"}},
+		{"omit both", nil, capture.EnabledProbes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rescan := baselineReady(collector.ScanResult{EnabledProbes: tc.enabled})
+			got := VerifyBaseline(clean, rescan)
+			if got.Passed != (len(tc.gaps) == 0) || len(got.Uncompared) != len(tc.gaps) ||
+				got.AddedCount != 0 || got.RemovedCount != 0 || len(got.IncompleteSources) != 0 {
+				t.Fatalf("unexpected verification: %+v", got)
+			}
+			for i, flag := range tc.gaps {
+				gap := got.Uncompared[i]
+				if gap.Prefix != flag || gap.Current.State != "未启用" || !strings.Contains(gap.Current.Detail, flag) {
+					t.Errorf("expected actionable coverage gap for %q, got %+v", flag, gap)
+				}
+			}
+		})
+	}
+}
+
 func TestVerifyBaselineRejectsIncompleteSources(t *testing.T) {
 	denied := collector.SourceStatus{Dimension: "账号", Source: "/etc/shadow", Status: collector.SourceNoPermission}
 	scan := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{

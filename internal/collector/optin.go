@@ -4,6 +4,22 @@ import "sync/atomic"
 
 var cloudIMDSOn, k8sAPIOn atomic.Bool
 
+const (
+	cloudIMDSFlag = "-cloud-imds"
+	k8sAPIFlag    = "-k8s-api"
+)
+
+func enabledOptInProbes(goos string) []string {
+	var probes []string
+	if cloudIMDSOn.Load() {
+		probes = append(probes, cloudIMDSFlag)
+	}
+	if goos == "linux" && k8sAPIOn.Load() {
+		probes = append(probes, k8sAPIFlag)
+	}
+	return probes
+}
+
 // SetCloudIMDS 开关云元数据 IMDSv1 检查（opt-in -cloud-imds）。默认关：会向本机以外的元数据地址发请求。
 func SetCloudIMDS(on bool) { cloudIMDSOn.Store(on) }
 

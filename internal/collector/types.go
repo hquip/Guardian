@@ -263,6 +263,7 @@ type ScanResult struct {
 	Processes     []ProcessInfo      `json:"processes"`
 	Connections   []Connection       `json:"connections"`
 	Persistence   []PersistenceItem  `json:"persistence"`
+	EnabledProbes []string           `json:"enabledProbes,omitempty"`
 	KernelModules []string           `json:"kernelModules,omitempty"`
 	EbpfInventory []string           `json:"ebpfInventory,omitempty"`
 	Accounts      []AccountItem      `json:"accounts"`

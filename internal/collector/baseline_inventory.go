@@ -3,6 +3,7 @@ package collector
 import (
 	"encoding/json"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,8 +15,8 @@ const (
 	baselineReadHeader    = "# GUARDIAN_READ|"
 	baselineUnreadHeader  = "# GUARDIAN_UNREAD|"
 	baselineMissingHeader = "# GUARDIAN_MISSING_DEP|"
+	baselineProbeHeader   = "# GUARDIAN_ENABLED_PROBE|"
 	baselineNonLinux      = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
-	baselineIMDS          = "-cloud-imds"
 )
 
 var baselineInventories = [...]struct {
@@ -40,10 +41,11 @@ type BaselineInventoryIssue struct {
 }
 
 type BaselineSnapshot struct {
-	Fingerprints []string
-	unread       map[string]BaselineInventoryIssue
-	missingDeps  map[[3]string]bool
-	nonLinux     bool
+	Fingerprints  []string
+	enabledProbes []string
+	unread        map[string]BaselineInventoryIssue
+	missingDeps   map[[3]string]bool
+	nonLinux      bool
 }
 
 func (b BaselineSnapshot) WasMissingDependency(source SourceStatus) bool {
@@ -55,21 +57,21 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
-	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux"}
+	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux", enabledProbes: slices.Clone(r.EnabledProbes)}
 	b.missingDeps = make(map[[3]string]bool)
 	for _, source := range r.Sources {
 		if source.Status == SourceMissingDep {
 			b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}] = true
 		}
 		if source.Dimension == DimPersistence && source.Part == partCloudIMDS && source.Incomplete() {
-			if issue := b.unread[baselineIMDS]; issue.State == "" || issue.State == string(SourceMissingDep) {
-				b.unread[baselineIMDS] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
+			if issue := b.unread[cloudIMDSFlag]; issue.State == "" || issue.State == string(SourceMissingDep) {
+				b.unread[cloudIMDSFlag] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
 			}
 		}
 	}
 	for _, timeout := range r.Timeouts {
 		if timeout.Dimension == DimPersistence && timeout.Part == partCloudIMDS {
-			b.unread[baselineIMDS] = BaselineInventoryIssue{"未采集", "云元数据采集片段超时或中止，结果未返回"}
+			b.unread[cloudIMDSFlag] = BaselineInventoryIssue{"未采集", "云元数据采集片段超时或中止，结果未返回"}
 		}
 	}
 	for _, inv := range baselineDimensions {
@@ -191,8 +193,11 @@ func (b BaselineSnapshot) Lines() []string {
 			lines = b.appendInventoryLine(lines, inv.prefix)
 		}
 	}
-	if _, ok := b.unread[baselineIMDS]; ok {
-		lines = b.appendInventoryLine(lines, baselineIMDS)
+	if _, ok := b.unread[cloudIMDSFlag]; ok {
+		lines = b.appendInventoryLine(lines, cloudIMDSFlag)
+	}
+	for _, probe := range b.enabledProbes {
+		lines = append(lines, baselineProbeHeader+probe)
 	}
 	start := len(lines)
 	for source := range b.missingDeps {
@@ -233,6 +238,11 @@ func ParseBaseline(data string) BaselineSnapshot {
 			var fields []string
 			if json.Unmarshal([]byte(strings.TrimPrefix(line, baselineMissingHeader)), &fields) == nil && len(fields) == 3 {
 				b.missingDeps[[3]string{fields[0], fields[1], fields[2]}] = true
+			}
+		case strings.HasPrefix(line, baselineProbeHeader):
+			probe := strings.TrimPrefix(line, baselineProbeHeader)
+			if (probe == cloudIMDSFlag || probe == k8sAPIFlag) && !slices.Contains(b.enabledProbes, probe) {
+				b.enabledProbes = append(b.enabledProbes, probe)
 			}
 		case line != "" && !strings.HasPrefix(line, "#"):
 			b.Fingerprints = append(b.Fingerprints, line)
@@ -277,8 +287,8 @@ func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
 		}
 	}
-	if issue, ok := b.unread[baselineIMDS]; ok {
-		out = append(out, BaselineInventoryGap{Prefix: baselineIMDS, Baseline: issue})
+	if issue, ok := b.unread[cloudIMDSFlag]; ok {
+		out = append(out, BaselineInventoryGap{Prefix: cloudIMDSFlag, Baseline: issue})
 	}
 	return out
 }
@@ -297,7 +307,13 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	for _, inv := range baselineDimensions {
 		addGap(inv.prefix, saved.unread[inv.prefix], current.unread[inv.prefix])
 	}
-	addGap(baselineIMDS, saved.unread[baselineIMDS], current.unread[baselineIMDS])
+	for _, probe := range []string{cloudIMDSFlag, k8sAPIFlag} {
+		old, now := saved.unread[probe], current.unread[probe]
+		if slices.Contains(saved.enabledProbes, probe) && !slices.Contains(current.enabledProbes, probe) {
+			now = BaselineInventoryIssue{State: "未启用", Detail: "基线启用了此检查；请使用 " + probe + " 重新扫描"}
+		}
+		addGap(probe, old, now)
+	}
 	for _, inv := range baselineInventories {
 		if saved.nonLinux && current.nonLinux {
 			break
