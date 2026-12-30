@@ -603,7 +603,7 @@ const dashboardHTML = `<!DOCTYPE html>
     {{if not .Res.Coverage}}<div class="empty">本次结果未附采集范围清单（扫描结果可能来自旧版本导入）</div>{{end}}
     {{if .Res.Sources}}
     <h2 style="margin-top:18px">采集源读取明细（{{len .Res.Sources}} 个来源）</h2>
-    {{if .Res.SourceHeadline}}<div class="tlhint" style="border-color:#b45309">{{.Res.SourceHeadline}}。下列标为「无权限」「依赖缺失」「触发上限」的来源对应的空白或低计数不代表无异常。</div>{{end}}
+    {{if .Res.SourceHeadline}}<div class="tlhint" style="border-color:#b45309">{{.Res.SourceHeadline}}。未完整读取的来源对应的空白或低计数不代表无异常。</div>{{end}}
     <table id="tsrc"><thead><tr><th>维度</th><th>片段</th><th>采集源</th><th>状态</th><th>计数</th><th>说明</th></tr></thead><tbody>
     {{range .Res.Sources}}<tr>
       <td>{{.Dimension}}</td>

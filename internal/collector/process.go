@@ -2,6 +2,7 @@ package collector
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -162,28 +163,38 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 	jvmSource := SourceFor(DimMemShell, "JVM Attach")
 	clrSource := SourceFor(DimMemShell, "CLR Scan")
 	moduleSource := SourceFor(DimMemShell, "运行时原生模块")
+	runtimeSource := SourceFor(DimMemShell, "运行时代码与钩子")
+	phpSource := SourceFor(DimMemShell, "PHP 脚本描述符")
 	type scanRes struct {
-		families []string
-		signals  []string
-		attach   []string
-		jvmNote  string
-		clrNote  string
-		dyn      int
-		coverage memScanDiag
+		families    []string
+		signals     []string
+		attach      []string
+		php         []string
+		jvmNote     string
+		clrNote     string
+		runtimeNote string
+		phpNote     string
+		dyn         int
+		coverage    memScanDiag
 	}
 	results := make([]scanRes, len(procs))
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
 	for i := range procs {
-		if procs[i].PID <= 4 || !isMemShellTarget(procs[i].Name) || isDevToolPath(procs[i].Exe) {
+		p := &procs[i]
+		rt := memRuntimeFor(p.Name)
+		if rt == memRuntimeOther {
+			exe := strings.TrimSuffix(p.Exe, " (deleted)")
+			rt = memRuntimeFor(path.Base(strings.ReplaceAll(exe, "\\", "/")))
+		}
+		if p.PID <= 4 || (rt == memRuntimeOther && !isMemShellTarget(p.Name)) || isDevToolPath(p.Exe) {
 			continue // 仅扫内存马高发载体；排除 IDE/编辑器/依赖目录的 node/python(常含源码文本，自匹配误报)
 		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(idx int, pid int32, name, cmdline string) {
+		go func(idx int, pid int32, name, cmdline string, rt memRuntime) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			rt := memRuntimeFor(name)
 			jvm := IsJVMProc(name)
 			var args []string
 			if jvm || rt != memRuntimeOther {
@@ -191,7 +202,10 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 				args, _ = target.CmdlineSlice()
 				args = processArgsOrSnapshot(args, cmdline)
 			}
-			h, signals, d, coverage := scanMemShell(pid, rt)
+			h, signals, phpBackdoor, d, coverage := scanMemShell(pid, rt)
+			phpMemorySignal := rt == memRuntimePHP && slices.ContainsFunc(signals, func(hit string) bool {
+				return hit == phpInputExecSignal || hit == phpHookExecSignal || hit == phpSelfModifySignal
+			})
 			var env []string
 			if rt == memRuntimeNode || rt == memRuntimePython {
 				env = memRuntimeEnv(pid)
@@ -200,7 +214,19 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			if rt != memRuntimeOther {
 				signals = append(signals, memRuntimeModuleHits(moduleSource, pid)...)
 			}
-			var att []string
+			att, runtimeNote := runtimeAttachScan(runtimeSource, pid, rt, args, env)
+			var php []string
+			var phpNote string
+			if rt == memRuntimePHP {
+				fd, deleted := inspectPHPScriptFD(pid)
+				phpNote = fd.record(phpSource, fmt.Sprintf("/proc/%d/fd", pid))
+				if phpBackdoor {
+					php = append(php, "PHP 私有内存中发现请求输入与动态代码执行的组合")
+				} else if deleted && phpMemorySignal {
+					php = append(php, "PHP 已删除脚本描述符与可疑内存特征同时出现")
+				}
+				signals = append(signals, fd.hits...)
+			}
 			var jvmNote string
 			var clrNote string
 			if jvm {
@@ -217,8 +243,8 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 					}
 				}
 			}
-			results[idx] = scanRes{families: h, signals: signals, attach: att, jvmNote: jvmNote, clrNote: clrNote, dyn: d, coverage: coverage}
-		}(i, procs[i].PID, procs[i].Name, procs[i].Cmdline)
+			results[idx] = scanRes{families: h, signals: signals, attach: att, php: php, jvmNote: jvmNote, clrNote: clrNote, runtimeNote: runtimeNote, phpNote: phpNote, dyn: d, coverage: coverage}
+		}(i, p.PID, p.Name, p.Cmdline, rt)
 	}
 	wg.Wait()
 
@@ -230,10 +256,11 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 		}
 		p := &procs[i]
 		hits := append(append(result.families, result.attach...), result.signals...)
+		hits = append(hits, result.php...)
 		src.Record(fmt.Sprintf("%s(pid=%d) 内存扫描", p.Name, p.PID), result.coverage.status, len(result.families), result.coverage.detail)
 		it := MemShellItem{PID: p.PID, Name: p.Name, Exe: p.Exe, Hits: hits, DynClasses: result.dyn}
 		switch {
-		case len(result.families) > 0 || len(result.attach) > 0:
+		case len(result.families) > 0 || len(result.attach) > 0 || len(result.php) > 0:
 			p.RiskScore += 85
 			p.RiskReasons = append(p.RiskReasons,
 				"⚠ 疑似中间件内存马("+p.Name+")：命中 "+strings.Join(hits, " / ")+"（无文件 Webshell，MITRE T1505.003）")
@@ -241,6 +268,8 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			it.RiskLevel = RiskHigh
 			if len(result.attach) > 0 {
 				it.Note = "运行时深度检查发现可疑组件或字节码，需结合应用基线核验"
+			} else if len(result.php) > 0 {
+				it.Note = "PHP 进程内存发现高风险线索，需结合脚本来源核验"
 			} else {
 				it.Note = "命中已知内存马家族特征，建议结合运行时取证核验"
 			}
@@ -262,7 +291,7 @@ func collectMemShell(procs []ProcessInfo) []MemShellItem {
 			}
 			it.Note += "进程内存未完整扫描（" + string(result.coverage.status) + "）：" + result.coverage.detail
 		}
-		for _, note := range []string{result.jvmNote, result.clrNote} {
+		for _, note := range []string{result.jvmNote, result.clrNote, result.phpNote, result.runtimeNote} {
 			if note != "" {
 				if it.Note != "" {
 					it.Note += "；"
