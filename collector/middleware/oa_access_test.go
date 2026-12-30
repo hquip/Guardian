@@ -101,3 +101,19 @@ func TestOAAccessReadsRecentTail(t *testing.T) {
 		t.Fatalf("wanted truncated source status: %+v", states)
 	}
 }
+
+func TestOAAccessPreservesMissingDiskSample(t *testing.T) {
+	base := t.TempDir()
+	log := filepath.Join(base, "access.log")
+	row := `192.0.2.1 - - [18/Jun/2026:13:55:36 +0800] "GET /missing.jsp HTTP/1.1" 200 13` + "\n"
+	oa := `192.0.2.1 - - [18/Jun/2026:13:55:37 +0800] "GET /weaver/bsh.servlet.BshServlet HTTP/1.1" 200 13` + "\n"
+	if err := os.WriteFile(log, []byte(strings.Repeat(row, 3)+oa), 0600); err != nil {
+		t.Fatal(err)
+	}
+	results := collectWebAccessLog(0, []string{log}, []middlewareRoot{{directory: base}}, model.SourceScope{}, nil, nil)
+	if len(results) != 1 || results[0].SamplePath != "/missing.jsp" || results[0].SampleSource != log ||
+		!strings.Contains(results[0].SampleTime, "13:55:36") ||
+		!strings.Contains(strings.Join(results[0].RiskReasons, " "), "bsh.servlet.bshservlet") {
+		t.Fatalf("missing URI evidence or OA risk reason lost: %+v", results)
+	}
+}

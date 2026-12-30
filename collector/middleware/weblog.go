@@ -503,7 +503,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		}
 		if a.oaScore > 0 {
 			r.Add(a.oaScore, "请求涉及 "+a.oaRoute.product+" 敏感端点（不代表入侵成功）: "+a.oaRoute.path)
-			if a.metadata == "" && (a.suspPath == "" || a.oaScore >= shared.RiskHighMin) {
+			if samples[ip].uri == "" && a.metadata == "" && (a.suspPath == "" || a.oaScore >= shared.RiskHighMin) {
 				a.suspPath, a.sampleTime, a.sampleSource = a.oaRoute.path, a.oaTime, a.oaSource
 			}
 		}
