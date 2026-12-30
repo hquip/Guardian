@@ -115,6 +115,7 @@ var (
 	kvPattern = regexp.MustCompile("([a-zA-Z][a-zA-Z0-9_.-]*)=(\"(?:\\\\.|[^\"\\\\])*\"|'[^']*'|[^\\s,]*)")
 	kvStart   = regexp.MustCompile("(?:^|[ \\t])([a-zA-Z][a-zA-Z0-9_.-]*)=")
 	sysTime   = regexp.MustCompile("^(?:<\\d{1,3}>)?(?:1 )?(\\d{4}[-/]\\d\\d[-/]\\d\\d[T ]\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-]\\d\\d:?\\d\\d)?|[A-Z][a-z]{2} +\\d{1,2} \\d\\d:\\d\\d:\\d\\d)\\s+")
+	sysTag    = regexp.MustCompile("^[^\\s]+\\s+(?:[\\w./-]+(?:\\[\\d+\\])?:\\s*|\\S+\\s+\\S+\\s+\\S+\\s+(?:-|(?:\\[(?:[^\\]\"\\\\]|\"(?:\\\\.|[^\"\\\\])*\")*\\])+)(?:\\s+|$))")
 	openTime  = regexp.MustCompile("^[A-Z][a-z]{2} ([A-Z][a-z]{2} +\\d{1,2} \\d\\d:\\d\\d:\\d\\d \\d{4})\\s+")
 	vpnUser   = regexp.MustCompile("(?i)(?:user(?:name)?\\s*[=:]\\s*|user(?:name)?\\s+|common name\\s*:\\s*)[<'\"\\[]?([\\w.@\\\\-]+)")
 	asaUser   = regexp.MustCompile("(?i)User\\s*<([^>]+)>")
@@ -362,6 +363,9 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 		var tail = raw
 		if h := sysTime.FindString(raw); h != "" {
 			tail = raw[len(h):]
+			if header := sysTag.FindString(tail); header != "" {
+				tail = tail[len(header):]
+			}
 		} else if h := openTime.FindString(raw); h != "" {
 			tail = raw[len(h):]
 		}

@@ -39,3 +39,17 @@ func TestCEFReceiptTime(t *testing.T) {
 		}
 	}
 }
+
+func TestVPNSyslogHeaderIP(t *testing.T) {
+	for _, prefix := range []string{"Jan 02 15:04:05 192.0.2.1 openvpn[456]: ", "<166>1 2026-01-02T15:04:05Z 192.0.2.1 openvpn 456 - - "} {
+		path := writeLog(t, t.TempDir(), "openvpn.log", prefix+"203.0.113.2:12000 Peer Connection Initiated")
+		out := CollectPerimeter(path, 0)
+		if len(out) != 1 {
+			t.Fatalf("got %+v", out)
+		}
+		ip, _, _ := EventIdentity(out[0])
+		if ip.String() != "203.0.113.2" {
+			t.Errorf("%s: client IP = %v", prefix, ip)
+		}
+	}
+}
