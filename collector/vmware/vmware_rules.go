@@ -183,12 +183,9 @@ func (a *audit) inspect(e evidence, name, text string) {
 		return
 	case name == "authorized_keys":
 		if pos := keyType.FindStringIndex(text); pos != nil {
-			path := strings.Split(strings.ToLower(filepath.ToSlash(e.path)), "/")
-			for _, dir := range path[:len(path)-1] {
-				if dir == "root" || dir == "keys-root" {
-					a.add(e, "root SSH 授权公钥", 55)
-					break
-				}
+			path := "/" + strings.ToLower(filepath.ToSlash(filepath.Clean(e.path)))
+			if strings.HasSuffix(path, "/keys-root/authorized_keys") || strings.HasSuffix(path, "/root/.ssh/authorized_keys") {
+				a.add(e, "root SSH 授权公钥", 55)
 			}
 			if keyOptions.MatchString(text[:pos[0]]) {
 				a.add(e, "SSH 授权公钥包含可疑选项", 70)

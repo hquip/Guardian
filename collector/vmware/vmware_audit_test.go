@@ -83,6 +83,7 @@ func TestAuditRules(t *testing.T) {
 		{"eam.log", "RegisterExtension", "注册扩展"},
 		{"local.sh", "echo unexpected", "非默认启动命令"},
 		{"etc/ssh/keys-root/authorized_keys", "ssh-ed25519 AAAA", "root SSH 授权"},
+		{"root/.ssh/authorized_keys", "ssh-ed25519 AAAA", "root SSH 授权"},
 		{"authorized_keys", `command="test a,b",permitopen="localhost:1" ssh-ed25519 AAAA`, "公钥包含可疑选项"},
 		{"endpoints.conf", "/malicious https://example.invalid/", "反向代理目标异常"},
 		{"crontabs/root", "*/5 * * * * /tmp/test", "crontab 非默认"},
@@ -113,6 +114,13 @@ func TestAuditRules(t *testing.T) {
 			}
 			t.Fatalf("missing finding %q", tc.category)
 		})
+	}
+}
+
+func TestAuditAuthorizedKeysUnderRootBundle(t *testing.T) {
+	path := put(t, t.TempDir(), "root/bundle/home/alice/.ssh/authorized_keys", "ssh-ed25519 AAAA")
+	if got := CollectAudit(path, 0); len(got) != 0 {
+		t.Fatalf("unexpected root key findings for Alice: %+v", got)
 	}
 }
 
