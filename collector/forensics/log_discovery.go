@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -236,6 +239,7 @@ const (
 var (
 	auditLogLine    = regexp.MustCompile("^(?:node=\\S+\\s+)?type=\\S+\\s+msg=audit\\([0-9]+(?:\\.[0-9]+)?:[0-9]+\\)")
 	authLogProgram  = regexp.MustCompile("(?i)(?:^|\\s)(?:sshd(?:-session)?|sudo|useradd)(?:\\[[0-9]+\\])?:")
+	sshAccepted     = regexp.MustCompile("^(?:Accepted (?:password|publickey|keyboard-interactive(?:/pam)?|hostbased) for )\\S+ from \\S+")
 	textLogLevel    = regexp.MustCompile("(?i)^(?:\\[)?(?:trace|debug|info|notice|warn(?:ing)?|error|fatal|crit(?:ical)?|alert|emerg)(?:[\\s:\\]:-]|$)")
 	webAccessLine   = regexp.MustCompile("\\[([0-9]{1,2}/[A-Za-z]{3}/[0-9]{4}:[^]]+)\\]\\s+\"[A-Z]+\\s+.+?\\s+HTTP/[0-9.]+\"\\s+[0-9]{3}")
 	appLoginFailure = regexp.MustCompile("(?i)\\b(?:login failed|failed login|login failure|invalid credentials)\\b")
@@ -267,6 +271,9 @@ func detectDiscoveredFormat(sample []byte, hint string) discoveredFormat {
 			if f, _, _, ok := unwrapDiscoveredLine(line); ok {
 				return f
 			}
+			if jsonLogFields(line) != nil {
+				return formatJSON
+			}
 		}
 		switch {
 		case auditLogLine.MatchString(line):
@@ -275,25 +282,19 @@ func detectDiscoveredFormat(sample []byte, hint string) discoveredFormat {
 			// A configured auditd destination must have recognizable audit records.
 		case hint == "auth" && (isAuthLogLine(line) || hasLogTimestamp(line)):
 			return formatAuth
-		case authLogProgram.MatchString(line):
+		case authLogProgram.MatchString(line) || sshAccepted.MatchString(line):
 			ordinary = formatAuth
 		case ordinary == formatAuth:
 			continue
 		default:
 			if webAccessLine.MatchString(line) {
 				ordinary = formatWeb
-			} else if ordinary == "" && jsonLogLine(line) {
-				ordinary = formatJSON
 			} else if ordinary == "" && (hasLogTimestamp(line) || textLogLevel.MatchString(line)) {
 				ordinary = formatText
 			}
 		}
 	}
 	return ordinary
-}
-
-func jsonLogLine(line string) bool {
-	return jsonLogFields(line) != nil
 }
 
 func jsonLogFields(line string) map[string]json.RawMessage {
@@ -304,7 +305,7 @@ func jsonLogFields(line string) map[string]json.RawMessage {
 	if json.Unmarshal([]byte(line), &fields) != nil {
 		return nil
 	}
-	for _, key := range []string{"message", "msg", "time", "timestamp", "@timestamp", "level", "event", "log"} {
+	for _, key := range []string{"message", "msg", "time", "timestamp", "@timestamp", "level", "event", "log", "uri", "path", "url", "request"} {
 		if _, ok := fields[key]; ok {
 			return fields
 		}
@@ -314,8 +315,29 @@ func jsonLogFields(line string) map[string]json.RawMessage {
 
 func isAuthLogLine(line string) bool {
 	low := strings.ToLower(line)
-	return authLogProgram.MatchString(line) || strings.Contains(low, "failed password") ||
+	return authLogProgram.MatchString(line) || sshAccepted.MatchString(strings.TrimSpace(line)) || strings.Contains(low, "failed password") ||
 		strings.Contains(low, "authentication failure") || strings.Contains(line, "Invalid user")
+}
+
+func jsonLogTime(field json.RawMessage) time.Time {
+	var stamp string
+	if json.Unmarshal(field, &stamp) != nil {
+		stamp = string(field)
+	}
+	if n, err := strconv.ParseInt(stamp, 10, 64); err == nil {
+		switch {
+		case n >= 1e17 || n <= -1e17:
+			return time.Unix(0, n)
+		case n >= 1e14 || n <= -1e14:
+			return time.UnixMicro(n)
+		case n >= 1e11 || n <= -1e11:
+			return time.UnixMilli(n)
+		default:
+			return time.Unix(n, 0)
+		}
+	}
+	_, at := parseAuthTime(stamp)
+	return at
 }
 
 func hasLogTimestamp(line string) bool {
@@ -361,6 +383,17 @@ func scanDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScop
 
 	reader := bufio.NewReaderSize(f, sampleSize)
 	sample, err := reader.Peek(sampleSize)
+	if err == nil {
+		lastLine := sample[bytes.LastIndexByte(sample, '\n')+1:]
+		if bytes.HasPrefix(bytes.TrimSpace(lastLine), []byte("{\"")) && !json.Valid(bytes.TrimSpace(lastLine)) {
+			// Read through the record without consuming it before format detection.
+			reader = bufio.NewReaderSize(reader, maxLine)
+			sample, err = reader.Peek(maxLine)
+			if errors.Is(err, bufio.ErrBufferFull) {
+				err = nil
+			}
+		}
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		recordDiscoveryError(src, log.Path, log.Origin, err)
 		return nil, false
@@ -404,6 +437,12 @@ func scanDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScop
 	var lines, malformed, loginFailures int
 	var lastFailure string
 	fragments := make(map[string]string)
+	inspectSignal := func(line, ts string) {
+		if signal := discoveredLogSignal(line); signal != "" && !seenSignals[signal] {
+			seenSignals[signal] = true
+			out = append(out, discoveredLogEvent(log, ts, "可疑日志特征", signal, 40))
+		}
+	}
 	for s.Scan() {
 		if shared.ScanAborted() {
 			return out, false
@@ -446,10 +485,22 @@ func scanDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScop
 		} else if format == formatJSON || format == formatDocker || format == formatCRI {
 			if fields := jsonLogFields(strings.TrimSpace(raw)); fields != nil {
 				for _, key := range []string{"time", "timestamp", "@timestamp"} {
-					var value string
-					if recordTime.IsZero() && json.Unmarshal(fields[key], &value) == nil {
-						_, recordTime = parseAuthTime(value)
+					if recordTime.IsZero() {
+						recordTime = jsonLogTime(fields[key])
 					}
+				}
+				if recordTime.IsZero() || !recordTime.Before(cutoff) {
+					ts := ""
+					if !recordTime.IsZero() {
+						ts = recordTime.Format(time.RFC3339Nano)
+					}
+					for _, key := range slices.Sorted(maps.Keys(fields)) {
+						var value string
+						if json.Unmarshal(fields[key], &value) == nil {
+							inspectSignal(value, ts)
+						}
+					}
+					inspectSignal(raw, ts)
 				}
 				for _, key := range []string{"message", "msg", "log"} {
 					var msg string
@@ -468,8 +519,8 @@ func scanDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScop
 			if !at.IsZero() && at.Before(cutoff) {
 				continue
 			}
-			authLine := isAuthLogLine(line) || format == formatAuth
-			if authLine {
+			authLine := isAuthLogLine(line)
+			if authLine || format == formatAuth {
 				if !recordTime.IsZero() {
 					line = ts + " " + line
 				}
@@ -479,10 +530,7 @@ func scanDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScop
 				loginFailures++
 				lastFailure = ts
 			}
-			if signal := discoveredLogSignal(line); signal != "" && !seenSignals[signal] {
-				seenSignals[signal] = true
-				out = append(out, discoveredLogEvent(log, ts, "可疑日志特征", signal, 40))
-			}
+			inspectSignal(line, ts)
 		}
 	}
 	malformed += len(fragments)
