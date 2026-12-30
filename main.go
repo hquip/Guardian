@@ -74,6 +74,8 @@ func main() {
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
 	runtimeAttach := flag.Bool("runtime-attach", false, "开启 Node.js / Python 运行时深度检测（可能暂停服务或在目标中执行检查代码，仅在授权排查时启用）")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
+	cloudIMDS := flag.Bool("cloud-imds", false, "开启云元数据 IMDSv1 检查(向 169.254.169.254 与 100.100.100.200 发无令牌请求)")
+	k8sAPI := flag.Bool("k8s-api", false, "开启 Kubernetes API 检查(Linux：按当前 kubeconfig 运行 kubectl get，集群可能在远程)")
 	evidence := flag.String("evidence", "", "采集取证证据包（Linux: .tar.gz；Windows: .zip；传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
 	tlCSV := flag.String("timeline-csv", "", "把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）")
 	recoverOut := flag.String("recover", "", "生成 AI 快速恢复与溯源报告 HTML（基于扫描结果给出隔离、恢复、根因和验证步骤）")
@@ -137,6 +139,8 @@ func main() {
 	collector.SetCLRScan(*clrScan)
 	collector.SetRuntimeAttach(*runtimeAttach)
 	collector.SetYaraMem(*yaraMem)
+	collector.SetCloudIMDS(*cloudIMDS)
+	collector.SetK8sAPI(*k8sAPI)
 	// 放在这里而不是在各扫描入口里传参：-timeout 说的是「本次运行怎么跑」，
 	// 而发起扫描的地方有十几处，Web 端那两处还是 HTTP 请求触发的，够不着 flag。
 	collector.SetDefaultPartTimeout(time.Duration(*timeoutSec) * time.Second)
@@ -646,7 +650,23 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	printUnrunDimensions(w, r)
 	printTimeouts(w, r)
 	printPlatformGaps(w, r)
+	printOptInNotes(w, r)
 	printSourceStatus(w, r)
+}
+
+// printOptInNotes 列出因未显式开启而没有执行的检查。
+func printOptInNotes(w io.Writer, r collector.ScanResult) {
+	for _, c := range r.Coverage {
+		if c.Dimension != "自启/持久化" || !c.Ran() {
+			continue
+		}
+		if notes := collector.OptInNotes(runtime.GOOS); len(notes) > 0 {
+			fmt.Fprintln(w, "\n[ 默认关闭的检查项 ]")
+			for _, n := range notes {
+				fmt.Fprintln(w, "  -", n)
+			}
+		}
+	}
 }
 
 // printSourceStatus 列出本次扫描中未完整读取的采集源。
