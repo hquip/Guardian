@@ -76,7 +76,7 @@ func (a *audit) pipConfig(path string, kind artifactKind, text string, depth int
 	}()
 	for line := range strings.SplitSeq(text, "\n") {
 		line = strings.TrimRight(line, "\r")
-		value := configValue(line)
+		value := configLine(line)
 		if value == "" || strings.HasPrefix(value, "#") || strings.HasPrefix(value, ";") {
 			continue
 		}

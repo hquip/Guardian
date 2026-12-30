@@ -87,7 +87,7 @@ func unsafeEndpoint(u *url.URL) bool {
 		host != "localhost" && !strings.HasSuffix(host, ".localhost"))
 }
 
-func configValue(value string) string {
+func configLine(value string) string {
 	value = strings.TrimSpace(value)
 	for i := 1; i < len(value); i++ {
 		if (value[i] == '#' || value[i] == ';') && (value[i-1] == ' ' || value[i-1] == '\t') {
@@ -95,7 +95,11 @@ func configValue(value string) string {
 			break
 		}
 	}
-	return strings.Trim(strings.TrimSpace(value), `"'`)
+	return strings.TrimSpace(value)
+}
+
+func configValue(value string) string {
+	return strings.Trim(configLine(value), `"'`)
 }
 
 func analyzeEndpoint(value string) (*url.URL, error) {
