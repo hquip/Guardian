@@ -64,12 +64,18 @@ func runPhishScan(path, iocFile string, asJSON bool, outFile string) bool {
 			return false
 		}
 		if outFile != "" {
+			if inInfo, err := os.Stat(path); err == nil {
+				if outInfo, err := os.Stat(outFile); err == nil && os.SameFile(inInfo, outInfo) {
+					fmt.Fprintln(os.Stderr, "拒绝覆盖输入样本文件:", safeField(outFile))
+					return false
+				}
+			}
 			if err := os.WriteFile(outFile, enc, 0o600); err != nil {
 				fmt.Fprintln(os.Stderr, "写入输出文件失败:", err)
 				return false
 			}
 			fmt.Printf("邮件钓鱼分析报告已写入: %s（共 %d 份，高危 %d / 中危 %d / 低危 %d / 正常 %d）\n",
-				outFile, report.Count, report.High, report.Medium, report.Low, report.Clean)
+				safeField(outFile), report.Count, report.High, report.Medium, report.Low, report.Clean)
 			return true
 		}
 		fmt.Println(string(enc))
@@ -77,31 +83,31 @@ func runPhishScan(path, iocFile string, asJSON bool, outFile string) bool {
 	}
 
 	fmt.Printf("== 邮件钓鱼与宏文档离线分析: %s（共 %d 份：高危 %d / 中危 %d / 低危 %d / 正常 %d）==\n",
-		path, report.Count, report.High, report.Medium, report.Low, report.Clean)
+		safeField(path), report.Count, report.High, report.Medium, report.Low, report.Clean)
 	for _, a := range analyses {
-		fmt.Printf("\n[%s|分=%d] %s (%s)\n", strings.ToUpper(string(a.RiskLevel)), a.RiskScore, a.SourcePath, a.Format)
+		fmt.Printf("\n[%s|分=%d] %s (%s)\n", strings.ToUpper(string(a.RiskLevel)), a.RiskScore, safeField(a.SourcePath), a.Format)
 		if a.Headers.Subject != "" {
-			fmt.Printf("  主题: %s\n", a.Headers.Subject)
+			fmt.Printf("  主题: %s\n", safeField(a.Headers.Subject))
 		}
 		if a.Headers.From != "" {
-			fmt.Printf("  发件人: %s\n", a.Headers.From)
+			fmt.Printf("  发件人: %s\n", safeField(a.Headers.From))
 		}
 		if a.Headers.ReplyTo != "" {
-			fmt.Printf("  Reply-To: %s\n", a.Headers.ReplyTo)
+			fmt.Printf("  Reply-To: %s\n", safeField(a.Headers.ReplyTo))
 		}
 		if a.Headers.SPF != "" || a.Headers.DKIM != "" || a.Headers.DMARC != "" {
 			fmt.Printf("  认证: SPF=%s DKIM=%s DMARC=%s\n",
-				dashEmpty(a.Headers.SPF), dashEmpty(a.Headers.DKIM), dashEmpty(a.Headers.DMARC))
+				safeField(dashEmpty(a.Headers.SPF)), safeField(dashEmpty(a.Headers.DKIM)), safeField(dashEmpty(a.Headers.DMARC)))
 		}
 		if len(a.Headers.OriginIPs) > 0 {
-			fmt.Printf("  来源外网 IP: %s\n", strings.Join(a.Headers.OriginIPs, ", "))
+			fmt.Printf("  来源外网 IP: %s\n", safeField(strings.Join(a.Headers.OriginIPs, ", ")))
 		}
 		for _, att := range a.Attachments {
 			fmt.Printf("  附件: %s (%d 字节, SHA256=%s, 风险=%s/%d)\n",
-				att.Name, att.Size, att.SHA256, att.RiskLevel, att.RiskScore)
+				safeField(att.Name), att.Size, att.SHA256, att.RiskLevel, att.RiskScore)
 		}
 		for _, r := range a.RiskReasons {
-			fmt.Printf("  - %s\n", r)
+			fmt.Printf("  - %s\n", safeField(r))
 		}
 	}
 
@@ -114,7 +120,7 @@ func runPhishScan(path, iocFile string, asJSON bool, outFile string) bool {
 	if len(unread) > 0 {
 		fmt.Printf("\n[未完整读取的来源: %d]\n", len(unread))
 		for _, s := range unread {
-			fmt.Printf("  [%s] %s: %s\n", s.Status, s.Source, s.Detail)
+			fmt.Printf("  [%s] %s: %s\n", s.Status, safeField(s.Source), safeField(s.Detail))
 		}
 	}
 	return true
@@ -148,14 +154,21 @@ func applyIOCToPhish(analyses []*email.EmailAnalysis, set ioc.Set) {
 				att.RiskLevel = model.RiskHigh
 				att.RiskReasons = append(att.RiskReasons, "命中 IOC 哈希 "+att.SHA256)
 			}
+			for _, u := range att.ExtractedURLs {
+				if hit := matchURLAgainstIOC(u, set); hit != "" {
+					msg := "IOC 命中附件链接 " + att.Name + "(" + hit + ")"
+					hits = append(hits, msg)
+					if att.RiskScore < shared.RiskHighMin {
+						att.RiskScore = shared.RiskHighMin
+					}
+					att.RiskLevel = model.RiskHigh
+					att.RiskReasons = append(att.RiskReasons, msg)
+				}
+			}
 		}
 		for _, u := range a.Body.URLs {
-			low := strings.ToLower(u)
-			for d := range set.Domains {
-				if strings.Contains(low, d) {
-					hits = append(hits, "IOC 命中链接域名 "+d)
-					break
-				}
+			if hit := matchURLAgainstIOC(u, set); hit != "" {
+				hits = append(hits, "IOC 命中链接 "+hit)
 			}
 		}
 		if len(hits) > 0 {
@@ -166,6 +179,21 @@ func applyIOCToPhish(analyses []*email.EmailAnalysis, set ioc.Set) {
 			a.RiskReasons = append(a.RiskReasons, hits...)
 		}
 	}
+}
+
+func matchURLAgainstIOC(u string, set ioc.Set) string {
+	low := strings.ToLower(u)
+	for ip := range set.IPs {
+		if shared.ContainsIP(low, strings.ToLower(ip)) {
+			return "IP " + ip
+		}
+	}
+	for d := range set.Domains {
+		if strings.Contains(low, d) {
+			return "域名 " + d
+		}
+	}
+	return ""
 }
 
 func dashEmpty(s string) string {
