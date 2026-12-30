@@ -112,25 +112,26 @@ func (c *oaCheck) auditWebXML(app installation, path, data string) {
 		return
 	}
 	protected := func(route string) bool {
+		authenticated := false
 		for _, constraint := range web.Constraints {
-			if constraint.Auth == nil {
-				continue
-			}
 			for _, resource := range constraint.Resources {
-				if len(resource.Methods) > 0 || len(resource.Omissions) > 0 {
-					continue
-				}
 				for _, raw := range resource.URLs {
 					p := strings.ToLower(strings.TrimSpace(raw))
+					if p == route && constraint.Auth == nil {
+						return false
+					}
+					if constraint.Auth == nil || len(resource.Methods) > 0 || len(resource.Omissions) > 0 {
+						continue
+					}
 					if p == route || p == "/" || p == "/*" ||
 						(strings.HasPrefix(p, "*.") && strings.HasSuffix(route, p[1:])) ||
 						(strings.HasSuffix(p, "/*") && (route == p[:len(p)-2] || strings.HasPrefix(route, p[:len(p)-1]))) {
-						return true
+						authenticated = true
 					}
 				}
 			}
 		}
-		return false
+		return authenticated
 	}
 	classes := append(web.Filters, web.Listeners...)
 	for _, servlet := range web.Servlets {

@@ -273,3 +273,19 @@ func TestAttachmentRouting(t *testing.T) {
 		t.Fatal("locations in different servers cannot override each other")
 	}
 }
+
+func TestSeeyonExactUnauthenticatedConstraint(t *testing.T) {
+	const mapping = `<servlet-mapping><servlet-name>Ajax</servlet-name><url-pattern>/ajax.do</url-pattern></servlet-mapping>`
+	const catchAll = `<security-constraint><web-resource-collection><url-pattern>/*</url-pattern></web-resource-collection><auth-constraint><role-name>user</role-name></auth-constraint></security-constraint>`
+	const exact = `<security-constraint><web-resource-collection><url-pattern>/ajax.do</url-pattern></web-resource-collection></security-constraint>`
+	for _, tc := range []struct {
+		constraints string
+		want        int
+	}{{catchAll, 0}, {catchAll + exact, 1}, {exact + catchAll, 1}} {
+		c := newCheck(model.SourceScope{})
+		c.auditWebXML(installation{product: &products[1]}, "web.xml", "<web-app>"+mapping+tc.constraints+"</web-app>")
+		if len(c.items) != tc.want {
+			t.Fatalf("got %+v, want %d findings for %s", c.items, tc.want, tc.constraints)
+		}
+	}
+}
