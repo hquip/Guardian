@@ -94,12 +94,25 @@ func windowsRegisteredEventLog(path, origin, systemRoot string) (DiscoveredLog, 
 	return DiscoveredLog{Path: path, Origin: origin, Hint: "evtx"}, true
 }
 
-func windowsServiceLogs(stdout, stderr, base, origin string) []DiscoveredLog {
+func windowsServiceLogs(stdout, stderr, appDirectory, origin string) []DiscoveredLog {
+	systemDir := filepath.Join(windowsSystemRoot(), "System32")
 	var logs []DiscoveredLog
-	for _, path := range []string{stdout, stderr} {
-		if path := windowsLogPath(path, base); path != "" {
-			logs = append(logs, DiscoveredLog{Path: path, Origin: origin, Hint: "app"})
+	for _, value := range []string{stdout, stderr} {
+		path := windowsLogPath(value, "")
+		if path == "" {
+			path = windowsLogPath(value, systemDir)
+			if path == "" {
+				continue
+			}
+			if fallback := windowsLogPath(value, appDirectory); fallback != "" && !strings.EqualFold(path, fallback) {
+				if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+					if info, err := os.Stat(fallback); err == nil && info.Mode().IsRegular() {
+						path = fallback
+					}
+				}
+			}
 		}
+		logs = append(logs, DiscoveredLog{Path: path, Origin: origin, Hint: "app"})
 	}
 	return logs
 }
@@ -141,7 +154,7 @@ func discoverWindowsRegistryLogs(src model.SourceScope) []DiscoveredLog {
 		}
 		defer params.Close()
 		value := func(name string) string { return windowsRegistryLogValue(params, name, origin, src) }
-		logs = append(logs, windowsServiceLogs(value("AppStdout"), value("AppStderr"), windowsLogPath(value("AppDirectory"), ""), origin)...)
+		logs = append(logs, windowsServiceLogs(value("AppStdout"), value("AppStderr"), value("AppDirectory"), origin)...)
 	})
 	return logs
 }
@@ -295,13 +308,14 @@ func discoveredWindowsEventScript(cutoff time.Time, maxRecords int) string {
 	}
 	filters.WriteString(")\n")
 	return filters.String() + fmt.Sprintf(`
-$failure=$null
+$query=@{Failure=$null}
 $r=ReadSource $path {
     $(foreach($filter in $filters){
         try {
             Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop
         } catch {
-            if((SourceError $_) -ne 'read' -and -not $failure){ $failure=$_ }
+            $empty = ($_.FullyQualifiedErrorId -eq 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand' -and $_.Exception -isnot [System.Diagnostics.Eventing.Reader.EventLogException])
+            if(-not $empty -and -not $query.Failure){ $query.Failure=$_ }
         }
     }) | Sort-Object TimeCreated,RecordId -Descending | Select-Object -First ($max+1) | ForEach-Object {
         $e=$_
@@ -328,9 +342,23 @@ $r=ReadSource $path {
         }catch{}
         [pscustomobject]@{time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d; ProviderName=$e.ProviderName; Level=[int]$e.Level; LevelDisplayName=$e.LevelDisplayName; ScriptTextLength=$scriptLength}
     }
-    if($failure){ throw $failure }
+}
+if($query.Failure){
+    $r.State='unavailable'
+    if((SourceError $query.Failure) -eq 'denied'){ $r.State='denied' }
+    $r.Detail=$query.Failure.FullyQualifiedErrorId
+} elseif($r.State -notin 'read','denied') {
+    $r.State='unavailable'
 }
 $json = ConvertTo-Json -InputObject @($r) -Compress -Depth 6`, psEventScriptBlock, psFieldScriptText, psScriptTextLimit)
+}
+
+func recordDiscoveredWindowsEventSource(src model.SourceScope, result shared.WinSourceResult[discoveredWindowsEvent]) {
+	if result.State == "unavailable" {
+		src.Record(result.Source, model.SourceUnavailable, max(result.Count, len(result.Rows)), result.Detail)
+		return
+	}
+	shared.RecordWinExtSource(src, result)
 }
 
 func readDiscoveredWindowsEvents(log DiscoveredLog, cutoff time.Time, src model.SourceScope) []model.EventLogItem {
@@ -347,7 +375,7 @@ func readDiscoveredWindowsEvents(log DiscoveredLog, cutoff time.Time, src model.
 			}
 			result.Detail += "；仅分析最新事件"
 		}
-		shared.RecordWinExtSource(src, result)
+		recordDiscoveredWindowsEventSource(src, result)
 		noEvents := func() []model.EventLogItem { return nil }
 		noNotice := func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false }
 		rows := make([]rawWinEvent, 0, len(result.Rows))

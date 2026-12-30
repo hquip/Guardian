@@ -2,12 +2,17 @@ package forensics
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"guardian/collector/shared"
+	"guardian/model"
 )
 
 func TestWindowsDiscoveredLogCommandLine(t *testing.T) {
@@ -47,7 +52,7 @@ func TestWindowsRegistryLogPaths(t *testing.T) {
 	}
 	got := windowsServiceLogs(`logs\std.out`, `D:\external\stderr.log`, `X:\svc`, "NSSM Parameters")
 	want := []DiscoveredLog{
-		{Path: `X:\svc\logs\std.out`, Hint: "app", Origin: "NSSM Parameters"},
+		{Path: `C:\Windows\System32\logs\std.out`, Hint: "app", Origin: "NSSM Parameters"},
 		{Path: `D:\external\stderr.log`, Hint: "app", Origin: "NSSM Parameters"},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -55,6 +60,40 @@ func TestWindowsRegistryLogPaths(t *testing.T) {
 	}
 	if logs := windowsServiceLogs("", `\\.\NUL`, "", "fixture"); len(logs) != 0 {
 		t.Errorf("unexpected paths: %+v", logs)
+	}
+}
+
+func TestWindowsNSSMRelativeLogPaths(t *testing.T) {
+	root, app := t.TempDir(), t.TempDir()
+	t.Setenv("SystemRoot", root)
+	system := filepath.Join(root, "System32")
+	if err := os.Mkdir(system, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		filepath.Join(system, "both.out"),
+		filepath.Join(app, "both.out"),
+		filepath.Join(app, "fallback.err"),
+	} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ value, app, want string }{
+		{"both.out", app, filepath.Join(system, "both.out")},
+		{"fallback.err", app, filepath.Join(app, "fallback.err")},
+		{"fallback.err", "", filepath.Join(system, "fallback.err")},
+		{"missing.out", app, filepath.Join(system, "missing.out")},
+	} {
+		logs := windowsServiceLogs("", tc.value, tc.app, "NSSM Parameters")
+		if len(logs) != 1 || logs[0].Path != tc.want {
+			t.Errorf("%q: got %+v, want %q", tc.value, logs, tc.want)
+		}
+	}
+	t.Setenv("SystemRoot", "")
+	logs := windowsServiceLogs("default.out", "", "", "NSSM Parameters")
+	if len(logs) != 1 || logs[0].Path != `C:\Windows\System32\default.out` {
+		t.Errorf("default SystemRoot: got %+v", logs)
 	}
 }
 
@@ -146,6 +185,28 @@ func TestDiscoveredWindowsEvent104Provider(t *testing.T) {
 		event := discoveredWindowsEvent{rawWinEvent: rawWinEvent{ID: 104, Channel: tc.channel}, ProviderName: tc.provider}
 		if _, got := event.auditEvent(); got != tc.want {
 			t.Errorf("%q/%q: got %v, want %v", tc.channel, tc.provider, got, tc.want)
+		}
+	}
+}
+
+func TestDiscoveredWindowsEventQueryFailureStatus(t *testing.T) {
+	for _, tc := range []struct {
+		state, detail string
+		count         int
+		want          model.SourceState
+	}{
+		{"unavailable", "InvalidQuery,Microsoft.PowerShell.Commands.GetWinEventCommand", 0, model.SourceUnavailable},
+		{"unavailable", "EventLogInvalidData", 1, model.SourceUnavailable},
+		{"denied", "UnauthorizedAccess", 0, model.SourceNoPermission},
+		{"read", "", 0, model.SourceRead},
+	} {
+		src := model.NewSourceTracker().Scope(model.DimLogAudit, PartLogDiscovery)
+		recordDiscoveredWindowsEventSource(src, shared.WinSourceResult[discoveredWindowsEvent]{
+			Source: "custom.evtx", State: tc.state, Detail: tc.detail, Rows: make([]discoveredWindowsEvent, tc.count),
+		})
+		got := src.RecordedSources()
+		if len(got) != 1 || got[0].Status != tc.want || got[0].Count != tc.count || got[0].Detail != tc.detail {
+			t.Errorf("%s: got %+v, want %s (%d; %s)", tc.state, got, tc.want, tc.count, tc.detail)
 		}
 	}
 }
