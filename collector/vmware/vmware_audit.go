@@ -65,12 +65,12 @@ type audit struct {
 	bytes     int64
 	items     []finding
 	failures  map[sshIdentity]int
-	powerOffs map[string]int
+	powerOffs map[shutdownSource]*shutdowns
 	clipped   bool
 }
 
 func newAudit(scope model.SourceScope) *audit {
-	return &audit{scope: scope, failures: make(map[sshIdentity]int), powerOffs: make(map[string]int)}
+	return &audit{scope: scope, failures: make(map[sshIdentity]int), powerOffs: make(map[shutdownSource]*shutdowns)}
 }
 
 func (a *audit) add(e evidence, rule string, score int) {

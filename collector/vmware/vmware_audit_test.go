@@ -153,6 +153,38 @@ func TestAuditCountsAndTimeWindow(t *testing.T) {
 	}
 }
 
+func TestAuditBatchShutdownWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gap  time.Duration
+		want int
+	}{
+		{"weeks apart", 14 * 24 * time.Hour, 0},
+		{"within one hour across rotations", 15 * time.Minute, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			start := time.Date(2025, 1, 1, 0, 45, 0, 0, time.UTC)
+			for i := range 5 {
+				when := start.Add(time.Duration(4-i) * tc.gap)
+				put(t, dir, fmt.Sprintf("vpxd-%d.log", i), fmt.Sprintf("%s PowerOffVM_Task task-%d\n", when.Format(time.RFC3339), i))
+			}
+			if got := CollectAudit(dir, 0); len(got) != tc.want {
+				t.Fatalf("expected %d batch shutdown findings, got %+v", tc.want, got)
+			}
+		})
+	}
+	t.Run("undated across separate files", func(t *testing.T) {
+		dir := t.TempDir()
+		for i := range 5 {
+			put(t, dir, fmt.Sprintf("vpxd-%d.log", i), fmt.Sprintf("PowerOffVM_Task task-%d\n", i))
+		}
+		if got := CollectAudit(dir, 0); len(got) != 0 {
+			t.Fatalf("unexpected batch shutdown findings: %+v", got)
+		}
+	})
+}
+
 func TestAuditSources(t *testing.T) {
 	dir := t.TempDir()
 	tracker := model.NewSourceTracker()

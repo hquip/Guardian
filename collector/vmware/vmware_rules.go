@@ -4,7 +4,9 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"guardian/collector/shared"
 )
@@ -86,6 +88,63 @@ var (
 type sshIdentity struct {
 	source, user string
 	ip           netip.Addr
+}
+
+type shutdownSource struct {
+	path  string
+	timed bool
+}
+
+type shutdowns struct {
+	tasks    map[string]bool
+	hours    map[time.Time][]time.Time
+	undated  int
+	reported bool
+}
+
+func (a *audit) recordShutdown(e evidence, text string) {
+	source := shutdownSource{path: e.path, timed: !e.when.IsZero()}
+	if source.timed {
+		source.path = filepath.Dir(e.path)
+	}
+	s := a.powerOffs[source]
+	if s == nil {
+		s = &shutdowns{tasks: make(map[string]bool), hours: make(map[time.Time][]time.Time)}
+		a.powerOffs[source] = s
+	}
+	if s.reported {
+		return
+	}
+	if id := strings.ToLower(taskID.FindString(text)); id != "" {
+		if s.tasks[id] {
+			return
+		}
+		s.tasks[id] = true
+	}
+	const threshold = 5
+	if !source.timed {
+		s.undated++
+		s.reported = s.undated == threshold
+	} else {
+		const window = time.Hour
+		hour := e.when.UTC().Truncate(window)
+		s.hours[hour] = append(s.hours[hour], e.when)
+		var nearby []time.Time
+		for offset := -window; offset <= window; offset += window {
+			nearby = append(nearby, s.hours[hour.Add(offset)]...)
+		}
+		slices.SortFunc(nearby, time.Time.Compare)
+		for i := threshold - 1; i < len(nearby); i++ {
+			if nearby[i].Sub(nearby[i-threshold+1]) <= window {
+				s.reported = true
+				break
+			}
+		}
+	}
+	if s.reported {
+		a.add(e, "vCenter 批量虚拟机关机操作", 65)
+		a.powerOffs[source] = &shutdowns{reported: true}
+	}
 }
 
 func ransomwareName(name string) bool {
@@ -200,17 +259,7 @@ func (a *audit) inspect(e evidence, name, text string) {
 			}
 		}
 	}
-	if powerOff.MatchString(text) && a.powerOffs[source] < 5 {
-		if task := taskID.FindString(text); task != "" {
-			key := source + "\x00" + strings.ToLower(task)
-			if a.powerOffs[key] != 0 {
-				return
-			}
-			a.powerOffs[key] = 1
-		}
-		a.powerOffs[source]++
-		if a.powerOffs[source] == 5 {
-			a.add(e, "vCenter 批量虚拟机关机操作", 65)
-		}
+	if powerOff.MatchString(text) {
+		a.recordShutdown(e, text)
 	}
 }
