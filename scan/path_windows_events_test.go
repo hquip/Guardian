@@ -17,7 +17,7 @@ func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
 			Time: "2026-01-02T10:00:00Z", Detail: "登录账号=operator；来源IP=192.0.2.7",
 			RiskLevel: model.RiskMedium, WindowsEvidence: &model.WindowsEventEvidence{User: "operator", Domain: "CORP", SID: "S-1-5-21-1-2-3-1002"},
 		}},
-		Processes:   []model.ProcessInfo{{PID: 42, Name: "runner.exe", RiskLevel: model.RiskHigh}},
+		Processes:   []model.ProcessInfo{{PID: 42, Name: "runner.exe", RiskLevel: model.RiskHigh, CreateTime: time.Date(2026, 1, 2, 10, 1, 0, 0, time.UTC).UnixMilli()}},
 		Connections: []model.Connection{{PID: 42, RemoteAddr: "192.0.2.7", RemotePort: 443}},
 	}
 	g := BuildIntrusionPath(&r)
@@ -30,6 +30,11 @@ func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
 		if g := BuildIntrusionPath(&r); len(g.Edges) != 0 || len(g.Chains) != 0 {
 			t.Fatalf("unscored logon produced a live link: %+v", g)
 		}
+	}
+	r.EventLogs[0].RiskLevel = model.RiskMedium
+	r.Processes[0].CreateTime = time.Date(2026, 1, 2, 9, 59, 0, 0, time.UTC).UnixMilli()
+	if g := BuildIntrusionPath(&r); len(g.Edges) != 0 || len(g.Chains) != 0 {
+		t.Fatalf("RDP logon linked to an earlier process: %+v", g)
 	}
 }
 

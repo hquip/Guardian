@@ -381,6 +381,9 @@ func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows b
 func directPathLink(a, b pathFinding, ips []string, windows bool) (string, string) {
 	if windows && (a.win != nil || b.win != nil) {
 		if a.Kind == "WindowsLogon" && pathRisk(a.RiskLevel) && b.Kind == "Process" {
+			if !windowsPathOrdered(a, b) {
+				return "", ""
+			}
 			return pathEventLink(a.event, b, ips, windows)
 		}
 		return windowsPathLink(a, b)
