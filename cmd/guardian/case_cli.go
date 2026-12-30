@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,6 +20,38 @@ type caseCLIConfig struct {
 	JSONOut     string
 	HTMLOut     string
 	CSVOut      string
+}
+
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	if realDir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		return filepath.Join(realDir, filepath.Base(abs))
+	}
+	return abs
+}
+
+func checkOutputNotOverwritingInputs(scans []scan.LoadedScan, outputs ...string) error {
+	inputPaths := make(map[string]string, len(scans))
+	for _, s := range scans {
+		if s.SourceFile != "" {
+			inputPaths[canonicalPath(s.SourceFile)] = s.SourceFile
+		}
+	}
+	for _, out := range outputs {
+		if strings.TrimSpace(out) == "" {
+			continue
+		}
+		if orig, clash := inputPaths[canonicalPath(out)]; clash {
+			return fmt.Errorf("输出路径 %s 与输入扫描证据文件 %s 冲突，已拒绝覆盖原始证据", safeField(out), safeField(orig))
+		}
+	}
+	return nil
 }
 
 func splitCorrelateInputs(raw string, extra []string) []string {
@@ -43,6 +76,11 @@ func runCorrelateCLI(cfg caseCLIConfig, stdout, stderr io.Writer) bool {
 		for _, iss := range issues {
 			fmt.Fprintf(stderr, "  - %s: %s\n", safeField(iss.Path), safeField(iss.Reason))
 		}
+		return false
+	}
+
+	if err := checkOutputNotOverwritingInputs(scans, cfg.JSONOut, cfg.HTMLOut, cfg.CSVOut); err != nil {
+		fmt.Fprintln(stderr, "多主机关联中止:", err)
 		return false
 	}
 

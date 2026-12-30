@@ -91,4 +91,22 @@ func TestRunCorrelateCLI_OutputsAndSanitization(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "未加载到任何有效") {
 		t.Errorf("expected clear stderr error, got: %s", errBuf.String())
 	}
+
+	// 4. 输出路径与输入扫描证据文件冲突时应拒绝覆盖原始文件。
+	origData, err := os.ReadFile(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if runCorrelateCLI(caseCLIConfig{Inputs: []string{dir}, JSONOut: p1}, &out, &errBuf) {
+		t.Errorf("expected failure when output path collides with imported scan file")
+	}
+	if !strings.Contains(errBuf.String(), "拒绝覆盖原始证据") {
+		t.Errorf("expected overwrite-protection error on stderr, got: %s", errBuf.String())
+	}
+	afterData, err := os.ReadFile(p1)
+	if err != nil || !bytes.Equal(origData, afterData) {
+		t.Errorf("original scan file was modified despite collision check")
+	}
 }
