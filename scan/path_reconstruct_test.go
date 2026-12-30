@@ -209,6 +209,21 @@ func TestIntrusionPathParsesUnzonedTimesAsLocal(t *testing.T) {
 	}
 }
 
+func TestIntrusionPathMatchesEquivalentPathSpellings(t *testing.T) {
+	r := model.ScanResult{
+		FileTimeline: []model.FileTimelineItem{{Path: "/tmp/./agent.sh", RiskLevel: model.RiskHigh}},
+		Processes: []model.ProcessInfo{
+			{Exe: "/tmp/agent.sh", PID: 40, RiskLevel: model.RiskHigh},
+			{Exe: "/bin/sh", Cmdline: "sh /tmp/probe/../agent.sh", PID: 41, RiskLevel: model.RiskHigh},
+			{Exe: "/tmp/other/./agent.sh", PID: 42, RiskLevel: model.RiskHigh},
+		},
+	}
+	g := BuildIntrusionPath(&r)
+	if len(g.Edges) != 2 || g.Edges[0].To != g.Nodes[1].ID || g.Edges[1].To != g.Nodes[2].ID {
+		t.Fatalf("equivalent paths did not match or a different path was linked: %+v", g.Edges)
+	}
+}
+
 func TestIntrusionPathRejectsConflictingAbsolutePayloadReferences(t *testing.T) {
 	for _, tc := range []struct {
 		os, payload, executable, command string

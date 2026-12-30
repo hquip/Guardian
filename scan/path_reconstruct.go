@@ -257,10 +257,22 @@ func pathReference(executable, command, file string, windows bool) string {
 	if pathToken(executable, file, windows) || pathToken(command, file, windows) {
 		return file
 	}
-	normalized := pathNormalize(file, windows)
+	normalized := path.Clean(pathNormalize(file, windows))
 	absolute := pathAbsolute(normalized, windows)
 	base := path.Base(normalized)
-	exe := pathNormalize(executable, windows)
+	exe := path.Clean(pathNormalize(executable, windows))
+	if exe == normalized || pathToken(command, normalized, windows) {
+		return file
+	}
+	if absolute {
+		for _, arg := range strings.FieldsFunc(pathNormalize(command, windows), func(r rune) bool {
+			return unicode.IsSpace(r) || strings.ContainsRune("\"';=|&()", r)
+		}) {
+			if pathAbsolute(arg, windows) && path.Clean(arg) == normalized {
+				return file
+			}
+		}
+	}
 	if absolute && pathAbsolute(exe, windows) && path.Base(exe) == base {
 		return ""
 	}
