@@ -218,6 +218,26 @@ func TestMFTInventoryRejectsPartialRaw(t *testing.T) {
 	}
 }
 
+func TestMFTExportKeepsRecord0Snapshot(t *testing.T) {
+	volume, mft := testNTFSVolume(t)
+	stream, err := openMFTStream(bytes.NewReader(volume))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 定位之后表增长，卷上的记录 0 被改写。
+	at := bytes.Index(volume, mft[:1024])
+	grown := bytes.Clone(mft[:1024])
+	grown[100] ^= 0xff
+	copy(volume[at:], grown)
+	var out bytes.Buffer
+	if _, err := stream.WriteTo(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.Bytes(), mft) {
+		t.Fatal("export does not match the table as located")
+	}
+}
+
 func TestMFTExportRejectsIncompleteMapping(t *testing.T) {
 	volume, _ := testNTFSVolume(t)
 	dir := t.TempDir()

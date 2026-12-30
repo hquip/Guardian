@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
@@ -32,6 +33,8 @@ type mftStream struct {
 	record  int64
 	size    int64
 	runs    []mftRun
+	// record0 是定位数据区时读到的记录 0 原始字节。
+	record0 []byte
 }
 
 func (s *mftStream) ReadAt(p []byte, off int64) (int, error) {
@@ -162,6 +165,7 @@ func openMFTStream(volume io.ReaderAt) (*mftStream, error) {
 	if _, err := volume.ReadAt(first, int64(lcn)*cluster); err != nil {
 		return nil, fmt.Errorf("读取 $MFT 记录 0: %w", err)
 	}
+	s.record0 = bytes.Clone(first[:record])
 	base, head, used := prepareMFTRecord(first[:record], true)
 	if base == nil {
 		return nil, errors.New("$MFT 记录 0 损坏")
@@ -266,6 +270,27 @@ func openMFTStream(volume io.ReaderAt) (*mftStream, error) {
 	return s, nil
 }
 
+// WriteTo 按定位时的长度写出 $MFT。记录 0 用当时的快照：在线卷的表可能在导出期间增长，
+// 重读的记录 0 会声明超出所写内容的长度。
+func (s *mftStream) WriteTo(w io.Writer) (written int64, err error) {
+	buf := make([]byte, mftIOChunk)
+	for written < s.size {
+		chunk := buf[:min(int64(len(buf)), s.size-written)]
+		// 设备读取须按扇区对齐；记录大小不小于扇区，因此按记录取整即可。
+		if _, err := s.ReadAt(chunk, written); err != nil {
+			return written, fmt.Errorf("读取 $MFT 偏移 %d: %w", written, err)
+		}
+		if written == 0 {
+			copy(chunk, s.record0)
+		}
+		if _, err := w.Write(chunk); err != nil {
+			return written, err
+		}
+		written += int64(len(chunk))
+	}
+	return written, nil
+}
+
 // MFTExportResult 描述一次 $MFT 原始导出。
 type MFTExportResult struct {
 	Bytes      int64
@@ -334,18 +359,9 @@ func ExportMFT(volume, outPath string) (MFTExportResult, error) {
 	result := MFTExportResult{RecordSize: stream.record, Fragments: len(stream.runs)}
 	err = createNew(outPath, func(w io.Writer) error {
 		hash := sha256.New()
-		buf := make([]byte, mftIOChunk)
-		for result.Bytes < stream.size {
-			chunk := buf[:min(int64(len(buf)), stream.size-result.Bytes)]
-			// 设备读取须按扇区对齐；记录大小不小于扇区，因此按记录取整即可。
-			if _, err := stream.ReadAt(chunk, result.Bytes); err != nil {
-				return fmt.Errorf("读取 $MFT 偏移 %d: %w", result.Bytes, err)
-			}
-			if _, err := w.Write(chunk); err != nil {
-				return err
-			}
-			hash.Write(chunk)
-			result.Bytes += int64(len(chunk))
+		var err error
+		if result.Bytes, err = stream.WriteTo(io.MultiWriter(w, hash)); err != nil {
+			return err
 		}
 		result.SHA256 = hex.EncodeToString(hash.Sum(nil))
 		return nil
