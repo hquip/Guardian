@@ -160,7 +160,7 @@ func observeDNSQuery(groups map[string]*dnsTunnelGroup, name, qtype string, ts t
 }
 
 func CollectDNSTunnelLogs(days int) []model.EventLogItem {
-	return collectDNSTunnelLogs(dnsQueryPaths, days, time.Now(), shared.SourceFor(model.DimLogAudit, PartDNSTunnel))
+	return collectDNSTunnelLogs(dnsQueryPaths, shared.EffectiveDays(days, 0), time.Now(), shared.SourceFor(model.DimLogAudit, PartDNSTunnel))
 }
 
 func collectDNSTunnelLogs(paths []string, days int, now time.Time, scope model.SourceScope) []model.EventLogItem {

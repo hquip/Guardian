@@ -75,7 +75,7 @@ func discoverWebshellRoots(defaults []string, configs []middlewareConfig, javaRo
 		case javaWebLogic:
 			roots = append(roots, filepath.Join(root.dir, "autodeploy"), filepath.Join(root.dir, "upload"))
 			javaMiddlewareSubdirs(scope, filepath.Join(root.dir, "servers"), func(server string) {
-				roots = append(roots, filepath.Join(server, "upload"))
+				roots = append(roots, filepath.Join(server, "upload"), filepath.Join(server, "stage"))
 			})
 		case javaWebSphere:
 			roots = append(roots, filepath.Join(root.dir, "installedApps"))

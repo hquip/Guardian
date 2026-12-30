@@ -1,8 +1,11 @@
 package middleware
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/xml"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,7 +17,21 @@ import (
 	"guardian/model"
 )
 
-const javaRecentDeployment = 7 * 24 * time.Hour
+const (
+	javaRecentDeployment       = 7 * 24 * time.Hour
+	javaRecentDeploymentReason = "近 7 天新增或变更的部署项，需核实来源"
+)
+
+func IsJavaDeploymentRecency(name, command string) bool {
+	if command != javaRecentDeploymentReason {
+		return false
+	}
+	switch name {
+	case javaWildFly + " " + javaRecentDeploymentReason, javaWebLogic + " " + javaRecentDeploymentReason, javaWebSphere + " " + javaRecentDeploymentReason:
+		return true
+	}
+	return false
+}
 
 func auditJavaMiddleware(roots []javaMiddlewareRoot, scope model.SourceScope, now time.Time) []model.PersistenceItem {
 	r := middlewareReader{seen: make(map[string]bool), scope: scope}
@@ -81,6 +98,7 @@ func auditJavaMiddleware(roots []javaMiddlewareRoot, scope model.SourceScope, no
 					return nil
 				})
 				r.readJavaDeployments(root, filepath.Join(server, "upload"), 4, now, add)
+				r.readJavaDeployments(root, filepath.Join(server, "stage"), 4, now, add)
 			})
 			for _, dir := range []string{"autodeploy", "upload"} {
 				r.readJavaDeployments(root, filepath.Join(root.dir, dir), 4, now, add)
@@ -242,12 +260,14 @@ func (r *middlewareReader) readJavaDeployments(root javaMiddlewareRoot, dir stri
 				case suspiciousMiddlewareName(entry.Name()):
 					add(path, "部署项名称含可疑 Webshell 特征", 70)
 				case !info.ModTime().Before(now.Add(-javaRecentDeployment)) && !info.ModTime().After(now):
-					add(path, "近 7 天新增或变更的部署项，需核实来源", 40)
+					add(path, javaRecentDeploymentReason, 40)
 				}
 			}
 			switch {
 			case ext == ".war" && info.Mode().IsRegular():
 				r.readMiddlewareWAR(middlewareConfig{kind: root.kind, base: root.dir}, path)
+			case ext == ".ear" && info.Mode().IsRegular():
+				r.readMiddlewareEAR(middlewareConfig{kind: root.kind, base: root.dir}, path, info.Size())
 			case ext == ".war" && info.IsDir():
 				web := filepath.Join(path, "WEB-INF", "web.xml")
 				if _, err := os.Stat(web); !errors.Is(err, os.ErrNotExist) {
@@ -269,4 +289,67 @@ func (r *middlewareReader) readJavaDeployments(root javaMiddlewareRoot, dir stri
 	if count > javaMiddlewareEntries {
 		r.scope.HitLimit(dir, javaMiddlewareEntries, "部署条目达到上限")
 	}
+}
+
+func (r *middlewareReader) readMiddlewareEAR(c middlewareConfig, path string, size int64) {
+	const maxEAR = 128 << 20
+	const maxExpanded = 64 << 20
+	const maxWARs = 32
+	if size > maxEAR {
+		r.scope.HitLimit(path, 0, "EAR 超过检查上限")
+		return
+	}
+	ear, err := zip.OpenReader(path)
+	if err != nil {
+		if errors.Is(err, zip.ErrFormat) {
+			r.scope.HitLimit(path, 0, "EAR 格式无效")
+		} else {
+			recordJavaMiddlewareError(r.scope, path, err, "无法打开中间件 EAR")
+		}
+		return
+	}
+	defer ear.Close()
+	count, remaining := 0, int64(maxExpanded)
+	rootKey := webLogPathKey(path)
+	for _, entry := range ear.File {
+		if !strings.HasSuffix(strings.ToLower(entry.Name), ".war") {
+			continue
+		}
+		if count >= maxWARs || shared.ScanAborted() {
+			r.scope.HitLimit(path, count, "EAR 内 WAR 检查未完成")
+			return
+		}
+		count++
+		web := middlewareConfig{c.kind, path + "!/" + entry.Name + "!/WEB-INF/web.xml", c.base}
+		if !r.claimWARDescriptor(rootKey + "!/" + entry.Name + "!/WEB-INF/web.xml") {
+			continue
+		}
+		if !entry.Mode().IsRegular() || entry.UncompressedSize64 > uint64(remaining) {
+			r.scope.HitLimit(web.path, 0, "EAR 内 WAR 不是常规文件或超过解压上限")
+			continue
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			r.scope.HitLimit(web.path, 0, "无法打开 EAR 内 WAR")
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, remaining+1))
+		rc.Close()
+		if int64(len(data)) > remaining {
+			r.scope.HitLimit(path, count, "EAR 超过累计解压上限")
+			return
+		}
+		remaining -= int64(len(data))
+		if err != nil {
+			r.scope.HitLimit(web.path, 0, "EAR 内 WAR 未完整读取")
+			continue
+		}
+		war, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			r.scope.HitLimit(web.path, 0, "EAR 内 WAR 格式无效")
+			continue
+		}
+		r.readWARDescriptor(web, war.File)
+	}
+	r.scope.Read(path, count, "已枚举 EAR 内 WAR")
 }

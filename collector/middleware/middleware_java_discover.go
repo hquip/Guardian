@@ -94,7 +94,16 @@ func javaMiddlewareProcessRoots(args []string, cwd string) []javaMiddlewareRoot 
 			props[key] = value
 		}
 	}
+	local := func(dir string) bool {
+		return !strings.HasPrefix(strings.ReplaceAll(dir, "\\", "/"), "//")
+	}
+	if !local(cwd) {
+		cwd = ""
+	}
 	resolve := func(dir string) string {
+		if !local(dir) {
+			return ""
+		}
 		if dir != "" && filepath.IsAbs(cwd) && !filepath.IsAbs(dir) {
 			return filepath.Join(cwd, dir)
 		}

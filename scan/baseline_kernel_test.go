@@ -341,7 +341,7 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	}
 	r.Accounts = []model.AccountItem{{Username: "new", UID: 12}}
 	got := CompareBaselines(saved, CaptureBaseline(&r))
-	if len(got.Uncompared)+len(got.Removed) != 0 || !slices.Equal(got.Added, []string{"ACCT|new|12|"}) {
+	if len(got.Uncompared)+len(got.Removed) != 0 || !slices.Equal(got.Added, []string{"ACCT|new|12|admin=false"}) {
 		t.Fatalf("Windows baseline comparison: %+v", got)
 	}
 	linux := CaptureBaseline(&model.ScanResult{

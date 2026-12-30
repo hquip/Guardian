@@ -71,17 +71,10 @@ func (r *middlewareReader) readTomcatWebXML(web middlewareConfig, app bool) {
 }
 
 func (r *middlewareReader) readMiddlewareWAR(c middlewareConfig, path string) {
-	const descriptor = "WEB-INF/web.xml"
-	web := middlewareConfig{c.kind, path + "!/" + descriptor, c.base}
-	key := webLogPathKey(path) + "!/" + descriptor
-	if r.seen[key] {
+	web := middlewareConfig{c.kind, path + "!/WEB-INF/web.xml", c.base}
+	if !r.claimWARDescriptor(webLogPathKey(path) + "!/WEB-INF/web.xml") {
 		return
 	}
-	if len(r.seen) >= middlewareMaxConfigs {
-		r.scope.HitLimit(PartAudit, len(r.seen), "配置文件扫描达到上限")
-		return
-	}
-	r.seen[key] = true
 	info, err := os.Stat(path)
 	if err != nil {
 		recordJavaMiddlewareError(r.scope, web.path, err, "无法读取中间件 WAR")
@@ -101,8 +94,24 @@ func (r *middlewareReader) readMiddlewareWAR(c middlewareConfig, path string) {
 		return
 	}
 	defer war.Close()
-	for _, entry := range war.File {
-		if entry.Name != descriptor {
+	r.readWARDescriptor(web, war.File)
+}
+
+func (r *middlewareReader) claimWARDescriptor(key string) bool {
+	if r.seen[key] {
+		return false
+	}
+	if len(r.seen) >= middlewareMaxConfigs {
+		r.scope.HitLimit(PartAudit, len(r.seen), "配置文件扫描达到上限")
+		return false
+	}
+	r.seen[key] = true
+	return true
+}
+
+func (r *middlewareReader) readWARDescriptor(web middlewareConfig, files []*zip.File) {
+	for _, entry := range files {
+		if entry.Name != "WEB-INF/web.xml" {
 			continue
 		}
 		if !entry.Mode().IsRegular() || entry.UncompressedSize64 > middlewareConfigSize {

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"guardian/collector/middleware"
 	"guardian/model"
 )
 
@@ -27,7 +28,7 @@ func TestWindowsBaselineFingerprints(t *testing.T) {
 			{Dimension: model.DimNetwork, Source: "网络连接表", Status: model.SourceRead},
 		},
 	}
-	want := []string{"ACCT|operator|S-1-5-21-1001", "LISTEN|445",
+	want := []string{"ACCT|operator|S-1-5-21-1001|admin=false", "LISTEN|445",
 		"PERSIST|WMI 持久化|consumer|script%0D%0Asecond line", "PERSIST|Windows 内核模块|demo.sys|",
 		"PERSIST|服务|svc|svc.exe", "PERSIST|注册表自启|location=HKCU|run|run.exe", "PERSIST|注册表自启|location=HKLM|run|run.exe"}
 	slices.Sort(want)
@@ -40,9 +41,34 @@ func TestWindowsBaselineFingerprints(t *testing.T) {
 		t.Fatalf("unchanged Windows baseline: %+v", got)
 	}
 	r.Accounts[0].SID = "S-1-5-21-2001"
-	if got := CompareBaselines(saved, CaptureBaseline(&r)); !slices.Equal(got.Added, []string{"ACCT|operator|S-1-5-21-2001"}) ||
-		!slices.Equal(got.Removed, []string{"ACCT|operator|S-1-5-21-1001"}) {
+	if got := CompareBaselines(saved, CaptureBaseline(&r)); !slices.Equal(got.Added, []string{"ACCT|operator|S-1-5-21-2001|admin=false"}) ||
+		!slices.Equal(got.Removed, []string{"ACCT|operator|S-1-5-21-1001|admin=false"}) {
 		t.Fatalf("Windows SID replacement: %+v", got)
+	}
+	r.Accounts[0].SID = "S-1-5-21-1001"
+	r.Accounts[0].Groups = "Users, Administrators"
+	if got := CompareBaselines(saved, CaptureBaseline(&r)); !slices.Equal(got.Added, []string{"ACCT|operator|S-1-5-21-1001|admin=true"}) ||
+		!slices.Equal(got.Removed, []string{"ACCT|operator|S-1-5-21-1001|admin=false"}) {
+		t.Fatalf("Windows administrator promotion: %+v", got)
+	}
+}
+
+func TestBaselineIgnoresJavaDeploymentRecency(t *testing.T) {
+	const reason = "近 7 天新增或变更的部署项，需核实来源"
+	recent := model.PersistenceItem{Category: middleware.PartAudit, Name: "Oracle WebLogic " + reason, Command: reason}
+	suspicious := model.PersistenceItem{Category: middleware.PartAudit, Name: "Oracle WebLogic 部署项名称含可疑 Webshell 特征"}
+	for _, hostOS := range []string{"linux", "windows"} {
+		r := model.ScanResult{Host: model.HostInfo{OS: hostOS}, Persistence: []model.PersistenceItem{suspicious, recent}}
+		before := BaselineFingerprints(&r)
+		r.Persistence = r.Persistence[:1]
+		after := BaselineFingerprints(&r)
+		if len(before) != 1 || !slices.Equal(before, after) {
+			t.Fatalf("%s recency affected fingerprints: %q vs %q", hostOS, before, after)
+		}
+		legacy := append(before, "PERSIST|"+middleware.PartAudit+"|"+recent.Name+"|"+reason)
+		if added, removed := DiffBaseline(legacy, after); len(added)+len(removed) != 0 {
+			t.Fatalf("%s saved recency affected drift: %q, %q", hostOS, added, removed)
+		}
 	}
 }
 

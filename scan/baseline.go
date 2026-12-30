@@ -8,6 +8,7 @@ import (
 
 	"guardian/collector/cloud"
 	"guardian/collector/host"
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -18,8 +19,16 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 	set := map[string]bool{}
 	windows := baselineHostOS(r) == "windows"
 	for _, a := range r.Accounts {
-		if windows && a.SID != "" {
-			set["ACCT|"+shared.BaselineField.Replace(strings.ToLower(a.Username))+"|"+shared.BaselineField.Replace(strings.ToUpper(a.SID))] = true
+		if windows {
+			admin := false
+			for group := range strings.SplitSeq(a.Groups, ",") {
+				admin = admin || strings.EqualFold(strings.TrimSpace(group), "Administrators")
+			}
+			id := strings.ToUpper(a.SID)
+			if id == "" {
+				id = strconv.Itoa(a.UID)
+			}
+			set["ACCT|"+shared.BaselineField.Replace(strings.ToLower(a.Username))+"|"+shared.BaselineField.Replace(id)+"|admin="+strconv.FormatBool(admin)] = true
 			continue
 		}
 		set["ACCT|"+a.Username+"|"+strconv.Itoa(a.UID)+"|"+a.Shell] = true
@@ -43,7 +52,7 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 		"correlation": true, "加固审计": true, "容器": true, "进程能力": true,
 	}
 	for _, p := range r.Persistence {
-		if skip[p.Category] {
+		if skip[p.Category] || p.Category == middleware.PartAudit && middleware.IsJavaDeploymentRecency(p.Name, p.Command) {
 			continue
 		}
 		prefix := "PERSIST|" + p.Category + "|"
@@ -136,6 +145,12 @@ func stableBaselineFingerprint(fp string) string {
 func baselineFingerprintSet(lines []string) (ordered []string, set map[string]bool) {
 	set = make(map[string]bool, len(lines))
 	for _, line := range lines {
+		if rest, ok := strings.CutPrefix(line, "PERSIST|"+middleware.PartAudit+"|"); ok {
+			parts := strings.Split(rest, "|")
+			if len(parts) >= 2 && middleware.IsJavaDeploymentRecency(parts[len(parts)-2], parts[len(parts)-1]) {
+				continue
+			}
+		}
 		fp := stableBaselineFingerprint(line)
 		if fp != "" && !set[fp] {
 			set[fp] = true

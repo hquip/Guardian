@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,69 @@ import (
 
 	"guardian/model"
 )
+
+func TestJavaMiddlewareRejectsRemoteProcessRoots(t *testing.T) {
+	for _, remote := range []string{`\\host\share\apps`, "//host/share/apps", `/\host\share\apps`} {
+		for _, args := range [][]string{
+			{"-Djboss.home.dir=" + remote},
+			{"-Djboss.server.base.dir=" + remote},
+			{"-Dweblogic.home=" + remote},
+			{"weblogic.Server", "-Dweblogic.RootDirectory=" + remote},
+			{"com.ibm.ws.runtime.WsServer", "-Duser.install.root=" + remote, "-Dwas.install.root=" + remote},
+			{"weblogic.Server", "-Dweblogic.RootDirectory=relative"},
+			{"com.ibm.ws.runtime.WsServer"},
+		} {
+			if got := javaMiddlewareProcessRoots(args, remote+"/bin"); len(got) != 0 {
+				t.Fatalf("remote process root accepted: %+v", got)
+			}
+		}
+	}
+}
+
+func TestWebLogicStageEmbeddedWAR(t *testing.T) {
+	dir := t.TempDir()
+	stage := filepath.Join(dir, "servers", "AdminServer", "stage")
+	fixture := middlewareFixture(t, stage, "fixture.jsp", "fixture signature: runtime.getruntime")
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	entry, err := z.Create("WEB-INF/web.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte(`<web-app><filter><filter-class>test.FixtureShellFilter</filter-class></filter></web-app>`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ear := filepath.Join(stage, "application.ear")
+	writeWebshellZip(t, ear, webshellZipEntry{"modules/web.war", buf.String()}, webshellZipEntry{"invalid.war", "not a ZIP"})
+	tracker := model.NewSourceTracker()
+	scope := tracker.Scope(model.DimPersistence, PartAudit)
+	roots := []javaMiddlewareRoot{{kind: javaWebLogic, dir: dir}}
+	found := false
+	for _, item := range auditJavaMiddleware(roots, scope, time.Now()) {
+		if item.RiskLevel == model.RiskHigh && strings.Contains(item.Location, "application.ear!/modules/web.war!/WEB-INF/web.xml") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("staged EAR did not report embedded filter")
+	}
+	found = false
+	for _, source := range tracker.List() {
+		if source.Status == model.SourceHitLimit && strings.Contains(source.Source, "application.ear!/invalid.war") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("invalid embedded WAR not recorded: %+v", tracker.List())
+	}
+	got := collectWebshell(discoverWebshellRoots(nil, nil, roots, scope), webshellMaxFiles, scope)
+	if len(got) != 1 || got[0].RiskLevel != model.RiskHigh || webLogPathKey(got[0].Command) != webLogPathKey(fixture) {
+		t.Fatalf("staged WebRoot not scanned: %+v", got)
+	}
+}
 
 func TestJavaMiddlewareAuditAndLogs(t *testing.T) {
 	const wildConfig = `<server xmlns="urn:jboss:domain:20.0"><management><management-interfaces><http-interface AUTH><socket-binding http="management-http"/></http-interface></management-interfaces></management><interfaces><interface name="management"><inet-address value="${jboss.bind.address.management:127.0.0.1}"/></interface><interface name="public"><any-address/></interface></interfaces><socket-binding-group default-interface="public"><socket-binding name="management-http" interface="management"/></socket-binding-group></server>`

@@ -8,8 +8,31 @@ import (
 	"testing"
 	"time"
 
+	"guardian/collector/shared"
 	"guardian/model"
 )
+
+func TestCollectDNSTunnelLogsDefaultDays(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "query.log")
+	stamp := time.Now().AddDate(0, 0, -3).Format(time.RFC3339)
+	data := stamp + " host dnsmasq[123]: query[TXT] abcdefghijklmnopqrstuvwx012345.example.test from 127.0.0.1\n"
+	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previousDays, previousPaths := shared.EffectiveDays(0, 0), dnsQueryPaths
+	t.Cleanup(func() {
+		shared.SetDefaultTimelineDays(previousDays)
+		dnsQueryPaths = previousPaths
+	})
+	dnsQueryPaths = []string{file}
+	shared.SetDefaultTimelineDays(1)
+	if got := CollectDNSTunnelLogs(0); len(got) != 0 {
+		t.Fatalf("global cutoff ignored: %+v", got)
+	}
+	if got := CollectDNSTunnelLogs(7); len(got) != 1 {
+		t.Fatalf("explicit cutoff override ignored: %+v", got)
+	}
+}
 
 func TestDNSTunnelTools(t *testing.T) {
 	for _, name := range dnsTunnelTools {
