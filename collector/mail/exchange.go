@@ -55,7 +55,12 @@ func exchangePath(s string) string {
 }
 
 func (c *mailCheck) exchangeAgents(root string) {
-	path := filepath.Join(root, "TransportRoles", "Shared", "agents.config")
+	for _, name := range []string{"agents.config", "fetagents.config"} {
+		c.exchangeAgentFile(root, filepath.Join(root, "TransportRoles", "Shared", name))
+	}
+}
+
+func (c *mailCheck) exchangeAgentFile(root, path string) {
 	b, ok := c.read(path, configLimit, false)
 	if !ok {
 		return

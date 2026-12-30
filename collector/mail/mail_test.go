@@ -83,6 +83,30 @@ func agentXML(assembly, factory, enabled string) string {
 	return fmt.Sprintf(`<configuration><mexRuntime><agentList><agent name="Test" enabled="%s" assemblyPath="%s" classFactory="%s"/></agentList></mexRuntime></configuration>`, enabled, assembly, factory)
 }
 
+func TestExchangeFrontEndTransportAgents(t *testing.T) {
+	for _, enabled := range []string{"true", "false"} {
+		t.Run(enabled, func(t *testing.T) {
+			r := mailFixtures(t)
+			path := putMailFile(t, r.exchange[0], "TransportRoles/Shared/fetagents.config", agentXML("Bin/unknown.dll", "Unknown.Factory", enabled))
+			tr := model.NewSourceTracker()
+			got := collectCompromise(r, tr.Scope(model.DimPersistence, Part))
+			if enabled == "true" {
+				if len(got) != 1 || got[0].Location != path || got[0].RiskLevel != model.RiskHigh {
+					t.Fatalf("front end agent findings: %+v", got)
+				}
+			} else if len(got) != 0 {
+				t.Fatalf("disabled agent flagged: %+v", got)
+			}
+			for _, source := range tr.List() {
+				if source.Source == path && source.Status == model.SourceRead {
+					return
+				}
+			}
+			t.Fatalf("missing front end agent file source status: %+v", tr.List())
+		})
+	}
+}
+
 func TestMailClean(t *testing.T) {
 	r := mailFixtures(t)
 	putMailFile(t, r.exchange[0], "TransportRoles/Shared/agents.config", agentXML("Bin/Microsoft.Exchange.Test.dll", "Microsoft.Exchange.Test.Factory", "true"))
