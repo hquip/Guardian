@@ -206,7 +206,7 @@ func TestCloudLiveAliyun(t *testing.T) {
 			case "DescribeIpv6Addresses":
 				fmt.Fprint(w, `{"Ipv6Addresses":{"Ipv6Address":[{"Ipv6Address":"2001:db8::20","Ipv6InternetBandwidth":{"Ipv6InternetBandwidthId":"ipv6bw-fixture","BusinessStatus":"Normal","Bandwidth":10}}]}}`)
 			case "DescribeSecurityGroupAttribute":
-				fmt.Fprint(w, `{"Permissions":{"Permission":[{"SourceCidrIp":"0.0.0.0/0","Ipv6SourceCidrIp":"::/0","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","Priority":1}]}}`)
+				fmt.Fprint(w, `{"Permissions":{"Permission":[{"SourceCidrIp":"0.0.0.0/0","Ipv6SourceCidrIp":"::/0","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","Priority":"1"},{"SourceCidrIp":"0.0.0.0/0","IpProtocol":"TCP","PortRange":"443/443","Policy":"Drop","Priority":2}]}}`)
 			case "DescribeVSwitchAttributes":
 				fmt.Fprint(w, `{"VSwitchId":"vsw-fixture","RouteTable":{"RouteTableId":"rtb-fixture"},"NetworkAclId":"acl-fixture"}`)
 			case "DescribeRouteEntryList":

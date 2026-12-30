@@ -382,7 +382,7 @@ func (c cloudLiveClient) aliGroup(id string) ([]cloudIngress, bool) {
 		Permissions *struct {
 			Permission []struct {
 				SourceCidrIp, Ipv6SourceCidrIp, IpProtocol, PortRange, Policy string
-				Priority                                                      int
+				Priority                                                      json.RawMessage
 			}
 		}
 	}
@@ -397,11 +397,16 @@ func (c cloudLiveClient) aliGroup(id string) ([]cloudIngress, bool) {
 	}
 	var rules []cloudIngress
 	for _, p := range group.Permissions.Permission {
+		priority, err := strconv.Atoi(strings.Trim(string(p.Priority), "\""))
+		if err != nil {
+			c.failed(source, errors.New("无法解析 ECS 安全组优先级"))
+			return nil, false
+		}
 		for _, cidr := range []string{p.SourceCidrIp, p.Ipv6SourceCidrIp} {
 			if cidr == "" {
 				continue
 			}
-			rule, ok := cloudAliRule(cidr, p.IpProtocol, p.PortRange, p.Priority, p.Policy)
+			rule, ok := cloudAliRule(cidr, p.IpProtocol, p.PortRange, priority, p.Policy)
 			if !ok {
 				c.failed(source, errors.New("无法解析 ECS 安全组规则"))
 				return nil, false
