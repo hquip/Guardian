@@ -18,6 +18,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // weblogPaths 返回常见 Web 访问日志路径（含通配，自动展开 + 去重）。
@@ -99,10 +100,13 @@ const (
 
 // reAccess 解析 Apache/Nginx/Tomcat/Lighttpd 的 combined/common 日志：
 // IP - - [time] "METHOD path PROTO" status size "referer" "user-agent"
-var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "[A-Z]+ ([^"]*?) [^"]*" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?`)
+var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "([A-Z]+) ([^"]*?) [^"]*" (\d{3}) \S+(?: "([^"]*)" "([^"]*)")?`)
 
 // webHit 一行访问日志解析出的关键字段（跨格式统一）。
-type webHit struct{ ip, tm, path, status, ua, host, upstream, upstreamAddr string }
+type webHit struct {
+	ip, tm, path, status, ua, host, upstream, upstreamAddr string
+	method, referer                                        string
+}
 
 func normalizeWebHost(value string) string {
 	value = strings.TrimSpace(value)
@@ -131,7 +135,7 @@ func parseCLF(line string) (webHit, bool) {
 		}
 		host = normalizeWebHost(prefix)
 	}
-	return webHit{ip: m[1], tm: m[2], path: m[3], status: m[4], ua: m[5], host: host}, true
+	return webHit{ip: m[1], tm: m[2], method: m[3], path: m[4], status: m[5], referer: m[6], ua: m[7], host: host}, true
 }
 
 // parseJSONLine 解析 JSON 格式访问日志（现代 nginx log_format / K8s ingress / Caddy 等），
@@ -165,8 +169,10 @@ func parseJSONLine(line string) (webHit, bool) {
 		ip = strings.TrimSpace(strings.Split(xff, ",")[0])
 	}
 	path := ""
+	method := get("request_method", "method", "cs-method")
 	if req := get("request", "request_line"); req != "" {
 		if parts := strings.Fields(req); len(parts) >= 2 {
+			method = parts[0]
 			path = parts[1] // METHOD path PROTO
 		} else {
 			path = req
@@ -190,7 +196,8 @@ func parseJSONLine(line string) (webHit, bool) {
 		}
 	}
 	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua, host: host,
-		upstream: get("upstream"), upstreamAddr: get("upstream_addr")}, true
+		upstream: get("upstream"), upstreamAddr: get("upstream_addr"), method: method,
+		referer: get("http_referer", "referer", "referrer", "cs-referer")}, true
 }
 
 // parseW3CFields 解析 IIS W3C 日志的「#Fields:」指令，建立 列名→位置 映射（列名小写）。
@@ -237,7 +244,7 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	if host == "" {
 		host = normalizeWebHost(at("s-sitename"))
 	}
-	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host}, true
+	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host, method: at("cs-method"), referer: at("cs(referer)")}, true
 }
 
 // parseWebLine 依次尝试 IIS W3C(需表头) / CLF·Combined / JSON 三种格式。
@@ -296,6 +303,10 @@ type webLogAgg struct {
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
 // 对 Webshell·敏感路径的访问 / SQL 注入·路径穿越特征，作为可疑来源上报。
 func CollectWebAccessLog(days int) []model.WebLogItem {
+	return CollectWebAccessLogObserved(days, nil)
+}
+
+func CollectWebAccessLogObserved(days int, observe rules.SigmaObserver) []model.WebLogItem {
 	scope := shared.SourceFor(model.DimWebLog, PartAccessLog)
 	d := discoverMiddleware(defaultMiddlewareConfigs(), model.SourceScope{})
 	roots := d.roots
@@ -304,10 +315,10 @@ func CollectWebAccessLog(days int) []model.WebLogItem {
 			roots = append(roots, middlewareRoot{directory: p})
 		}
 	}
-	return collectWebAccessLog(days, shared.DedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots, d.accessLogHosts)
+	return collectWebAccessLog(days, shared.DedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots, d.accessLogHosts, observe)
 }
 
-func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope model.SourceScope, bindings map[string][]middlewareRoot, hosts map[string]map[string][]middlewareRoot) []model.WebLogItem {
+func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope model.SourceScope, bindings map[string][]middlewareRoot, hosts map[string]map[string][]middlewareRoot, observers ...rules.SigmaObserver) []model.WebLogItem {
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
 	days = shared.EffectiveDays(days, 0)
@@ -375,6 +386,11 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			if days > 0 && tm != "" { // 「近N天」：丢弃早于窗口的记录
 				if t, okt := shared.ParseFlexTime(tm); okt && t.Before(cutoff) {
 					continue
+				}
+			}
+			for _, observe := range observers {
+				if observe != nil {
+					observe(h.sigmaEvent(fp, line))
 				}
 			}
 			a := aggs[ip]
@@ -535,6 +551,22 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		out = out[:weblogMaxItems]
 	}
 	return out
+}
+
+func (h webHit) sigmaEvent(source, line string) rules.SigmaEvent {
+	stem, query, _ := strings.Cut(h.path, "?")
+	fields := map[string]string{}
+	for key, value := range map[string]string{
+		"c-ip": h.ip, "src_ip": h.ip, "sourceip": h.ip, "cs-uri": h.path, "url": h.path,
+		"cs-uri-stem": stem, "cs-uri-query": query, "sc-status": h.status, "status": h.status,
+		"cs-user-agent": h.ua, "cs(user-agent)": h.ua, "useragent": h.ua, "cs-host": h.host,
+		"cs-method": h.method, "cs-referer": h.referer, "cs(referer)": h.referer,
+	} {
+		if value != "" && value != "-" {
+			fields[key] = value
+		}
+	}
+	return rules.SigmaEvent{Stream: rules.SigmaWeb, Channel: source, Time: h.tm, Message: line, Fields: fields}
 }
 
 func webDiskURI(raw string) string {

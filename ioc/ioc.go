@@ -211,6 +211,9 @@ func Annotate(res *model.ScanResult, s Set) int {
 
 	for i := range res.EventLogs {
 		e := &res.EventLogs[i]
+		if e.SigmaRule != nil {
+			continue
+		}
 		if kw := matchText(s, e.Detail); kw != "" {
 			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, kw)
 		} else if matchHiddenCommand(s, e.HiddenCommandContains) {

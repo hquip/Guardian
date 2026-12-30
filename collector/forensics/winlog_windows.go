@@ -12,6 +12,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // winEventMeta 关键安全事件 ID -> 中文含义 / 基础风险分 / 命中原因。
@@ -39,10 +40,11 @@ var winEventMeta = map[int]struct {
 }
 
 type rawWinEvent struct {
-	Time    string `json:"time"`
-	ID      int    `json:"id"`
-	Channel string `json:"channel"`
-	Msg     string `json:"msg"`
+	Time     string `json:"time"`
+	ID       int    `json:"id"`
+	Channel  string `json:"channel"`
+	Msg      string `json:"msg"`
+	Provider string `json:"provider"`
 	// Data 为该事件的 EventData 命名字段（语言无关），由 PowerShell 侧从事件 XML 提取。
 	// 高级检测（DCSync/LSASS/RDP/管理共享/UAC 标志等）据此判定，不依赖中文/英文渲染文本。
 	Data map[string]string `json:"data"`
@@ -51,8 +53,18 @@ type rawWinEvent struct {
 // CollectEventLogs 审计 Windows 事件日志，提取攻击者高相关的关键事件并评分。
 // 读取安全日志通常需要管理员权限；无权限时静默返回已能读到的部分（或空）。
 func CollectEventLogs(days int) []model.EventLogItem {
-	return collectEventLogs(runWinEventQuery(days), func() []model.EventLogItem {
-		return CollectExtendedWinEventLogs(days)
+	return CollectEventLogsObserved(days, nil)
+}
+
+func CollectEventLogsObserved(days int, observe rules.SigmaObserver) []model.EventLogItem {
+	raw := runWinEventQuery(days)
+	if observe != nil {
+		for _, e := range raw {
+			observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.Data))
+		}
+	}
+	return collectEventLogs(raw, func() []model.EventLogItem {
+		return collectExtendedWinEventLogs(days, observe)
 	}, CollectUSBHistory, CollectRecycleBin, psLoggingNotice)
 }
 
@@ -284,7 +296,7 @@ function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Le
 $out = New-Object System.Collections.ArrayList
 $coverage=@{}
 function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.Event.EventData.Data){ if($n.Name){ $d[[string]$n.Name]=[string]$n.'#text' } } }catch{}; return $d }
-function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d }) }
+function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
 function _query($filter,$max){
     $name=$filter.LogName
     if(-not $coverage.ContainsKey($name)){

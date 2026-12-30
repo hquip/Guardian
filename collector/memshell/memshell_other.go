@@ -11,6 +11,3 @@ func forProcMemChunks(pid int32, fn func([]byte, bool)) memScanDiag {
 }
 
 func memRuntimeEnv(pid int32) []string { return nil }
-
-// feedProcMem 进程内存读取目前仅在 Windows / Linux 上实现，其它平台为空操作。
-func feedProcMem(pid int32, acc *ruleMemAcc) {}

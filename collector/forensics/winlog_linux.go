@@ -12,18 +12,23 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // CollectEventLogs 在 Linux 上做「日志/痕迹审计」：解析 auth.log/secure 的登录与提权记录、
 // 各用户 .bash_history 里的可疑命令，以及 wtmp/btmp 登录会话取证，统一汇入跨平台的 EventLogs 维度。
 // days 控制时间窗（用户在 Web 端可选 7/30/90 天）。
 func CollectEventLogs(days int) []model.EventLogItem {
+	return CollectEventLogsObserved(days, nil)
+}
+
+func CollectEventLogsObserved(days int, observe rules.SigmaObserver) []model.EventLogItem {
 	var out []model.EventLogItem
-	out = append(out, collectAuthLog(days)...)
+	out = append(out, collectAuthLog(days, observe)...)
 	out = append(out, collectBashHistory()...)
 	out = append(out, CollectLoginSessions(days)...)
-	out = append(out, CollectAuditLog(days)...)
-	out = append(out, CollectJournalAuth(days)...)
+	out = append(out, collectAuditLog(days, observe)...)
+	out = append(out, collectJournalAuth(days, observe)...)
 	SortLinuxEventLogs(out)
 	out = ApplyEventLogCap(out, EventLogMaxLinux)
 
@@ -61,15 +66,15 @@ func SortLinuxEventLogs(events []model.EventLogItem) {
 
 // collectAuthLog 解析 SSH/sudo 认证日志：登录成功、登录失败（聚合判爆破）、sudo 提权、新建用户。
 // days 控制回溯时间窗：仅统计最近 days 天内的事件（兼容 ISO8601 与传统 syslog 时间戳）。
-func collectAuthLog(days int) []model.EventLogItem {
+func collectAuthLog(days int, observers ...rules.SigmaObserver) []model.EventLogItem {
 	files := []string{
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
 	}
-	return collectTextAuth(files, time.Now().AddDate(0, 0, -shared.NormDays(days)), shared.SourceFor(model.DimLogAudit, shared.PartSysLog), shared.ScanLinuxLines)
+	return collectTextAuth(files, time.Now().AddDate(0, 0, -shared.NormDays(days)), shared.SourceFor(model.DimLogAudit, shared.PartSysLog), shared.ScanLinuxLines, observers...)
 }
 
-func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, read func(string) ([]string, error)) []model.EventLogItem {
+func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, read func(string) ([]string, error), observers ...rules.SigmaObserver) []model.EventLogItem {
 	var out []model.EventLogItem
 	failCount := 0
 	failures := shared.FailureTimes{}
@@ -93,6 +98,9 @@ func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, re
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
 				continue
+			}
+			for _, observe := range observers {
+				observeSigmaAuth(observe, line, ts, f)
 			}
 			low := strings.ToLower(line)
 			switch {

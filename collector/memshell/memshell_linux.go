@@ -142,8 +142,3 @@ func runtimeMappedModules(r io.Reader) ([]string, model.SourceState, string) {
 	}
 	return hits, model.SourceRead, ""
 }
-
-// feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
-func feedProcMem(pid int32, acc *ruleMemAcc) {
-	forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
-}

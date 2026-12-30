@@ -10,6 +10,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 const (
@@ -59,6 +60,10 @@ func winExtIDFilters(ids ...int) []winExtLogFilter {
 }
 
 func CollectExtendedWinEventLogs(days int) []model.EventLogItem {
+	return collectExtendedWinEventLogs(days, nil)
+}
+
+func collectExtendedWinEventLogs(days int, observe rules.SigmaObserver) []model.EventLogItem {
 	days = shared.EffectiveDays(days, 0)
 	scope := shared.SourceFor(model.DimLogAudit, "扩展事件日志")
 	var names []string
@@ -149,6 +154,11 @@ $json=ConvertTo-Json -InputObject $results -Depth 6 -Compress
 	for _, result := range shared.ReadWinExtSources[winExtEvent](scope, names, body.String(), 100*time.Second) {
 		shared.RecordWinExtSource(scope, result)
 		events = append(events, result.Rows...)
+		if observe != nil {
+			for _, e := range result.Rows {
+				observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.Data))
+			}
+		}
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].Time > events[j].Time })
 	return scoreWinExtEvents(events)

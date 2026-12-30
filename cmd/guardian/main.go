@@ -45,6 +45,7 @@ import (
 	"guardian/model"
 	"guardian/recovery"
 	"guardian/report"
+	"guardian/rules"
 	"guardian/scan"
 	"guardian/web"
 )
@@ -70,6 +71,8 @@ func main() {
 	cloudAccount := flag.String("cloud-account", "", "AWS 账号 ID（用于读取账号级公开访问阻止设置）")
 	cloudObjectSample := flag.Int("cloud-object-sample", 20, "每桶最多检查的对象 ACL 数量（上限 100）")
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
+	sigmaPath := flag.String("sigma", "", "导入标准 Sigma YAML 规则文件或目录")
+	yaraPath := flag.String("yara", "", "导入标准 YARA .yar/.yara 规则文件或目录")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
 	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+memshell.JVMRetransformWarning)
@@ -160,9 +163,19 @@ func main() {
 			memshell.SetExtraRulesText(string(data))
 		}
 	}
+	var imported rules.Imported
+	if *sigmaPath != "" {
+		imported.Sigma, imported.SigmaIssues = rules.LoadSigma(*sigmaPath)
+		printRuleImport("Sigma", len(imported.Sigma), imported.SigmaIssues)
+	}
+	if *yaraPath != "" {
+		imported.YARA, imported.YARAIssues = rules.LoadYARA(*yaraPath)
+		printRuleImport("YARA", len(imported.YARA), imported.YARAIssues)
+	}
 
 	scanOptions := func() scan.ScanOptions {
 		opt := parseSkip(*skip)
+		opt.ImportedRules = &imported
 		opt.CloudAuditPath = *cloudAudit
 		opt.CloudLive = *cloudLive
 		opt.CloudProvider = *cloudProvider
@@ -182,10 +195,14 @@ func main() {
 		runWatch(*watchSec)
 		return
 	case *yaraScanDir != "":
-		hits := memshell.YaraScanDir(*yaraScanDir)
-		fmt.Printf("== 全盘 YARA filescan: %s（命中 %d）==\n", *yaraScanDir, len(hits))
+		sources := model.NewSourceTracker()
+		hits := memshell.YaraScanDirWithRules(*yaraScanDir, memshell.WithStandardYARA(memshell.AllRules(), imported.YARA), sources.Scope(model.DimRules, "YARA filescan"))
+		fmt.Printf("== 全盘 YARA filescan: %s（命中 %d）==\n", safeField(*yaraScanDir), len(hits))
 		for _, h := range hits {
-			fmt.Printf("  [%s] %s  规则=%s 家族=%s 命中=%s\n", h.RiskLevel, h.Path, h.Rule, h.Family, h.Matched)
+			fmt.Printf("  [%s] %s  规则=%s 家族=%s 命中=%s\n", h.RiskLevel, safeField(h.Path), safeField(h.Rule), safeField(h.Family), safeField(h.Matched))
+		}
+		for _, source := range sources.List() {
+			fmt.Fprintf(os.Stderr, "YARA filescan [%s] %s: %s\n", source.Status, safeField(source.Source), safeField(source.Detail))
 		}
 		return
 	case *tableDim != "":
@@ -329,6 +346,13 @@ func main() {
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
 	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions(), !*noOpen)
+}
+
+func printRuleImport(format string, count int, issues []rules.Issue) {
+	fmt.Fprintf(os.Stderr, "%s import: %d supported, %d skipped\n", format, count, len(issues))
+	for _, issue := range issues {
+		fmt.Fprintf(os.Stderr, "%s skipped: %s\n", format, safeField(issue.String()))
+	}
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。

@@ -1,0 +1,100 @@
+package rules
+
+import (
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"guardian/model"
+)
+
+const MaxRuleFile = 4 << 20
+
+type Issue struct {
+	Source string
+	Rule   string
+	Reason string
+}
+
+type Imported struct {
+	YARA        []*YARA
+	Sigma       []*Sigma
+	YARAIssues  []Issue
+	SigmaIssues []Issue
+}
+
+func RecordIssues(scope model.SourceScope, issues []Issue) {
+	for _, issue := range issues {
+		source := issue.Source
+		if issue.Rule != "" {
+			source += " [" + issue.Rule + "]"
+		}
+		scope.Record(source, model.SourceUnsupported, 0, issue.Reason)
+	}
+}
+
+func (i Issue) String() string {
+	if i.Rule == "" {
+		return fmt.Sprintf("%s: %s", i.Source, i.Reason)
+	}
+	return fmt.Sprintf("%s [%s]: %s", i.Source, i.Rule, i.Reason)
+}
+
+// Load reads a single rule file or walks a directory, visiting matching files.
+func Load(path string, extensions []string, visit func(string, []byte) []Issue) (issues []Issue) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return []Issue{{Source: path, Reason: err.Error()}}
+	}
+	load := func(name string) {
+		f, err := os.Open(name)
+		if err == nil {
+			defer f.Close()
+			var data []byte
+			data, err = io.ReadAll(io.LimitReader(f, MaxRuleFile+1))
+			if err == nil {
+				if len(data) > MaxRuleFile {
+					err = fmt.Errorf("rule file exceeds %d bytes", MaxRuleFile)
+				} else {
+					issues = append(issues, visit(name, data)...)
+					return
+				}
+			}
+		}
+		issues = append(issues, Issue{Source: name, Reason: err.Error()})
+	}
+	if info.Mode().IsRegular() {
+		load(path)
+		return
+	}
+	if !info.IsDir() {
+		return []Issue{{Source: path, Reason: "not a regular file or directory"}}
+	}
+	var n int
+	err = filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			issues = append(issues, Issue{Source: name, Reason: err.Error()})
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		for _, ext := range extensions {
+			if strings.EqualFold(filepath.Ext(name), ext) {
+				n++
+				load(name)
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		issues = append(issues, Issue{Source: path, Reason: err.Error()})
+	} else if n == 0 {
+		issues = append(issues, Issue{Source: path, Reason: "no rule files found"})
+	}
+	return
+}

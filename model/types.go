@@ -93,9 +93,18 @@ type EventLogItem struct {
 	RiskLevel          RiskLevel      `json:"riskLevel"`
 	RiskScore          int            `json:"riskScore"`
 	RiskReasons        []string       `json:"riskReasons"`
+	SigmaRule          *SigmaRuleInfo `json:"sigmaRule,omitempty"`
 	LoginFailures      []LoginFailure `json:"-"`
 	WinFailures        []time.Time    `json:"-"`
 	matchHiddenCommand func(string) bool
+}
+
+type SigmaRuleInfo struct {
+	ID     string   `json:"id,omitempty"`
+	Title  string   `json:"title"`
+	Level  string   `json:"level,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
+	Source string   `json:"source"`
 }
 
 // LoginIdentity identifies the source and account in a login event.

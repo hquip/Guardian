@@ -9,6 +9,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 var yaraMemOn atomic.Bool
@@ -19,6 +20,9 @@ func SetYaraMem(on bool) { yaraMemOn.Store(on) }
 // memYaraRuleOK 仅允许「二进制家族」规则在内存里匹配：排除 webshell/obfuscation/download-exec/
 // reverseshell 等文本型家族（其字符串如 eval(、/dev/tcp 在正常进程内存里也常见，会误报）。
 func memYaraRuleOK(r ScanRule) bool {
+	if r.standard != nil {
+		return r.standard.MemorySupported()
+	}
 	switch strings.ToLower(r.Family) {
 	case "webshell", "obfuscation", "download-exec", "reverseshell":
 		return false
@@ -30,12 +34,17 @@ func memYaraRuleOK(r ScanRule) bool {
 type ruleMemAcc struct {
 	rules []ScanRule
 	hit   []map[string]bool
+	yara  []*rules.YARAMemory
 }
 
-func newRuleMemAcc(rules []ScanRule) *ruleMemAcc {
-	a := &ruleMemAcc{rules: rules, hit: make([]map[string]bool, len(rules))}
+func newRuleMemAcc(configured []ScanRule) *ruleMemAcc {
+	a := &ruleMemAcc{rules: configured, hit: make([]map[string]bool, len(configured)), yara: make([]*rules.YARAMemory, len(configured))}
 	for i := range a.hit {
-		a.hit[i] = map[string]bool{}
+		if configured[i].standard != nil {
+			a.yara[i] = configured[i].standard.NewMemory()
+		} else {
+			a.hit[i] = map[string]bool{}
+		}
 	}
 	return a
 }
@@ -46,6 +55,10 @@ func (a *ruleMemAcc) feed(buf []byte) {
 	}
 	low := bytes.ToLower(buf)
 	for i, r := range a.rules {
+		if m := a.yara[i]; m != nil {
+			m.Feed(buf)
+			continue
+		}
 		for _, s := range r.Strings {
 			if s != "" && bytes.Contains(low, []byte(s)) {
 				a.hit[i][s] = true
@@ -59,11 +72,20 @@ func (a *ruleMemAcc) feed(buf []byte) {
 	}
 }
 
-type ruleMemResult struct{ Rule, Family, Matched string }
+type ruleMemResult struct {
+	Rule, Family, Matched string
+	standard              *rules.YARA
+}
 
 func (a *ruleMemAcc) results() []ruleMemResult {
 	var out []ruleMemResult
 	for i, r := range a.rules {
+		if m := a.yara[i]; m != nil {
+			if match, evidence := m.Result(); match {
+				out = append(out, ruleMemResult{Rule: r.Name, Family: r.Family, Matched: strings.Join(evidence, ", "), standard: r.standard})
+			}
+			continue
+		}
 		if len(a.hit[i]) >= r.Threshold {
 			ms := make([]string, 0, len(a.hit[i]))
 			for k := range a.hit[i] {
@@ -79,13 +101,21 @@ func (a *ruleMemAcc) results() []ruleMemResult {
 // 命中即上报为规则命中（路径标注为「内存:进程(pid)」）。opt-in（-yara-mem），与 meminject(结构)
 // 互补：抓只在内存里、磁盘无落地的载荷。排除 IDE/开发工具进程降误报。
 func CollectMemRuleHits(procs []model.ProcessInfo, rules []ScanRule) []model.RuleHitItem {
+	return CollectMemRuleHitsScoped(procs, rules, model.SourceScope{})
+}
+
+func CollectMemRuleHitsScoped(procs []model.ProcessInfo, rules []ScanRule, scope model.SourceScope) []model.RuleHitItem {
 	if !yaraMemOn.Load() {
 		return nil
 	}
 	var fams []ScanRule
+	var standard bool
 	for _, r := range rules {
 		if memYaraRuleOK(r) {
 			fams = append(fams, r)
+			standard = standard || r.standard != nil
+		} else if r.standard != nil {
+			scope.Record(r.standard.Source+" ["+r.Name+"]", model.SourceUnsupported, 0, "rule needs file context or matches that cannot be evaluated across memory chunks")
 		}
 	}
 	if len(fams) == 0 {
@@ -108,7 +138,10 @@ func CollectMemRuleHits(procs []model.ProcessInfo, rules []ScanRule) []model.Rul
 			defer wg.Done()
 			defer func() { <-sem }()
 			acc := newRuleMemAcc(fams)
-			feedProcMem(pid, acc)
+			diag := forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
+			if standard && diag.status != model.SourceRead {
+				scope.Record("pid "+shared.Itoa(int(pid)), diag.status, 0, diag.detail)
+			}
 			results[idx] = acc.results()
 		}(i, procs[i].PID)
 	}
@@ -122,7 +155,11 @@ func CollectMemRuleHits(procs []model.ProcessInfo, rules []ScanRule) []model.Rul
 			if r.Family != "" {
 				fam = "（家族 " + r.Family + "）"
 			}
-			ra.Add(75, "进程内存命中规则 ["+r.Rule+"]"+fam+"："+r.Matched+"（磁盘可能无落地）")
+			if r.standard == nil {
+				ra.Add(75, "进程内存命中规则 ["+r.Rule+"]"+fam+"："+r.Matched+"（磁盘可能无落地）")
+			} else {
+				ra.Add(50, "进程内存 YARA 命中 ["+r.Rule+"]："+r.standard.Source)
+			}
 			it := model.RuleHitItem{
 				Rule:    r.Rule,
 				Family:  r.Family,

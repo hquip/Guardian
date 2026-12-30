@@ -195,8 +195,10 @@ const dashboardHTML = `<!DOCTYPE html>
         <textarea name="allow" placeholder="白名单基线（路径/哈希/IP/域名/关键词，每行一个）— 命中即降级为正常，压制已知良性的误报"></textarea>
         <button class="btn" type="submit">✓ 导入白名单并重扫</button>
       </form>
-      <form method="post" action="/rules" style="margin-top:8px">
-        <textarea name="rules" placeholder="自定义规则：[规则名|家族|阈值] 后接 str:明文 / hex:4D5A / re:正则 — 追加到内置规则，扫描落地脚本·可执行文件"></textarea>
+      <form method="post" action="/rules" enctype="multipart/form-data" style="margin-top:8px">
+        <select name="format" aria-label="规则格式"><option value="auto">按文件扩展名识别（文本默认简化格式）</option><option value="sigma">Sigma YAML</option><option value="yara">YARA</option><option value="legacy">简化格式</option></select>
+        <input type="file" name="file" accept=".yar,.yara,.yml,.yaml,.txt" aria-label="规则文件">
+        <textarea name="rules" placeholder="上传文件或粘贴规则。简化格式：[规则名|家族|阈值] 后接 str: / hex: / re:"></textarea>
         <button class="btn" type="submit">✓ 导入规则并重扫</button>
       </form>
     </details>
