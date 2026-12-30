@@ -268,6 +268,27 @@ func TestMFTExportRejectsIncompleteMapping(t *testing.T) {
 	}
 }
 
+func TestMFTExportRejectsMislocatedRecord0(t *testing.T) {
+	volume, _ := testNTFSVolume(t)
+	const cluster = 4096
+	copy(volume[8*cluster:], volume[4*cluster:6*cluster])
+	winLE.PutUint64(volume[48:], 8)
+	if _, err := openMFTStream(bytes.NewReader(volume)); err == nil || !strings.Contains(err.Error(), "起始簇不一致") {
+		t.Fatalf("expected an MFT starting cluster mismatch, got %v", err)
+	}
+	dir := t.TempDir()
+	image, out := filepath.Join(dir, "volume.img"), filepath.Join(dir, "mft.bin")
+	if err := os.WriteFile(image, volume, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportMFT(image, out); err == nil {
+		t.Fatal("export succeeded despite the starting cluster mismatch")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("incomplete export left under the final name: %v", err)
+	}
+}
+
 func TestMFTInventoryFormulaCells(t *testing.T) {
 	for in, want := range map[string]string{
 		"=cmd|' /c calc'!A1": "'=cmd|' /c calc'!A1", "+1": "'+1", "-1": "'-1", "@SUM(A1)": "'@SUM(A1)",
@@ -355,5 +376,14 @@ func TestMFTExportRealNTFSImage(t *testing.T) {
 	}
 	if found != files || summary.Corrupt != 0 || summary.Orphaned != 0 {
 		t.Fatalf("found %d of %d files; summary %+v", found, files, summary)
+	}
+	volume, err := os.ReadFile(image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An intact record 0 at $MFTMirr must not make a bad boot-sector pointer valid.
+	winLE.PutUint64(volume[48:], winLE.Uint64(volume[56:]))
+	if _, err := openMFTStream(bytes.NewReader(volume)); err == nil || !strings.Contains(err.Error(), "起始簇不一致") {
+		t.Fatalf("expected a mismatch when the boot sector points to $MFTMirr, got %v", err)
 	}
 }

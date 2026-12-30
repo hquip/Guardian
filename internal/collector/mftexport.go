@@ -203,6 +203,9 @@ func openMFTStream(volume io.ReaderAt) (*mftStream, error) {
 	if dataSize <= 0 || len(s.runs) == 0 || dataSize%record != 0 || dataSize > clusters*cluster {
 		return nil, errors.New("无法定位 $MFT 数据区")
 	}
+	if s.runs[0].lcn != int64(lcn) {
+		return nil, errors.New("$MFT 首个数据区与引导扇区的起始簇不一致")
+	}
 	s.size = min(covered*cluster, dataSize)
 	if list != nil {
 		entries := list.value
