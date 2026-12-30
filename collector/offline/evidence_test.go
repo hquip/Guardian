@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -281,6 +282,47 @@ func TestAnalyzeEvidencePackageArchiveFailures(t *testing.T) {
 				t.Fatalf("result=%+v coverage=%+v", r, s)
 			}
 		})
+	}
+}
+
+func TestEvidenceWindowsRegistryAndUnexaminedCoverage(t *testing.T) {
+	script := "Windows Registry Editor Version 5.00\r\n\r\n" +
+		"[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n" +
+		`"Fixture"="C:\\Windows\\fixture.exe guardian42-archive.example.invalid fixture-registry-rule"` + "\r\n"
+	encode := func(s string, order binary.AppendByteOrder) []byte {
+		b := order.AppendUint16(nil, 0xfeff)
+		for _, char := range utf16.Encode([]rune(s)) {
+			b = order.AppendUint16(b, char)
+		}
+		return b
+	}
+	memshell.SetExtraRulesText("[Registry_Fixture|test|1]\nstr:fixture-registry-rule\n")
+	defer memshell.SetExtraRulesText("")
+	files := map[string][]byte{
+		"reg_Run-HKCU.reg":   encode(script, binary.LittleEndian),
+		"reg_RunOnce.reg":    encode(strings.ReplaceAll(script, "\\Run]", "\\RunOnce]"), binary.BigEndian),
+		"reg_UTF8.reg":       []byte(script),
+		"reg_Services.reg":   []byte("Windows Registry Editor Version 5.00\n[HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services]\n"),
+		"prefetch/SAMPLE.pf": {0, 1, 2},
+	}
+	files["MANIFEST.txt"] = packageFixtureManifest(files, false)
+	db := ioc.Parse("guardian42-archive.example.invalid")
+	out, statuses := AnalyzeEvidencePackage(writePackageFixture(t, "zip", files), 0, &db)
+	if !out.Integrity.ManifestVerified || len(out.Persistence) != 3 || len(out.RuleHits) != 3 {
+		t.Fatalf("unexpected registry result: %+v; statuses=%+v", out, statuses)
+	}
+	for _, name := range []string{"reg_Run-HKCU.reg", "reg_RunOnce.reg", "reg_UTF8.reg"} {
+		if !slices.ContainsFunc(out.Persistence, func(p model.PersistenceItem) bool {
+			return p.Name == "Fixture" && strings.Contains(p.Location, name) &&
+				strings.Contains(p.Command, `C:\Windows\fixture.exe guardian42-archive.example.invalid`)
+		}) || !slices.ContainsFunc(out.Findings, func(f model.Finding) bool {
+			return f.Title == "Evidence IOC match" && strings.HasSuffix(f.Source, "/"+name)
+		}) || !hasEvidenceSource(statuses, name, model.SourceRead) {
+			t.Errorf("missing decoded Run value, IOC, or source status for %s", name)
+		}
+	}
+	if !hasEvidenceSource(statuses, "reg_Services.reg", model.SourceRead) || !hasEvidenceSource(statuses, "SAMPLE.pf", model.SourceFormatUnsupported) {
+		t.Errorf("missing per-entry coverage: %+v", statuses)
 	}
 }
 

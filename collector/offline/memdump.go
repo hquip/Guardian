@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -192,6 +193,8 @@ type dumpScanner struct {
 	iocs    []dumpPattern
 	seen    map[string]bool
 	mapped  []dumpInterval
+	runtime []dumpInterval
+	generic []dumpRule
 	overlap int
 }
 
@@ -201,7 +204,11 @@ func newDumpScanner(path string, db *ioc.DB, out *MemDumpResult) *dumpScanner {
 	s := &dumpScanner{path: path, out: out, seen: map[string]bool{}, overlap: 64 << 10}
 	for _, m := range out.Modules {
 		s.mapped = append(s.mapped, dumpInterval{m.Address, m.Address + m.Size})
+		if out.Format == "minidump" && windowsRuntimeModule(m.Path) {
+			s.runtime = append(s.runtime, dumpInterval{m.Address, m.Address + m.Size})
+		}
 	}
+	sort.Slice(s.runtime, func(i, j int) bool { return s.runtime[i].start < s.runtime[j].start })
 	sort.Slice(s.mapped, func(i, j int) bool { return s.mapped[i].start < s.mapped[j].start })
 	for i := 1; i < len(s.mapped); i++ {
 		s.mapped[i].maxEnd = max(s.mapped[i].maxEnd, s.mapped[i-1].maxEnd)
@@ -223,7 +230,12 @@ func newDumpScanner(path string, db *ioc.DB, out *MemDumpResult) *dumpScanner {
 			s.overlap = max(s.overlap, len(p.plain)+4, len(p.wide)+4)
 		}
 		if r.Threshold > 0 && r.Threshold <= len(st.patterns) {
-			s.rules = append(s.rules, st)
+			if out.Format == "minidump" && (r.Name == "Generic_Webshell" || r.Name == "PowerShell_Obfuscation") &&
+				len(r.Hexes) == 0 && len(r.Regexps) == 0 {
+				s.generic = append(s.generic, st)
+			} else {
+				s.rules = append(s.rules, st)
+			}
 		}
 	}
 	s.iocs = dumpIOCPatterns(db)
@@ -231,6 +243,24 @@ func newDumpScanner(path string, db *ioc.DB, out *MemDumpResult) *dumpScanner {
 		s.overlap = max(s.overlap, len(p.wide)+4)
 	}
 	return s
+}
+
+func windowsRuntimeModule(name string) bool {
+	p := strings.ToLower(strings.ReplaceAll(name, "\\", "/"))
+	if len(p) < 3 || p[0] < 'a' || p[0] > 'z' || p[1:3] != ":/" {
+		return false
+	}
+	p = path.Clean(p[2:])
+	switch path.Base(p) {
+	case "mscorlib.dll", "mscorlib.ni.dll", "clr.dll", "coreclr.dll", "mscorwks.dll", "mscoree.dll", "clrjit.dll", "system.private.corelib.dll":
+		return strings.HasPrefix(p, "/windows/system32/") ||
+			strings.HasPrefix(p, "/windows/syswow64/") ||
+			strings.HasPrefix(p, "/windows/microsoft.net/") ||
+			strings.HasPrefix(p, "/windows/assembly/") ||
+			strings.HasPrefix(p, "/program files/dotnet/") ||
+			strings.HasPrefix(p, "/program files (x86)/dotnet/")
+	}
+	return false
 }
 
 func dumpIOCPatterns(db *ioc.DB) []dumpPattern {
@@ -272,44 +302,93 @@ func (s *dumpScanner) scan(r dumpReader, ranges []memoryRange) (int, error) {
 	var problems dumpProblems
 	count := 0
 	for _, region := range ranges {
-		carry := 0
-		readAny := false
-		for done := uint64(0); done < region.size; {
-			want := int(min(dumpChunkSize, region.size-done))
-			n, err := r.ReadAt(buf[carry:carry+want], int64(region.offset+done))
-			if n > 0 {
-				readAny = true
-				b := buf[:carry+n]
-				base := region.address + done - uint64(carry)
-				s.feed(b, base, done == uint64(carry), done+uint64(n) == region.size)
-				carry = min(s.overlap, len(b))
-				copy(buf[:carry], b[len(b)-carry:])
-				done += uint64(n)
-			}
-			if n != want {
-				if err == nil || err == io.EOF {
-					err = io.ErrUnexpectedEOF
-				}
-				problems.add(fmt.Errorf("read dump memory at %#x: %w", region.address+done, err))
-				break
-			}
-		}
-		if readAny {
+		n, err := scanDumpRange(r, region, buf, s.overlap, s.feed)
+		problems.add(err)
+		if n > 0 {
 			count++
 			s.regexRules(r, region)
+			region.size = n
+			problems.add(s.scanGeneric(r, region, buf))
 		}
 	}
 	return count, problems.err()
 }
 
-func (s *dumpScanner) feed(buf []byte, addr uint64, first, last bool) {
-	low := make([]byte, len(buf))
-	for i, v := range buf {
-		if v >= 'A' && v <= 'Z' {
-			v += 'a' - 'A'
+func scanDumpRange(r dumpReader, region memoryRange, buf []byte, overlap int, feed func([]byte, uint64, bool, bool)) (uint64, error) {
+	carry := 0
+	var done uint64
+	for done < region.size {
+		want := int(min(dumpChunkSize, region.size-done))
+		n, err := r.ReadAt(buf[carry:carry+want], int64(region.offset+done))
+		if n > 0 {
+			b := buf[:carry+n]
+			feed(b, region.address+done-uint64(carry), done == uint64(carry), done+uint64(n) == region.size)
+			carry = min(overlap, len(b))
+			copy(buf[:carry], b[len(b)-carry:])
+			done += uint64(n)
 		}
-		low[i] = v
+		if n != want {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return done, fmt.Errorf("read dump memory at %#x: %w", region.address+done, err)
+		}
 	}
+	return done, nil
+}
+
+func (s *dumpScanner) scanGeneric(r dumpReader, region memoryRange, buf []byte) error {
+	if len(s.generic) == 0 {
+		return nil
+	}
+	var problems dumpProblems
+	scanSpan := func(start, end uint64) {
+		if start >= end {
+			return
+		}
+		hits := make([]map[int]bool, len(s.generic))
+		for i := range s.generic {
+			hits[i] = make(map[int]bool)
+		}
+		span := memoryRange{region.offset + start - region.address, start, end - start}
+		_, err := scanDumpRange(r, span, buf, s.overlap, func(b []byte, _ uint64, first, last bool) {
+			low := lowerDumpBytes(b)
+			for i := range s.generic {
+				g := &s.generic[i]
+				if len(g.hits) >= g.rule.Threshold {
+					continue
+				}
+				for j, p := range g.patterns {
+					if !hits[i][j] && p.index(low, first, last) >= 0 {
+						hits[i][j] = true
+					}
+				}
+				if len(hits[i]) >= g.rule.Threshold {
+					for j := range hits[i] {
+						g.hits = append(g.hits, g.patterns[j].label)
+					}
+				}
+			}
+		})
+		problems.add(err)
+	}
+	start, end := region.address, region.address+region.size
+	for _, m := range s.runtime {
+		if m.maxEnd <= start {
+			continue
+		}
+		if m.start >= end {
+			break
+		}
+		scanSpan(start, m.start)
+		start = max(start, m.maxEnd)
+	}
+	scanSpan(start, end)
+	return problems.err()
+}
+
+func (s *dumpScanner) feed(buf []byte, addr uint64, first, last bool) {
+	low := lowerDumpBytes(buf)
 	for i := range s.rules {
 		r := &s.rules[i]
 		for j := range r.patterns {
@@ -342,6 +421,17 @@ func (s *dumpScanner) feed(buf []byte, addr uint64, first, last bool) {
 		}
 	}
 	s.inspectHeaders(buf, addr)
+}
+
+func lowerDumpBytes(buf []byte) []byte {
+	low := make([]byte, len(buf))
+	for i, v := range buf {
+		if v >= 'A' && v <= 'Z' {
+			v += 'a' - 'A'
+		}
+		low[i] = v
+	}
+	return low
 }
 
 // RE2's reader matcher can span the whole contiguous range, including patterns
@@ -409,7 +499,7 @@ func dumpExecutableHeader(b []byte) string {
 }
 
 func (s *dumpScanner) finish() {
-	for _, r := range s.rules {
+	for _, r := range append(s.rules, s.generic...) {
 		if len(r.hits) < r.rule.Threshold {
 			continue
 		}

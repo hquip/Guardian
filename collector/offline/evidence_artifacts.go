@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"guardian/collector/forensics"
 	"guardian/collector/host"
@@ -73,6 +74,12 @@ func (a *evidenceAnalysis) linuxArtifacts(names []string, cutoff time.Time) Disk
 func (a *evidenceAnalysis) analyzeArtifacts(names []string, days int, db *ioc.DB) {
 	cutoff := offlineCutoff(days)
 	result := a.linuxArtifacts(names, cutoff)
+	linuxSources := make(map[string]bool, len(a.statuses))
+	for _, s := range a.statuses {
+		if s.Part == evidencePart {
+			linuxSources[s.Source] = true
+		}
+	}
 	evtx := newOfflineEVTXEvents(cutoff)
 	rules := memshell.AllRules()
 	iocs := dumpIOCPatterns(db)
@@ -80,6 +87,7 @@ func (a *evidenceAnalysis) analyzeArtifacts(names []string, days int, db *ioc.DB
 	for _, full := range names {
 		short, ok := strings.CutPrefix(full, a.prefix)
 		if !ok {
+			a.unexaminedArtifact(full)
 			continue
 		}
 		lower := strings.ToLower(short)
@@ -89,6 +97,9 @@ func (a *evidenceAnalysis) analyzeArtifacts(names []string, days int, db *ioc.DB
 			continue
 		}
 		if !isCollectedText(lower) {
+			if short != "MANIFEST.txt" && short != "SOURCES.json" && !linuxSources[a.path+":/"+short] {
+				a.unexaminedArtifact(full)
+			}
 			continue
 		}
 		data, err := a.archive.entries[full].read(maxLinuxArtifactSize)
@@ -97,12 +108,13 @@ func (a *evidenceAnalysis) analyzeArtifacts(names []string, days int, db *ioc.DB
 			last := bytes.LastIndexByte(data, '\n')
 			data = data[:last+1]
 		}
-		if len(data) == 0 {
+		data = collectedText(data)
+		if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+			a.unexaminedArtifact(full)
 			continue
 		}
-		data = collectedText(data)
-		if bytes.IndexByte(data, 0) >= 0 {
-			continue
+		if err == nil {
+			a.status(full, model.DimRules, len(data), model.SourceRead, nil)
 		}
 		scanned++
 		source := a.path + ":" + full
@@ -120,6 +132,17 @@ func (a *evidenceAnalysis) analyzeArtifacts(names []string, days int, db *ioc.DB
 				forensics.AnalyzeHistoryLines(strings.Split(string(data), "\n"), source, user, "powershell", cutoff)...)
 		case "hosts":
 			result.Persistence = append(result.Persistence, host.AnalyzeHostsLines(source, strings.Split(string(data), "\n"))...)
+		}
+		if path.Ext(base) == ".reg" {
+			items, commands, supported, parseErr := registryRunValues(data, source)
+			if supported {
+				result.Persistence = append(result.Persistence, items...)
+				parseErr = errors.Join(err, parseErr)
+				a.status(full, model.DimPersistence, len(items), diskSourceState(parseErr, len(items)), parseErr)
+			}
+			if len(commands) > 0 {
+				data = append(append(data, '\n'), strings.Join(commands, "\n")...)
+			}
 		}
 		for _, hit := range memshell.MatchCollectedText(source, data, rules) {
 			a.out.RuleHits = append(a.out.RuleHits, hit)
@@ -147,6 +170,10 @@ func (a *evidenceAnalysis) analyzeArtifacts(names []string, days int, db *ioc.DB
 	a.out.Findings = append(a.out.Findings, diskFindings(a.path, result)...)
 }
 
+func (a *evidenceAnalysis) unexaminedArtifact(name string) {
+	a.status(name, "证据留存", 0, model.SourceFormatUnsupported, errors.New("entry not examined by an offline artifact analyzer"))
+}
+
 func (a *evidenceAnalysis) analyzeEVTXEntry(name string, evtx *offlineEVTXEvents) {
 	entry := a.archive.entries[name]
 	r, err := entry.open()
@@ -171,7 +198,7 @@ func isCollectedText(name string) bool {
 		return true
 	}
 	switch path.Ext(name) {
-	case ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".py", ".pl", ".php", ".log":
+	case ".sh", ".bash", ".zsh", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".py", ".pl", ".php", ".log", ".reg":
 		return true
 	}
 	return false

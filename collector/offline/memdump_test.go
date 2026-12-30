@@ -136,6 +136,30 @@ func dumpFixturePE() []byte {
 	return b
 }
 
+func TestMinidumpRuntimeTokensAndCrossRangeMatches(t *testing.T) {
+	db := ioc.Parse("fixture.example.invalid")
+	runtime := []byte("base64_decode system( frombase64string deflatestream reflection.assembly fixture.example.invalid")
+	for _, name := range []string{
+		`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\mscorlib.dll`,
+		`C:\Windows\System32\clr.dll`,
+		`C:\Program Files\dotnet\shared\Microsoft.NETCore.App\coreclr.dll`,
+	} {
+		out, status := dumpAnalyzeFixture(t, minidumpFixture(name, runtime, []byte("base64_decode deflatestream")), &db)
+		if status.Status != model.SourceRead || len(out.RuleHits) != 0 || len(out.Findings) != 1 || out.Findings[0].Title != "ioc" {
+			t.Errorf("%s: hits=%+v findings=%+v status=%+v", name, out.RuleHits, out.Findings, status)
+		}
+	}
+	untrusted := `C:\Users\fixture\coreclr.dll`
+	out, _ := dumpAnalyzeFixture(t, minidumpFixture(untrusted, []byte("base64_decode"), []byte("system(")), nil)
+	if len(out.RuleHits) != 0 {
+		t.Errorf("unrelated ranges combined: %+v", out.RuleHits)
+	}
+	out, _ = dumpAnalyzeFixture(t, minidumpFixture(untrusted, runtime, nil), &db)
+	if len(out.RuleHits) != 2 || len(out.Findings) != 1 {
+		t.Errorf("untrusted matches suppressed: hits=%+v findings=%+v", out.RuleHits, out.Findings)
+	}
+}
+
 func TestAnalyzeMemoryDumpClean(t *testing.T) {
 	pe := dumpFixturePE()
 	exe := elfDumpFixture(diskLE, "/usr/bin/fixture", []byte("not an executable payload"))

@@ -325,8 +325,8 @@ func winLogonDetail(account, ip, detail string) string {
 func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 	blocks := make([]psScriptBlock, 0, len(evts))
 	for _, e := range evts {
-		script := wlData(e, psFieldScriptText)
-		if script == "" {
+		script := e.Data[psFieldScriptText]
+		if strings.TrimSpace(script) == "" {
 			continue
 		}
 		blocks = append(blocks, psScriptBlock{

@@ -259,6 +259,17 @@ func TestAnalyzeEVTXFindings(t *testing.T) {
 	}
 }
 
+func TestAnalyzeEVTXCompleteScriptWithTrailingWhitespace(t *testing.T) {
+	event := fixtureEvent{4104, powershellTestChannel, "HOST", [][2]string{{"ScriptBlockText", "Invoke-Mimikatz \r\n"}}}
+	filename := filepath.Join(t.TempDir(), "script.evtx")
+	writeFixture(t, filename, fixtureFile(time.Now(), event.record))
+	items, _ := AnalyzeEVTX(filename, 1)
+	if len(items) != 1 || items[0].RiskLevel != model.RiskHigh ||
+		strings.Contains(strings.Join(items[0].RiskReasons, " "), "本次仅判定了前") {
+		t.Fatalf("complete script misreported: %+v", items)
+	}
+}
+
 func TestAnalyzeEVTXOverlappingExports(t *testing.T) {
 	now := time.Now()
 	dir := t.TempDir()
