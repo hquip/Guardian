@@ -206,6 +206,7 @@ var (
 	webMiner        = regexp.MustCompile("(?i)\\b(coinhive|cryptonight|webminepool|minero\\.cc)\\b")
 	webNoscriptSpam = regexp.MustCompile("博彩|赌球|赌博|赌场|六合彩|百家乐|สล็อตออนไลน์|(?i)\\b(?:online casino|sports betting|seo backlinks)\\b")
 	webRefreshURL   = regexp.MustCompile("(?i)^\\s*url\\s*=\\s*(.*)$")
+	webGTMQuery     = regexp.MustCompile("^id=GTM-[A-Z0-9]+$")
 )
 
 func (s *webSignals) checkScript(js string) {
@@ -274,8 +275,10 @@ func (s *webSignals) checkPage(n *html.Node, hidden bool, noscript *int) error {
 			height, hasHeight := webPixels(webDimension(n, style, "height"))
 			tiny := hasWidth && width == 0 || hasHeight && height == 0 ||
 				hasWidth && hasHeight && width > 0 && width <= 1 && height > 0 && height <= 1
-			if (hidden || tiny) && webHTTPURL(webAttr(n, "src")) != nil {
-				s.add(shared.RiskHighMin, "暗链：隐藏的外部 iframe")
+			if hidden || tiny {
+				if target := webHTTPURL(webAttr(n, "src")); target != nil && !(noscript != nil && webGTMFallback(n, target)) {
+					s.add(shared.RiskHighMin, "暗链：隐藏的外部 iframe")
+				}
 			}
 		case "meta":
 			if strings.EqualFold(strings.TrimSpace(webAttr(n, "http-equiv")), "refresh") {
@@ -351,6 +354,17 @@ func webHTTPURL(value string) *url.URL {
 		return target
 	}
 	return nil
+}
+
+func webGTMFallback(n *html.Node, target *url.URL) bool {
+	for _, attr := range n.Attr {
+		if attr.Key == "srcdoc" {
+			return false
+		}
+	}
+	return target.Scheme == "https" && target.User == nil &&
+		(target.Host == "www.googletagmanager.com" || target.Host == "googletagmanager.com") &&
+		target.EscapedPath() == "/ns.html" && target.Fragment == "" && webGTMQuery.MatchString(target.RawQuery)
 }
 
 func webPixels(value string) (float64, bool) {

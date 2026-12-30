@@ -67,6 +67,58 @@ func TestWebTamperSignals(t *testing.T) {
 	}
 }
 
+func TestWebTamperPublishedAnalyticsSnippets(t *testing.T) {
+	const googleLoader = `<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':new
+Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','GTM-ABCDEFGH');</script>`
+	const baiduLoader = `<script>
+var _hmt = _hmt || [];
+(function() {
+  var hm = document.createElement("script");
+  hm.src = "https://hm.baidu.com/hm.js?00000000000000000000000000000000";
+  var s = document.getElementsByTagName("script")[0];
+  s.parentNode.insertBefore(hm, s);
+})();
+</script>`
+	const fallback = `<iframe src="%s" height="0" width="0" style="display:none;visibility:hidden"%s></iframe>`
+	const standard = "https://www.googletagmanager.com/ns.html?id=GTM-ABCDEFGH"
+	noscript := func(url, extra string) string {
+		return "<noscript>" + fmt.Sprintf(fallback, url, extra) + "</noscript>"
+	}
+	for _, tc := range []struct {
+		name, body string
+		score      int
+	}{
+		{"Google loader", googleLoader, 0},
+		{"Google noscript", noscript(standard, ""), 0},
+		{"Baidu loader", baiduLoader, 0},
+		{"Google bare host", noscript("https://googletagmanager.com/ns.html?id=GTM-XXXX", ""), 0},
+		{"lookalike suffix", noscript("https://www.googletagmanager.com.evil.example/ns.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"lookalike dash", noscript("https://evil-googletagmanager.com/ns.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"lookalike userinfo", noscript("https://www.googletagmanager.com@evil.example/ns.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"userinfo on exact host", noscript("https://example@www.googletagmanager.com/ns.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"wrong path", noscript("https://www.googletagmanager.com/evil.html", ""), shared.RiskHighMin},
+		{"encoded path", noscript("https://www.googletagmanager.com/%6es.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"insecure scheme", noscript("http://www.googletagmanager.com/ns.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"explicit port", noscript("https://www.googletagmanager.com:443/ns.html?id=GTM-XXXX", ""), shared.RiskHighMin},
+		{"wrong id", noscript("https://www.googletagmanager.com/ns.html?id=OTHER", ""), shared.RiskHighMin},
+		{"extra query", noscript(standard+"&amp;id=GTM-OTHER", ""), shared.RiskHighMin},
+		{"srcdoc override", noscript(standard, ` srcdoc="untrusted content"`), shared.RiskHighMin},
+		{"outside noscript", fmt.Sprintf(fallback, standard, ""), shared.RiskHighMin},
+		{"other hidden iframe on same page", noscript(standard, "") + fmt.Sprintf(fallback, "https://other.example/embed", ""), shared.RiskHighMin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := webTamperSignals([]byte("<!doctype html><html><body>"+tc.body+"</body></html>"), ".html")
+			if err != nil || got.score != tc.score ||
+				(tc.score != 0 && !slices.Contains(got.reasons, "暗链：隐藏的外部 iframe")) {
+				t.Fatalf("signals = %+v, err = %v; want score %d", got, err, tc.score)
+			}
+		})
+	}
+}
+
 func TestCollectWebTamperDiscoversAndDeduplicatesRoots(t *testing.T) {
 	root, site := canonicalWebTamperTempDir(t), canonicalWebTamperTempDir(t)
 	child := filepath.Join(root, "nested")
