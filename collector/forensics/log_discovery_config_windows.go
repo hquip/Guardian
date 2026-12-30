@@ -94,7 +94,7 @@ func windowsRegisteredEventLog(path, origin, systemRoot string) (DiscoveredLog, 
 	return DiscoveredLog{Path: path, Origin: origin, Hint: "evtx"}, true
 }
 
-func windowsServiceLogs(stdout, stderr, appDirectory, origin string) []DiscoveredLog {
+func windowsServiceLogs(stdout, stderr, appDirectory, origin string, stat func(string) (os.FileInfo, error)) []DiscoveredLog {
 	systemDir := filepath.Join(windowsSystemRoot(), "System32")
 	var logs []DiscoveredLog
 	for _, value := range []string{stdout, stderr} {
@@ -105,8 +105,8 @@ func windowsServiceLogs(stdout, stderr, appDirectory, origin string) []Discovere
 				continue
 			}
 			if fallback := windowsLogPath(value, appDirectory); fallback != "" && !strings.EqualFold(path, fallback) {
-				if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-					if info, err := os.Stat(fallback); err == nil && info.Mode().IsRegular() {
+				if _, err := stat(path); errors.Is(err, os.ErrNotExist) {
+					if info, err := stat(fallback); (err == nil && info.Mode().IsRegular()) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
 						path = fallback
 					}
 				}
@@ -154,7 +154,7 @@ func discoverWindowsRegistryLogs(src model.SourceScope) []DiscoveredLog {
 		}
 		defer params.Close()
 		value := func(name string) string { return windowsRegistryLogValue(params, name, origin, src) }
-		logs = append(logs, windowsServiceLogs(value("AppStdout"), value("AppStderr"), value("AppDirectory"), origin)...)
+		logs = append(logs, windowsServiceLogs(value("AppStdout"), value("AppStderr"), value("AppDirectory"), origin, os.Stat)...)
 	})
 	return logs
 }

@@ -50,7 +50,7 @@ func TestWindowsRegistryLogPaths(t *testing.T) {
 			t.Errorf("%q: got %+v (%v), want %q", test.path, got, ok, test.want)
 		}
 	}
-	got := windowsServiceLogs(`logs\std.out`, `D:\external\stderr.log`, `X:\svc`, "NSSM Parameters")
+	got := windowsServiceLogs(`logs\std.out`, `D:\external\stderr.log`, `X:\svc`, "NSSM Parameters", os.Stat)
 	want := []DiscoveredLog{
 		{Path: `C:\Windows\System32\logs\std.out`, Hint: "app", Origin: "NSSM Parameters"},
 		{Path: `D:\external\stderr.log`, Hint: "app", Origin: "NSSM Parameters"},
@@ -58,7 +58,7 @@ func TestWindowsRegistryLogPaths(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("NSSM paths: got %+v, want %+v", got, want)
 	}
-	if logs := windowsServiceLogs("", `\\.\NUL`, "", "fixture"); len(logs) != 0 {
+	if logs := windowsServiceLogs("", `\\.\NUL`, "", "fixture", os.Stat); len(logs) != 0 {
 		t.Errorf("unexpected paths: %+v", logs)
 	}
 }
@@ -85,15 +85,35 @@ func TestWindowsNSSMRelativeLogPaths(t *testing.T) {
 		{"fallback.err", "", filepath.Join(system, "fallback.err")},
 		{"missing.out", app, filepath.Join(system, "missing.out")},
 	} {
-		logs := windowsServiceLogs("", tc.value, tc.app, "NSSM Parameters")
+		logs := windowsServiceLogs("", tc.value, tc.app, "NSSM Parameters", os.Stat)
 		if len(logs) != 1 || logs[0].Path != tc.want {
 			t.Errorf("%q: got %+v, want %q", tc.value, logs, tc.want)
 		}
 	}
 	t.Setenv("SystemRoot", "")
-	logs := windowsServiceLogs("default.out", "", "", "NSSM Parameters")
+	logs := windowsServiceLogs("default.out", "", "", "NSSM Parameters", os.Stat)
 	if len(logs) != 1 || logs[0].Path != `C:\Windows\System32\default.out` {
 		t.Errorf("default SystemRoot: got %+v", logs)
+	}
+}
+
+func TestWindowsNSSMKeepsDeniedFallback(t *testing.T) {
+	t.Setenv("SystemRoot", "C:\\Windows")
+	const primary = "C:\\Windows\\System32\\worker.out"
+	const fallback = "D:\\service\\worker.out"
+	logs := windowsServiceLogs("worker.out", "", "D:\\service", "NSSM Parameters", func(path string) (os.FileInfo, error) {
+		switch path {
+		case primary:
+			return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrNotExist}
+		case fallback:
+			return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrPermission}
+		default:
+			t.Fatalf("unexpected stat path: %q", path)
+			return nil, nil
+		}
+	})
+	if len(logs) != 1 || logs[0].Path != fallback {
+		t.Errorf("denied fallback was dropped: %+v", logs)
 	}
 }
 
