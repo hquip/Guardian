@@ -3,6 +3,7 @@ package email
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"html"
 	"io"
 	"path/filepath"
@@ -24,6 +25,7 @@ var (
 	reRelType        = regexp.MustCompile(`(?i)\bType\s*=\s*["']([^"']+)["']`)
 	reRelExternal    = regexp.MustCompile(`(?i)\bTargetMode\s*=\s*["']External["']`)
 	reDDE            = regexp.MustCompile(`(?i)\bDDEAUTO\b|\bDDE\s+[^<]{0,40}(cmd|powershell|mshta|wscript|cscript)`)
+	reExcelDDELink   = regexp.MustCompile(`(?i)<ddeLink\b`)
 	reRTFObj         = regexp.MustCompile(`(?i)\\objdata\b|\\objautlink\b|\\objupdate\b|\\objocx\b`)
 	reRTFExploit     = regexp.MustCompile(`(?i)(equation\.3|4571756174696f6e2e33|\\objclass\s+package)`)
 	reRTFExtLink     = regexp.MustCompile(`(?i)(includepicture|link)\s+["']?(https?://|\\\\\\\\)`)
@@ -137,6 +139,18 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 				acc.Add(65, name+" 检出 DDE/DDEAUTO 命令执行字段")
 			}
 
+		case strings.HasPrefix(low, "xl/externallinks/") && strings.HasSuffix(low, ".xml"):
+			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
+			if trunc {
+				truncated = true
+			}
+			if err != nil {
+				continue
+			}
+			if reExcelDDELink.Match(b) {
+				acc.Add(65, name+" 检出 Excel DDE 外部命令执行链接("+filepath.Base(f.Name)+")")
+			}
+
 		case strings.Contains(low, "/embeddings/") && depth < maxMIMEDepth:
 			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
 			if trunc {
@@ -177,6 +191,10 @@ func AnalyzeLegacyOLE2Doc(name string, data []byte, acc *shared.RiskAccumulator)
 		switch {
 		case low == "equation native":
 			acc.Add(65, name+" 包含 Equation Native 对象流（高危：疑似 CVE-2017-11882/CVE-2018-0802 公式编辑器漏洞利用）")
+		case low == "powerpoint document" && e.Type == ole2ObjStream:
+			if b, err := ole.ReadStream(e); err == nil {
+				urls = append(urls, inspectCompressedPPTStorages(name, b, acc)...)
+			}
 		case strings.Contains(low, "ole10native") || low == "package":
 			if e.Type == ole2ObjStream {
 				if b, err := ole.ReadStream(e); err == nil {
@@ -184,6 +202,52 @@ func AnalyzeLegacyOLE2Doc(name string, data []byte, acc *shared.RiskAccumulator)
 						acc.Add(60, name+" 的 OLE 嵌入流("+e.Name+")包含可执行/脚本载荷")
 					} else {
 						acc.Add(35, name+" 包含 OLE 嵌入对象流("+e.Name+")")
+					}
+				}
+			}
+		}
+	}
+	return urls
+}
+
+// inspectCompressedPPTStorages scans a PowerPoint Document stream for zlib-compressed
+// embedded OLE2 storages (VBAProjectStg / ExOleObjStg) and inspects VBA macros or LNK payloads.
+func inspectCompressedPPTStorages(name string, stream []byte, acc *shared.RiskAccumulator) (urls []string) {
+	found := 0
+	for i := 0; i+2 < len(stream) && found < 8; i++ {
+		if stream[i] != 0x78 || (stream[i+1] != 0x9C && stream[i+1] != 0x01 && stream[i+1] != 0xDA) {
+			continue
+		}
+		zr, err := zlib.NewReader(bytes.NewReader(stream[i:]))
+		if err != nil {
+			continue
+		}
+		decomp, err := io.ReadAll(io.LimitReader(zr, maxOOXMLEntrySize))
+		zr.Close()
+		if err != nil || len(decomp) < 64 {
+			continue
+		}
+		if IsOLE2(decomp) {
+			found++
+			if subOLE, err := OpenOLE2(decomp); err == nil {
+				vba := AnalyzeVBAOLE2(subOLE)
+				if vba.HasMacros {
+					vba.Score(acc, name+" (PPT内嵌VBA)")
+					urls = append(urls, vba.ExtractedURLs...)
+				}
+				for _, se := range subOLE.Entries() {
+					if se.Type != ole2ObjStream {
+						continue
+					}
+					sb, err := subOLE.ReadStream(se)
+					if err != nil || len(sb) == 0 {
+						continue
+					}
+					if bytes.Contains(sb, lnkMagic) {
+						acc.Add(65, name+" 内嵌 OLE 对象包含 Windows 快捷方式(.lnk)")
+						urls = append(urls, AnalyzeLNK(name+"/"+se.Name, sb, acc)...)
+					} else if bytes.Contains(bytes.ToLower(sb), []byte(".lnk\x00")) || bytes.Contains(bytes.ToLower(sb), []byte(".exe\x00")) {
+						acc.Add(55, name+" 内嵌 OLE 包对象引用可执行/快捷方式载荷("+se.Name+")")
 					}
 				}
 			}

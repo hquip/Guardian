@@ -17,25 +17,26 @@ import (
 
 // HeaderSummary holds parsed mail header fields and authentication verdicts.
 type HeaderSummary struct {
-	From         string    `json:"from,omitempty"`
-	FromDisplay  string    `json:"fromDisplay,omitempty"`
-	FromAddr     string    `json:"fromAddr,omitempty"`
-	FromDomain   string    `json:"fromDomain,omitempty"`
-	ReplyTo      string    `json:"replyTo,omitempty"`
-	ReplyToAddr  string    `json:"replyToAddr,omitempty"`
-	ReplyToDom   string    `json:"replyToDomain,omitempty"`
-	ReturnPath   string    `json:"returnPath,omitempty"`
-	ReturnDom    string    `json:"returnPathDomain,omitempty"`
-	To           string    `json:"to,omitempty"`
-	Subject      string    `json:"subject,omitempty"`
-	Date         string    `json:"date,omitempty"`
-	DateTime     time.Time `json:"-"`
-	MessageID    string    `json:"messageId,omitempty"`
-	SPF          string    `json:"spf,omitempty"`
-	DKIM         string    `json:"dkim,omitempty"`
-	DMARC        string    `json:"dmarc,omitempty"`
-	OriginIPs    []string  `json:"originIPs,omitempty"`
-	ReceivedHops int       `json:"receivedHops"`
+	From          string    `json:"from,omitempty"`
+	FromDisplay   string    `json:"fromDisplay,omitempty"`
+	FromAddr      string    `json:"fromAddr,omitempty"`
+	FromDomain    string    `json:"fromDomain,omitempty"`
+	ReplyTo       string    `json:"replyTo,omitempty"`
+	ReplyToAddr   string    `json:"replyToAddr,omitempty"`
+	ReplyToDom    string    `json:"replyToDomain,omitempty"`
+	ReturnPath    string    `json:"returnPath,omitempty"`
+	ReturnDom     string    `json:"returnPathDomain,omitempty"`
+	To            string    `json:"to,omitempty"`
+	Subject       string    `json:"subject,omitempty"`
+	Date          string    `json:"date,omitempty"`
+	DateTime      time.Time `json:"-"`
+	MessageID     string    `json:"messageId,omitempty"`
+	SPF           string    `json:"spf,omitempty"`
+	DKIM          string    `json:"dkim,omitempty"`
+	DMARC         string    `json:"dmarc,omitempty"`
+	OriginIPs     []string  `json:"originIPs,omitempty"`
+	ReceivedHops  int       `json:"receivedHops"`
+	IsMailingList bool      `json:"isMailingList,omitempty"`
 }
 
 var (
@@ -136,6 +137,12 @@ func ParseHeaders(h mail.Header) HeaderSummary {
 		}
 	}
 
+	if h.Get("List-Id") != "" || h.Get("List-Unsubscribe") != "" || h.Get("List-Post") != "" {
+		hs.IsMailingList = true
+	} else if prec := strings.ToLower(strings.TrimSpace(h.Get("Precedence"))); prec == "list" || prec == "bulk" {
+		hs.IsMailingList = true
+	}
+
 	// Parse Authentication-Results and ARC-Authentication-Results (topmost first).
 	mh := textproto.MIMEHeader(h)
 	for _, key := range []string{"Authentication-Results", "ARC-Authentication-Results"} {
@@ -207,6 +214,22 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 		authFailed = true
 	}
 
+	// 1b. Empty / missing From email address (e.g. From: "Facebook" <>)
+	if hs.From != "" && hs.FromAddr == "" {
+		acc.Add(50, "From 头缺少有效发件人邮箱地址("+hs.From+")，疑似发件人伪造")
+		if hs.ReplyToDom != "" {
+			acc.Add(20, "空发件人地址但指定 Reply-To 域("+hs.ReplyToDom+")")
+		}
+	}
+
+	// 1c. Invisible / variation-selector / zero-width / BiDi chars or mixed-script homoglyphs in From display name
+	if hasInvisibleSpoofRune(hs.FromDisplay) {
+		acc.Add(50, "发件人显示名包含不可见/变体选择符欺骗字符("+hs.FromDisplay+")")
+	}
+	if hasMixedScriptHomoglyph(hs.FromDisplay) {
+		acc.Add(45, "发件人显示名包含跨语种同形异义字符混淆("+hs.FromDisplay+")")
+	}
+
 	// 2. Display-name email spoofing: e.g. "ceo@corp.com" <attacker@evil.tld>
 	if hs.FromDisplay != "" && hs.FromDomain != "" {
 		if embedded := reEmailAddr.FindString(hs.FromDisplay); embedded != "" {
@@ -218,18 +241,19 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 	}
 
 	// 3. Reply-To domain mismatch (BEC / credential-reply hijacking)
+	// Mailing lists and newsletters legitimately set Reply-To to the list address.
 	if hs.ReplyToDom != "" && hs.FromDomain != "" && !sameOrgDomain(hs.ReplyToDom, hs.FromDomain) {
 		if freeWebmailDomains[hs.ReplyToDom] && !freeWebmailDomains[hs.FromDomain] {
 			acc.Add(40, "Reply-To 指向个人免费邮箱("+hs.ReplyToAddr+")，与企业发件域("+hs.FromDomain+")不一致，疑似 BEC 钓鱼")
 		} else if authFailed {
 			acc.Add(25, "Reply-To 域("+hs.ReplyToDom+")与发件域("+hs.FromDomain+")不一致且邮件认证失败")
-		} else {
+		} else if !hs.IsMailingList {
 			acc.Add(15, "Reply-To 域("+hs.ReplyToDom+")与发件域("+hs.FromDomain+")不一致")
 		}
 	}
 
 	// 4. Return-Path mismatch: only flag when auth failed or DMARC did not pass (avoids marketing/list FP)
-	if hs.ReturnDom != "" && hs.FromDomain != "" && !sameOrgDomain(hs.ReturnDom, hs.FromDomain) {
+	if !hs.IsMailingList && hs.ReturnDom != "" && hs.FromDomain != "" && !sameOrgDomain(hs.ReturnDom, hs.FromDomain) {
 		if authFailed {
 			acc.Add(20, "Return-Path 域("+hs.ReturnDom+")与 From 域("+hs.FromDomain+")不一致且认证失败")
 		} else if hs.DMARC != "pass" && hs.DKIM != "pass" && hs.SPF != "pass" {
@@ -244,6 +268,46 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 	if strings.Contains(hs.ReplyToDom, "xn--") && hs.ReplyToDom != hs.FromDomain {
 		acc.Add(30, "Reply-To 域名包含 Punycode("+hs.ReplyToDom+")")
 	}
+}
+
+func hasInvisibleSpoofRune(s string) bool {
+	for _, r := range s {
+		switch {
+		case r == 0x00AD: // soft hyphen
+			return true
+		case r >= 0x200B && r <= 0x200F: // zero-width / directional marks
+			return true
+		case r >= 0x202A && r <= 0x202E: // BiDi override/embedding
+			return true
+		case r >= 0x2060 && r <= 0x206F: // word joiner / BiDi isolate
+			return true
+		case r >= 0xFE00 && r <= 0xFE0F: // variation selectors
+			return true
+		case r >= 0xE0100 && r <= 0xE01EF: // variation selectors supplement
+			return true
+		}
+	}
+	return false
+}
+
+func hasMixedScriptHomoglyph(s string) bool {
+	for _, tok := range strings.Fields(s) {
+		var hasLatin, hasConfusable bool
+		for _, r := range tok {
+			switch {
+			case (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z'):
+				hasLatin = true
+			case (r >= 0x0370 && r <= 0x03FF) || // Greek
+				(r >= 0x0400 && r <= 0x052F) || // Cyrillic
+				(r >= 0x13A0 && r <= 0x13FF): // Cherokee
+				hasConfusable = true
+			}
+		}
+		if hasLatin && hasConfusable {
+			return true
+		}
+	}
+	return false
 }
 
 func parseSingleAddress(raw string) (display, addr string) {

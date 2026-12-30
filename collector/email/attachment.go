@@ -23,7 +23,7 @@ var (
 		".wsf": true, ".wsh": true, ".ps1": true, ".bat": true, ".cmd": true,
 		".lnk": true, ".msi": true, ".msp": true, ".chm": true, ".cpl": true,
 		".iso": true, ".img": true, ".vhd": true, ".vhdx": true, ".one": true,
-		".iqy": true, ".slk": true, ".xll": true,
+		".iqy": true, ".slk": true, ".xll": true, ".mobileconfig": true,
 	}
 
 	benignDocExts = map[string]bool{

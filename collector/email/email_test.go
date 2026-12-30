@@ -508,3 +508,54 @@ func TestARCAuthResultsAndStandaloneExeAndMboxIncomplete(t *testing.T) {
 		t.Fatalf("expected HitLimit status for partial.mbox, got %+v", statuses)
 	}
 }
+
+func TestMailingListNoFPAndRealPhishSignalsAndExcelDDE(t *testing.T) {
+	// Legitimate mailing list / newsletter with different Return-Path and Reply-To must stay clean.
+	listEML := []byte("From: 张三 <zhangsan@example-dev.cn>\r\n" +
+		"Reply-To: dev@dubbo.apache.org\r\n" +
+		"Return-Path: <dev-return-123@dubbo.apache.org>\r\n" +
+		"List-Id: <dev.dubbo.apache.org>\r\n" +
+		"Subject: =?UTF-8?B?5Y+R5biD5YWs5ZGK?=\r\n" +
+		"Authentication-Results: mx; spf=pass; dkim=pass; dmarc=pass\r\n" +
+		"\r\n正常中文社区邮件内容\r\n")
+	listRes, err := AnalyzeEML("list.eml", listEML)
+	if err != nil {
+		t.Fatalf("AnalyzeEML list failed: %v", err)
+	}
+	if listRes.RiskScore != 0 {
+		t.Fatalf("expected clean score for legitimate mailing list, got %d: %v", listRes.RiskScore, listRes.RiskReasons)
+	}
+
+	// Empty From address + Reply-To + homoglyph/variation-selector spoofing.
+	spoofEML := []byte("From: \"Facebook\" <>\r\n" +
+		"Reply-To: stolen@hotmail.com\r\n" +
+		"Subject: Someone tried to log in\r\n" +
+		"\r\nClick here\r\n")
+	spoofRes, err := AnalyzeEML("spoof.eml", spoofEML)
+	if err != nil {
+		t.Fatalf("AnalyzeEML spoof failed: %v", err)
+	}
+	if spoofRes.RiskLevel != model.RiskHigh {
+		t.Fatalf("expected High for empty From + Reply-To, got %s (%d): %v", spoofRes.RiskLevel, spoofRes.RiskScore, spoofRes.RiskReasons)
+	}
+
+	homoEML := []byte("From: \"[ L\u0395DG\u0395R ]\" <support@rule.se>\r\n" +
+		"Subject: Notice\r\n" +
+		"\r\nBody\r\n")
+	homoRes, err := AnalyzeEML("homo.eml", homoEML)
+	if err != nil {
+		t.Fatalf("AnalyzeEML homo failed: %v", err)
+	}
+	if homoRes.RiskScore < 45 {
+		t.Fatalf("expected homoglyph detection on From display name, got %d: %v", homoRes.RiskScore, homoRes.RiskReasons)
+	}
+
+	// Excel OOXML DDE externalLink1.xml.
+	xlsx := buildZipBytes(t, map[string][]byte{
+		"xl/externalLinks/externalLink1.xml": []byte(`<externalLink><ddeLink ddeService="cmd" ddeTopic="/c calc.exe"/></externalLink>`),
+	}, false)
+	xlsxAtt := AnalyzeAttachment("dde.xlsx", "", xlsx, 0, "")
+	if xlsxAtt.RiskLevel != model.RiskHigh {
+		t.Fatalf("expected High for Excel DDE externalLink, got %s (%d): %v", xlsxAtt.RiskLevel, xlsxAtt.RiskScore, xlsxAtt.RiskReasons)
+	}
+}
