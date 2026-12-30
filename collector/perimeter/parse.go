@@ -61,6 +61,10 @@ func flatten(f fields, prefix string, m map[string]any, depth int) {
 		case bool:
 			f[key] = strconv.FormatBool(x)
 		case []any:
+			if key == "rulegrouplist" {
+				f["managedrulematches"] = awsManagedMatches(x)
+				continue
+			}
 			var values []string
 			for _, entry := range x {
 				switch elem := entry.(type) {
@@ -79,6 +83,32 @@ func flatten(f fields, prefix string, m map[string]any, depth int) {
 			f[key] = strings.Join(values, " ")
 		}
 	}
+}
+
+func awsManagedMatches(groups []any) string {
+	var matches []string
+	add := func(value any) {
+		if rule, ok := value.(map[string]any); ok {
+			if id, ok := rule["ruleId"].(string); ok && id != "" {
+				matches = append(matches, id)
+			}
+		}
+	}
+	for _, group := range groups {
+		m, ok := group.(map[string]any)
+		if !ok {
+			continue
+		}
+		add(m["terminatingRule"])
+		for _, key := range []string{"nonTerminatingMatchingRules", "excludedRules"} {
+			if rules, ok := m[key].([]any); ok {
+				for _, rule := range rules {
+					add(rule)
+				}
+			}
+		}
+	}
+	return strings.Join(matches, " ")
 }
 
 var (
@@ -391,7 +421,7 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 		r.change = policy && contains(name+" "+ev, "edit", "delete", "clear", "disable", "modify", "add", "update", "change", "flush", "commit")
 	case WAF:
 		ruleID := strings.ToLower(f.get("ruleid", "rule", "terminatingruleid"))
-		matches := f.get("rulematches", "nonterminatingmatchingrules", "transactionmessages", "messages")
+		matches := strings.TrimSpace(f.get("rulematches", "nonterminatingmatchingrules", "transactionmessages", "messages") + " " + f.get("managedrulematches"))
 		rule := strings.ToLower(strings.Join([]string{ruleID, matches, f.get("attacktype", "attackcategory", "rulecategory"), message}, " "))
 		match := strings.ToLower(f.get("attack", "attackmatched", "matched"))
 		r.attack = webAttack.MatchString(rule+" "+name) || match == "true" || match == "1" ||
