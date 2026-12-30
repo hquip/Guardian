@@ -35,13 +35,13 @@ func macEvent(channel, stamp, category, detail string, score int, reason string)
 	return e
 }
 
-func unifiedTime(stamp string) string {
+func parseUnifiedTime(stamp string) time.Time {
 	for _, layout := range []string{"2006-01-02 15:04:05.999999999-0700", time.RFC3339Nano} {
 		if t, err := time.Parse(layout, stamp); err == nil {
-			return t.Local().Format("2006-01-02 15:04:05")
+			return t
 		}
 	}
-	return stamp
+	return time.Time{}
 }
 
 type macSSHAttempts struct {
@@ -56,6 +56,7 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 	var size int
 	var failure error
 	bursts := map[model.LoginIdentity]*macSSHAttempts{}
+	failedLogins, invalidUsers := shared.FailureTimes{}, shared.FailureTimes{}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 65536), 1<<20)
 	for scanner.Scan() {
@@ -82,7 +83,11 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 		count++
 		proc := strings.ToLower(path.Base(row.Process))
 		text := strings.ToLower(row.Message)
-		stamp := unifiedTime(row.Time)
+		stamp := row.Time
+		at := parseUnifiedTime(stamp)
+		if !at.IsZero() {
+			stamp = at.Local().Format("2006-01-02 15:04:05")
+		}
 		add := func(category string, score int, reason string) {
 			detail := shared.CleanLine(row.Message)
 			if len(detail) > 2048 {
@@ -118,8 +123,10 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 			b.last = stamp
 			if invalid {
 				b.invalid++
+				invalidUsers.Add(key, at)
 			} else {
 				b.count++
+				failedLogins.Add(key, at)
 			}
 		case proc == "sudo":
 			prefix, cmd, hasCommand := strings.Cut(row.Message, "COMMAND=")
@@ -159,10 +166,16 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 			}
 		}
 	}
+	qualified := map[model.LoginIdentity]bool{}
+	for _, times := range []shared.FailureTimes{failedLogins, invalidUsers} {
+		for _, burst := range times.Bursts() {
+			qualified[burst.Identity] = true
+		}
+	}
 	for identity, b := range bursts {
 		category, score := "SSH 登录失败", 30
 		n := max(b.count, b.invalid)
-		if n >= shared.MinBruteFailures {
+		if qualified[identity] {
 			category, score = "SSH 疑似爆破", 75
 		}
 		out = append(out, macEvent(channel, b.last, category,

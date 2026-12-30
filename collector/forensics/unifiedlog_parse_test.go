@@ -17,6 +17,25 @@ func TestUnifiedLogSudoDenialPrefix(t *testing.T) {
 	}
 }
 
+func TestUnifiedLogSSHFailuresOutsideBurstWindow(t *testing.T) {
+	var log strings.Builder
+	for _, stamp := range []string{"2026-03-01T01:00:00Z", "2026-03-02T02:00:00Z", "2026-03-03T03:00:00Z", "2026-03-04T04:00:00Z", "2026-03-05T05:00:00Z"} {
+		log.WriteString(`{"timestamp":"` + stamp + `","processImagePath":"/usr/sbin/sshd","eventMessage":"Failed password for test from 192.0.2.2 port 12345 ssh2"}` + "\n")
+	}
+	for range 5 {
+		log.WriteString(`{"timestamp":"unknown","processImagePath":"/usr/sbin/sshd","eventMessage":"Invalid user other from 192.0.2.3 port 12345"}` + "\n")
+	}
+	out, n, err := parseUnifiedLog(strings.NewReader(log.String()), 20)
+	if err != nil || n != 10 || len(out) != 2 {
+		t.Fatalf("n=%d err=%v out=%+v", n, err, out)
+	}
+	for _, item := range out {
+		if item.Category != "SSH 登录失败" || !strings.Contains(item.Detail, "5 次失败") {
+			t.Errorf("%+v", item)
+		}
+	}
+}
+
 func TestUnifiedLogParse(t *testing.T) {
 	const ts = `"timestamp":"2026-03-05 12:30:01.000012-0700",`
 	log := strings.Repeat("{"+ts+`"processImagePath":"/usr/libexec/sshd-session","eventMessage":"Failed password for test from 192.0.2.2 port 12345 ssh2"}`+"\n", 5) +
