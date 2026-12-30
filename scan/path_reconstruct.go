@@ -496,25 +496,34 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		directFromEarlier[link.to] = true
 	}
 	for stage := 1; stage < len(byStage); stage++ {
-		prev := byStage[stage-1]
+		prev := slices.DeleteFunc(byStage[stage-1], func(i int) bool { return !eligible(fs[i]) || fs[i].Unix <= 0 })
 		sort.SliceStable(prev, func(i, j int) bool { return fs[prev[i]].Unix < fs[prev[j]].Unix })
+		byGroup := make(map[int][]int)
+		for _, i := range prev {
+			if group := groups[i]; anchored[group] {
+				byGroup[group] = append(byGroup[group], i)
+			}
+		}
 		for _, j := range byStage[stage] {
 			f := fs[j]
 			if !eligible(f) || f.Unix <= 0 || directFromEarlier[j] {
 				continue
 			}
-			pos := sort.Search(len(prev), func(k int) bool { return fs[prev[k]].Unix > f.Unix })
-			for k := pos - 1; k >= 0; k-- {
-				i := prev[k]
-				if fs[i].Unix <= 0 || f.Unix-fs[i].Unix > pathWindow {
-					break
+			nearest := func(candidates []int) int {
+				pos := sort.Search(len(candidates), func(k int) bool { return fs[candidates[k]].Unix > f.Unix })
+				if pos == 0 || f.Unix-fs[candidates[pos-1]].Unix > pathWindow {
+					return -1
 				}
-				if eligible(fs[i]) {
-					add(i, j, "time-window", "推测", model.PathInferred,
-						fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{},
-						groups[i] != groups[j] || !anchored[groups[j]])
-					break
-				}
+				return candidates[pos-1]
+			}
+			i := nearest(byGroup[groups[j]])
+			context := i < 0
+			if context {
+				i = nearest(prev)
+			}
+			if i >= 0 {
+				add(i, j, "time-window", "推测", model.PathInferred,
+					fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{}, context)
 			}
 		}
 	}

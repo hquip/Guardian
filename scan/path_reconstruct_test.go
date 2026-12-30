@@ -243,6 +243,37 @@ func TestIntrusionPathKeepsMediumEntryAndPayloadInAnchoredGroup(t *testing.T) {
 	}
 }
 
+func TestIntrusionPathPrefersTimeCandidateInItsOwnEvidenceGroup(t *testing.T) {
+	created := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	res := model.ScanResult{
+		FileTimeline: []model.FileTimelineItem{
+			{Path: "/srv/agent.php", ModUnix: created.Add(-10 * time.Minute).Unix(), RiskLevel: model.RiskMedium},
+			{Path: "/srv/unrelated.php", ModUnix: created.Add(-time.Minute).Unix(), RiskLevel: model.RiskMedium},
+		},
+		Processes: []model.ProcessInfo{
+			{PID: 21, Cmdline: "php /srv/agent.php /etc/cron.d/marker", RiskLevel: model.RiskHigh},
+			{PID: 22, Cmdline: "worker /etc/cron.d/marker", CreateTime: created.UnixMilli(), RiskLevel: model.RiskMedium},
+		},
+		Persistence: []model.PersistenceItem{{Name: "marker", Location: "/etc/cron.d/marker", RiskLevel: model.RiskMedium}},
+	}
+	assertInference := func(from int, context bool) {
+		t.Helper()
+		g := BuildIntrusionPath(&res)
+		for _, e := range g.Edges {
+			if e.Confidence == model.PathInferred && e.To == g.Nodes[3].ID {
+				if e.From != g.Nodes[from].ID || e.Context != context {
+					t.Fatalf("wrong inferred predecessor: %+v", e)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing inference: %+v", g.Edges)
+	}
+	assertInference(0, false)
+	res.FileTimeline[0].ModUnix = created.Add(-31 * time.Minute).Unix()
+	assertInference(1, true)
+}
+
 func TestIntrusionPathLinksHistoricalExecution(t *testing.T) {
 	r := model.ScanResult{
 		FileTimeline: []model.FileTimelineItem{{Path: "/srv/marker", RiskLevel: model.RiskHigh}},
