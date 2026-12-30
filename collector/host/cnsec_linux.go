@@ -3,9 +3,14 @@
 package host
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"guardian/collector/shared"
 	"guardian/model"
@@ -19,8 +24,7 @@ import (
 // KYSEC 被关掉之后，在现有报告里这台机器和一台正常机器长得一模一样——整个防护层
 // 没了，报告里一个字都没有。
 //
-// 本函数只负责读，判定全在 cnsec_parse.go：我们手里没有麒麟/统信/欧拉的实机，
-// 把判定写进这个带 //go:build linux 的文件，等于让它永远只能靠上真机碰运气。
+// 本函数只负责读，状态判定在 cnsec_parse.go。
 func CollectDomesticSecurity() []model.PersistenceItem {
 	d := detectDistro()
 
@@ -75,57 +79,55 @@ func detectDistro() linuxDistro {
 // 目标；/sys/kernel/security/kysec/ 是内核直接导出的，绕不过去。两者矛盾本身就是
 // 一条判据——同样的思路见 parseProcNetSock 为什么不调 netstat。
 func collectKysec() cnsecFinding {
-	runtime := parseKysecGetStatus(kysecGetStatusOutput())
+	sysfs := readKysecSysfs()
+	runtime := readKysecRuntime(sysfs["status"], "/usr/bin/getstatus", "/bin/getstatus", "/usr/sbin/getstatus")
+	if runtime.Status == "disable" && kysecKernelStatus(sysfs["status"]) == "disable" {
+		lsm := strings.TrimSpace(shared.ReadFileLimit("/sys/kernel/security/lsm", 1024))
+		runtime.KernelInactive = lsm != "" && !slices.Contains(strings.Split(lsm, ","), "kysec")
+	}
 	confStatus, confFound := parseKysecConf(shared.ReadFileLimit("/etc/kysec/kysec.conf", 256*1024))
 	grubOn, grubFound := grubKysecEnabled(shared.ReadFileLimit("/etc/default/grub", 256*1024))
-	sysfs := readKysecSysfs()
 
-	if runtime.Status == "" && !confFound && len(sysfs) == 0 {
+	if runtime.Status == "" && len(runtime.Modules) == 0 && len(runtime.Unparsed) == 0 &&
+		!confFound && normalizeOnOff(sysfs["ppro"]) == "" {
 		return kysecNotFoundFinding()
 	}
 	return kysecVerdict(runtime, confStatus, confFound, grubOn, grubFound, sysfs)
 }
 
-// kysecGetStatusOutput 取 getstatus 的输出。
-//
-// 明知它可能被替换还是要跑：KYSEC 的完整状态（6 个子模块）只有它给得出，
-// securityfs 里只导出了 ppro 一项。正确的做法不是因噎废食地不读，而是读了之后
-// 拿内核导出的那一项去交叉验证——见 kysecVerdict 第 2 条判据。
-//
-// 按绝对路径调用而不是靠 PATH：PATH 可以被改，而这几个位置是麒麟的安装路径。
-func kysecGetStatusOutput() string {
-	for _, p := range []string{"/usr/bin/getstatus", "/bin/getstatus", "/usr/sbin/getstatus"} {
-		if _, err := os.Stat(p); err != nil {
-			continue
+func readKysecRuntime(kernelStatus string, paths ...string) kysecState {
+	var partial kysecState
+	for _, p := range paths {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		out, err := exec.CommandContext(ctx, p).Output()
+		cancel()
+		if err != nil {
+			// V10 SP3 的退出码是 CLI 状态码，不是内核状态值。
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() < 2 || exit.ExitCode() > 4 {
+				continue
+			}
 		}
-		if out := shared.RunCmd(p); strings.TrimSpace(out) != "" {
-			return out
+		state := parseKysecGetStatus(string(out))
+		if state.Status != "" {
+			return state
+		}
+		if len(partial.Modules) == 0 && len(partial.Unparsed) == 0 {
+			partial = state
 		}
 	}
-	return ""
+	partial.Status = kysecKernelStatus(kernelStatus)
+	return partial
 }
 
 // readKysecSysfs 读取 /sys/kernel/security/kysec/ 下的开关文件。
-//
-// 只收单行的短文件：这个目录下还有 ppro_info 这类列表型输出（防护程序清单），
-// 它们不是开关，塞进判定层只会让 normalizeOnOff 拿到一堆认不出的值。
 func readKysecSysfs() map[string]string {
 	const dir = "/sys/kernel/security/kysec"
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
 	out := map[string]string{}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	for _, name := range []string{"status", "ppro"} {
+		if value := strings.TrimSpace(shared.ReadFileLimit(filepath.Join(dir, name), 256)); value != "" {
+			out[name] = value
 		}
-		v := strings.TrimSpace(shared.ReadFileLimit(filepath.Join(dir, e.Name()), 256))
-		// 开关文件的内容是 "0" 或 "1"。长于几个字节的一律不是开关。
-		if v == "" || len(v) > 8 || strings.ContainsAny(v, "\n\t ") {
-			continue
-		}
-		out[e.Name()] = v
 	}
 	return out
 }
@@ -166,23 +168,37 @@ func readElfVerify(configDir, kernelDir string) cnsecFinding {
 // 完全不依赖发行版默认配置假设的判据：二进制在磁盘上，说明这台机器部署过它；
 // 进程不在，说明它现在不工作。两件事都是可观测的事实，不需要知道「本该是什么」。
 func collectCnSecServices() []cnsecFinding {
+	return cnSecServiceFindings(func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, procRunning)
+}
+
+func cnSecServiceFindings(present, running func(string) bool) []cnsecFinding {
 	var out []cnsecFinding
 	for _, s := range cnSecServices {
 		installed := ""
 		for _, p := range s.paths {
-			if _, err := os.Stat(p); err == nil {
+			if present(p) {
 				installed = p
 				break
 			}
 		}
-		if installed == "" || procRunning(s.proc) {
+		if installed == "" {
+			continue
+		}
+		if filepath.Base(installed) == "kysec-daemon" && present("/usr/share/dbus-1/system-services/com.kylin.kysec.service") {
+			out = append(out, cnsecFinding{Name: s.label, Location: installed, Summary: "已安装于 " + installed + "，由 D-Bus 按需启动"})
+			continue
+		}
+		if slices.ContainsFunc(s.procs, running) {
 			continue
 		}
 		out = append(out, cnsecFinding{
 			Name:     s.label,
 			Location: installed,
 			Score:    s.score,
-			Summary:  "已安装于 " + installed + "，未发现运行中的 " + s.proc + " 进程",
+			Summary:  "已安装于 " + installed + "，未发现运行中的 " + strings.Join(s.procs, "/") + " 进程",
 			Reasons:  []string{s.label + "：" + s.meaning},
 		})
 	}

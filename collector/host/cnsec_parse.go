@@ -198,6 +198,8 @@ func fieldOrPrefixMatch(s, needle string) bool {
 type kysecState struct {
 	// Status 总开关：enable / softmode / disable，空串表示没读到。
 	Status string
+	// KernelInactive 表示内核直接报告关闭，且没有加载 KYSEC LSM。
+	KernelInactive bool
 	// Modules 子模块开关，键为规范化后的名字（exectl / netctl / fpro / kmod /
 	// three / ppro），值为 on / off。
 	Modules map[string]string
@@ -232,6 +234,7 @@ var kysecModuleLabels = []struct {
 var kysecKeyAliases = map[string]string{
 	"kysec status": "status", "kysec_status": "status", "status": "status",
 	"kysec": "status", "kysec state": "status",
+	"selinux": "other", "apparmor": "other", "box": "other",
 	"exec control": "exectl", "execctl": "exectl", "exectl": "exectl",
 	"exec_control": "exectl", "execute control": "exectl",
 	"net control": "netctl", "netctl": "netctl", "net_control": "netctl",
@@ -263,6 +266,9 @@ func parseKysecGetStatus(out string) kysecState {
 			}
 		}
 		key := normalizeKysecKey(k)
+		if key == "other" {
+			continue
+		}
 		if key == "" {
 			st.Unparsed = append(st.Unparsed, line)
 			continue
@@ -309,13 +315,29 @@ func normalizeKysecKey(k string) string {
 func normalizeKysecStatus(v string) string {
 	v = strings.ToLower(strings.TrimSpace(v))
 	v = strings.Trim(v, ".\"'")
+	if s := kysecKernelStatus(v); s != "" {
+		return s
+	}
 	switch v {
 	case "enable", "enabled", "normal", "on", "1", "enforcing", "强制模式":
 		return "enable"
-	case "softmode", "soft", "soft mode", "warning", "warn", "2", "软模式", "警告模式":
+	case "softmode", "soft", "soft mode", "warning", "warn", "permissive", "软模式", "警告模式":
 		return "softmode"
-	case "disable", "disabled", "off", "0", "关闭":
+	case "disable", "disabled", "off", "关闭":
 		return "disable"
+	}
+	return ""
+}
+
+// kysecKernelStatus 使用 V10 SP3 的 kysec_getstatus(3) 状态值。
+func kysecKernelStatus(v string) string {
+	switch strings.TrimSpace(v) {
+	case "0":
+		return "disable"
+	case "2":
+		return "enable"
+	case "4":
+		return "softmode"
 	}
 	return ""
 }
@@ -353,8 +375,6 @@ func parseKysecConf(content string) (status string, found bool) {
 			continue
 		}
 		found = true
-		// 配置文件里是数字：0 关、1 开、2 软模式（与 setstatus 的三档对应）。
-		// 也兼容写成单词的情形。
 		if s := normalizeKysecStatus(v); s != "" {
 			status = s
 		}
@@ -408,7 +428,7 @@ type cnsecFinding struct {
 // kysecVerdict 综合运行态、配置、引导参数与内核直读结果，给出 KYSEC 的判定。
 //
 // runtime 来自 getstatus（用户态工具），sysfs 来自 /sys/kernel/security/kysec/
-// （内核直接导出）。两个来源都读并比对，理由和 parseProcNetSock 不用 netstat 一样：
+// （内核直接导出）；工具无法提供总开关状态时，内核状态作为后备。两个来源都读并比对，理由和 parseProcNetSock 不用 netstat 一样：
 // 用户态工具是 LD_PRELOAD 型挂钩的首选目标，而内核导出的文件绕不过去。
 // 两者矛盾说明有人在中间做了手脚——这比任何单一读数都更能说明问题。
 func kysecVerdict(runtime kysecState, confStatus string, confFound bool,
@@ -426,24 +446,22 @@ func kysecVerdict(runtime kysecState, confStatus string, confFound bool,
 	// 1. 运行态与配置矛盾。这是本模块最强的判据，也是唯一敢进 high 的那类：
 	//    它不依赖「默认应该是什么」的假设，矛盾是机器自己说出来的。
 	//    setstatus disable 重启即恢复，正是为了让载荷跑起来而临时放行的手法。
-	if confFound && confStatus != "" && runtime.Status != "" && confStatus != runtime.Status {
+	if confFound && confStatus != "" && runtime.Status != "" && confStatus != runtime.Status && !runtime.KernelInactive {
 		switch {
 		case confStatus == "enable" && runtime.Status == "disable":
-			add(70, "KYSEC 配置为 enable 但当前运行在 disable——有人执行过 setstatus disable，"+
-				"重启即恢复，属于临时放行（T1562.001）。执行控制在此期间完全失效，任何程序都能运行")
+			add(70, "KYSEC 配置为 enable 但当前运行在 disable——需核查引导配置与运行期变更（如 setstatus disable，T1562.001）。"+
+				"执行控制当前不生效")
 		case confStatus == "enable" && runtime.Status == "softmode":
-			add(60, "KYSEC 配置为 enable 但当前运行在 softmode（软模式）——有人执行过 setstatus softmode，"+
-				"违规操作只记日志不拦截，重启即恢复（T1562.001）")
+			add(60, "KYSEC 配置为 enable 但当前运行在 softmode（软模式）——需核查运行期变更（T1562.001），"+
+				"违规操作只记日志不拦截")
 		default:
 			add(45, "KYSEC 配置值（"+confStatus+"）与当前运行态（"+runtime.Status+
-				"）不一致，有人在运行期改过 KYSEC 状态，需核对变更记录")
+				"）不一致，需核对引导配置与变更记录")
 		}
 	}
 
-	// 2. 用户态工具与内核导出不一致。ppro 是 KYSEC 在 securityfs 里唯一稳定
-	//    导出的开关（1 开 0 关），能拿它和 getstatus 的 process protect 对一次。
-	//    这个交叉验证的价值不在 ppro 本身——而在于它是唯一一处能验证 getstatus
-	//    有没有被替换的地方。
+	// 2. 用户态工具与内核导出不一致。ppro 在 securityfs 里的值为 1 开、0 关，
+	//    可以和 getstatus 的进程保护状态交叉验证。
 	if sysPpro, ok := sysfs["ppro"]; ok {
 		if want := normalizeOnOff(sysPpro); want != "" {
 			if got, ok := runtime.Modules["ppro"]; ok && got != want {
@@ -459,8 +477,7 @@ func kysecVerdict(runtime kysecState, confStatus string, confFound bool,
 	if runtime.Status != "" && f.Score == 0 {
 		switch runtime.Status {
 		case "disable":
-			add(25, "KYSEC 当前处于 disable，执行控制、文件保护等全部不生效"+
-				"（配置与运行态一致，未见运行期改动，需确认是否为交付时的设定）")
+			add(25, "KYSEC 当前处于 disable，执行控制、文件保护等全部不生效，需确认是否为交付时的设定")
 		case "softmode":
 			add(20, "KYSEC 当前处于 softmode（软模式），违规操作只记录不拦截")
 		}
@@ -493,7 +510,6 @@ func kysecVerdict(runtime kysecState, confStatus string, confFound bool,
 	}
 
 	if len(runtime.Unparsed) > 0 {
-		// 认不出的行要说出来，不能咽掉：这个模块没有实机验证过，
 		// 「本工具没看懂这几行」和「这台机器没这些功能」必须能被区分。
 		f.Reasons = append(f.Reasons, "getstatus 输出中有 "+shared.Itoa(len(runtime.Unparsed))+
 			" 行本工具未能识别（"+forensics.TruncText(strings.Join(runtime.Unparsed, " | "), 160)+
@@ -549,27 +565,27 @@ func orUnknown(s string) string {
 // 会被读成「EDR 被关了」——一个由我们的表过时导致的高危误报。
 var cnSecServices = []struct {
 	family  distroFamily
-	proc    string   // /proc/*/comm 里的进程名
+	procs   []string // /proc/*/comm 里的进程名
 	paths   []string // 二进制路径，存在即视为已部署
 	label   string
 	score   int
 	meaning string
 }{
 	{
-		family: distroUOS, proc: "deepin-elf-verify",
+		family: distroUOS, procs: []string{"deepin-elf-verify"},
 		paths: []string{"/usr/bin/deepin-elf-verify", "/usr/sbin/deepin-elf-verify"},
 		label: "统信 UOS ELF 签名校验（deepin-elf-verify）", score: 55,
 		meaning: "已部署但进程不在运行，未签名的可执行文件将不再被拦截（T1562.001）",
 	},
 	{
-		family: distroEuler, proc: "secDetectord",
+		family: distroEuler, procs: []string{"secDetectord"},
 		paths: []string{"/usr/bin/secDetectord", "/usr/sbin/secDetectord"},
 		label: "openEuler secDetector 入侵检测", score: 50,
 		meaning: "已部署但守护进程不在运行，系统级入侵检测事件不再产生（T1562.001）",
 	},
 	{
-		family: distroKylin, proc: "kysecd",
-		paths: []string{"/usr/sbin/kysecd", "/usr/bin/kysecd"},
+		family: distroKylin, procs: []string{"kysec-daemon", "kysecd"},
+		paths: []string{"/usr/sbin/kysec-daemon", "/usr/bin/kysec-daemon", "/usr/sbin/kysecd", "/usr/bin/kysecd"},
 		label: "银河麒麟 KYSEC 守护进程", score: 55,
 		meaning: "已部署但进程不在运行，KYSEC 的用户态授权与审计链路中断（T1562.001）",
 	},

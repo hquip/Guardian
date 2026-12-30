@@ -54,15 +54,24 @@ func CollectDefenseEvasion() []model.PersistenceItem {
 			break
 		}
 	}
-	if auditInstalled && !procRunning("auditd") {
-		add(60, "auditd 未运行", "/sbin/auditd",
-			"已安装 auditd 但进程不在运行，审计链路中断（攻击者停用审计以掩盖 execve 痕迹 T1562.002）")
+	auditRunning := auditInstalled && procRunning("auditd")
+	if auditInstalled && !auditRunning {
+		score, reason := inactiveAuditdRisk(shared.ReadFileLimit("/proc/cmdline", 64*1024))
+		add(score, "auditd 未运行", "/sbin/auditd", reason)
 	}
 	// 审计规则被清空：auditd 在跑但没有任何规则，等于开着录像机没装带子。
-	if auditInstalled && auditRulesEmpty("/etc/audit/audit.rules", "/etc/audit/rules.d",
-		src, shared.ReadLinuxSnapshot, os.ReadDir) {
-		add(45, "auditd 规则为空", "/etc/audit/rules.d",
-			"auditd 已安装但未配置任何审计规则，execve/关键文件改动不会被记录")
+	if auditInstalled {
+		empty, configured := auditRuleConfig("/etc/audit/audit.rules", "/etc/audit/rules.d", src, shared.ReadLinuxSnapshot, os.ReadDir)
+		if empty {
+			add(45, "auditd 规则为空", "/etc/audit/rules.d",
+				"auditd 已安装但未配置任何审计规则，execve/关键文件改动不会被记录")
+		} else if configured && auditRunning {
+			body, state, detail := shared.RunLinuxSnapshotCommand(3*time.Second, "auditctl", "-l")
+			src.Record("auditctl -l", state, 0, detail)
+			if auditRuntimeRulesEmpty(body, state) {
+				add(60, "auditd 运行规则为空", "auditctl -l", "auditd 正在运行，但内核未加载任何审计规则，需核查规则清空或加载失败")
+			}
+		}
 	}
 
 	// 4. rsyslog 已安装但没在运行。
@@ -209,9 +218,42 @@ func procRunningIn(proc, name string) bool {
 	return false
 }
 
-// auditRulesEmpty 判断 auditd 是否没有任何有效审计规则。
-func auditRulesEmpty(main, dir string, src model.SourceScope, read func(string, int64) (string, model.SourceState, string),
-	readDir func(string) ([]os.DirEntry, error)) bool {
+func inactiveAuditdRisk(cmdline string) (int, string) {
+	for rest := strings.TrimSpace(cmdline); rest != ""; {
+		quoted := false
+		end := strings.IndexFunc(rest, func(r rune) bool {
+			if r == '"' {
+				quoted = !quoted
+			}
+			return !quoted && (r == ' ' || r == '\t' || r == '\r' || r == '\n')
+		})
+		if end < 0 {
+			end = len(rest)
+		}
+		if quoted {
+			break
+		}
+		arg := strings.Trim(rest[:end], "\"")
+		rest = strings.TrimSpace(rest[end:])
+		if arg == "--" {
+			break
+		}
+		if value, ok := strings.CutPrefix(arg, "audit="); ok {
+			value = strings.Trim(value, "\"")
+			if value == "0" || strings.EqualFold(value, "off") {
+				return 25, "内核以 audit=" + value + " 引导，auditd 未运行符合该引导配置；审计链路仍未启用，请核实引导参数是否经授权"
+			}
+		}
+	}
+	return 60, "已安装 auditd 但进程不在运行，审计链路中断（攻击者停用审计以掩盖 execve 痕迹 T1562.002）"
+}
+
+func auditRuntimeRulesEmpty(body string, state model.SourceState) bool {
+	return state == model.SourceRead && strings.TrimSpace(body) == "No rules"
+}
+
+func auditRuleConfig(main, dir string, src model.SourceScope, read func(string, int64) (string, model.SourceState, string),
+	readDir func(string) ([]os.DirEntry, error)) (empty, configured bool) {
 	hasRule := func(content string) bool {
 		for _, l := range strings.Split(content, "\n") {
 			l = strings.TrimSpace(l)
@@ -233,15 +275,15 @@ func auditRulesEmpty(main, dir string, src model.SourceScope, read func(string, 
 		src.Record(path, state, 0, detail)
 		readAny = readAny || state == model.SourceRead
 		incomplete = incomplete || state != model.SourceRead && state != model.SourceNotFound
-		return hasRule(body)
+		return state == model.SourceRead && hasRule(body)
 	}
 	if readRules(main) {
-		return false
+		return false, true
 	}
 	entries, err := readDir(dir)
 	if err != nil {
 		forensics.CollectionFileError(src, dir, err)
-		return readAny && !incomplete && os.IsNotExist(err)
+		return readAny && !incomplete && os.IsNotExist(err), false
 	}
 	src.Read(dir, len(entries), "目录条目")
 	for _, e := range entries {
@@ -249,10 +291,10 @@ func auditRulesEmpty(main, dir string, src model.SourceScope, read func(string, 
 			continue
 		}
 		if readRules(filepath.Join(dir, e.Name())) {
-			return false
+			return false, true
 		}
 	}
-	return !incomplete
+	return !incomplete, false
 }
 
 // rotatedRecently 判断日志文件是否刚被 logrotate 转过。
