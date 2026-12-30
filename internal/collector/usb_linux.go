@@ -171,19 +171,7 @@ func readUSBKernelLog() usbLogRead {
 		files = usbLogFiles([]string{"/var/log/syslog", "/var/log/syslog.*"})
 	}
 	for _, fp := range files {
-		lines, w, trunc, capped, err := usbScanLogFile(fp, r.refTime)
-		usbRecordLogFile(&r, src, fp, len(lines), trunc || capped, err)
-		if err != nil {
-			continue
-		}
-		if trunc {
-			r.truncated = append(r.truncated, fp)
-		}
-		r.lineCap = r.lineCap || capped
-		r.files = append(r.files, fp)
-		r.lines = append(r.lines, lines...)
-		r.window.note(w.earliest)
-		r.window.note(w.latest)
+		usbReadLogFile(&r, src, fp)
 	}
 	if len(r.files) > 0 {
 		if r.name != "" {
@@ -215,6 +203,22 @@ func readUSBKernelLog() usbLogRead {
 		r.name = "无可用数据源"
 	}
 	return r
+}
+
+func usbReadLogFile(r *usbLogRead, src SourceScope, path string) {
+	lines, w, trunc, capped, err := usbScanLogFile(path, r.refTime)
+	usbRecordLogFile(r, src, path, len(lines), trunc || capped, err)
+	if err != nil && len(lines) == 0 {
+		return
+	}
+	if trunc {
+		r.truncated = append(r.truncated, path)
+	}
+	r.lineCap = r.lineCap || capped
+	r.files = append(r.files, path)
+	r.lines = append(r.lines, lines...)
+	r.window.note(w.earliest)
+	r.window.note(w.latest)
 }
 
 func usbRecordLogFile(r *usbLogRead, src SourceScope, path string, count int, limited bool, err error) {

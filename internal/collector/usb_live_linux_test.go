@@ -179,6 +179,28 @@ func TestUSBScanLogFileReadsGzArchive(t *testing.T) {
 	}
 }
 
+func TestUSBReadLogFilePreservesPartialArchive(t *testing.T) {
+	dir := t.TempDir()
+	ref := time.Date(2026, 7, 30, 6, 25, 1, 0, time.Local)
+	line := "Jul 10 22:03:11 host kernel: usb 1-4: new high-speed USB device number 3 using xhci_hcd"
+	path := usbTestWriteGz(t, dir, "kern.log.2.gz", ref, line)
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body[len(body)-8] ^= 1
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tr := NewSourceTracker()
+	r := usbLogRead{refTime: ref}
+	usbReadLogFile(&r, tr.Scope(DimLogAudit, partSysLog), path)
+	if len(r.lines) != 1 || r.lines[0] != line || len(r.files) != 1 || r.window.earliest.IsZero() {
+		t.Fatalf("decoded USB evidence lost: %+v", r)
+	}
+	dbAssertState(t, tr.List(), path, SourceHitLimit)
+}
+
 // TestUSBScanLogFileGzOverLimitIsDeclared 归档解压后超上限时必须声明。
 //
 // 方向和普通文件相反：gz 只能从头解压，砍掉的是**较新**的记录。悄悄砍掉的话，
