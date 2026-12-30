@@ -61,6 +61,12 @@ func main() {
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
 	cloudAudit := flag.String("cloud-audit", "", "离线导入云控制面审计日志或配置快照（.json/.jsonl/.json.gz 文件或目录）")
+	cloudLive := flag.Bool("cloud-live", false, "实时只读检查云安全组与 OSS/S3 公网暴露")
+	cloudProvider := flag.String("cloud-provider", "auto", "实时云检查提供方：auto|aws|aliyun")
+	cloudRegion := flag.String("cloud-region", "", "实时云检查地域")
+	cloudEndpoint := flag.String("cloud-endpoint", "", "实时云检查自定义 API 端点")
+	cloudAccount := flag.String("cloud-account", "", "AWS 账号 ID（用于读取账号级公开访问阻止设置）")
+	cloudObjectSample := flag.Int("cloud-object-sample", 20, "每桶最多检查的对象 ACL 数量（上限 100）")
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
@@ -133,10 +139,19 @@ func main() {
 		}
 	}
 
-	scan := func() collector.ScanResult {
+	scanOptions := func() collector.ScanOptions {
 		opt := parseSkip(*skip)
 		opt.CloudAuditPath = *cloudAudit
-		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, opt)
+		opt.CloudLive = *cloudLive
+		opt.CloudProvider = *cloudProvider
+		opt.CloudRegion = *cloudRegion
+		opt.CloudEndpoint = *cloudEndpoint
+		opt.CloudAccount = *cloudAccount
+		opt.CloudObjectSample = *cloudObjectSample
+		return opt
+	}
+	scan := func() collector.ScanResult {
+		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
 	}
 
 	// 取证动作 / 数据 / 终端模式（一次性，不启动服务）。
@@ -291,9 +306,7 @@ func main() {
 
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
-	opt := parseSkip(*skip)
-	opt.CloudAuditPath = *cloudAudit
-	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, opt, !*noOpen)
+	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions(), !*noOpen)
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。
