@@ -33,12 +33,13 @@ const (
 
 // SourceState 单个采集源在本次扫描中的读取状态。
 //
-// 固定五档，覆盖取证现场所有需要区分的真实情况，避免把「没读到」误判成「没有问题」：
+// 区分采集源未读取的原因，避免把「没读到」误判成「没有问题」：
 //   - SourceRead:         已读（来源存在且已完整读取，无论是否检出可疑项）
 //   - SourceNotFound:     未发现（目标路径、服务、进程或工件在本机不存在）
 //   - SourceNoPermission: 无权限（权限不足，无法打开、读取或附着该来源）
 //   - SourceMissingDep:   依赖缺失（缺少必需的外部命令、运行时或组件）
 //   - SourceHitLimit:     触发上限（已读取但触及文件数、行数、字节数或条数上限，结果可能不完整）
+//   - SourceUnavailable: 不可用（已发现来源，但服务或接口无法访问）
 type SourceState string
 
 const (
@@ -47,6 +48,7 @@ const (
 	SourceNoPermission SourceState = "无权限"
 	SourceMissingDep   SourceState = "依赖缺失"
 	SourceHitLimit     SourceState = "触发上限"
+	SourceUnavailable  SourceState = "不可用"
 )
 
 // SourceStatus 单个采集源在本次扫描中的实际读取状态。
@@ -62,27 +64,27 @@ type SourceStatus struct {
 	Dimension string      `json:"dimension"`        // 归属维度，与 coverageDims 的 name 对齐
 	Part      string      `json:"part,omitempty"`   // 采集片段名（可选，与 scan.go runPart 的 part 对齐）
 	Source    string      `json:"source"`           // 具体采集源名称、路径或目标标识
-	Status    SourceState `json:"status"`           // 已读 / 未发现 / 无权限 / 依赖缺失 / 触发上限
+	Status    SourceState `json:"status"`           // 采集源读取状态
 	Count     int         `json:"count,omitempty"`  // 本源读取或产出的条目数（可选）
 	Detail    string      `json:"detail,omitempty"` // 补充说明：权限原因、缺失依赖、触发的上限或补齐建议
 }
 
-// Valid 报告状态值是否属于五档规范状态之一。
+// Valid 报告状态值是否属于规范状态之一。
 func (s SourceStatus) Valid() bool {
 	switch s.Status {
-	case SourceRead, SourceNotFound, SourceNoPermission, SourceMissingDep, SourceHitLimit:
+	case SourceRead, SourceNotFound, SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnavailable:
 		return true
 	default:
 		return false
 	}
 }
 
-// Incomplete 报告该采集源是否存在读取盲区（无权限、依赖缺失或触发上限）。
+// Incomplete 报告该采集源是否存在读取盲区。
 //
 // 「未发现」不算盲区：目标路径或中间件在这台机器上本来就不存在，与「读不动/没读完」性质不同。
 func (s SourceStatus) Incomplete() bool {
 	switch s.Status {
-	case SourceNoPermission, SourceMissingDep, SourceHitLimit:
+	case SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnavailable:
 		return true
 	default:
 		return false
@@ -98,7 +100,7 @@ type SourceTracker struct {
 // NewSourceTracker 创建一个新的采集源状态追踪器。
 func NewSourceTracker() *SourceTracker { return &SourceTracker{} }
 
-// Record 记录一条采集源状态。t 为 nil、来源名为空或状态非五档规范值时忽略。
+// Record 记录一条采集源状态。t 为 nil、来源名为空或状态值不规范时忽略。
 func (t *SourceTracker) Record(s SourceStatus) {
 	if t == nil || s.Source == "" || !s.Valid() {
 		return
@@ -195,6 +197,10 @@ func (s SourceScope) HitLimit(source string, count int, detail string) {
 	s.Record(source, SourceHitLimit, count, detail)
 }
 
+func (s SourceScope) Unavailable(source, detail string) {
+	s.Record(source, SourceUnavailable, 0, detail)
+}
+
 // RecordFileErr 根据常见文件系统错误自动归类上报（无权限 / 未发现）。
 // 若 err 无法归类为二者之一（例如 nil 或其他 I/O 错误），返回 false 且不写入记录。
 func (s SourceScope) RecordFileErr(source string, err error, detail string) bool {
@@ -244,7 +250,7 @@ func WithSourceTracker(t *SourceTracker, fn func()) {
 	fn()
 }
 
-// IncompleteSources 返回本次扫描中所有未完整读取的采集源（无权限 / 依赖缺失 / 触发上限）。
+// IncompleteSources 返回本次扫描中所有未完整读取的采集源。
 func (r ScanResult) IncompleteSources() []SourceStatus {
 	var out []SourceStatus
 	for _, s := range r.Sources {
@@ -272,7 +278,7 @@ func (r ScanResult) SourceHeadline() string {
 }
 
 func sourceHeadline(sources []SourceStatus) string {
-	var nPerm, nDep, nLimit int
+	var nPerm, nDep, nLimit, nUnavailable int
 	dims := map[string]bool{}
 	for _, s := range sources {
 		if !s.Incomplete() {
@@ -288,9 +294,11 @@ func sourceHeadline(sources []SourceStatus) string {
 			nDep++
 		case SourceHitLimit:
 			nLimit++
+		case SourceUnavailable:
+			nUnavailable++
 		}
 	}
-	total := nPerm + nDep + nLimit
+	total := nPerm + nDep + nLimit + nUnavailable
 	if total == 0 {
 		return ""
 	}
@@ -303,6 +311,9 @@ func sourceHeadline(sources []SourceStatus) string {
 	}
 	if nLimit > 0 {
 		parts = append(parts, fmt.Sprintf("%d 项触发上限", nLimit))
+	}
+	if nUnavailable > 0 {
+		parts = append(parts, fmt.Sprintf("%d 项不可用", nUnavailable))
 	}
 	names := make([]string, 0, len(dims))
 	for d := range dims {
@@ -330,7 +341,7 @@ func sourcesByDim(sources []SourceStatus) map[string][]SourceStatus {
 
 // mergeSourceGapNote 把该维度下未完整读取的采集源摘要并入覆盖清单说明。
 //
-// 只摘要「无权限 / 依赖缺失 / 触发上限」三类盲区：正常「已读」与「未发现」在明细表里可见，
+// 只摘要读取盲区：正常「已读」与「未发现」在明细表里可见，
 // 不需要把覆盖清单的 Note 栏撑爆。
 func mergeSourceGapNote(base string, sources []SourceStatus) (string, int) {
 	var incomplete []SourceStatus

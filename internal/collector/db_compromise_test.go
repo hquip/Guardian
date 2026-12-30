@@ -491,9 +491,16 @@ func TestMySQLRuntimeRequiresClientOnlyWhenAvailableOrServerDetected(t *testing.
 }
 
 func TestDBSQLServerODBCUnavailable(t *testing.T) {
-	dbCLIStub(t, "sqlcmd", `message='Sqlcmd: Error: A network-related error occurred. Server is not found or not accessible.'
+	dbCLIStub(t, "sqlcmd", `printf 'Sqlcmd: Error: Microsoft ODBC Driver for SQL Server\n'
+message='Sqlcmd: Error: A network-related error occurred. Server is not found or not accessible.'
 if [ "$GUARDIAN_ODBC_STDERR" = 1 ]; then printf '%s\n' "$message" >&2; else printf '%s\n' "$message"; fi
 exit 1`)
+	root := t.TempDir()
+	instance := filepath.Join(root, "MSSQL16.SQLEXPRESS")
+	if err := os.Mkdir(instance, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installPaths := []string{filepath.Join(root, "MSSQL*")}
 	for _, stream := range []string{"stdout", "stderr"} {
 		t.Run(stream, func(t *testing.T) {
 			if stream == "stderr" {
@@ -509,6 +516,25 @@ exit 1`)
 				if state.Status != SourceNotFound {
 					t.Errorf("connection failure misclassified: %+v", state)
 				}
+			}
+			if got := (ScanResult{Sources: states}).IncompleteSources(); len(got) != 0 {
+				t.Fatalf("absent instance counted as incomplete: %+v", got)
+			}
+			items, states = dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+				d.mssqlInstalled = mssqlInstallationFound(installPaths)
+				d.mssqlRuntime()
+			})
+			if len(items) != 0 || len(states) != 5 {
+				t.Fatalf("unexpected installed-instance result: %+v / %+v", items, states)
+			}
+			for _, state := range states {
+				if state.Status != SourceUnavailable || !strings.Contains(state.Detail, "无法连接默认实例") {
+					t.Errorf("installed but unreachable SQL Server misclassified: %+v", state)
+				}
+			}
+			res := ScanResult{Sources: states}
+			if len(res.IncompleteSources()) != 5 || !strings.Contains(res.SourceHeadline(), "5 项不可用") {
+				t.Fatalf("unreachable instance missing from coverage summary: %s", res.SourceHeadline())
 			}
 		})
 	}
@@ -826,9 +852,21 @@ esac`)
 
 func TestDBMSSQLCrossDatabaseAssemblies(t *testing.T) {
 	dbCLIStub(t, "sqlcmd", `case "$*" in
-*"sys.databases WHERE state = 0"*"QUOTENAME(@db)"*"permission_set IN (1,2,3)"*)
+*"@limit int = 33"*"DECLARE @results TABLE"*"sys.databases WHERE state = 0"*"WHILE @@FETCH_STATUS = 0"*\
+"SELECT TOP (@limit) permission_set, @db, name, permission_set_desc"*"QUOTENAME(@db)"*\
+"permission_set IN (1,2,3) ORDER BY permission_set DESC, name"*"INSERT INTO @results"*\
+"FROM @results ORDER BY permission_set DESC, db, name"*)
   if [ "$GUARDIAN_DB_EMPTY" = 1 ]; then exit 0; fi
-  printf 'A 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\nA 6400 5700 SAFE_ACCESS\nA 6400 5600 SAFE\n';;
+  if [ "$GUARDIAN_DB_OVER_BUDGET" = 1 ]; then
+    printf 'A 7a00 5800 UNSAFE_ACCESS\n'
+    i=0
+    while [ "$i" -lt 32 ]; do
+      printf 'A 6100 5700 SAFE_ACCESS\n'
+      i=$((i+1))
+    done
+    exit 0
+  fi
+  printf 'E 6200\nA 6300 5900 UNSAFE\nA 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nA 6400 5600 SAFE\nA 6400 5700 SAFE_ACCESS\n';;
 *) exit 1;;
 esac`)
 	const source = "sqlcmd: CLR Assemblies"
@@ -848,6 +886,13 @@ esac`)
 		if item.RiskScore != score {
 			t.Errorf("unexpected CLR finding score: %+v", item)
 		}
+	}
+	t.Setenv("GUARDIAN_DB_OVER_BUDGET", "1")
+	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
+	dbAssertState(t, states, source, SourceHitLimit)
+	dbAssertEvidence(t, items, source, "z.X (UNSAFE_ACCESS)")
+	if len(items) != dbInventoryLimit {
+		t.Fatalf("expected %d bounded assembly findings, got %d", dbInventoryLimit, len(items))
 	}
 	t.Setenv("GUARDIAN_DB_EMPTY", "1")
 	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)

@@ -304,7 +304,7 @@ type ScanResult struct {
 	// Sources 本次扫描各具体采集源的实际读取状态（见 sourcestatus.go）。
 	//
 	// 第五个层级，细到单个文件、命令、进程或日志通道：每个来源显式标明
-	// 已读 / 未发现 / 无权限 / 依赖缺失 / 触发上限，避免「无告警 = 已排净」的误判。
+	// 记录读取结果及读取盲区，避免「无告警 = 已排净」的误判。
 	Sources []SourceStatus `json:"sources,omitempty"`
 }
 

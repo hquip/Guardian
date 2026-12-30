@@ -26,7 +26,10 @@ var mssqlLogSignals = []dbSignal{
 var mssqlAuthFailure = regexp.MustCompile(`(?im)^.*\blogin failed for user\b`)
 
 func collectMSSQLCompromise(src SourceScope) []PersistenceItem {
-	d := dbCheck{src: src, engine: "MSSQL"}
+	d := dbCheck{src: src, engine: "MSSQL", mssqlInstalled: mssqlInstallationFound(dbPaths(
+		[]string{"/var/opt/mssql", "/opt/mssql/bin/sqlservr", "/etc/mssql/mssql.conf"},
+		[]string{"ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL", "ProgramW6432/Microsoft SQL Server/MSSQL*/MSSQL"},
+	))}
 	d.mssqlFiles(
 		dbPaths([]string{"/var/opt/mssql/mssql.conf", "/etc/mssql/mssql.conf"}, []string{"ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL/mssql.conf"}),
 		dbPaths([]string{"/var/opt/mssql/log/errorlog", "/var/opt/mssql/log/errorlog.[1-3]", "/var/opt/mssql/log/sqlagent.out"},
@@ -34,6 +37,18 @@ func collectMSSQLCompromise(src SourceScope) []PersistenceItem {
 	)
 	d.mssqlRuntime()
 	return d.items
+}
+
+func mssqlInstallationFound(paths []string) bool {
+	for _, path := range paths {
+		if dbNonlocalPath(path) {
+			continue
+		}
+		if matches, _ := filepath.Glob(path); len(matches) != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *dbCheck) mssqlFiles(configs, logs []string) {
@@ -160,21 +175,20 @@ ORDER BY j.name, j.job_id, s.step_id;`, dbInventoryLimit+1, mssqlPolicyJob, mssq
 
 func (d *dbCheck) mssqlAssemblies() {
 	const source = "sqlcmd: CLR Assemblies"
-	sql := `
-DECLARE @db sysname, @sql nvarchar(max), @read int, @remaining int = ` + strconv.Itoa(dbInventoryLimit+1) + `;
+	sql := fmt.Sprintf(`
+DECLARE @db sysname, @sql nvarchar(max), @limit int = %d;
+DECLARE @results TABLE (permission_set tinyint, db sysname, name sysname, perm_desc nvarchar(60));
 DECLARE databases CURSOR LOCAL FAST_FORWARD FOR SELECT name FROM sys.databases WHERE state = 0 ORDER BY name;
 OPEN databases;
 FETCH NEXT FROM databases INTO @db;
-WHILE @@FETCH_STATUS = 0 AND @remaining > 0
+WHILE @@FETCH_STATUS = 0
 BEGIN
     BEGIN TRY
-        SET @sql = N'SELECT TOP (@remaining) ''A '' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2)
-               + '' '' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + '' '' + permission_set_desc
+        SET @sql = N'SELECT TOP (@limit) permission_set, @db, name, permission_set_desc
             FROM ' + QUOTENAME(@db) +
-            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (1,2,3) ORDER BY permission_set DESC, name;
-            SET @read = @@ROWCOUNT;';
-        EXEC sys.sp_executesql @sql, N'@db sysname, @remaining int, @read int OUTPUT', @db, @remaining, @read OUTPUT;
-        SET @remaining = @remaining - @read;
+            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (1,2,3) ORDER BY permission_set DESC, name;';
+        INSERT INTO @results (permission_set, db, name, perm_desc)
+            EXEC sys.sp_executesql @sql, N'@db sysname, @limit int', @db, @limit;
     END TRY
     BEGIN CATCH
         SELECT 'E ' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2);
@@ -182,7 +196,10 @@ BEGIN
     FETCH NEXT FROM databases INTO @db;
 END;
 CLOSE databases;
-DEALLOCATE databases;`
+DEALLOCATE databases;
+SELECT TOP (@limit) 'A ' + CONVERT(varchar(512), CONVERT(varbinary(256), db), 2)
+    + ' ' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + ' ' + perm_desc
+FROM @results ORDER BY permission_set DESC, db, name;`, dbInventoryLimit+1)
 	output, ok := d.sqlcmd(source, sql)
 	if !ok {
 		return

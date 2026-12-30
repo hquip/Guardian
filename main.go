@@ -620,7 +620,7 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	printSourceStatus(w, r)
 }
 
-// printSourceStatus 列出本次扫描中未完整读取的采集源（无权限 / 依赖缺失 / 触发上限）。
+// printSourceStatus 列出本次扫描中未完整读取的采集源。
 //
 // Source 与 Detail 可能携带目标机路径或系统错误信息，因此统一经过 safeField 清洗。
 func printSourceStatus(w io.Writer, r collector.ScanResult) {

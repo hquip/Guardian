@@ -33,10 +33,11 @@ const (
 )
 
 type dbCheck struct {
-	src       SourceScope
-	engine    string
-	items     []PersistenceItem
-	libraries map[string]dbLibraryEvidence
+	src            SourceScope
+	engine         string
+	items          []PersistenceItem
+	libraries      map[string]dbLibraryEvidence
+	mssqlInstalled bool
 }
 
 // CollectDatabaseCompromise 检查本地数据库配置、日志及可读的运行时元数据。
@@ -417,14 +418,19 @@ func (d *dbCheck) cliInput(source string, names, args, dropEnv []string, input, 
 		d.src.NoPermission(source, "SQL Server TLS 证书验证失败；请配置客户端信任的服务器证书")
 	case source == mysqlErrorLogSource && strings.HasPrefix(failure, "error 1146 (42s02)"):
 		d.src.NotFound(source, "当前实例未提供 performance_schema.error_log")
+	case names[0] == "sqlcmd" && (sqlcmdConnectionError(failure) ||
+		err != nil && sqlcmdConnectionError(strings.ToLower(output))):
+		if d.mssqlInstalled {
+			d.src.Unavailable(source, "已检测到本地 SQL Server，但无法连接默认实例；服务可能未运行、本地连接协议未启用或仅有命名实例")
+		} else {
+			d.src.NotFound(source, "本地数据库服务未响应")
+		}
 	case strings.Contains(failure, "connection refused"),
 		strings.Contains(failure, "actively refused"),
 		strings.Contains(failure, "can't connect to local"),
 		strings.Contains(failure, "can't connect to mysql server on '127.0.0.1"),
 		strings.Contains(failure, "is the server running locally"),
-		strings.Contains(failure, "server was not found or was not accessible"),
-		names[0] == "sqlcmd" && (strings.Contains(failure, "is not found or not accessible") ||
-			strings.Contains(firstLine, "is not found or not accessible")):
+		strings.Contains(failure, "server was not found or was not accessible"):
 		d.src.NotFound(source, "本地数据库服务未响应")
 	case err != nil || strings.HasPrefix(failure, "error") || names[0] != "sqlplus" && dbClientError(firstLine):
 		d.src.NoPermission(source, "客户端未能读取元数据（认证、权限或查询失败）")
@@ -453,6 +459,15 @@ func sqlcmdCertError(message string) bool {
 	return strings.Contains(message, "certificate verify failed") ||
 		strings.Contains(message, "certificate chain was issued by an authority that is not trusted") ||
 		strings.Contains(message, "certificate signed by unknown authority")
+}
+
+func sqlcmdConnectionError(message string) bool {
+	return strings.Contains(message, "connection refused") ||
+		strings.Contains(message, "actively refused") ||
+		strings.Contains(message, "is not found or not accessible") ||
+		strings.Contains(message, "server was not found or was not accessible") ||
+		strings.Contains(message, "could not open a connection to sql server") ||
+		strings.Contains(message, "login timeout expired")
 }
 
 func dbClientError(line string) bool {
