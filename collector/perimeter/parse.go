@@ -74,7 +74,12 @@ func flatten(f fields, prefix string, m map[string]any, depth int) {
 					if key == "rulematches" || key == "nonterminatingmatchingrules" || key == "transactionmessages" || key == "messages" {
 						details, _ := elem["ruleMatchDetails"].([]any)
 						if key == "nonterminatingmatchingrules" && (elem["action"] == "CAPTCHA" || elem["action"] == "CHALLENGE") && len(details) == 0 {
-							continue
+							id, _ := elem["ruleId"].(string)
+							kind, _ := elem["type"].(string)
+							message, _ := elem["message"].(string)
+							if !webAttack.MatchString(strings.Join([]string{id, kind, message}, " ")) {
+								continue
+							}
 						}
 						for _, field := range []string{"ruleId", "type", "message"} {
 							if val, ok := elem[field].(string); ok {

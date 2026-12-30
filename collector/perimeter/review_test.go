@@ -32,6 +32,30 @@ func TestAWSManagedRuleMatches(t *testing.T) {
 	}
 }
 
+func TestAWSChallengeMatches(t *testing.T) {
+	for _, tc := range []struct {
+		action, rule string
+		high         bool
+	}{
+		{"CAPTCHA", "regex-sql-injection", true},
+		{"CHALLENGE", "regex-path-traversal", true},
+		{"CAPTCHA", "captcha-rule", false},
+		{"CHALLENGE", "", false},
+	} {
+		t.Run(tc.action+"/"+tc.rule, func(t *testing.T) {
+			body := fmt.Sprintf(`{"action":"ALLOW","terminatingRuleId":"Default_Action","httpRequest":{"clientIp":"203.0.113.1"},"nonTerminatingMatchingRules":[{"ruleId":%q,"action":%q,"ruleMatchDetails":[]}]}`, tc.rule, tc.action)
+			path := writeLog(t, t.TempDir(), "aws.json", body)
+			var high bool
+			for _, e := range CollectPerimeter(path, 0) {
+				high = high || e.Category == "WAF 命中攻击但未拦截" && e.RiskLevel == model.RiskHigh
+			}
+			if high != tc.high {
+				t.Fatalf("high = %v, want %v", high, tc.high)
+			}
+		})
+	}
+}
+
 func TestProductLogShapes(t *testing.T) {
 	dir := t.TempDir()
 	writeLog(t, dir, "openvpn.log", strings.Repeat(
