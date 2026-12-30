@@ -542,6 +542,7 @@ func chromiumRootsIn(home string) []chromiumRoot {
 			{"Chromium(snap)", "snap/chromium/common/chromium"},
 			{"Chrome(flatpak)", ".var/app/com.google.Chrome/config/google-chrome"},
 			{"统信浏览器", ".config/uosbrowser"},
+			{"统信浏览器", ".config/browser"},
 			{"360浏览器", ".config/browser360-cn-stable"},
 		}
 	}

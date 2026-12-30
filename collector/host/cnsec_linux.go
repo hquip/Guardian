@@ -132,15 +132,32 @@ func readKysecSysfs() map[string]string {
 
 // collectElfVerify 读取统信 UOS 的 ELF 签名校验配置。
 func collectElfVerify() cnsecFinding {
-	const dir = "/usr/share/deepin-elf-verify"
-	if _, err := os.Stat(dir); err != nil {
-		return elfVerifyFinding("", "", false)
-	}
-	return elfVerifyFinding(
-		shared.ReadFileLimit(filepath.Join(dir, "status"), 256),
-		shared.ReadFileLimit(filepath.Join(dir, "mode"), 256),
-		true,
+	return readElfVerify("/usr/share/deepin-elf-verify", "/sys/kernel/security/elfverify")
+}
+
+func readElfVerify(configDir, kernelDir string) cnsecFinding {
+	_, err := os.Stat(configDir)
+	f := elfVerifyFinding(
+		shared.ReadFileLimit(filepath.Join(configDir, "status"), 256),
+		shared.ReadFileLimit(filepath.Join(configDir, "mode"), 256),
+		err == nil,
 	)
+	status := strings.TrimSpace(shared.ReadFileLimit(filepath.Join(kernelDir, "status"), 256))
+	version := strings.TrimSpace(shared.ReadFileLimit(filepath.Join(kernelDir, "version"), 256))
+	if status == "" && version == "" {
+		return f
+	}
+	kernel := "kernel_status=" + orUnknown(status)
+	if version != "" {
+		kernel += " kernel_version=" + version
+	}
+	if f.Summary == "" {
+		f.Location, f.Summary = kernelDir, kernel
+	} else {
+		f.Summary += " " + kernel
+	}
+	f.Reasons = append(f.Reasons, "ELF 签名校验内核接口（"+kernelDir+"）："+kernel)
+	return f
 }
 
 // collectCnSecServices 检查国产化安全服务「装了却没在跑」。

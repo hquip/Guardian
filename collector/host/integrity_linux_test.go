@@ -2,9 +2,57 @@ package host
 
 import (
 	"guardian/model"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
+
+func TestCollectIntegrityPackageSelection(t *testing.T) {
+	for _, tt := range []struct {
+		name, packages                              string
+		state                                       model.SourceState
+		hasRPM, hasDpkg, wantRPM, wantDpkg, timeout bool
+	}{
+		{"empty RPM uses dpkg", "", model.SourceRead, true, true, false, true, false},
+		{"populated RPM", "bash\n", model.SourceRead, true, true, true, false, false},
+		{"failed RPM query is not empty", "", model.SourceNoPermission, true, true, true, false, false},
+		{"dpkg only times out", "", "", false, true, false, true, true},
+		{"no tools", "", "", false, false, false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := model.NewSourceTracker()
+			var rpm, dpkg bool
+			collectIntegrity(tr.Scope(model.DimIntegrity, "测试"), func(name string) (string, error) {
+				if name == "rpm" && tt.hasRPM || name == "dpkg" && tt.hasDpkg {
+					return name, nil
+				}
+				return "", exec.ErrNotFound
+			}, func(name string, args ...string) (string, model.SourceState, string) {
+				if name != "rpm" {
+					t.Fatalf("unexpected command %q", name)
+				}
+				if args[0] == "-qa" {
+					return tt.packages, tt.state, ""
+				}
+				rpm = true
+				return "", model.SourceRead, ""
+			}, func() ([]model.IntegrityItem, bool) {
+				dpkg = true
+				return nil, tt.timeout
+			})
+			if rpm != tt.wantRPM || dpkg != tt.wantDpkg {
+				t.Fatalf("used rpm=%t, dpkg=%t; want rpm=%t, dpkg=%t", rpm, dpkg, tt.wantRPM, tt.wantDpkg)
+			}
+			if tt.wantDpkg {
+				want := model.SourceRead
+				if tt.timeout {
+					want = model.SourceHitLimit
+				}
+				dbAssertState(t, tr.List(), "dpkg -V", want)
+			}
+		})
+	}
+}
 
 func TestIntegrityRPMSource(t *testing.T) {
 	top := filepath.Join(t.TempDir(), "top")

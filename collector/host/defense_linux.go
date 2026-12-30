@@ -183,7 +183,11 @@ func anyExists(paths ...string) (string, bool) {
 // procRunning 判断是否有指定 comm 名的进程在运行。
 // 直读 /proc/*/comm 而不调用 pgrep/ps：这两个命令正是本模块要检测的那类攻击的挂钩目标。
 func procRunning(name string) bool {
-	entries, err := os.ReadDir("/proc")
+	return procRunningIn("/proc", name)
+}
+
+func procRunningIn(proc, name string) bool {
+	entries, err := os.ReadDir(proc)
 	if err != nil {
 		return false
 	}
@@ -194,8 +198,15 @@ func procRunning(name string) bool {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		if strings.TrimSpace(shared.ReadFileLimit("/proc/"+e.Name()+"/comm", 256)) == name {
+		dir := filepath.Join(proc, e.Name())
+		if strings.TrimSpace(shared.ReadFileLimit(filepath.Join(dir, "comm"), 256)) == name {
 			return true
+		}
+		if len(name) > 15 {
+			exe, err := os.Readlink(filepath.Join(dir, "exe"))
+			if err == nil && filepath.Base(exe) == name {
+				return true
+			}
 		}
 	}
 	return false

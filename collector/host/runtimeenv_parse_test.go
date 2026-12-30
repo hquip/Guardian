@@ -112,7 +112,7 @@ func TestRootFSType(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := rootFSType(c.mountinfo); got != c.want {
+			if got, _ := rootFSType(c.mountinfo); got != c.want {
 				t.Errorf("读出 %q，应为 %q", got, c.want)
 			}
 		})
@@ -134,6 +134,25 @@ func TestParseProc1Environ(t *testing.T) {
 }
 
 func TestDetectContainer(t *testing.T) {
+	t.Run("live media overlay in QEMU", func(t *testing.T) {
+		in := runtimeEnvInputs{
+			SysVendor: "QEMU",
+			Container: containerInputs{
+				Proc1Comm:     "systemd",
+				SelfMountinfo: "27 1 0:23 / / rw,noatime shared:1 - overlay overlay rw,seclabel,lowerdir=/run/live/rootfs/filesystem.squashfs/,upperdir=/run/live/overlay/rw,workdir=/run/live/overlay/work",
+			},
+		}
+		env := buildRuntimeEnv(in)
+		if env.Kind != model.EnvVirtual || env.Platform != "QEMU/KVM" || env.Isolated {
+			t.Fatalf("live media: %+v", env)
+		}
+		in.Container.DockerEnv = true
+		env = buildRuntimeEnv(in)
+		if env.Kind != model.EnvContainer || env.Platform != "Docker" {
+			t.Fatalf("live overlay hid explicit container marker: %+v", env)
+		}
+	})
+
 	t.Run("Docker 标记文件", func(t *testing.T) {
 		in, plat, ev := detectContainer(containerInputs{DockerEnv: true})
 		if !in || plat != "Docker" {

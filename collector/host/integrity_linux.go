@@ -24,14 +24,25 @@ var integrityTargets = []string{
 	"/usr/bin/crontab", "/sbin/ip", "/usr/sbin/ip", "/bin/su", "/usr/bin/su",
 }
 
-// CollectIntegrity 校验关键系统命令是否被替换：优先 rpm -V，其次 dpkg -V；都不可用则返回空。
+// CollectIntegrity 校验关键系统命令是否被替换：RPM 数据库为空时使用 dpkg -V。
 func CollectIntegrity() []model.IntegrityItem {
-	src := shared.SourceFor(model.DimIntegrity, "包管理器校验")
-	if _, err := exec.LookPath("rpm"); err == nil {
-		return integrityRPM(integrityTargets, src, shared.RunPackageCommand)
+	return collectIntegrity(shared.SourceFor(model.DimIntegrity, "包管理器校验"), exec.LookPath, shared.RunPackageCommand, integrityDpkg)
+}
+
+func collectIntegrity(src model.SourceScope, lookup func(string) (string, error),
+	run func(string, ...string) (string, model.SourceState, string), verifyDpkg func() ([]model.IntegrityItem, bool)) []model.IntegrityItem {
+	if _, err := lookup("rpm"); err == nil {
+		packages, state, detail := run("rpm", "-qa", "--queryformat", "%{NAME}\n")
+		if state != model.SourceRead || strings.TrimSpace(packages) != "" {
+			if state != model.SourceRead {
+				src.Record("rpm -qa", state, 0, detail)
+			}
+			return integrityRPM(integrityTargets, src, run)
+		}
+		src.NotFound("rpm -qa", "RPM 数据库中没有已安装的软件包")
 	}
-	if _, err := exec.LookPath("dpkg"); err == nil {
-		items, timedOut := integrityDpkg()
+	if _, err := lookup("dpkg"); err == nil {
+		items, timedOut := verifyDpkg()
 		if timedOut {
 			src.HitLimit("dpkg -V", 0, "dpkg -V 执行超过 40s 超时，未能完成完整性校验")
 		} else {
