@@ -3,7 +3,8 @@ package org.apache.struts2.dispatcher.filter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -53,12 +54,19 @@ final class StrutsPrepareAndExecuteFilter {
         public String getName() { return "fixtureInterceptor"; }
     }
 
+    public static final class FixtureComponent {
+    }
+
 public static void main(String[] args) throws Exception {
         ConfigurationManager manager = new ConfigurationManager();
         RuntimeConfiguration runtime = manager.configuration.runtimeConfiguration;
         Dispatcher dispatcher = new Dispatcher(manager);
-        Object dynamic = Proxy.newProxyInstance(StrutsPrepareAndExecuteFilter.class.getClassLoader(),
-                new Class<?>[]{Runnable.class}, (proxy, method, arguments) -> null);
+        Class<?> fixture = FixtureComponent.class;
+        byte[] bytes = Files.readAllBytes(Paths.get(fixture.getResource(
+                "/" + fixture.getName().replace('.', '/') + ".class").toURI()));
+        Object dynamic = new ClassLoader(fixture.getClassLoader()) {
+            Class<?> define() { return defineClass(fixture.getName(), bytes, 0, bytes.length); }
+        }.define().getConstructor().newInstance();
         Class<?> scanner = Class.forName("GuardianFrameworkRegistry");
         Constructor<?> constructor = scanner.getDeclaredConstructor(boolean.class);
         constructor.setAccessible(true);

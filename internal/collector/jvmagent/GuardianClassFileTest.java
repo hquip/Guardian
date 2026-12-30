@@ -28,7 +28,7 @@ final class GuardianClassFileTest {
     private static final class Different {
         int service(int n) {
             switch (n) {
-                case 1: return 11;
+                case 1: return Math.abs(n);
                 case 2: return 20;
                 case 3: return 30;
                 default: return -1;
@@ -65,6 +65,12 @@ final class GuardianClassFileTest {
         }
         if (!different.changedBodies(baseline).equals(Collections.singleton("service(I)I"))) {
             throw new AssertionError(different.changedBodies(baseline));
+        }
+        if (!different.addedCalls(baseline, different.changedBodies(baseline)).equals(
+                Collections.singleton("java/lang/Math.abs"))
+                || !baseline.addedCalls(different, baseline.changedBodies(different)).isEmpty()
+                || !different.addedCalls(different, Collections.singleton("service(I)I")).isEmpty()) {
+            throw new AssertionError("incorrect added call targets");
         }
         String prefix = "calls(Ljava/lang/String;Ljavax/script/ScriptEngine;)Ljava/lang/Object; → ";
         if (!different.calls.equals(new java.util.LinkedHashSet<String>(Arrays.asList(

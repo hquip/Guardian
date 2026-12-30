@@ -72,4 +72,14 @@ func TestJVMBytecodeParser(t *testing.T) {
 			t.Fatalf("check Spring controller origins: %v\n%s", err, out)
 		}
 	})
+	t.Run("TransformerEvidence", func(t *testing.T) {
+		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
+			"jvmagent/GuardianMemShellAgent.java", "jvmagent/GuardianFrameworkRegistry.java",
+			"jvmagent/GuardianClassFile.java", "jvmagent/GuardianMemShellAgentTest.java").CombinedOutput(); err != nil {
+			t.Fatalf("compile agent fixtures: %v\n%s", err, out)
+		}
+		if out, err := exec.Command(java, "-cp", dir, "GuardianMemShellAgentTest", t.TempDir()).CombinedOutput(); err != nil {
+			t.Fatalf("check transformer evidence: %v\n%s", err, out)
+		}
+	})
 }

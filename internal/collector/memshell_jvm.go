@@ -151,7 +151,17 @@ func jvmAttachScan(src SourceScope, pid int32) (hits []string, note string) {
 	}
 	args = append(args, "GuardianMemShellAgent", strconv.Itoa(int(pid)), outPath)
 	if retransform {
-		args = append(args, "--retransform")
+		dumpDir, err := os.MkdirTemp("", "guardian-jvm-dump-*")
+		if err != nil {
+			src.NoPermission(source, detail("无法创建字节码副本目录: "+err.Error()))
+			return nil, note
+		}
+		defer os.Remove(dumpDir) // Remove only an empty directory; retain captured evidence.
+		if err := setJVMOutputOwner(pid, dumpDir); err != nil {
+			src.NoPermission(source, detail("无法设置字节码副本目录所有者: "+err.Error()))
+			return nil, note
+		}
+		args = append(args, "--retransform", "--dump-dir", dumpDir)
 	}
 	cmd := exec.CommandContext(ctx, java, args...)
 	var stderr memHelperStderr
