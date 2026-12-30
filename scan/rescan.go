@@ -2,6 +2,7 @@ package scan
 
 import (
 	"guardian/collector/cloud"
+	"guardian/collector/email"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
 	"guardian/collector/middleware"
@@ -110,6 +111,10 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 		if opt.CloudLive {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)
+		}
+		if opt.EmailPhishPath != "" {
+			el = append(el, runPart(tr, model.DimLogAudit, email.PartPhishing, 1,
+				func() []model.EventLogItem { return email.CollectPhishing(opt.EmailPhishPath, days) })...)
 		}
 	}
 
