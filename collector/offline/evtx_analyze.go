@@ -77,10 +77,18 @@ type offlineEVTXEvents struct {
 	cutoff time.Time
 	hosts  map[string][]forensics.WindowsLogEvent
 	order  []string
+	seen   map[offlineEVTXKey]struct{}
+}
+
+type offlineEVTXKey struct {
+	channel, host string
+	recordID      uint64
+	eventID       int
+	at            time.Time
 }
 
 func newOfflineEVTXEvents(cutoff time.Time) *offlineEVTXEvents {
-	return &offlineEVTXEvents{cutoff: cutoff, hosts: make(map[string][]forensics.WindowsLogEvent)}
+	return &offlineEVTXEvents{cutoff: cutoff, hosts: make(map[string][]forensics.WindowsLogEvent), seen: make(map[offlineEVTXKey]struct{})}
 }
 
 func (e *offlineEVTXEvents) add(event EvtxEvent) {
@@ -88,6 +96,13 @@ func (e *offlineEVTXEvents) add(event EvtxEvent) {
 		return
 	}
 	host := strings.ToUpper(strings.TrimSpace(event.Computer))
+	if event.RecordID > 0 {
+		key := offlineEVTXKey{strings.ToLower(event.Channel), host, event.RecordID, event.EventID, event.TimeCreated.UTC()}
+		if _, seen := e.seen[key]; seen {
+			return
+		}
+		e.seen[key] = struct{}{}
+	}
 	if _, ok := e.hosts[host]; !ok {
 		e.order = append(e.order, host)
 	}

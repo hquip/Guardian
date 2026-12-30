@@ -259,6 +259,26 @@ func TestAnalyzeEVTXFindings(t *testing.T) {
 	}
 }
 
+func TestAnalyzeEVTXOverlappingExports(t *testing.T) {
+	now := time.Now()
+	dir := t.TempDir()
+	event := fixtureEvent{1102, "Security", "HOST", nil}
+	otherHost := fixtureEvent{1102, "Security", "OTHER", nil}
+	writeFixture(t, filepath.Join(dir, "a.evtx"), fixtureFile(now, event.record))
+	writeFixture(t, filepath.Join(dir, "b.evtx"), fixtureFile(now, event.record))
+	writeFixture(t, filepath.Join(dir, "c.evtx"), fixtureFile(now, otherHost.record))
+	writeFixture(t, filepath.Join(dir, "d.evtx"), fixtureFile(now.Add(time.Second), event.record))
+	items, sources := AnalyzeEVTX(dir, 1)
+	if len(items) != 3 || len(sources) != 4 {
+		t.Fatalf("items=%+v sources=%+v", items, sources)
+	}
+	for _, s := range sources {
+		if s.Status != model.SourceRead || s.Count != 1 {
+			t.Errorf("unexpected coverage: %+v", s)
+		}
+	}
+}
+
 func TestAnalyzeEVTXDirectoryAndWindow(t *testing.T) {
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "nested")
