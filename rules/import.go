@@ -43,6 +43,33 @@ func (i Issue) String() string {
 	return fmt.Sprintf("%s [%s]: %s", i.Source, i.Rule, i.Reason)
 }
 
+func StandardFormat(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yml", ".yaml":
+		return "sigma"
+	case ".yar", ".yara":
+		return "yara"
+	}
+	return ""
+}
+
+func LoadStandard(path string) (out Imported, issues []Issue) {
+	issues = Load(path, []string{".yml", ".yaml", ".yar", ".yara"}, func(source string, data []byte) []Issue {
+		switch StandardFormat(source) {
+		case "sigma":
+			list, skipped := ParseSigma(source, data)
+			out.Sigma = append(out.Sigma, list...)
+			out.SigmaIssues = append(out.SigmaIssues, skipped...)
+		case "yara":
+			list, skipped := ParseYARA(source, data)
+			out.YARA = append(out.YARA, list...)
+			out.YARAIssues = append(out.YARAIssues, skipped...)
+		}
+		return nil
+	})
+	return
+}
+
 // Load reads a single rule file or walks a directory, visiting matching files.
 func Load(path string, extensions []string, visit func(string, []byte) []Issue) (issues []Issue) {
 	info, err := os.Stat(path)

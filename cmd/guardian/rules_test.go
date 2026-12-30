@@ -1,0 +1,36 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadRulesPath(t *testing.T) {
+	root := t.TempDir()
+	sigma := filepath.Join(root, "sample.YAML")
+	yara := filepath.Join(root, "sample.yar")
+	legacy := filepath.Join(root, "legacy.txt")
+	const legacyRule = "[test|fixture|1]\nstr:fixture"
+	for path, data := range map[string]string{
+		sigma:  "title: fixture\nlogsource: {category: webserver}\ndetection: {selection: {cs-uri: /fixture}, condition: selection}",
+		yara:   "rule fixture { condition: true }",
+		legacy: legacyRule,
+	} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		path, text  string
+		sigma, yara int
+	}{{root, "", 1, 1}, {sigma, "", 1, 0}, {yara, "", 0, 1}, {legacy, legacyRule, 0, 0}} {
+		t.Run(filepath.Base(tc.path), func(t *testing.T) {
+			data, imported, issues, err := loadRulesPath(tc.path)
+			if err != nil || len(issues)+len(imported.SigmaIssues)+len(imported.YARAIssues) != 0 ||
+				string(data) != tc.text || len(imported.Sigma) != tc.sigma || len(imported.YARA) != tc.yara {
+				t.Fatalf("data=%q imported=%+v issues=%v err=%v", data, imported, issues, err)
+			}
+		})
+	}
+}

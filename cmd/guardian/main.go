@@ -70,7 +70,7 @@ func main() {
 	cloudEndpoint := flag.String("cloud-endpoint", "", "实时云检查自定义 API 端点")
 	cloudAccount := flag.String("cloud-account", "", "AWS 账号 ID（用于读取账号级公开访问阻止设置）")
 	cloudObjectSample := flag.Int("cloud-object-sample", 20, "每桶最多检查的对象 ACL 数量（上限 100）")
-	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
+	rulesFile := flag.String("rules", "", "导入 Sigma/YARA 文件或目录，或项目简化格式规则文件")
 	sigmaPath := flag.String("sigma", "", "导入标准 Sigma YAML 规则文件或目录")
 	yaraPath := flag.String("yara", "", "导入标准 YARA .yar/.yara 规则文件或目录")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
@@ -156,20 +156,33 @@ func main() {
 	// 只会显示查不到东西。
 	shared.SetDefaultTimelineDays(*days)
 
+	var imported rules.Imported
 	if *rulesFile != "" {
-		if data, err := os.ReadFile(*rulesFile); err != nil {
+		legacy, standard, issues, err := loadRulesPath(*rulesFile)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "读取规则文件失败:", err)
-		} else {
-			memshell.SetExtraRulesText(string(data))
+		} else if legacy != nil {
+			memshell.SetExtraRulesText(string(legacy))
+		}
+		imported = standard
+		for _, issue := range issues {
+			fmt.Fprintf(os.Stderr, "Rules skipped: %s\n", safeField(issue.String()))
 		}
 	}
-	var imported rules.Imported
 	if *sigmaPath != "" {
-		imported.Sigma, imported.SigmaIssues = rules.LoadSigma(*sigmaPath)
-		printRuleImport("Sigma", len(imported.Sigma), imported.SigmaIssues)
+		list, skipped := rules.LoadSigma(*sigmaPath)
+		imported.Sigma = append(imported.Sigma, list...)
+		imported.SigmaIssues = append(imported.SigmaIssues, skipped...)
 	}
 	if *yaraPath != "" {
-		imported.YARA, imported.YARAIssues = rules.LoadYARA(*yaraPath)
+		list, skipped := rules.LoadYARA(*yaraPath)
+		imported.YARA = append(imported.YARA, list...)
+		imported.YARAIssues = append(imported.YARAIssues, skipped...)
+	}
+	if *sigmaPath != "" || len(imported.Sigma)+len(imported.SigmaIssues) > 0 {
+		printRuleImport("Sigma", len(imported.Sigma), imported.SigmaIssues)
+	}
+	if *yaraPath != "" || len(imported.YARA)+len(imported.YARAIssues) > 0 {
 		printRuleImport("YARA", len(imported.YARA), imported.YARAIssues)
 	}
 
@@ -353,6 +366,22 @@ func printRuleImport(format string, count int, issues []rules.Issue) {
 	for _, issue := range issues {
 		fmt.Fprintf(os.Stderr, "%s skipped: %s\n", format, safeField(issue.String()))
 	}
+}
+
+func loadRulesPath(path string) ([]byte, rules.Imported, []rules.Issue, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, rules.Imported{}, nil, err
+	}
+	if info.IsDir() || rules.StandardFormat(path) != "" {
+		imported, issues := rules.LoadStandard(path)
+		return nil, imported, issues, nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, rules.Imported{}, nil, fmt.Errorf("%s: not a regular rule file or directory", path)
+	}
+	data, err := os.ReadFile(path)
+	return data, rules.Imported{}, nil, err
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。

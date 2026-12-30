@@ -165,13 +165,14 @@ guardian -version             # 打印版本号、构建信息与运行平台
 
 ```sh
 guardian -cli -sigma ./sigma-rules -yara ./yara-rules
+guardian -cli -rules ./mixed-rules
 guardian -yara ./signatures.yar -yara-scan /path/to/evidence
 guardian -rules ./guardian-rules.txt
 ```
 
-- `-sigma` 接受 YAML 文件（包括多文档）或目录。支持字段选择、通配符、常用修饰符（`contains`、`startswith`、`endswith`、`re`、`all`、`base64`、`base64offset` 等）和布尔/数量条件。规则针对 Guardian 实际收集的 Windows Security/System 等事件、Sysmon、PowerShell 4104、Linux auditd/认证日志及常见格式的 Web 访问日志运行。Windows 仅涵盖当前收集的事件 ID 和保留条数；Sigma 关联规则及未映射的日志源不执行。报告保留规则标题、ID、原始级别和标签；导入的 High 按中危提示，Critical 按高危提示。
+- `-sigma` 接受 YAML 文件（包括多文档）或目录。支持字段选择、通配符、常用修饰符（`contains`、`startswith`、`endswith`、`re`、`all`、`base64`、`base64offset` 等）和布尔/数量条件。规则针对 Guardian 实际收集的 Windows Security/System 等事件、Sysmon、Task Scheduler、Windows PowerShell（经典及 Operational）和 PowerShellCore、Linux auditd/认证日志及常见格式的 Web 访问日志运行。Windows 仅涵盖当前收集的事件 ID 和保留条数；无法匹配任何已配置采集事件的规则、Sigma 关联规则及未映射的日志源会跳过。报告保留规则标题、ID、原始级别和标签；导入的 High 按中危提示，Critical 按高危提示。
 - `-yara` 接受 `.yar`/`.yara` 文件或目录。纯 Go 支持文本及常见修饰符、带通配符/跳跃/分支的十六进制模式、RE2 正则，以及布尔条件、字符串集合、文本计数/固定偏移、文件大小和定偏移整数读取。不加载模块、include 或执行全局/私有规则。常规扫描沿用已有落地文件范围，`-yara-scan` 对指定路径的普通文件不限扩展名。启用 `-yara-mem` 后，仅运行能在分块读取的内存上求值的规则；依赖文件偏移、计数或取反的规则不在内存中运行。
-- `-rules` 保留项目简化格式（`[规则名|家族|阈值]` 和 `str:`、`hex:`、`re:`），可与标准规则一起使用。Web 的规则导入表单可上传文件或选择格式后粘贴；每次上传替换同格式的自定义规则。CLI 在 stderr 列出跳过原因，Web 和完整扫描报告在来源状态中列出。跳过、不可读或采集受限不等于未发现威胁。
+- `-rules` 接受 Sigma/YARA 文件或目录（可混放 `.yml`/`.yaml` 和 `.yar`/`.yara`），也保留项目简化规则文件格式（`[规则名|家族|阈值]` 和 `str:`、`hex:`、`re:`）。Web 的规则导入表单可上传文件或选择格式后粘贴；每次上传替换同格式的自定义规则。CLI 在 stderr 列出跳过原因，Web 和完整扫描报告在来源状态中列出。跳过、不可读或采集受限不等于未发现威胁。
 
 `$MFT` 导出：`-mft-export MFT.bin` 写出原始 `$MFT`（保留磁盘上的 update sequence 修复值，供外部取证工具解析），`-mft-csv records.csv` 写出全部记录清单，可单独或同时使用；`-mft-source` 指定卷（默认系统盘）、卷影副本设备路径、NTFS 卷镜像，清单还接受已导出的 `$MFT` 文件。读取卷需要管理员权限，清单中以 `=` `+` `-` `@` 开头的名称前加单引号，避免被电子表格当公式执行；输出文件不能已存在，失败时保留为 `.partial`。输出应放在被调查卷之外，避免覆盖已删除数据。
 
