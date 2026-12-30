@@ -57,6 +57,17 @@ func SetExtraRulesText(text string) {
 	extraRules = parseRules(text)
 }
 
+func IsSimplifiedRuleText(text string) bool {
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		return strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && len(parseRules(text)) != 0
+	}
+	return false
+}
+
 func AllRules() []ScanRule {
 	extraRulesMu.RLock()
 	defer extraRulesMu.RUnlock()

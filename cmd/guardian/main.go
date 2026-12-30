@@ -373,12 +373,26 @@ func loadRulesPath(path string) ([]byte, rules.Imported, []rules.Issue, error) {
 	if err != nil {
 		return nil, rules.Imported{}, nil, err
 	}
-	if info.IsDir() || rules.StandardFormat(path) != "" {
+	if info.IsDir() {
 		imported, issues := rules.LoadStandard(path)
 		return nil, imported, issues, nil
 	}
 	if !info.Mode().IsRegular() {
 		return nil, rules.Imported{}, nil, fmt.Errorf("%s: not a regular rule file or directory", path)
+	}
+	if rules.StandardFormat(path) != "" {
+		var legacy []byte
+		var imported rules.Imported
+		issues := rules.Load(path, nil, func(source string, data []byte) []rules.Issue {
+			parsed := rules.ParseStandard(source, data)
+			if len(parsed.Sigma)+len(parsed.YARA) == 0 && memshell.IsSimplifiedRuleText(string(data)) {
+				legacy = data
+			} else {
+				imported = parsed
+			}
+			return nil
+		})
+		return legacy, imported, issues, nil
 	}
 	data, err := os.ReadFile(path)
 	return data, rules.Imported{}, nil, err

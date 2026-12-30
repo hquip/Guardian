@@ -55,18 +55,23 @@ func StandardFormat(path string) string {
 
 func LoadStandard(path string) (out Imported, issues []Issue) {
 	issues = Load(path, []string{".yml", ".yaml", ".yar", ".yara"}, func(source string, data []byte) []Issue {
-		switch StandardFormat(source) {
-		case "sigma":
-			list, skipped := ParseSigma(source, data)
-			out.Sigma = append(out.Sigma, list...)
-			out.SigmaIssues = append(out.SigmaIssues, skipped...)
-		case "yara":
-			list, skipped := ParseYARA(source, data)
-			out.YARA = append(out.YARA, list...)
-			out.YARAIssues = append(out.YARAIssues, skipped...)
-		}
+		parsed := ParseStandard(source, data)
+		out.Sigma = append(out.Sigma, parsed.Sigma...)
+		out.SigmaIssues = append(out.SigmaIssues, parsed.SigmaIssues...)
+		out.YARA = append(out.YARA, parsed.YARA...)
+		out.YARAIssues = append(out.YARAIssues, parsed.YARAIssues...)
 		return nil
 	})
+	return
+}
+
+func ParseStandard(source string, data []byte) (out Imported) {
+	switch StandardFormat(source) {
+	case "sigma":
+		out.Sigma, out.SigmaIssues = ParseSigma(source, data)
+	case "yara":
+		out.YARA, out.YARAIssues = ParseYARA(source, data)
+	}
 	return
 }
 

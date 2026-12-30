@@ -34,3 +34,19 @@ func TestLoadRulesPath(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadRulesPathSimplifiedStandardExtensions(t *testing.T) {
+	root := t.TempDir()
+	const simplified = "# fixture\n[legacy|fixture|1]\nstr:fixture\n"
+	for _, ext := range []string{".yar", ".yml"} {
+		path := filepath.Join(root, "simplified"+ext)
+		if err := os.WriteFile(path, []byte(simplified), 0600); err != nil {
+			t.Fatal(err)
+		}
+		data, imported, issues, err := loadRulesPath(path)
+		if err != nil || string(data) != simplified || len(issues)+len(imported.SigmaIssues)+len(imported.YARAIssues) != 0 ||
+			len(imported.Sigma)+len(imported.YARA) != 0 {
+			t.Fatalf("%s: legacy=%q imported=%+v issues=%v err=%v", ext, data, imported, issues, err)
+		}
+	}
+}
