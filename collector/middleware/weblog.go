@@ -513,7 +513,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					a.sampleTime, a.sampleSource = a.lastTime, fp
 				}
 			}
-			if a.evictable != nil && (a.hits >= 20 || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "") {
+			if a.evictable != nil && (a.bad4xx >= 20 || a.distinct >= webLogMaxPaths || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "") {
 				clients.evictable.Remove(a.evictable)
 				a.evictable = nil
 			}
