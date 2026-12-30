@@ -341,7 +341,7 @@ _q 'Security' @(5145,5140) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4765,4766) 200 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5136) 400 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 18 -and ([string]$_.Properties[8].Value) -in '2','3','10','11' } | %{
-    $d=@{ LogonType=[string]$_.Properties[8].Value; TargetUserSid=[string]$_.Properties[4].Value; TargetUserName=[string]$_.Properties[5].Value; TargetDomainName=[string]$_.Properties[6].Value; IpAddress=[string]$_.Properties[18].Value }
+    $d=@{ LogonType=[string]$_.Properties[8].Value; TargetUserSid=[string]$_.Properties[4].Value; TargetUserName=[string]$_.Properties[5].Value; TargetDomainName=[string]$_.Properties[6].Value; TargetLogonId=('0x{0:x}' -f [uint64]$_.Properties[7].Value); IpAddress=[string]$_.Properties[18].Value }
     _emit $_ $d
 }
 _q 'Security' @(4625) 1500 | %{ _emit $_ (_nd $_) }

@@ -1,11 +1,75 @@
 package scan
 
 import (
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"guardian/model"
 )
+
+func TestIntrusionPathWindowsPrunesHistoricalNoise(t *testing.T) {
+	const sysmon = "Microsoft-Windows-Sysmon/Operational"
+	const marker = `C:\inetpub\wwwroot\test_shell.aspx`
+	const cmd = `C:\Windows\System32\cmd.exe`
+	const worker = `C:\Windows\System32\inetsrv\w3wp.exe`
+	stamp := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	event := func(channel string, id int, delta time.Duration, risk model.RiskLevel, w model.WindowsEventEvidence) model.EventLogItem {
+		return model.EventLogItem{Channel: channel, EventID: id, Time: stamp.Add(delta).Format(time.RFC3339), RiskLevel: risk, WindowsEvidence: &w}
+	}
+	info, high := model.RiskInfo, model.RiskHigh
+	r := model.ScanResult{
+		Host: model.HostInfo{OS: "windows"},
+		WebLogs: []model.WebLogItem{{SamplePath: "/test_shell.aspx?cmd=whoami", RiskLevel: model.RiskMedium,
+			SampleTime: stamp.Add(-time.Hour).Format(time.RFC3339), IISRequestTimes: []int64{stamp.Unix()}}},
+		Persistence: []model.PersistenceItem{{Category: "Webshell", Name: "test_shell.aspx", Command: marker, RiskLevel: high}},
+		EventLogs: []model.EventLogItem{
+			event("Security", 4624, -time.Minute, info, model.WindowsEventEvidence{User: "operator"}),
+			event("Security", 4688, -time.Second, info, model.WindowsEventEvidence{PID: 20, Image: worker}),
+			event(sysmon, 1, -time.Second, info, model.WindowsEventEvidence{PID: 21, ParentPID: 20, ParentImage: worker, Image: cmd,
+				User: "operator", Command: `cmd.exe /c C:\Lab\example.cmd`}),
+			event("System", 7045, time.Second, info, model.WindowsEventEvidence{Object: "Example", Command: `C:\Lab\example.cmd`}),
+			event(sysmon, 3, time.Second, info, model.WindowsEventEvidence{PID: 21, Image: cmd, Endpoint: "127.0.0.1", Port: 9000}),
+			event("Security", 4688, time.Second, info, model.WindowsEventEvidence{PID: 90, ParentImage: "not-w3wp.exe", Image: cmd}),
+			event("Security", 4688, time.Minute, info, model.WindowsEventEvidence{PID: 91, ParentImage: worker, Image: cmd}),
+		},
+	}
+	for i := 0; i < 350; i++ {
+		risk := info
+		if i == 0 {
+			risk = high
+		}
+		r.EventLogs = append(r.EventLogs, event("Security", 4688, time.Second, risk, model.WindowsEventEvidence{
+			PID: int32(100 + i), ParentPID: 99 + int32(i), Image: fmt.Sprintf(`C:\Benign\tool%d.exe`, i), User: "operator",
+		}))
+	}
+	for i := 0; i < 20; i++ {
+		r.EventLogs = append(r.EventLogs, event("Security", 4688, 2*time.Second, info, model.WindowsEventEvidence{
+			PID: int32(600 + i), ParentPID: 21, Image: `C:\Benign\helper.exe`,
+		}))
+	}
+	g := BuildIntrusionPath(&r)
+	if len(g.Chains) != 1 || len(g.Nodes) != 9 || len(g.Edges) != 8 {
+		t.Fatalf("want 9 nodes, 8 edges, 1 chain, got %d/%d/%d", len(g.Nodes), len(g.Edges), len(g.Chains))
+	}
+	for _, relation := range []string{"web-file", "iis-webshell-child", "windows-process-connection", "windows-execution-persistence"} {
+		if !slices.ContainsFunc(g.Edges, func(e model.PathEdge) bool {
+			return e.Relation == relation && !e.Context && e.Confidence == model.PathEvidenced
+		}) {
+			t.Errorf("missing planted edge %s", relation)
+		}
+	}
+	if !slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool {
+		return gap.Stage == model.PathExecution && slices.Contains(gap.MissingSources, "Windows 历史事件关联上限")
+	}) {
+		t.Fatal("missing historical fan-out gap")
+	}
+	r.WebLogs[0].IISRequestTimes = nil
+	if g = BuildIntrusionPath(&r); len(g.Nodes) != 2 || len(g.Edges) != 1 {
+		t.Fatalf("failed request must not connect the worker child: %d/%d", len(g.Nodes), len(g.Edges))
+	}
+}
 
 func TestIntrusionPathWindowsHistoricalEvidence(t *testing.T) {
 	const marker = `C:\Lab Files\marker.ps1`
@@ -20,10 +84,10 @@ func TestIntrusionPathWindowsHistoricalEvidence(t *testing.T) {
 		FileTimeline: []model.FileTimelineItem{{Path: marker, RiskLevel: high}},
 		EventLogs: []model.EventLogItem{
 			event("Security", 4625, "00:00", info, model.WindowsEventEvidence{User: "alice", Domain: "LAB"}),
-			event("Security", 4624, "01:00", info, model.WindowsEventEvidence{User: "Alice", Domain: "lab"}),
+			event("Security", 4624, "01:00", info, model.WindowsEventEvidence{User: "Alice", Domain: "lab", LogonID: "0x42"}),
 			event("Security", 4720, "01:20", medium, model.WindowsEventEvidence{User: "Alice", Domain: "LAB", SID: "S-1-5-21-1001"}),
 			event("Security", 4732, "01:40", medium, model.WindowsEventEvidence{SID: "S-1-5-21-1001"}),
-			event("Security", 4688, "02:00", info, model.WindowsEventEvidence{PID: 18, Image: image, User: `LAB\alice`, SID: "S-1-5-21-1001", Command: `powershell -File "` + marker + `"`}),
+			event("Security", 4688, "02:00", info, model.WindowsEventEvidence{PID: 18, Image: image, User: `LAB\alice`, SID: "S-1-5-21-1001", LogonID: "0x042", Command: `powershell -File "` + marker + `"`}),
 			event(sysmon, 1, "03:00", info, model.WindowsEventEvidence{PID: 19, ParentPID: 18, Image: marker, ProcessGUID: "child"}),
 			event("PowerShell/Operational", 4104, "03:01", info, model.WindowsEventEvidence{Script: `& '` + marker + `'`}),
 			event("System", 7045, "04:00", medium, model.WindowsEventEvidence{Object: "Example service", Command: `"` + marker + `"`}),

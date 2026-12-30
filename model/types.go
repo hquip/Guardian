@@ -104,8 +104,10 @@ type WindowsEventEvidence struct {
 	PID, ParentPID             int32
 	ProcessGUID, ParentGUID    string
 	Image, Command, ScriptPath string
+	ParentImage                string
 	Script                     string
 	User, Domain, SID          string
+	LogonID                    string
 	Endpoint, Object           string
 	Port                       uint16
 }
@@ -169,19 +171,20 @@ func (f *FileTimelineItem) SetEvidenceScore(score int) { f.evidenceScore = score
 // 对 Webshell/敏感路径的访问、SQL 注入 / 路径穿越特征等。按来源 IP 聚合。
 // 对应应急 SOP 第 2-3 步：查 web 日志、grep webshell 访问记录、统计高频请求 IP。
 type WebLogItem struct {
-	Source       string    `json:"source"`     // 日志文件
-	ClientIP     string    `json:"clientIP"`   // 来源 IP
-	Hits         int       `json:"hits"`       // 该 IP 总请求数
-	Bad4xx       int       `json:"bad4xx"`     // 4xx 响应数（探测/爆破指标）
-	Paths        int       `json:"paths"`      // 独立请求路径数（目录扫描指标）
-	UserAgent    string    `json:"userAgent"`  // 代表性 User-Agent
-	SamplePath   string    `json:"samplePath"` // 代表性可疑请求
-	SampleTime   string    `json:"sampleTime,omitempty"`
-	SampleSource string    `json:"sampleSource,omitempty"`
-	LastTime     string    `json:"lastTime"` // 最近一次请求时间
-	RiskLevel    RiskLevel `json:"riskLevel"`
-	RiskScore    int       `json:"riskScore"`
-	RiskReasons  []string  `json:"riskReasons"`
+	Source          string    `json:"source"`     // 日志文件
+	ClientIP        string    `json:"clientIP"`   // 来源 IP
+	Hits            int       `json:"hits"`       // 该 IP 总请求数
+	Bad4xx          int       `json:"bad4xx"`     // 4xx 响应数（探测/爆破指标）
+	Paths           int       `json:"paths"`      // 独立请求路径数（目录扫描指标）
+	UserAgent       string    `json:"userAgent"`  // 代表性 User-Agent
+	SamplePath      string    `json:"samplePath"` // 代表性可疑请求
+	SampleTime      string    `json:"sampleTime,omitempty"`
+	SampleSource    string    `json:"sampleSource,omitempty"`
+	IISRequestTimes []int64   `json:"-"`
+	LastTime        string    `json:"lastTime"` // 最近一次请求时间
+	RiskLevel       RiskLevel `json:"riskLevel"`
+	RiskScore       int       `json:"riskScore"`
+	RiskReasons     []string  `json:"riskReasons"`
 }
 
 // TimelineEvent 统一攻击时间线上的一个事件：把文件落地、Web 攻击、日志事件、账号活动、

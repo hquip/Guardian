@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"guardian/model"
 )
@@ -103,6 +105,12 @@ func windowsPathLink(a, b pathFinding) (string, string) {
 		}
 		if (a.Kind == "WindowsAccount" || a.Kind == "WindowsLogon" && a.event.EventID == 4624) &&
 			windowsPathOrdered(a, b) && windowsSameAccount(a.win, b.win) {
+			if a.Kind == "WindowsLogon" && a.win.LogonID != "" && b.win.LogonID != "" {
+				if !windowsSameLogon(a.win.LogonID, b.win.LogonID) {
+					break
+				}
+				return "windows-event-account", "历史登录与进程的账号和登录会话相同"
+			}
 			return "windows-event-account", "历史记录与进程账号匹配"
 		}
 		if a.Kind == "WindowsProcess" && windowsPathOrdered(a, b) &&
@@ -136,6 +144,168 @@ func windowsPathLink(a, b pathFinding) (string, string) {
 
 func windowsSameGUID(a, b string) bool {
 	return a == "" || b == "" || strings.EqualFold(a, b)
+}
+
+func windowsSameLogon(a, b string) bool {
+	left, errLeft := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(a), "0x"), 16, 64)
+	right, errRight := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(b), "0x"), 16, 64)
+	return errLeft == nil && errRight == nil && left != 0 && left == right
+}
+
+type windowsPathCandidate struct {
+	from, to         int
+	relation, reason string
+}
+
+func appendWindowsIISLinks(links []windowsPathCandidate, fs []pathFinding, byStage [][]int) []windowsPathCandidate {
+	const iisChildWindow = 5
+	for _, i := range byStage[pathEntry] {
+		request := fs[i]
+		if len(request.iisTimes) == 0 || request.file == "" {
+			continue
+		}
+		target := strings.ToLower(request.file)
+		payload := -1
+		for _, j := range byStage[pathPayload] {
+			f := fs[j]
+			file := pathNormalize(f.file, true)
+			if f.Kind != "Webshell" || f.RiskLevel != model.RiskHigh || !windowsAbsoluteFile(file) ||
+				!strings.HasSuffix(windowsFilePath(file), target) {
+				continue
+			}
+			if payload >= 0 && windowsImage(fs[payload].file) != windowsImage(f.file) {
+				payload = -1
+				break
+			}
+			payload = j
+		}
+		if payload < 0 {
+			continue
+		}
+		for _, j := range byStage[pathExecution] {
+			child := fs[j]
+			if child.Kind != "WindowsProcess" || child.Unix <= 0 ||
+				path.Base(windowsImage(child.win.ParentImage)) != "w3wp.exe" {
+				continue
+			}
+			for _, timestamp := range request.iisTimes {
+				if delta := child.Unix - timestamp; delta >= -iisChildWindow && delta <= iisChildWindow {
+					links = append(links, windowsPathCandidate{payload, j, "iis-webshell-child",
+						fmt.Sprintf("IIS 成功请求 %s（%s，%s），同期 w3wp.exe 创建子进程（PID=%d）；不能证明该请求触发了进程",
+							request.file, request.Evidence[0].Source, time.Unix(timestamp, 0).UTC().Format(time.RFC3339), child.win.PID)})
+					break
+				}
+			}
+		}
+	}
+	return links
+}
+
+func selectWindowsPathLinks(fs []pathFinding, links []windowsPathCandidate, liveRoot func(int) int, commit func(int, int, string, string)) (omitted [len(pathStages)]int) {
+	const evidenceFanout, contextFanout = 12, 4
+	if len(links) == 0 {
+		return omitted
+	}
+	groups := make([]int, len(fs))
+	for i := range groups {
+		groups[i] = liveRoot(i)
+	}
+	root := func(i int) int {
+		for groups[i] != i {
+			groups[i] = groups[groups[i]]
+			i = groups[i]
+		}
+		return i
+	}
+	pairedLogons := make(map[int]bool)
+	for _, link := range links {
+		if link.relation == "windows-logon-pair" {
+			pairedLogons[link.to] = true
+		}
+	}
+	priority := func(link windowsPathCandidate) int {
+		if link.relation == "iis-webshell-child" || link.relation == "windows-process-connection" {
+			return 0
+		}
+		if link.relation == "windows-event-account" {
+			return 3
+		}
+		if fs[link.from].RiskLevel == model.RiskHigh || fs[link.to].RiskLevel == model.RiskHigh {
+			return 1
+		}
+		return 2
+	}
+	slices.SortStableFunc(links, func(a, b windowsPathCandidate) int { return priority(a) - priority(b) })
+	degree := make([]int, len(fs))
+	selected := make([]bool, len(links))
+	seen := make(map[[2]int]bool)
+	type endpoint struct {
+		node  int
+		stage int
+	}
+	fanout := make(map[endpoint]int)
+	var capped []windowsPathCandidate
+	for k, link := range links {
+		i, j := link.from, link.to
+		pair := [2]int{i, j}
+		if seen[pair] {
+			continue
+		}
+		seen[pair] = true
+		if fs[i].stage == fs[j].stage {
+			selected[k] = true
+			continue
+		}
+		if link.relation == "windows-event-account" && fs[i].Kind == "WindowsLogon" &&
+			!pathRisk(fs[i].RiskLevel) && !pairedLogons[i] {
+			continue
+		}
+		from, to := endpoint{i, fs[j].stage}, endpoint{j, fs[i].stage}
+		if fanout[from] >= evidenceFanout || fanout[to] >= evidenceFanout {
+			capped = append(capped, link)
+			continue
+		}
+		fanout[from]++
+		fanout[to]++
+		selected[k] = true
+		degree[i]++
+		degree[j]++
+		groups[root(j)] = root(i)
+	}
+	high := make([]bool, len(fs))
+	for i, f := range fs {
+		if f.RiskLevel == model.RiskHigh {
+			high[root(i)] = true
+		}
+	}
+	clear(fanout)
+	core := make([]bool, len(fs))
+	// Freeze the core before admitting context so context cannot recursively grow it.
+	for i := range fs {
+		core[i] = degree[i] > 0 && high[root(i)]
+	}
+	for _, link := range capped {
+		if core[link.from] || core[link.to] {
+			omitted[fs[link.to].stage]++
+		}
+	}
+	for k, link := range links {
+		i, j := link.from, link.to
+		if !selected[k] || !core[i] && !core[j] {
+			continue
+		}
+		if fs[i].stage == fs[j].stage {
+			from, to := endpoint{i, fs[j].stage}, endpoint{j, fs[i].stage}
+			if fanout[from] >= contextFanout || fanout[to] >= contextFanout {
+				omitted[fs[j].stage]++
+				continue
+			}
+			fanout[from]++
+			fanout[to]++
+		}
+		commit(i, j, link.relation, link.reason)
+	}
+	return omitted
 }
 
 func windowsImage(image string) string {

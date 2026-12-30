@@ -42,6 +42,7 @@ type pathFinding struct {
 	event     *model.EventLogItem
 	win       *model.WindowsEventEvidence
 	winTask   bool
+	iisTimes  []int64
 }
 
 // BuildIntrusionPath links observations from one scan. Even a direct link
@@ -58,15 +59,27 @@ func BuildIntrusionPath(res *model.ScanResult) *model.IntrusionPathGraph {
 	for _, f := range findings {
 		g.Nodes = append(g.Nodes, f.PathNode)
 	}
-	routes, groups := linkPathFindings(g, findings, res.Connections, corrWindows(res))
+	routes, groups, omitted := linkPathFindings(g, findings, res.Connections, corrWindows(res))
 	linked := make(map[string]bool)
 	for _, e := range g.Edges {
 		linked[e.From], linked[e.To] = true, true
 	}
-	g.Nodes = slices.DeleteFunc(g.Nodes, func(n model.PathNode) bool {
-		return !pathRisk(n.RiskLevel) && !linked[n.ID]
-	})
+	g.Nodes = g.Nodes[:0]
+	for _, f := range findings {
+		if linked[f.ID] || (f.win == nil && pathRisk(f.RiskLevel)) {
+			g.Nodes = append(g.Nodes, f.PathNode)
+		}
+	}
 	g.Gaps = pathGaps(res, findings, routes)
+	for stage, count := range omitted {
+		if count > 0 {
+			s := pathStages[stage]
+			g.Gaps = append(g.Gaps, model.PathGap{Stage: s.id, StageLabel: s.label, Between: s.label,
+				MissingSources: []string{"Windows 历史事件关联上限"},
+				Reason:         fmt.Sprintf("Windows 历史事件关联达到上限；省略 %d 条关联。", count),
+				Impact:         "部分关联未在路径图中显示。"})
+		}
+	}
 	groupIndex := make(map[int]int)
 	for _, chain := range routes {
 		ids := make([]string, 0, len(chain))
@@ -112,7 +125,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 	for _, w := range r.WebLogs {
 		if pathRisk(w.RiskLevel) {
 			source := firstPathValue(w.SampleSource, w.Source)
-			add(pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath)}, "WebLog", w.ClientIP+" "+w.SamplePath,
+			add(pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath), iisTimes: w.IISRequestTimes}, "WebLog", w.ClientIP+" "+w.SamplePath,
 				w.SampleTime, 0, w.RiskLevel, source, "来源 IP："+w.ClientIP+"；请求样本："+w.SamplePath, w.RiskReasons)
 		}
 	}
@@ -551,7 +564,7 @@ func pathPersistenceProcess(a, b pathFinding) string {
 	return ""
 }
 
-func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) ([][]int, []int) {
+func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) ([][]int, []int, [len(pathStages)]int) {
 	byStage := make([][]int, len(pathStages))
 	groups := make([]int, len(fs))
 	procs := map[int32]int{}
@@ -589,12 +602,8 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		}
 	}
 	eligible := func(f pathFinding) bool { return pathRisk(f.RiskLevel) && (f.Kind != "Process" || f.pid != 1) }
-	direct := func(i, j int) bool {
+	commitDirect := func(i, j int, relation, reason string) {
 		a, b := fs[i], fs[j]
-		relation, reason := directPathLink(a, b, remote[b.pid], windows)
-		if relation == "" {
-			return false
-		}
 		ev := []model.PathEvidence{a.Evidence[0], b.Evidence[0]}
 		if relation == "event-ip" {
 			ev = append(ev, model.PathEvidence{Source: model.DimNetwork, Detail: fmt.Sprintf("PID=%d；%s", b.pid, reason)})
@@ -605,11 +614,24 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 				label = "账号关联"
 			}
 			add(i, j, relation, label, model.PathEvidenced, reason, ev, true)
-			return true
+			return
 		}
 		crossLinks = append(crossLinks, crossStageLink{i, j, len(g.Edges)})
 		add(i, j, relation, "待核实关联", model.PathEvidenced, reason, ev, true)
 		groups[root(j)] = root(i)
+	}
+	var history []windowsPathCandidate
+	direct := func(i, j int) bool {
+		a, b := fs[i], fs[j]
+		relation, reason := directPathLink(a, b, remote[b.pid], windows)
+		if relation == "" {
+			return false
+		}
+		if a.win != nil || b.win != nil {
+			history = append(history, windowsPathCandidate{i, j, relation, reason})
+		} else {
+			commitDirect(i, j, relation, reason)
+		}
 		return true
 	}
 	for i, f := range fs {
@@ -647,7 +669,9 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	}
 	if windows {
 		linkWindowsPathContext(fs, direct)
+		history = appendWindowsIISLinks(history, fs, byStage)
 	}
+	omitted := selectWindowsPathLinks(fs, history, root, commitDirect)
 	anchored := make([]bool, len(fs))
 	for i, f := range fs {
 		groups[i] = root(i)
@@ -668,7 +692,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	for stage := 1; stage < len(byStage); stage++ {
 		var prev []int
 		for _, i := range byStage[stage-1] {
-			if eligible(fs[i]) && fs[i].Unix > 0 {
+			if fs[i].win == nil && eligible(fs[i]) && fs[i].Unix > 0 {
 				prev = append(prev, i)
 			}
 		}
@@ -681,7 +705,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		}
 		for _, j := range byStage[stage] {
 			f := fs[j]
-			if !eligible(f) || f.Unix <= 0 || directFromEarlier[j] || f.Kind == "Persistence" {
+			if f.win != nil || !eligible(f) || f.Unix <= 0 || directFromEarlier[j] || f.Kind == "Persistence" {
 				continue
 			}
 			nearest := func(candidates []int) int {
@@ -774,7 +798,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 			}
 		}
 		for _, j := range byStage[pathImpact] {
-			if hasLink(i, j) {
+			if fs[j].win != nil || hasLink(i, j) {
 				continue
 			}
 			if relation, reason := directPathLink(a, fs[j], nil, windows); relation != "" {
@@ -791,7 +815,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	for i := range groups {
 		groups[i] = root(i)
 	}
-	return extractPathChains(g, in, out), groups
+	return extractPathChains(g, in, out), groups, omitted
 }
 
 func pathDirectTargets(f pathFinding) []int {

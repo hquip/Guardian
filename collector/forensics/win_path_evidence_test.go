@@ -10,12 +10,13 @@ import (
 
 func TestWindowsPathEvidenceProjection(t *testing.T) {
 	proc := windowsPathEvidence("Security", 4688, map[string]string{
-		"NewProcessId": "0x2b", "ProcessId": "0x20", "NewProcessName": `C:\Lab\runner.exe`,
+		"NewProcessId": "0x2b", "ProcessId": "0x20", "NewProcessName": `C:\Lab\runner.exe`, "ParentProcessName": `C:\IIS\w3wp.exe`,
 		"CommandLine": `runner.exe -file C:\Lab\example.txt`, "SubjectUserName": "creator",
-		"TargetUserName": "alice", "TargetDomainName": "LAB", "TargetUserSid": "S-1-5-21-1001",
+		"TargetUserName": "alice", "TargetDomainName": "LAB", "TargetUserSid": "S-1-5-21-1001", "TargetLogonId": "0x42",
 	})
 	if proc == nil || proc.PID != 43 || proc.ParentPID != 32 || proc.User != "alice" ||
-		proc.Domain != "LAB" || proc.Image != `C:\Lab\runner.exe` || !strings.Contains(proc.Command, "example.txt") {
+		proc.Domain != "LAB" || proc.Image != `C:\Lab\runner.exe` || !strings.Contains(proc.Command, "example.txt") ||
+		proc.ParentImage != `C:\IIS\w3wp.exe` || proc.LogonID != "0x42" {
 		t.Fatalf("bad process projection: %+v", proc)
 	}
 	fallback := windowsPathEvidence("Security", 4688, map[string]string{

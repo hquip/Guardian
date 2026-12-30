@@ -102,7 +102,10 @@ const (
 var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "[A-Z]+ ([^"]*?) [^"]*" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?`)
 
 // webHit 一行访问日志解析出的关键字段（跨格式统一）。
-type webHit struct{ ip, tm, path, status, ua, host, upstream, upstreamAddr string }
+type webHit struct {
+	ip, tm, path, status, ua, host, upstream, upstreamAddr string
+	iis                                                    bool
+}
 
 func normalizeWebHost(value string) string {
 	value = strings.TrimSpace(value)
@@ -237,7 +240,7 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	if host == "" {
 		host = normalizeWebHost(at("s-sitename"))
 	}
-	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host}, true
+	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host, iis: true}, true
 }
 
 // parseWebLine 依次尝试 IIS W3C(需表头) / CLF·Combined / JSON 三种格式。
@@ -279,18 +282,19 @@ func (g *gzLog) Read(p []byte) (int, error) { return g.gz.Read(p) }
 func (g *gzLog) Close() error               { g.gz.Close(); return g.f.Close() }
 
 type webLogAgg struct {
-	hits         int
-	bad4xx       int
-	ua           string
-	lastTime     string
-	paths        map[string]bool
-	scanner      bool
-	suspPath     string
-	sampleTime   string
-	sampleSource string
-	suspKinds    map[string]bool
-	sensitive    bool
-	metadata     string
+	hits            int
+	bad4xx          int
+	ua              string
+	lastTime        string
+	paths           map[string]bool
+	scanner         bool
+	suspPath        string
+	sampleTime      string
+	sampleSource    string
+	iisRequestTimes []int64
+	suspKinds       map[string]bool
+	sensitive       bool
+	metadata        string
 }
 
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
@@ -395,6 +399,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.metadata = metadata
 				a.suspPath = metadata
 				a.sampleTime, a.sampleSource = tm, fp
+				a.iisRequestTimes = nil
 			}
 			if ua != "" && metadata == "" {
 				a.ua = ua
@@ -434,6 +439,20 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					a.sampleTime, a.sampleSource = tm, fp
 				}
 			}
+			if h.iis && len(status) == 3 && status[0] == '2' && a.suspPath == path && a.sampleSource == fp {
+				if stamp, err := time.Parse("2006-01-02 15:04:05", tm); err == nil {
+					const maxIISRequestTimes = 16
+					t := stamp.Unix()
+					if n := len(a.iisRequestTimes); n == 0 || a.iisRequestTimes[n-1] != t {
+						if n == maxIISRequestTimes {
+							scope.HitLimit(fp+" (IIS 请求关联样本)", n, "同一访问样本的 IIS 请求时间达到关联上限")
+							copy(a.iisRequestTimes, a.iisRequestTimes[1:])
+							a.iisRequestTimes = a.iisRequestTimes[:n-1]
+						}
+						a.iisRequestTimes = append(a.iisRequestTimes, t)
+					}
+				}
+			}
 		}
 		switch {
 		case hitLineLimit:
@@ -468,6 +487,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			a := aggs[req.ip]
 			a.suspPath, a.lastTime, source[req.ip] = req.uri, tm, req.log
 			a.sampleTime, a.sampleSource = tm, req.log
+			a.iisRequestTimes = nil
 		}
 	}
 
@@ -509,16 +529,17 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			r.Add(10, "来源为公网 IP")
 		}
 		item := model.WebLogItem{
-			Source:       source[ip],
-			ClientIP:     ip,
-			Hits:         a.hits,
-			Bad4xx:       a.bad4xx,
-			Paths:        len(a.paths),
-			UserAgent:    a.ua,
-			SamplePath:   a.suspPath,
-			SampleTime:   a.sampleTime,
-			SampleSource: a.sampleSource,
-			LastTime:     a.lastTime,
+			Source:          source[ip],
+			ClientIP:        ip,
+			Hits:            a.hits,
+			Bad4xx:          a.bad4xx,
+			Paths:           len(a.paths),
+			UserAgent:       a.ua,
+			SamplePath:      a.suspPath,
+			SampleTime:      a.sampleTime,
+			SampleSource:    a.sampleSource,
+			IISRequestTimes: a.iisRequestTimes,
+			LastTime:        a.lastTime,
 		}
 		item.RiskLevel, item.RiskScore, item.RiskReasons = r.Result()
 		out = append(out, item)

@@ -36,12 +36,16 @@ func windowsPathEvidence(channel string, id int, data map[string]string) *model.
 				w.ParentPID = pid("ParentProcessId")
 			}
 			w.Image, w.Command = field("NewProcessName"), field("CommandLine")
+			w.ParentImage = field("ParentProcessName")
 			w.User, w.Domain, w.SID = field("TargetUserName"), field("TargetDomainName"), field("TargetUserSid")
+			w.LogonID = field("TargetLogonId")
 			if w.User == "" || w.SID == "S-1-0-0" {
 				w.User, w.Domain, w.SID = field("SubjectUserName"), field("SubjectDomainName"), field("SubjectUserSid")
+				w.LogonID = field("SubjectLogonId")
 			}
 		case 4624, 4625, 4720:
 			w.User, w.Domain, w.SID = field("TargetUserName"), field("TargetDomainName"), field("TargetUserSid")
+			w.LogonID = field("TargetLogonId")
 		case 4732:
 			w.User, w.SID = field("MemberName"), field("MemberSid")
 		case 4698, 4702:
@@ -82,6 +86,7 @@ func windowsPathEvidence(channel string, id int, data map[string]string) *model.
 		case 1:
 			w.PID, w.ParentPID = pid("ProcessId"), pid("ParentProcessId")
 			w.ProcessGUID, w.ParentGUID = field("ProcessGuid"), field("ParentProcessGuid")
+			w.ParentImage = field("ParentImage")
 			w.Image, w.Command, w.User = field("Image"), field("CommandLine"), field("User")
 		case 3:
 			w.PID, w.Image, w.ProcessGUID = pid("ProcessId"), field("Image"), field("ProcessGuid")
