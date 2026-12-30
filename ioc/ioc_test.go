@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestMatchHiddenCommand(t *testing.T) {
@@ -48,11 +48,11 @@ func TestIPTextBoundaries(t *testing.T) {
 
 func TestIOCAndWhitelistRespectIPBoundaries(t *testing.T) {
 	set := Parse("1.2.3.4\n2001:db8::abcd")
-	res := collector.ScanResult{Processes: []collector.ProcessInfo{
-		{Cmdline: "src=1.2.3.4,dst=example", RiskLevel: collector.RiskMedium},
-		{Cmdline: "http://11.2.3.45/", RiskLevel: collector.RiskMedium},
-		{Cmdline: "https://[2001:DB8::ABCD]:8443/", RiskLevel: collector.RiskMedium},
-		{Cmdline: "src=2001:db8::abcde", RiskLevel: collector.RiskMedium},
+	res := model.ScanResult{Processes: []model.ProcessInfo{
+		{Cmdline: "src=1.2.3.4,dst=example", RiskLevel: model.RiskMedium},
+		{Cmdline: "http://11.2.3.45/", RiskLevel: model.RiskMedium},
+		{Cmdline: "https://[2001:DB8::ABCD]:8443/", RiskLevel: model.RiskMedium},
+		{Cmdline: "src=2001:db8::abcde", RiskLevel: model.RiskMedium},
 	}}
 	if got := Annotate(&res, set); got != 2 {
 		t.Errorf("IOC hits = %d, want 2", got)
@@ -60,7 +60,7 @@ func TestIOCAndWhitelistRespectIPBoundaries(t *testing.T) {
 	if got := ApplyWhitelist(&res, set); got != 2 {
 		t.Errorf("whitelist matches = %d, want 2", got)
 	}
-	for i, want := range []collector.RiskLevel{collector.RiskInfo, collector.RiskMedium, collector.RiskInfo, collector.RiskMedium} {
+	for i, want := range []model.RiskLevel{model.RiskInfo, model.RiskMedium, model.RiskInfo, model.RiskMedium} {
 		if got := res.Processes[i].RiskLevel; got != want {
 			t.Errorf("risk of %q = %q, want %q", res.Processes[i].Cmdline, got, want)
 		}

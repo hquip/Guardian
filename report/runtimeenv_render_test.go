@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 // 模板里对 .Res.Runtime 的引用只在 Execute 时才被校验：字段改名、方法删掉，
@@ -13,9 +13,9 @@ import (
 // 就该是一行不起眼的字，缺了也不像出了故障。所以这里必须真渲染一次。
 
 func TestHTMLRendersRuntimeEnvIsolated(t *testing.T) {
-	res := collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "pod-abc"},
-		Runtime: collector.RuntimeEnv{
+	res := model.ScanResult{
+		Host: model.HostInfo{Hostname: "pod-abc"},
+		Runtime: model.RuntimeEnv{
 			Kind: "容器内", Platform: "Kubernetes", Isolated: true,
 			Evidence: []string{"存在 /var/run/secrets/kubernetes.io/serviceaccount"},
 			Scope:    []string{"本次结果描述的是这个 Kubernetes 内部的视野，不是宿主机。"},
@@ -40,8 +40,8 @@ func TestHTMLRendersRuntimeEnvIsolated(t *testing.T) {
 }
 
 func TestHTMLRendersRuntimeEnvBlindspots(t *testing.T) {
-	res := collector.ScanResult{
-		Runtime: collector.RuntimeEnv{
+	res := model.ScanResult{
+		Runtime: model.RuntimeEnv{
 			Kind:       "物理机",
 			Scope:      []string{"未发现容器、WSL 等隔离环境的迹象，本次采集面向的是这台机器本身"},
 			Blindspots: []string{"本机注册了 1 个 WSL 发行版：Ubuntu-22.04（WSL2）"},
@@ -68,7 +68,7 @@ func TestHTMLRendersRuntimeEnvBlindspots(t *testing.T) {
 // 「这份结果无法自证跑在哪儿」。本维度存在的全部意义就是不让人把「没查」读成
 // 「没事」，它自己首先不能犯这个错。
 func TestHTMLRendersMissingRuntimeEnv(t *testing.T) {
-	data, err := HTML(collector.ScanResult{Host: collector.HostInfo{Hostname: "old"}})
+	data, err := HTML(model.ScanResult{Host: model.HostInfo{Hostname: "old"}})
 	if err != nil {
 		t.Fatalf("HTML 渲染失败：%v", err)
 	}

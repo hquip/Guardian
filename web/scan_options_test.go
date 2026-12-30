@@ -6,7 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"guardian/collector"
+	"guardian/model"
+	"guardian/scan"
 )
 
 func TestWebScansApplyConfiguredOptions(t *testing.T) {
@@ -21,13 +22,13 @@ func TestWebScansApplyConfiguredOptions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewServer()
-			options := collector.ScanOptions{SkipProcess: true, SkipWebLog: true, CloudAuditPath: "audit.json"}
+			options := scan.ScanOptions{SkipProcess: true, SkipWebLog: true, CloudAuditPath: "audit.json"}
 			s.SetScanOptions(options)
 			s.hasLast = tc.cached
-			calls := make(chan collector.ScanOptions, 1)
-			s.scanAll = func(opt collector.ScanOptions) collector.ScanResult {
+			calls := make(chan scan.ScanOptions, 1)
+			s.scanAll = func(opt scan.ScanOptions) model.ScanResult {
 				calls <- opt
-				return collector.ScanResult{}
+				return model.ScanResult{}
 			}
 			rr := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))

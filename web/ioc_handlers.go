@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"net/url"
 
-	"guardian/collector"
+	"guardian/collector/memshell"
 	"guardian/feed"
 	"guardian/ioc"
 )
@@ -30,7 +30,7 @@ func (s *Server) handleAllow(w http.ResponseWriter, r *http.Request) {
 // handleRules 导入自定义规则并重扫（追加到内置规则集）。
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
-		collector.SetExtraRulesText(r.FormValue("rules"))
+		memshell.SetExtraRulesText(r.FormValue("rules"))
 		s.mu.Lock()
 		s.hasLast = false
 		s.mu.Unlock()

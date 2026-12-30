@@ -15,20 +15,21 @@ import (
 	"time"
 
 	"guardian/action"
-	"guardian/collector"
 	"guardian/ioc"
+	"guardian/model"
+	"guardian/scan"
 )
 
 // Server 持有一次扫描的缓存、扫描状态与已导入的 IOC。
 type Server struct {
 	mu            sync.Mutex
 	scanMu        sync.Mutex // 串行化实际扫描：避免并发 ScanAll 互相争用（如同时 Get-WinEvent 读事件日志服务导致漏数据）
-	scanAll       func(collector.ScanOptions) collector.ScanResult
-	scanOptions   collector.ScanOptions
+	scanAll       func(scan.ScanOptions) model.ScanResult
+	scanOptions   scan.ScanOptions
 	iocSet        ioc.Set
 	allowSet      ioc.Set
-	last          collector.ScanResult
-	prev          collector.ScanResult
+	last          model.ScanResult
+	prev          model.ScanResult
 	hasLast       bool
 	hasPrev       bool
 	authToken     string
@@ -38,7 +39,7 @@ type Server struct {
 	scanSeq       int  // 每完成一次扫描自增；前端据此判断"触发之后是否有新结果"
 	// abortReq 用户按下「停止扫描」。
 	//
-	// 与 collector.AbortScan() 各管一段，缺一不可：那边管「正在跑的这次扫描别再启动
+	// 与 scan.AbortScan() 各管一段，缺一不可：那边管「正在跑的这次扫描别再启动
 	// 新片段」，这边管「本进程别再自动开下一次扫描」。只调 AbortScan 的话，被中断的
 	// 那次一结束，startScan 的循环立刻转下一轮，而下一轮开头的 resetAbort() 会把中断
 	// 状态抹掉——用户看到的是扫描停了半秒又从头开始，再点一次同样无效。
@@ -46,10 +47,14 @@ type Server struct {
 }
 
 // NewServer 创建一个 Web 服务实例。
-func NewServer() *Server { return &Server{scanAll: collector.ScanAllWith} }
+func NewServer() *Server {
+	return &Server{scanAll: func(opt scan.ScanOptions) model.ScanResult {
+		return *scan.ScanAllWith(opt)
+	}}
+}
 
 // SetScanOptions 设置 Web 扫描使用的采集选项。
-func (s *Server) SetScanOptions(opt collector.ScanOptions) {
+func (s *Server) SetScanOptions(opt scan.ScanOptions) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.scanOptions = opt

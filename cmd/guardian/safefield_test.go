@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 // evilField 把已知的几种手法塞在一个值里：制表符拆列、换行注入行、ESC 与退格改屏幕、
@@ -36,11 +36,11 @@ var tsvTables = []struct {
 }
 
 // evilScanResult 每个维度一条记录，每个字符串字段都塞满 evilField。
-func evilScanResult() collector.ScanResult {
-	return collector.ScanResult{
+func evilScanResult() model.ScanResult {
+	return model.ScanResult{
 		// 主机那一行同样是被调查机器上的内容，不是本工具的话：Platform 与 PlatformVer
 		// 在 Linux 上来自 /etc/os-release——一个普通文本文件，拿下这台机器的人改得动。
-		Host: collector.HostInfo{
+		Host: model.HostInfo{
 			Hostname: evilField, OS: evilField, Platform: evilField,
 			PlatformVer: evilField, KernelArch: evilField,
 		},
@@ -49,35 +49,35 @@ func evilScanResult() collector.ScanResult {
 		// RiskReasons 和 ProcessName 只有控制台那条路会打，TSV 里没有它们的列。留空的话
 		// printSummary 里那几处 safeFieldSlice 漏包了也没人发现——破坏点验证会当场变成
 		// 一句空话。判定理由恰恰是最该清洗的一列：它经常把命令行片段原样嵌进去当证据。
-		Processes: []collector.ProcessInfo{{
-			PID: 1, PPID: 2, RiskLevel: collector.RiskHigh,
+		Processes: []model.ProcessInfo{{
+			PID: 1, PPID: 2, RiskLevel: model.RiskHigh,
 			Name: evilField, Exe: evilField, Cmdline: evilField,
 			RiskReasons: []string{evilField},
 		}},
-		Connections: []collector.Connection{{
+		Connections: []model.Connection{{
 			Proto: evilField, LocalAddr: evilField, LocalPort: 1,
 			RemoteAddr: evilField, RemotePort: 2, Status: evilField,
-			PID: 3, RiskLevel: collector.RiskHigh,
+			PID: 3, RiskLevel: model.RiskHigh,
 			ProcessName: evilField, RiskReasons: []string{evilField},
 		}},
-		Persistence: []collector.PersistenceItem{{
-			RiskLevel: collector.RiskHigh,
+		Persistence: []model.PersistenceItem{{
+			RiskLevel: model.RiskHigh,
 			Category:  evilField, Name: evilField, Command: evilField,
 			RiskReasons: []string{evilField},
 		}},
-		Accounts: []collector.AccountItem{{
+		Accounts: []model.AccountItem{{
 			Username: evilField, UID: 0, Shell: evilField,
-			PasswdStatus: evilField, RiskLevel: collector.RiskHigh,
+			PasswdStatus: evilField, RiskLevel: model.RiskHigh,
 			RiskReasons: []string{evilField},
 		}},
-		EventLogs: []collector.EventLogItem{{
-			Time: evilField, Channel: evilField, RiskLevel: collector.RiskHigh,
+		EventLogs: []model.EventLogItem{{
+			Time: evilField, Channel: evilField, RiskLevel: model.RiskHigh,
 			Category: evilField, Detail: evilField,
 			RiskReasons: []string{evilField},
 		}},
-		FileTimeline: []collector.FileTimelineItem{{
+		FileTimeline: []model.FileTimelineItem{{
 			ModTime: evilField, TrustTime: evilField, Timestomp: true,
-			RiskLevel: collector.RiskHigh, Path: evilField, Size: 1,
+			RiskLevel: model.RiskHigh, Path: evilField, Size: 1,
 		}},
 	}
 }
@@ -118,8 +118,8 @@ func TestPrintTableKeepsColumnCount(t *testing.T) {
 func TestPrintTableCannotBeRowInjected(t *testing.T) {
 	// 换行之后那一段，按 processes 的六列拼成一条毫无破绽的正常记录。
 	const forged = "sleep 1\n0\t0\tlow\tsvchost.exe\tC:\\Windows\\System32\\svchost.exe\t-"
-	res := collector.ScanResult{Processes: []collector.ProcessInfo{{
-		PID: 1337, PPID: 1, RiskLevel: collector.RiskHigh,
+	res := model.ScanResult{Processes: []model.ProcessInfo{{
+		PID: 1337, PPID: 1, RiskLevel: model.RiskHigh,
 		Name: "evil.exe", Exe: "/tmp/evil", Cmdline: forged,
 	}}}
 
@@ -284,8 +284,8 @@ func TestNoRuneSurvivesAsSeparator(t *testing.T) {
 // 字符串字段，理由是它的值域只有本包这四个常量。这条断言把那个「理由」变成可验证的东西：
 // 哪天有人加了个带特殊字符的等级，或者把它改成能装外部文本的字段，这里先红。
 func TestRiskLevelConstantsNeedNoEscaping(t *testing.T) {
-	for _, lv := range []collector.RiskLevel{
-		collector.RiskInfo, collector.RiskLow, collector.RiskMedium, collector.RiskHigh,
+	for _, lv := range []model.RiskLevel{
+		model.RiskInfo, model.RiskLow, model.RiskMedium, model.RiskHigh,
 	} {
 		if got := safeField(string(lv)); got != string(lv) {
 			t.Errorf("RiskLevel %q 需要转义（清洗后是 %q），printTable 里它没过 safeField", lv, got)

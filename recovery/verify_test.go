@@ -7,47 +7,48 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
+	scanpkg "guardian/scan"
 )
 
-func baselineReady(scan collector.ScanResult) collector.ScanResult {
+func baselineReady(scan model.ScanResult) model.ScanResult {
 	scan.Host.OS = "linux"
-	scan.Coverage = []collector.CoverageItem{{Dimension: collector.DimPersistence, Status: "已执行"}}
+	scan.Coverage = []model.CoverageItem{{Dimension: model.DimPersistence, Status: "已执行"}}
 	scan.Sources = append(scan.Sources,
-		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "内核模块基线", Source: "/proc/modules", Status: collector.SourceRead},
-		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "eBPF", Source: "bpftool -j prog show", Status: collector.SourceRead},
-		collector.SourceStatus{Dimension: collector.DimPersistence, Part: "eBPF", Source: "/sys/fs/bpf", Status: collector.SourceRead},
-		collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceRead},
-		collector.SourceStatus{Dimension: collector.DimNetwork, Source: "网络连接表", Status: collector.SourceRead},
+		model.SourceStatus{Dimension: model.DimPersistence, Part: "内核模块基线", Source: "/proc/modules", Status: model.SourceRead},
+		model.SourceStatus{Dimension: model.DimPersistence, Part: "eBPF", Source: "bpftool -j prog show", Status: model.SourceRead},
+		model.SourceStatus{Dimension: model.DimPersistence, Part: "eBPF", Source: "/sys/fs/bpf", Status: model.SourceRead},
+		model.SourceStatus{Dimension: model.DimAccounts, Source: "/etc/passwd", Status: model.SourceRead},
+		model.SourceStatus{Dimension: model.DimNetwork, Source: "网络连接表", Status: model.SourceRead},
 	)
 	return scan
 }
 
 func TestVerifyBaselineReportsUnreadInventoriesWithoutDrift(t *testing.T) {
-	empty := baselineReady(collector.ScanResult{})
+	empty := baselineReady(model.ScanResult{})
 	for _, tc := range []struct{ prefix, dimension string }{
-		{"ACCT", collector.DimAccounts},
-		{"PERSIST", collector.DimPersistence},
-		{"LISTEN", collector.DimNetwork},
+		{"ACCT", model.DimAccounts},
+		{"PERSIST", model.DimPersistence},
+		{"LISTEN", model.DimNetwork},
 	} {
 		t.Run(tc.prefix, func(t *testing.T) {
-			full := baselineReady(collector.ScanResult{})
+			full := baselineReady(model.ScanResult{})
 			switch tc.prefix {
 			case "ACCT":
-				full.Accounts = []collector.AccountItem{{Username: "new"}}
+				full.Accounts = []model.AccountItem{{Username: "new"}}
 			case "PERSIST":
-				full.Persistence = []collector.PersistenceItem{{Category: "cron", Name: "job", Command: "true"}}
+				full.Persistence = []model.PersistenceItem{{Category: "cron", Name: "job", Command: "true"}}
 			case "LISTEN":
-				full.Connections = []collector.Connection{{LocalPort: 22, Status: "LISTEN"}}
+				full.Connections = []model.Connection{{LocalPort: 22, Status: "LISTEN"}}
 			}
-			emptyBaseline := collector.CaptureBaseline(&empty)
+			emptyBaseline := scanpkg.CaptureBaseline(&empty)
 			if got := VerifyBaseline(emptyBaseline, full); got.Passed || got.AddedCount != 1 || len(got.Uncompared) != 0 {
 				t.Fatalf("readable empty inventory must show an addition: %+v", got)
 			}
-			partial := baselineReady(collector.ScanResult{})
-			partial.Sources = append(partial.Sources, collector.SourceStatus{Dimension: tc.dimension, Source: "unreadable", Status: collector.SourceNoPermission})
-			for _, pair := range [][2]collector.ScanResult{{partial, full}, {full, partial}, {partial, partial}} {
-				saved := collector.ParseBaseline(strings.Join(collector.CaptureBaseline(&pair[0]).Lines(), "\n"))
+			partial := baselineReady(model.ScanResult{})
+			partial.Sources = append(partial.Sources, model.SourceStatus{Dimension: tc.dimension, Source: "unreadable", Status: model.SourceNoPermission})
+			for _, pair := range [][2]model.ScanResult{{partial, full}, {full, partial}, {partial, partial}} {
+				saved := scanpkg.ParseBaseline(strings.Join(scanpkg.CaptureBaseline(&pair[0]).Lines(), "\n"))
 				got := VerifyBaseline(saved, pair[1])
 				if got.Passed || got.AddedCount != 0 || got.RemovedCount != 0 || len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != tc.prefix {
 					t.Fatalf("unread inventory incorrectly compared: %+v", got)
@@ -58,24 +59,24 @@ func TestVerifyBaselineReportsUnreadInventoriesWithoutDrift(t *testing.T) {
 }
 
 func TestVerifyBaseline(t *testing.T) {
-	clean := baselineReady(collector.ScanResult{
-		Accounts:    []collector.AccountItem{{Username: "operator", UID: 1001}},
-		Persistence: []collector.PersistenceItem{{Category: "cron", Name: "backup", Command: "backup"}},
-		Connections: []collector.Connection{{LocalPort: 22, Status: "LISTEN"}},
+	clean := baselineReady(model.ScanResult{
+		Accounts:    []model.AccountItem{{Username: "operator", UID: 1001}},
+		Persistence: []model.PersistenceItem{{Category: "cron", Name: "backup", Command: "backup"}},
+		Connections: []model.Connection{{LocalPort: 22, Status: "LISTEN"}},
 	})
-	fingerprints := collector.CaptureBaseline(&clean)
+	fingerprints := scanpkg.CaptureBaseline(&clean)
 	if got := VerifyBaseline(fingerprints, clean); !got.Passed || got.AddedCount != 0 || got.RemovedCount != 0 {
 		t.Fatal(got)
 	}
-	empty := baselineReady(collector.ScanResult{})
-	if got := VerifyBaseline(collector.CaptureBaseline(&empty), empty); !got.Passed {
+	empty := baselineReady(model.ScanResult{})
+	if got := VerifyBaseline(scanpkg.CaptureBaseline(&empty), empty); !got.Passed {
 		t.Fatal(got)
 	}
-	after := baselineReady(collector.ScanResult{
-		Accounts:    []collector.AccountItem{{Username: "intruder", UID: 1002}},
-		Persistence: []collector.PersistenceItem{{Category: "systemd", Name: "new", Command: "new"}},
-		Connections: []collector.Connection{{LocalPort: 443, Status: "LISTEN"}},
-		Processes:   []collector.ProcessInfo{{PID: 15, Name: "unexpected", RiskLevel: collector.RiskHigh}},
+	after := baselineReady(model.ScanResult{
+		Accounts:    []model.AccountItem{{Username: "intruder", UID: 1002}},
+		Persistence: []model.PersistenceItem{{Category: "systemd", Name: "new", Command: "new"}},
+		Connections: []model.Connection{{LocalPort: 443, Status: "LISTEN"}},
+		Processes:   []model.ProcessInfo{{PID: 15, Name: "unexpected", RiskLevel: model.RiskHigh}},
 	})
 	got := VerifyBaseline(fingerprints, after)
 	if got.Passed || got.AddedCount != 3 || got.RemovedCount != 3 ||
@@ -84,19 +85,19 @@ func TestVerifyBaseline(t *testing.T) {
 		len(got.RemainingHighRisk) != 1 || !strings.Contains(got.RemainingHighRisk[0].Item, "unexpected") {
 		t.Fatalf("%+v", got)
 	}
-	if got := VerifyBaseline(collector.CaptureBaseline(&after), after); got.Passed {
+	if got := VerifyBaseline(scanpkg.CaptureBaseline(&after), after); got.Passed {
 		t.Fatalf("risk alone passed: %+v", got)
 	}
-	clean.Timeouts = []collector.TimedOutPart{{Dimension: "账号", Part: "账号"}}
+	clean.Timeouts = []model.TimedOutPart{{Dimension: "账号", Part: "账号"}}
 	if got := VerifyBaseline(fingerprints, clean); got.Passed || len(got.Timeouts) != 1 {
 		t.Fatalf("incomplete scan passed: %+v", got)
 	}
 }
 
 func TestVerifyBaselineRejectsOmittedProbes(t *testing.T) {
-	capture := baselineReady(collector.ScanResult{EnabledProbes: []string{"-cloud-imds", "-k8s-api"}})
+	capture := baselineReady(model.ScanResult{EnabledProbes: []string{"-cloud-imds", "-k8s-api"}})
 	path := filepath.Join(t.TempDir(), "baseline.txt")
-	if err := os.WriteFile(path, []byte(strings.Join(collector.CaptureBaseline(&capture).Lines(), "\n")), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&capture).Lines(), "\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	clean, err := LoadBaseline(path)
@@ -113,7 +114,7 @@ func TestVerifyBaselineRejectsOmittedProbes(t *testing.T) {
 		{"omit both", nil, capture.EnabledProbes},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rescan := baselineReady(collector.ScanResult{EnabledProbes: tc.enabled})
+			rescan := baselineReady(model.ScanResult{EnabledProbes: tc.enabled})
 			got := VerifyBaseline(clean, rescan)
 			if got.Passed != (len(tc.gaps) == 0) || len(got.Uncompared) != len(tc.gaps) ||
 				got.AddedCount != 0 || got.RemovedCount != 0 || len(got.IncompleteSources) != 0 {
@@ -130,12 +131,12 @@ func TestVerifyBaselineRejectsOmittedProbes(t *testing.T) {
 }
 
 func TestVerifyBaselineRejectsIncompleteSources(t *testing.T) {
-	denied := collector.SourceStatus{Dimension: "账号", Source: "/etc/shadow", Status: collector.SourceNoPermission}
-	scan := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{
-		{Source: "/etc/passwd", Status: collector.SourceRead},
-		{Source: "/var/log/audit", Status: collector.SourceNotFound},
+	denied := model.SourceStatus{Dimension: "账号", Source: "/etc/shadow", Status: model.SourceNoPermission}
+	scan := baselineReady(model.ScanResult{Sources: []model.SourceStatus{
+		{Source: "/etc/passwd", Status: model.SourceRead},
+		{Source: "/var/log/audit", Status: model.SourceNotFound},
 	}})
-	clean := collector.CaptureBaseline(&scan)
+	clean := scanpkg.CaptureBaseline(&scan)
 	if got := VerifyBaseline(clean, scan); !got.Passed || len(got.IncompleteSources) != 0 {
 		t.Fatalf("available sources should pass: %+v", got)
 	}
@@ -147,13 +148,13 @@ func TestVerifyBaselineRejectsIncompleteSources(t *testing.T) {
 }
 
 func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
-	limit := collector.SourceStatus{
-		Dimension: collector.DimExecArtifacts,
+	limit := model.SourceStatus{
+		Dimension: model.DimExecArtifacts,
 		Source:    "journalctl (sudo/cron)",
-		Status:    collector.SourceHitLimit,
+		Status:    model.SourceHitLimit,
 	}
-	scan := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit}})
-	clean := collector.CaptureBaseline(&scan)
+	scan := baselineReady(model.ScanResult{Sources: []model.SourceStatus{limit}})
+	clean := scanpkg.CaptureBaseline(&scan)
 	got := VerifyBaseline(clean, scan)
 	if !got.Passed || len(got.IncompleteSources) != 1 || got.IncompleteSources[0] != limit ||
 		!strings.Contains(got.Summary, "1 个因基线已缺相同依赖或执行痕迹/文件时间线触发上限，不影响复核") {
@@ -161,15 +162,15 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		source collector.SourceStatus
+		source model.SourceStatus
 		pass   bool
 	}{
-		{collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/shadow", Status: collector.SourceNoPermission}, false},
-		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "/proc/1/exe", Status: collector.SourceNoPermission}, false},
-		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep}, false},
-		{collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceHitLimit}, false},
+		{model.SourceStatus{Dimension: model.DimAccounts, Source: "/etc/shadow", Status: model.SourceNoPermission}, false},
+		{model.SourceStatus{Dimension: model.DimExecArtifacts, Source: "/proc/1/exe", Status: model.SourceNoPermission}, false},
+		{model.SourceStatus{Dimension: model.DimExecArtifacts, Source: "lastcomm", Status: model.SourceMissingDep}, false},
+		{model.SourceStatus{Dimension: model.DimAccounts, Source: "/etc/passwd", Status: model.SourceHitLimit}, false},
 	} {
-		scan = baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit, tc.source}})
+		scan = baselineReady(model.ScanResult{Sources: []model.SourceStatus{limit, tc.source}})
 		if got := VerifyBaseline(clean, scan); got.Passed != tc.pass || len(got.IncompleteSources) != 2 {
 			t.Errorf("source %+v: want pass=%t, got %+v", tc.source, tc.pass, got)
 		}
@@ -177,47 +178,47 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 }
 
 func TestVerifyBaselineWithOptionalGaps(t *testing.T) {
-	missing := collector.SourceStatus{Dimension: collector.DimPersistence, Source: "redis-cli", Status: collector.SourceMissingDep}
-	limit := collector.SourceStatus{Dimension: collector.DimFileTimeline, Source: "/home", Status: collector.SourceHitLimit}
-	before := baselineReady(collector.ScanResult{
-		Sources:     []collector.SourceStatus{missing},
-		Connections: []collector.Connection{{LocalPort: 32768, Status: "LISTEN"}},
+	missing := model.SourceStatus{Dimension: model.DimPersistence, Source: "redis-cli", Status: model.SourceMissingDep}
+	limit := model.SourceStatus{Dimension: model.DimFileTimeline, Source: "/home", Status: model.SourceHitLimit}
+	before := baselineReady(model.ScanResult{
+		Sources:     []model.SourceStatus{missing},
+		Connections: []model.Connection{{LocalPort: 32768, Status: "LISTEN"}},
 	})
-	clean := collector.ParseBaseline(strings.Join(collector.CaptureBaseline(&before).Lines(), "\n"))
-	after := baselineReady(collector.ScanResult{
-		Sources:     []collector.SourceStatus{missing, limit},
-		Connections: []collector.Connection{{LocalPort: 32768, Status: "LISTEN"}},
+	clean := scanpkg.ParseBaseline(strings.Join(scanpkg.CaptureBaseline(&before).Lines(), "\n"))
+	after := baselineReady(model.ScanResult{
+		Sources:     []model.SourceStatus{missing, limit},
+		Connections: []model.Connection{{LocalPort: 32768, Status: "LISTEN"}},
 	})
 	got := VerifyBaseline(clean, after)
-	if !got.Passed || !slices.Equal(got.IncompleteSources, []collector.SourceStatus{missing, limit}) ||
+	if !got.Passed || !slices.Equal(got.IncompleteSources, []model.SourceStatus{missing, limit}) ||
 		len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != "PERSIST" ||
 		got.AddedCount != 0 || got.RemovedCount != 0 {
 		t.Fatalf("non-blocking conditions should remain visible: %+v", got)
 	}
 	for _, tc := range []struct {
 		name string
-		edit func(*collector.ScanResult)
+		edit func(*model.ScanResult)
 	}{
-		{"account", func(s *collector.ScanResult) { s.Accounts = []collector.AccountItem{{Username: "residue"}} }},
-		{"persistence", func(s *collector.ScanResult) {
-			s.Persistence = []collector.PersistenceItem{{Category: "cron", Name: "residue"}}
+		{"account", func(s *model.ScanResult) { s.Accounts = []model.AccountItem{{Username: "residue"}} }},
+		{"persistence", func(s *model.ScanResult) {
+			s.Persistence = []model.PersistenceItem{{Category: "cron", Name: "residue"}}
 		}},
-		{"listener", func(s *collector.ScanResult) {
-			s.Connections = []collector.Connection{{LocalPort: 19999, Status: "LISTEN"}}
+		{"listener", func(s *model.ScanResult) {
+			s.Connections = []model.Connection{{LocalPort: 19999, Status: "LISTEN"}}
 		}},
-		{"added listener in ephemeral range", func(s *collector.ScanResult) {
-			s.Connections = append(slices.Clone(s.Connections), collector.Connection{LocalPort: 40000, Status: "LISTEN"})
+		{"added listener in ephemeral range", func(s *model.ScanResult) {
+			s.Connections = append(slices.Clone(s.Connections), model.Connection{LocalPort: 40000, Status: "LISTEN"})
 		}},
-		{"removed listener in ephemeral range", func(s *collector.ScanResult) { s.Connections = nil }},
-		{"permission denied", func(s *collector.ScanResult) {
-			s.Sources = append(s.Sources, collector.SourceStatus{Dimension: collector.DimPersistence, Source: "protected", Status: collector.SourceNoPermission})
+		{"removed listener in ephemeral range", func(s *model.ScanResult) { s.Connections = nil }},
+		{"permission denied", func(s *model.ScanResult) {
+			s.Sources = append(s.Sources, model.SourceStatus{Dimension: model.DimPersistence, Source: "protected", Status: model.SourceNoPermission})
 		}},
-		{"one-sided gap", func(s *collector.ScanResult) { s.Sources = s.Sources[1:] }},
-		{"newly missing source in the same inventory", func(s *collector.ScanResult) {
-			s.Sources = append(s.Sources, collector.SourceStatus{Dimension: collector.DimPersistence, Source: "psql", Status: collector.SourceMissingDep})
+		{"one-sided gap", func(s *model.ScanResult) { s.Sources = s.Sources[1:] }},
+		{"newly missing source in the same inventory", func(s *model.ScanResult) {
+			s.Sources = append(s.Sources, model.SourceStatus{Dimension: model.DimPersistence, Source: "psql", Status: model.SourceMissingDep})
 		}},
-		{"high risk", func(s *collector.ScanResult) {
-			s.Processes = []collector.ProcessInfo{{Name: "residue", RiskLevel: collector.RiskHigh}}
+		{"high risk", func(s *model.ScanResult) {
+			s.Processes = []model.ProcessInfo{{Name: "residue", RiskLevel: model.RiskHigh}}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -232,21 +233,21 @@ func TestVerifyBaselineWithOptionalGaps(t *testing.T) {
 }
 
 func TestVerifyBaselineRequiresRecordedMissingDependency(t *testing.T) {
-	source := collector.SourceStatus{Dimension: collector.DimExecArtifacts, Part: "process accounting", Source: "lastcomm|local", Status: collector.SourceRead}
-	before := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{source}})
-	source.Status = collector.SourceMissingDep
-	after := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{source}})
+	source := model.SourceStatus{Dimension: model.DimExecArtifacts, Part: "process accounting", Source: "lastcomm|local", Status: model.SourceRead}
+	before := baselineReady(model.ScanResult{Sources: []model.SourceStatus{source}})
+	source.Status = model.SourceMissingDep
+	after := baselineReady(model.ScanResult{Sources: []model.SourceStatus{source}})
 	path := filepath.Join(t.TempDir(), "clean.txt")
 	for _, tc := range []struct {
 		name string
-		scan collector.ScanResult
+		scan model.ScanResult
 		pass bool
 	}{
 		{"dependency present at baseline", before, false},
 		{"same dependency missing at baseline", after, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(path, []byte(strings.Join(collector.CaptureBaseline(&tc.scan).Lines(), "\n")), 0600); err != nil {
+			if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&tc.scan).Lines(), "\n")), 0600); err != nil {
 				t.Fatal(err)
 			}
 			clean, err := LoadBaseline(path)
@@ -254,7 +255,7 @@ func TestVerifyBaselineRequiresRecordedMissingDependency(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := VerifyBaseline(clean, after)
-			if got.Passed != tc.pass || !slices.Equal(got.IncompleteSources, []collector.SourceStatus{source}) {
+			if got.Passed != tc.pass || !slices.Equal(got.IncompleteSources, []model.SourceStatus{source}) {
 				t.Fatalf("want pass=%t and visible missing dependency: %+v", tc.pass, got)
 			}
 		})
@@ -281,12 +282,12 @@ func TestLoadBaseline(t *testing.T) {
 }
 
 func TestRecoveryUsesSavedKernelAndEbpfBaseline(t *testing.T) {
-	scan := baselineReady(collector.ScanResult{
+	scan := baselineReady(model.ScanResult{
 		KernelModules: []string{"overlay"},
 		EbpfInventory: []string{"EBPF|xdp|sample|a1", "EBPF_PIN|/sys/fs/bpf/sample"},
 	})
 	path := filepath.Join(t.TempDir(), "clean.txt")
-	if err := os.WriteFile(path, []byte(strings.Join(collector.CaptureBaseline(&scan).Lines(), "\n")), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&scan).Lines(), "\n")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	clean, err := LoadBaseline(path)
@@ -309,7 +310,7 @@ func TestRecoveryUsesSavedKernelAndEbpfBaseline(t *testing.T) {
 
 func TestLinuxRecoveryPlanBaselineVerification(t *testing.T) {
 	options := Options{OS: "linux", BaselinePath: "/trusted/host's baseline.txt"}
-	plan := BuildPlan(collector.ScanResult{}, options)
+	plan := BuildPlan(model.ScanResult{}, options)
 	found := false
 	for _, a := range plan.Actions {
 		if a.Stage == "verify" && strings.Contains(a.Command, "-recover-baseline "+shellQuote(options.BaselinePath)) {
@@ -329,7 +330,7 @@ func TestLinuxRecoveryPlanBaselineVerification(t *testing.T) {
 		}
 	}
 	options.OS = "windows"
-	if got := BuildPlan(collector.ScanResult{}, options); got.BaselinePath != "" {
+	if got := BuildPlan(model.ScanResult{}, options); got.BaselinePath != "" {
 		t.Fatal(got.BaselinePath)
 	}
 }

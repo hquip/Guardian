@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestJcmdDumpHandler(t *testing.T) {
@@ -18,7 +18,7 @@ func TestJcmdDumpHandler(t *testing.T) {
 	t.Setenv("PATH", dir)
 	s := NewServer()
 	s.hasLast = true
-	s.last.MemShell = []collector.MemShellItem{{PID: 42, Name: "java"}, {PID: 43, Name: "php-fpm"}}
+	s.last.MemShell = []model.MemShellItem{{PID: 42, Name: "java"}, {PID: 43, Name: "php-fpm"}}
 	handler := s.Handler()
 	request := func(method, pid, site string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -63,8 +63,8 @@ func TestDashboardRendersWebshellActions(t *testing.T) {
 	s := NewServer()
 	s.hasLast = true
 	webshell := filepath.Join(t.TempDir(), "app.war")
-	s.last.Persistence = []collector.PersistenceItem{{Category: "Webshell", Command: webshell, Name: "app.war"}}
-	s.last.MemShell = []collector.MemShellItem{{PID: 42, Name: "java"}, {PID: 43, Name: "php-fpm"}}
+	s.last.Persistence = []model.PersistenceItem{{Category: "Webshell", Command: webshell, Name: "app.war"}}
+	s.last.MemShell = []model.MemShellItem{{PID: 42, Name: "java"}, {PID: 43, Name: "php-fpm"}}
 	if !quarantineCandidates(&s.last)[normQuarantinePath(webshell)] || s.checkQuarantinePath(webshell) != nil {
 		t.Fatal("Webshell archive is not an allowed quarantine path")
 	}

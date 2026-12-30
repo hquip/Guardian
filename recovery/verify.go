@@ -6,7 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"guardian/collector"
+	"guardian/model"
+	scanpkg "guardian/scan"
 )
 
 type BaselineDrift struct {
@@ -25,23 +26,23 @@ type BaselineFinding struct {
 }
 
 type BaselineVerifyReport struct {
-	Passed            bool                             `json:"passed"`
-	AddedCount        int                              `json:"addedCount"`
-	RemovedCount      int                              `json:"removedCount"`
-	Added             BaselineDrift                    `json:"added"`
-	Removed           BaselineDrift                    `json:"removed"`
-	RemainingHighRisk []BaselineFinding                `json:"remainingHighRisk"`
-	Timeouts          []collector.TimedOutPart         `json:"timeouts,omitempty"`
-	IncompleteSources []collector.SourceStatus         `json:"incompleteSources,omitempty"`
-	Uncompared        []collector.BaselineInventoryGap `json:"uncompared,omitempty"`
-	Summary           string                           `json:"summary"`
+	Passed            bool                           `json:"passed"`
+	AddedCount        int                            `json:"addedCount"`
+	RemovedCount      int                            `json:"removedCount"`
+	Added             BaselineDrift                  `json:"added"`
+	Removed           BaselineDrift                  `json:"removed"`
+	RemainingHighRisk []BaselineFinding              `json:"remainingHighRisk"`
+	Timeouts          []model.TimedOutPart           `json:"timeouts,omitempty"`
+	IncompleteSources []model.SourceStatus           `json:"incompleteSources,omitempty"`
+	Uncompared        []scanpkg.BaselineInventoryGap `json:"uncompared,omitempty"`
+	Summary           string                         `json:"summary"`
 }
 
 // LoadBaseline 读取由 Guardian -baseline-save 导出的指纹。
-func LoadBaseline(path string) (collector.BaselineSnapshot, error) {
+func LoadBaseline(path string) (scanpkg.BaselineSnapshot, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return collector.BaselineSnapshot{}, err
+		return scanpkg.BaselineSnapshot{}, err
 	}
 	defer f.Close()
 	var out []string
@@ -57,20 +58,20 @@ func LoadBaseline(path string) (collector.BaselineSnapshot, error) {
 				ok = false
 			}
 			if !ok || value == "" {
-				return collector.BaselineSnapshot{}, fmt.Errorf("基线第 %d 行不是 Guardian 指纹", line)
+				return scanpkg.BaselineSnapshot{}, fmt.Errorf("基线第 %d 行不是 Guardian 指纹", line)
 			}
 		}
 		out = append(out, fp)
 	}
 	if err := s.Err(); err != nil {
-		return collector.BaselineSnapshot{}, err
+		return scanpkg.BaselineSnapshot{}, err
 	}
-	return collector.ParseBaseline(strings.Join(out, "\n")), nil
+	return scanpkg.ParseBaseline(strings.Join(out, "\n")), nil
 }
 
 // VerifyBaseline 对比同一恢复目标的干净基线与恢复后复扫，不改变目标主机。
-func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult) BaselineVerifyReport {
-	diff := collector.CompareBaselines(clean, collector.CaptureBaseline(&scan))
+func VerifyBaseline(clean scanpkg.BaselineSnapshot, scan model.ScanResult) BaselineVerifyReport {
+	diff := scanpkg.CompareBaselines(clean, scanpkg.CaptureBaseline(&scan))
 	r := BaselineVerifyReport{
 		Added: categorizeDrift(diff.Added), Removed: categorizeDrift(diff.Removed),
 		AddedCount: len(diff.Added), RemovedCount: len(diff.Removed),
@@ -81,14 +82,14 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 	}
 	nonBlockingSources := 0
 	for _, source := range r.IncompleteSources {
-		if (source.Status == collector.SourceMissingDep && clean.WasMissingDependency(source)) || (source.Status == collector.SourceHitLimit &&
-			(source.Dimension == collector.DimExecArtifacts || source.Dimension == collector.DimFileTimeline)) {
+		if (source.Status == model.SourceMissingDep && clean.WasMissingDependency(source)) || (source.Status == model.SourceHitLimit &&
+			(source.Dimension == model.DimExecArtifacts || source.Dimension == model.DimFileTimeline)) {
 			nonBlockingSources++
 		}
 	}
 	nonBlockingGaps := 0
 	for _, gap := range r.Uncompared {
-		if gap.Baseline.State == string(collector.SourceMissingDep) && gap.Current.State == string(collector.SourceMissingDep) {
+		if gap.Baseline.State == string(model.SourceMissingDep) && gap.Current.State == string(model.SourceMissingDep) {
 			nonBlockingGaps++
 		}
 	}
@@ -140,10 +141,10 @@ func categorizeDrift(fingerprints []string) BaselineDrift {
 	return d
 }
 
-func baselineHighRisk(scan collector.ScanResult) []BaselineFinding {
+func baselineHighRisk(scan model.ScanResult) []BaselineFinding {
 	out := []BaselineFinding{}
-	add := func(level collector.RiskLevel, dim, item string, reasons []string) {
-		if level == collector.RiskHigh {
+	add := func(level model.RiskLevel, dim, item string, reasons []string) {
+		if level == model.RiskHigh {
 			out = append(out, BaselineFinding{Dimension: dim, Item: item, Reasons: reasons})
 		}
 	}

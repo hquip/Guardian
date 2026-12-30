@@ -5,18 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"guardian/collector/shared"
-	"guardian/model"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"guardian/model"
 )
 
 // CollectEvidence 采集 Windows 证据包：导出关键注册表 + 事件日志(.evtx) + Prefetch → zip + SHA256 清单。
-func CollectEvidence(outPath string, _ func(model.SourceScope) MiddlewareEvidence) (string, error) {
+func CollectEvidence(outPath string, collectHost func() model.HostInfo, _ func(model.SourceScope) MiddlewareEvidence) (string, error) {
 	if outPath == "" {
 		outPath = "guardian-evidence-" + time.Now().Format("20060102-150405") + ".zip"
 	}
@@ -68,11 +68,11 @@ func CollectEvidence(outPath string, _ func(model.SourceScope) MiddlewareEvidenc
 			_ = os.WriteFile(filepath.Join(rawDir, name), d, 0o600)
 		}
 	}
-	return zipDirWithManifest(tmp, outPath)
+	return zipDirWithManifest(tmp, outPath, collectHost)
 }
 
 // zipDirWithManifest 把目录打包成 zip，并写入每个文件的 SHA256 清单。
-func zipDirWithManifest(srcDir, outPath string) (string, error) {
+func zipDirWithManifest(srcDir, outPath string, collectHost func() model.HostInfo) (string, error) {
 	zf, err := os.Create(outPath)
 	if err != nil {
 		return "", err
@@ -81,7 +81,7 @@ func zipDirWithManifest(srcDir, outPath string) (string, error) {
 	zw := zip.NewWriter(zf)
 	defer zw.Close()
 
-	host := shared.CollectHost()
+	host := collectHost()
 	var manifest strings.Builder
 	manifest.WriteString("Guardian Windows 证据包\n采集时间: " + time.Now().Format(time.RFC3339) + "\n")
 	manifest.WriteString(fmt.Sprintf("主机: %s  %s %s\n\nSHA256  文件\n", host.Hostname, host.Platform, host.PlatformVer))

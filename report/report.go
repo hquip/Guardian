@@ -12,37 +12,37 @@ import (
 	"strings"
 	"time"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 // JSON 返回缩进美化后的完整结果 JSON。
-func JSON(res collector.ScanResult) ([]byte, error) {
+func JSON(res model.ScanResult) ([]byte, error) {
 	return json.MarshalIndent(res, "", "  ")
 }
 
 type htmlData struct {
-	Res           collector.ScanResult
+	Res           model.ScanResult
 	Generated     string
-	HighProcs     []collector.ProcessInfo
-	HighConns     []collector.Connection
-	HighPersis    []collector.PersistenceItem
-	HighAccount   []collector.AccountItem
-	HighEvents    []collector.EventLogItem
-	HighFiles     []collector.FileTimelineItem
-	HighWeb       []collector.WebLogItem
-	HighCmd       []collector.CmdHistoryItem
-	HighIntegrity []collector.IntegrityItem
-	HighRules     []collector.RuleHitItem
+	HighProcs     []model.ProcessInfo
+	HighConns     []model.Connection
+	HighPersis    []model.PersistenceItem
+	HighAccount   []model.AccountItem
+	HighEvents    []model.EventLogItem
+	HighFiles     []model.FileTimelineItem
+	HighWeb       []model.WebLogItem
+	HighCmd       []model.CmdHistoryItem
+	HighIntegrity []model.IntegrityItem
+	HighRules     []model.RuleHitItem
 	Narrative     string
 	Advice        []string
 }
 
-func isRisk(l collector.RiskLevel) bool {
-	return l == collector.RiskHigh || l == collector.RiskMedium
+func isRisk(l model.RiskLevel) bool {
+	return l == model.RiskHigh || l == model.RiskMedium
 }
 
 // HTML 生成自包含的暗色 HTML 报告。
-func HTML(res collector.ScanResult) ([]byte, error) {
+func HTML(res model.ScanResult) ([]byte, error) {
 	d := htmlData{Res: res, Generated: time.Now().Format("2006-01-02 15:04:05")}
 	for _, p := range res.Processes {
 		if isRisk(p.RiskLevel) {
@@ -124,13 +124,13 @@ func humanSize(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-func riskLabel(l collector.RiskLevel) string {
+func riskLabel(l model.RiskLevel) string {
 	switch l {
-	case collector.RiskHigh:
+	case model.RiskHigh:
 		return "高危"
-	case collector.RiskMedium:
+	case model.RiskMedium:
 		return "可疑"
-	case collector.RiskLow:
+	case model.RiskLow:
 		return "关注"
 	default:
 		return "正常"
@@ -138,7 +138,7 @@ func riskLabel(l collector.RiskLevel) string {
 }
 
 // buildNarrative 基于统计与时间线，生成一段攻击链研判叙事。
-func buildNarrative(res collector.ScanResult) string {
+func buildNarrative(res model.ScanResult) string {
 	h, m := res.Summary.HighCount, res.Summary.MediumCount
 	if h == 0 && m == 0 {
 		return ""
@@ -155,8 +155,8 @@ func buildNarrative(res collector.ScanResult) string {
 }
 
 // buildAdvice 基于命中的问题类型，给出针对性的处置建议清单。
-func buildAdvice(res collector.ScanResult) []string {
-	risk := func(l collector.RiskLevel) bool { return l == collector.RiskHigh || l == collector.RiskMedium }
+func buildAdvice(res model.ScanResult) []string {
+	risk := func(l model.RiskLevel) bool { return l == model.RiskHigh || l == model.RiskMedium }
 	flag := map[string]bool{}
 	for _, p := range res.Processes {
 		if risk(p.RiskLevel) {
@@ -239,8 +239,8 @@ func buildAdvice(res collector.ScanResult) []string {
 }
 
 // IOCText 从扫描结果中自动提取高危/可疑的哈希、IP、路径，生成可供 -ioc 复用的 IOC 清单。
-func IOCText(res collector.ScanResult) []byte {
-	risk := func(l collector.RiskLevel) bool { return l == collector.RiskHigh || l == collector.RiskMedium }
+func IOCText(res model.ScanResult) []byte {
+	risk := func(l model.RiskLevel) bool { return l == model.RiskHigh || l == model.RiskMedium }
 	hashes, ips, paths := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, p := range res.Processes {
 		if risk(p.RiskLevel) && p.SHA256 != "" {

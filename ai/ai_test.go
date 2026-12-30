@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 	"guardian/recovery"
 )
 
@@ -22,7 +22,7 @@ func TestAnalyzeParsesResponsesAPIOutput(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{Endpoint: srv.URL, APIKey: "test-key", Model: "test-model"}
-	rep, err := NewClient(cfg).Analyze(context.Background(), collector.ScanResult{}, recovery.Plan{})
+	rep, err := NewClient(cfg).Analyze(context.Background(), model.ScanResult{}, recovery.Plan{})
 	if err != nil {
 		t.Fatalf("Analyze returned error: %v", err)
 	}
@@ -35,7 +35,7 @@ func TestAnalyzeParsesResponsesAPIOutput(t *testing.T) {
 }
 
 func TestAnalyzeWithoutKeyFallsBack(t *testing.T) {
-	rep, err := NewClient(Config{}).Analyze(context.Background(), collector.ScanResult{}, recovery.Plan{})
+	rep, err := NewClient(Config{}).Analyze(context.Background(), model.ScanResult{}, recovery.Plan{})
 	if err == nil {
 		t.Fatal("expected missing key error")
 	}
@@ -45,13 +45,13 @@ func TestAnalyzeWithoutKeyFallsBack(t *testing.T) {
 }
 
 func TestBuildPromptRedactsByDefault(t *testing.T) {
-	scan := collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "secret-host"},
-		Processes: []collector.ProcessInfo{{
+	scan := model.ScanResult{
+		Host: model.HostInfo{Hostname: "secret-host"},
+		Processes: []model.ProcessInfo{{
 			Name:      "bad.exe",
 			Exe:       `C:\Users\Alice\bad.exe`,
 			Cmdline:   `C:\Users\Alice\bad.exe --token secret`,
-			RiskLevel: collector.RiskHigh,
+			RiskLevel: model.RiskHigh,
 		}},
 	}
 	prompt, err := BuildPrompt(scan, recovery.Plan{}, false)

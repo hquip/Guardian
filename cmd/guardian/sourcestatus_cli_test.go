@@ -5,17 +5,17 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestPrintSourceStatusShowsIncompleteAndSanitizes(t *testing.T) {
 	var buf bytes.Buffer
-	r := collector.ScanResult{
-		Sources: []collector.SourceStatus{
-			{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceRead, Count: 20},
-			{Dimension: collector.DimAccounts, Source: "/etc/shadow\x1b[31m", Status: collector.SourceNoPermission, Detail: "permission denied\nfake"},
-			{Dimension: collector.DimIntegrity, Source: "rpm/dpkg", Status: collector.SourceMissingDep, Detail: "未安装"},
-			{Dimension: collector.DimCmdHistory, Source: "/root/.bash_history", Status: collector.SourceHitLimit, Count: 2000},
+	r := model.ScanResult{
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Source: "/etc/passwd", Status: model.SourceRead, Count: 20},
+			{Dimension: model.DimAccounts, Source: "/etc/shadow\x1b[31m", Status: model.SourceNoPermission, Detail: "permission denied\nfake"},
+			{Dimension: model.DimIntegrity, Source: "rpm/dpkg", Status: model.SourceMissingDep, Detail: "未安装"},
+			{Dimension: model.DimCmdHistory, Source: "/root/.bash_history", Status: model.SourceHitLimit, Count: 2000},
 		},
 	}
 	printSourceStatus(&buf, r)
@@ -36,10 +36,10 @@ func TestPrintSourceStatusShowsIncompleteAndSanitizes(t *testing.T) {
 
 func TestPrintSourceStatusSilentWhenAllComplete(t *testing.T) {
 	var buf bytes.Buffer
-	r := collector.ScanResult{
-		Sources: []collector.SourceStatus{
-			{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceRead, Count: 10},
-			{Dimension: collector.DimWebLog, Source: "常见 Web 访问日志", Status: collector.SourceNotFound},
+	r := model.ScanResult{
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Source: "/etc/passwd", Status: model.SourceRead, Count: 10},
+			{Dimension: model.DimWebLog, Source: "常见 Web 访问日志", Status: model.SourceNotFound},
 		},
 	}
 	printSourceStatus(&buf, r)

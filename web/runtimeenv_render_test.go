@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 // 与 report 侧同理：模板对 .Res.Runtime 的引用只在渲染那一刻才被校验，
@@ -14,10 +14,10 @@ import (
 
 func TestDashboardRendersRuntimeEnvIsolated(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Host:     collector.HostInfo{Hostname: "pod-abc", Platform: "linux"},
+	s.last = model.ScanResult{
+		Host:     model.HostInfo{Hostname: "pod-abc", Platform: "linux"},
 		ScanTime: "2026-08-27 00:00:00",
-		Runtime: collector.RuntimeEnv{
+		Runtime: model.RuntimeEnv{
 			Kind: "容器内", Platform: "Docker", Isolated: true,
 			Evidence: []string{"存在 /.dockerenv"},
 			Scope:    []string{"本次结果描述的是这个 Docker 内部的视野，不是宿主机。"},
@@ -49,10 +49,10 @@ func TestDashboardRendersRuntimeEnvIsolated(t *testing.T) {
 
 func TestDashboardRendersRuntimeEnvBlindspots(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Host:     collector.HostInfo{Hostname: "win-box", Platform: "windows"},
+	s.last = model.ScanResult{
+		Host:     model.HostInfo{Hostname: "win-box", Platform: "windows"},
 		ScanTime: "2026-08-27 00:00:00",
-		Runtime: collector.RuntimeEnv{
+		Runtime: model.RuntimeEnv{
 			Kind:       "物理机",
 			Scope:      []string{"未发现容器、WSL 等隔离环境的迹象"},
 			Blindspots: []string{"本机注册了 1 个 WSL 发行版：Ubuntu-22.04（WSL2）"},
@@ -73,7 +73,7 @@ func TestDashboardRendersRuntimeEnvBlindspots(t *testing.T) {
 
 func TestDashboardRendersMissingRuntimeEnv(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{Host: collector.HostInfo{Hostname: "old"}, ScanTime: "2026-08-27 00:00:00"}
+	s.last = model.ScanResult{Host: model.HostInfo{Hostname: "old"}, ScanTime: "2026-08-27 00:00:00"}
 	s.hasLast = true
 
 	rr := httptest.NewRecorder()
