@@ -1056,7 +1056,7 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 	}
 	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(f.Path), `\`, `/`))
 	if strings.HasPrefix(p, "/usr/local/") {
-		return true
+		return hasSuspiciousFileReason(f.RiskReasons)
 	}
 	for _, prefix := range []string{"/etc/", "/usr/", "/lib/", "/lib64/", "/var/lib/", "/boot/", "c:/windows/"} {
 		if strings.HasPrefix(p, prefix) {
@@ -1064,6 +1064,17 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 		}
 	}
 	return true
+}
+
+func hasSuspiciousFileReason(reasons []string) bool {
+	for _, r := range reasons {
+		for _, kw := range []string{"可疑关键词", "伪装", "恶意", "挖矿", "高熵", "Webshell", "隐藏", "隐蔽"} {
+			if strings.Contains(r, kw) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isAcceptedServerConn(src *hostContext, c model.Connection) bool {

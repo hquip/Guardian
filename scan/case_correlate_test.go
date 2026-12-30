@@ -595,7 +595,8 @@ func TestCorrelateCase_MixedTimezoneHostOrder(t *testing.T) {
 func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testing.T) {
 	pkgHash := strings.Repeat("b", 64)
 	dropHash := strings.Repeat("c", 64)
-	localBinHash := strings.Repeat("d", 64)
+	localBackdoorHash := strings.Repeat("d", 64)
+	localBenignHash := strings.Repeat("e", 64)
 	makeHost := func(name string) LoadedScan {
 		return LoadedScan{
 			SourceFile: name + ".json",
@@ -605,9 +606,22 @@ func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testin
 				FileTimeline: []model.FileTimelineItem{
 					{Path: "/etc/pam.d/chsh", SHA256: pkgHash, Timestomp: true, RiskLevel: model.RiskMedium},
 					{Path: "/tmp/implant.sh", SHA256: dropHash, Timestomp: false, RiskLevel: model.RiskMedium},
-					{Path: "/usr/local/bin/backdoor.sh", SHA256: localBinHash, Timestomp: false, RiskLevel: model.RiskMedium},
+					{
+						Path:        "/usr/local/bin/backdoor.sh",
+						SHA256:      localBackdoorHash,
+						Timestomp:   false,
+						RiskLevel:   model.RiskMedium,
+						RiskReasons: []string{"近期落地脚本文件(.sh)", "文件名含可疑关键词: backdoor"},
+					},
+					{
+						Path:        "/usr/local/bin/deploy.sh",
+						SHA256:      localBenignHash,
+						Timestomp:   false,
+						RiskLevel:   model.RiskMedium,
+						RiskReasons: []string{"近期落地脚本文件(.sh)", "系统可执行目录中的文件近期被修改/新增，疑似二进制被替换/植入（注意系统更新亦会改动）"},
+					},
 				},
-				Summary: model.Summary{MediumCount: 3},
+				Summary: model.Summary{MediumCount: 4},
 			},
 		}
 	}
@@ -618,8 +632,8 @@ func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testin
 			got[ind.Value] = true
 		}
 	}
-	if len(got) != 2 || !got[dropHash] || !got[localBinHash] || got[pkgHash] {
-		t.Fatalf("shared file_hash = %v, want /tmp and /usr/local/bin hashes only", got)
+	if len(got) != 2 || !got[dropHash] || !got[localBackdoorHash] || got[pkgHash] || got[localBenignHash] {
+		t.Fatalf("shared file_hash = %v, want /tmp and suspicious /usr/local/bin hashes only", got)
 	}
 }
 
