@@ -94,6 +94,29 @@ func TestVerifyBaseline(t *testing.T) {
 	}
 }
 
+func TestLoadBaselineAndVerifyWebFiles(t *testing.T) {
+	old := "WEBFILE|/var/www/index.html|" + strings.Repeat("a", 64)
+	next := "WEBFILE|/var/www/index.html|" + strings.Repeat("b", 64)
+	clean := baselineReady(model.ScanResult{WebFileInventory: []string{old}})
+	path := filepath.Join(t.TempDir(), "baseline.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&clean).Lines(), "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := VerifyBaseline(saved, clean); !got.Passed {
+		t.Fatalf("unchanged web baseline failed: %+v", got)
+	}
+	clean.WebFileInventory = []string{next}
+	got := VerifyBaseline(saved, clean)
+	if got.Passed || !slices.Equal(got.Added.WebFiles, []string{next}) || !slices.Equal(got.Removed.WebFiles, []string{old}) ||
+		got.AddedCount != 1 || got.RemovedCount != 1 {
+		t.Fatalf("web-file drift missing from recovery verification: %+v", got)
+	}
+}
+
 func TestVerifyBaselineRejectsOmittedProbes(t *testing.T) {
 	capture := baselineReady(model.ScanResult{EnabledProbes: []string{"-cloud-imds", "-k8s-api"}})
 	path := filepath.Join(t.TempDir(), "baseline.txt")

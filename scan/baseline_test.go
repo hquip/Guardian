@@ -115,3 +115,50 @@ func TestBaselineWebFileModification(t *testing.T) {
 		})
 	}
 }
+
+func TestBaselineWebFilePartialCoverage(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "vendor%.js")
+	page := filepath.Join(root, "index.html")
+	added := "WEBFILE|" + filepath.Join(root, "new.html") + "|new"
+	before := "WEBFILE|" + page + "|before"
+	after := "WEBFILE|" + page + "|after"
+	vendor := "WEBFILE|" + shared.BaselineField.Replace(path) + "|vendor"
+	for _, blocked := range []struct {
+		name, path            string
+		status                model.SourceState
+		wantAdds, wantRemoves []string
+	}{
+		{"oversized file", path, model.SourceHitLimit, []string{after, added}, []string{before}},
+		{"incomplete directory", root, model.SourceUnavailable, []string{after, added}, []string{before}},
+	} {
+		t.Run(blocked.name, func(t *testing.T) {
+			saved := CaptureBaseline(&model.ScanResult{WebFileInventory: []string{before, vendor}})
+			current := CaptureBaseline(&model.ScanResult{
+				WebFileInventory: []string{after, added},
+				Sources: []model.SourceStatus{{
+					Dimension: model.DimPersistence, Part: middleware.PartWebTamper, Source: blocked.path, Status: blocked.status,
+				}},
+			})
+			current = ParseBaseline(strings.Join(current.Lines(), "\n"))
+			if !slices.Equal(current.Fingerprints, []string{after, added}) {
+				t.Fatalf("partial scan discarded valid web fingerprints: %q", current.Fingerprints)
+			}
+			for _, tc := range []struct {
+				old, now    BaselineSnapshot
+				add, remove []string
+			}{
+				{saved, current, blocked.wantAdds, blocked.wantRemoves},
+				{current, saved, blocked.wantRemoves, blocked.wantAdds},
+			} {
+				diff := CompareBaselines(tc.old, tc.now)
+				if !slices.Equal(diff.Added, tc.add) || !slices.Equal(diff.Removed, tc.remove) ||
+					!slices.ContainsFunc(diff.Uncompared, func(gap BaselineInventoryGap) bool {
+						return gap.Prefix == webScopeKey(shared.BaselineField.Replace(blocked.path))
+					}) {
+					t.Fatalf("partial inventory drift: %+v, want added %q and removed %q", diff, tc.add, tc.remove)
+				}
+			}
+		})
+	}
+}

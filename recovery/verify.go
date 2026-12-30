@@ -17,6 +17,7 @@ type BaselineDrift struct {
 	KernelModules  []string `json:"kernelModules"`
 	EbpfPrograms   []string `json:"ebpfPrograms"`
 	EbpfPins       []string `json:"ebpfPins"`
+	WebFiles       []string `json:"webFiles"`
 }
 
 type BaselineFinding struct {
@@ -53,7 +54,7 @@ func LoadBaseline(path string) (scanpkg.BaselineSnapshot, error) {
 		if fp != "" && !strings.HasPrefix(fp, "#") {
 			prefix, value, ok := strings.Cut(fp, "|")
 			switch prefix {
-			case "ACCT", "PERSIST", "LISTEN", "KMOD", "EBPF", "EBPF_PIN":
+			case "ACCT", "PERSIST", "LISTEN", "KMOD", "EBPF", "EBPF_PIN", "WEBFILE":
 			default:
 				ok = false
 			}
@@ -120,7 +121,7 @@ func VerifyBaseline(clean scanpkg.BaselineSnapshot, scan model.ScanResult) Basel
 
 func categorizeDrift(fingerprints []string) BaselineDrift {
 	d := BaselineDrift{Accounts: []string{}, Persistence: []string{}, ListeningPorts: []string{},
-		KernelModules: []string{}, EbpfPrograms: []string{}, EbpfPins: []string{}}
+		KernelModules: []string{}, EbpfPrograms: []string{}, EbpfPins: []string{}, WebFiles: []string{}}
 	for _, fp := range fingerprints {
 		kind, _, _ := strings.Cut(fp, "|")
 		switch kind {
@@ -136,6 +137,8 @@ func categorizeDrift(fingerprints []string) BaselineDrift {
 			d.EbpfPrograms = append(d.EbpfPrograms, fp)
 		case "EBPF_PIN":
 			d.EbpfPins = append(d.EbpfPins, fp)
+		case "WEBFILE":
+			d.WebFiles = append(d.WebFiles, fp)
 		}
 	}
 	return d

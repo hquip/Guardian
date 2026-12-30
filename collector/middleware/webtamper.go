@@ -99,7 +99,6 @@ func collectWebTamper(defaultRoots []string, configs []middlewareConfig, maxFile
 				return nil
 			}
 			if info.Size() > webTamperMaxSize {
-				incomplete++
 				src.HitLimit(file, 0, "文件超过 2 MiB 扫描上限")
 				return nil
 			}
@@ -110,7 +109,6 @@ func collectWebTamper(defaultRoots []string, configs []middlewareConfig, maxFile
 				return nil
 			}
 			if len(data) > webTamperMaxSize {
-				incomplete++
 				src.HitLimit(file, 0, "文件超过 2 MiB 扫描上限")
 				return nil
 			}
@@ -202,8 +200,9 @@ var (
 	webRedirect     = regexp.MustCompile("(?i)\\b(location\\s*\\.\\s*href\\s*=[^=]|location\\s*\\.\\s*replace\\s*\\(|window\\s*\\.\\s*open\\s*\\()")
 	webDOMSink      = regexp.MustCompile("(?i)\\b(document\\s*\\.\\s*write(?:ln)?\\s*\\(|createElement\\s*\\()")
 	webObfuscated   = regexp.MustCompile("(?i)\\b(?:(?:eval|Function|document\\s*\\.\\s*write(?:ln)?)\\s*\\(\\s*(?:atob|unescape|decodeURIComponent))\\s*\\(")
-	webCharCode     = regexp.MustCompile("(?i)\\bString\\s*\\.\\s*fromCharCode\\s*\\(")
-	webEval         = regexp.MustCompile("(?i)\\beval\\s*\\(")
+	webCharCodeSink = regexp.MustCompile("(?i)\\b(?:eval|Function|document\\s*\\.\\s*write(?:ln)?)\\s*\\(\\s*String\\s*\\.\\s*fromCharCode\\s*\\(")
+	webCharCodeTag  = regexp.MustCompile("(?i)\\bcreateElement\\s*\\(\\s*String\\s*\\.\\s*fromCharCode\\s*\\(([0-9a-fx,\\s]+)\\)\\s*[,)]")
+	webCharCodeVar  = regexp.MustCompile("(?i)\\b(?:const|let|var)\\s+([a-z_$][\\w$]*)\\s*=\\s*String\\s*\\.\\s*fromCharCode\\s*\\(([^;\\r\\n]*?)\\)\\s*;\\s*(?:(?:eval|Function|document\\s*\\.\\s*write(?:ln)?)|(?:[a-z_$][\\w$]*\\s*\\.\\s*)?(createElement))\\s*\\(\\s*([a-z_$][\\w$]*)\\s*[,)]")
 	webMiner        = regexp.MustCompile("(?i)\\b(coinhive|cryptonight|webminepool|minero\\.cc)\\b")
 	webNoscriptSpam = regexp.MustCompile("博彩|赌球|赌博|赌场|六合彩|百家乐|สล็อตออนไลน์|(?i)\\b(?:online casino|sports betting|seo backlinks)\\b")
 	webRefreshURL   = regexp.MustCompile("(?i)^\\s*url\\s*=\\s*(.*)$")
@@ -214,12 +213,42 @@ func (s *webSignals) checkScript(js string) {
 	if webBot.MatchString(js) && webClientCheck.MatchString(js) && (domSink || webRedirect.MatchString(js)) {
 		s.add(shared.RiskHighMin, "爬虫劫持：检测搜索引擎来源并跳转或注入页面")
 	}
-	if webObfuscated.MatchString(js) || (webCharCode.MatchString(js) && (domSink || webEval.MatchString(js))) {
+	if webObfuscated.MatchString(js) || webCharCodeSink.MatchString(js) || webUsesDecodedCharCode(js) {
 		s.add(shared.RiskHighMin, "脚本注入：解码后执行或写入页面")
 	}
 	if webMiner.MatchString(js) {
 		s.add(shared.RiskHighMin, "脚本注入：已知网页挖矿特征")
 	}
+}
+
+func webUsesDecodedCharCode(js string) bool {
+	for _, match := range webCharCodeTag.FindAllStringSubmatch(js, -1) {
+		if webIsScriptTag(match[1]) {
+			return true
+		}
+	}
+	for _, match := range webCharCodeVar.FindAllStringSubmatch(js, -1) {
+		if match[1] == match[4] && (match[3] == "" || webIsScriptTag(match[2])) {
+			return true
+		}
+	}
+	return false
+}
+
+func webIsScriptTag(codes string) bool {
+	const tag = "script"
+	index := 0
+	for code := range strings.SplitSeq(codes, ",") {
+		if index == len(tag) {
+			return false
+		}
+		value, err := strconv.ParseUint(strings.TrimSpace(code), 0, 8)
+		if err != nil || (value != uint64(tag[index]) && value != uint64(tag[index]-'a'+'A')) {
+			return false
+		}
+		index++
+	}
+	return index == len(tag)
 }
 
 func (s *webSignals) checkPage(n *html.Node, hidden bool, noscript *int) error {
