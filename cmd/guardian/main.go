@@ -116,6 +116,10 @@ func main() {
 	mftFull := flag.Bool("mft-full", false, "扫描时读完整个系统卷 $MFT（默认最多读 64 MiB / 15 秒，仍受 -timeout 限制）")
 	adRemote := flag.Bool("ad-remote", false, "域控检查时访问其他主机：跨域 GPO 与 SYSVOL、远程 CA EditFlags、远程 IIS 配置(管理共享)、注册端点 GET 实测")
 	adAuthProbe := flag.Bool("ad-auth-probe", false, "在 -ad-remote 基础上用当前账户向注册端点做 NTLM 握手实测 EPA（会向目标主机发送当前账户的认证凭证）")
+	correlatePaths := flag.String("correlate", "", "离线关联多台主机的已保存扫描结果 JSON（逗号分隔的文件或目录，也可在末尾追加路径），生成案件时间线与横向移动路径，不做本机扫描")
+	correlateHTML := flag.String("correlate-html", "", "与 -correlate 同用：将多主机案件关联报告（含横向移动 SVG 图谱）写入 HTML 文件")
+	correlateCSV := flag.String("correlate-csv", "", "与 -correlate 同用：将案件级统一时间线导出为 CSV（可导入 Timesketch/Excel）")
+	correlateWindow := flag.Int("correlate-window", 24, "与 -correlate 同用：跨主机关联时间窗（小时，默认 24；0 表示不限时）")
 	showVersion := flag.Bool("version", false, "打印版本号、构建信息与运行平台后退出")
 	flag.Parse()
 
@@ -126,6 +130,20 @@ func main() {
 	}
 	if *mftExport != "" || *mftCSV != "" {
 		if !runMFTExport(*mftSource, *mftExport, *mftCSV) {
+			os.Exit(1)
+		}
+		return
+	}
+	if *correlatePaths != "" {
+		ok := runCorrelateCLI(caseCLIConfig{
+			Inputs:      splitCorrelateInputs(*correlatePaths, flag.Args()),
+			WindowHours: *correlateWindow,
+			AsJSON:      *asJSON,
+			JSONOut:     *out,
+			HTMLOut:     *correlateHTML,
+			CSVOut:      *correlateCSV,
+		}, os.Stdout, os.Stderr)
+		if !ok {
 			os.Exit(1)
 		}
 		return
