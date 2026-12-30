@@ -51,12 +51,12 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 
 ```bash
 # 本机
-go build -o bin/guardian .
+go build -o bin/guardian ./cmd/guardian
 
 # 交叉编译到 Linux（纯 Go，无需 C 工具链）
-CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o bin/guardian-linux .
+CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -o bin/guardian-linux ./cmd/guardian
 # 交叉编译到 Windows
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/guardian.exe .
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/guardian.exe ./cmd/guardian
 ```
 
 `make build` 生成本机二进制；`make build-all GOARCH=amd64` 交叉编译 Linux、Windows 和 Darwin 到 `bin/`。
@@ -77,7 +77,7 @@ docker run --rm guardian -version
 
 ### 仓库中的二进制资源
 
-- `internal/collector/clragent/publish/` 不再跟踪预编译 DLL 和 JSON。使用 `internal/collector/clragent/global.json` 指定的 .NET 8 SDK，
+- `agents/clr/publish/` 不再跟踪预编译 DLL 和 JSON。使用 `agents/clr/global.json` 指定的 .NET 8 SDK，
   从仓库源码构建 `clrscan.dll`；第三方 DLL 从官方 NuGet 源还原，并由 `packages.lock.json` 锁定版本及 SHA-512 内容哈希。
   CI 和 Docker 构建会先生成辅助程序，再将其嵌入 Go 二进制。本地构建和验证（Linux 或 WSL）：
 
@@ -89,13 +89,13 @@ docker run --rm guardian -version
   `verify-clr-agent` 在独立的临时目录构建两次，逐文件比较 SHA-256；如本地已生成待嵌入的文件，也一并比较。
   开启 `-clr-scan` 后，Guardian 通过宿主的 .NET 8 运行时启动辅助程序；未内置辅助程序时会报告缺少依赖，不会报告为检查正常。
 
-- `internal/collector/jvmagent/agent.jar` 是 JVM 现场扫描用的嵌入式 Java agent，源代码和入口清单与 JAR 同目录。
+- `agents/jvm/agent.jar` 是 JVM 现场扫描用的嵌入式 Java agent，源代码和入口清单与 JAR 同目录。
   例如用 JDK 17 重建 Java 8 字节码的 JAR（Attach API 不在 `--release 8` 的 API 列表中）：
 
   ```bash
   classes="$(mktemp -d)"
-  javac -source 8 -target 8 -Xlint:-options -d "$classes" internal/collector/jvmagent/Guardian{MemShellAgent,ClassFile,FrameworkRegistry}.java
-  jar cfm internal/collector/jvmagent/agent.jar internal/collector/jvmagent/MANIFEST.MF -C "$classes" .
+  javac -source 8 -target 8 -Xlint:-options -d "$classes" agents/jvm/Guardian{MemShellAgent,ClassFile,FrameworkRegistry}.java
+  jar cfm agents/jvm/agent.jar agents/jvm/MANIFEST.MF -C "$classes" .
   rm -rf "$classes"
   ```
 
@@ -113,7 +113,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w \
   -X guardian/internal/buildinfo.Version=$(git describe --tags --always) \
   -X guardian/internal/buildinfo.Commit=$(git rev-parse --short HEAD) \
   -X guardian/internal/buildinfo.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  -o bin/guardian .
+  -o bin/guardian ./cmd/guardian
 
 ./bin/guardian -version
 ```
@@ -151,7 +151,7 @@ guardian -ioc ioc.txt         # 在 Web 或一次性完整扫描中导入本地�
 guardian -feed <url>          # 从远程情报源 URL 拉取最新 IOC/银狐特征并载入
 guardian -allow allow.txt     # 导入白名单基线（路径/哈希/IP…），命中即降级为正常以压制误报
 guardian -skip weblog,filetimeline   # 跳过指定扫描维度（加速/聚焦），逗号分隔
-guardian -serve -ioc silverfox-ioc-seed.txt   # 载入内置银狐 IOC 种子
+guardian -serve -ioc assets/silverfox-ioc-seed.txt   # 从文件载入银狐 IOC 种子
 guardian -version             # 打印版本号、构建信息与运行平台
 ```
 
@@ -177,7 +177,7 @@ PHP / Node.js / Python 内存马排查：Linux 默认被动检查进程内存、
 
 Attach 会尝试读取可达的框架运行时注册表，报告可疑注册名和映射；若容器未公开运行时引用或模块限制反射，则仍检查已加载的类。空结果不能证明所有注册表均已读取。启用字节码检查时，Guardian 在磁盘基线可用时比较关键方法指令，并检查实际调用危险 API 的字节码；差异是核验线索，不代表已识别修改者。
 
-「拉取最新特征」：银狐等家族的 IOC 持续轮换，可把最新清单（纯文本，每行一个：哈希/IP/域名/关键词）挂到任意 URL，用 `-feed <url>` 或 Web 端「概览 → 拉取最新特征」动态载入，无需改代码重编译。仓库内置 `silverfox-ioc-seed.txt` 可直接作起点。
+「拉取最新特征」：银狐等家族的 IOC 持续轮换，可把最新清单（纯文本，每行一个：哈希/IP/域名/关键词）挂到任意 URL，用 `-feed <url>` 或 Web 端「概览 → 拉取最新特征」动态载入，无需改代码重编译。仓库内置 `assets/silverfox-ioc-seed.txt` 可直接作起点。
 
 批量多主机恢复清单示例（`-hosts hosts.json`，会生成 `guardian-batch-runbook.md`）：
 

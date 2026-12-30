@@ -10,15 +10,17 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"guardian/agents/clr"
 )
 
 func TestMemShellScanUsesPrivateTemporaryFiles(t *testing.T) {
 	clrPrepare := prepareCLRScanFiles
-	if _, err := fs.Stat(clrPublishFS, "clragent/publish/clrscan.dll"); errors.Is(err, fs.ErrNotExist) {
+	if _, err := fs.Stat(clr.PublishFS, "publish/clrscan.dll"); errors.Is(err, fs.ErrNotExist) {
 		clrPrepare = func() (string, string, error) {
 			return prepareCLRScanFilesFrom(fstest.MapFS{
-				"clragent/publish/.gitkeep":    {},
-				"clragent/publish/clrscan.dll": {Data: []byte("test helper")},
+				"publish/.gitkeep":    {},
+				"publish/clrscan.dll": {Data: []byte("test helper")},
 			})
 		}
 	}
@@ -84,7 +86,7 @@ func TestPrepareCLRScanFilesWithoutBundle(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMPDIR", root)
 	helper, output, err := prepareCLRScanFilesFrom(fstest.MapFS{
-		"clragent/publish/.gitkeep": {},
+		"publish/.gitkeep": {},
 	})
 	if helper != "" || output != "" || !errors.Is(err, errCLRAgentNotBundled) {
 		t.Fatalf("missing CLR bundle: helper = %q, output = %q, err = %v; want empty paths and errCLRAgentNotBundled", helper, output, err)
@@ -92,7 +94,7 @@ func TestPrepareCLRScanFilesWithoutBundle(t *testing.T) {
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatalf("missing CLR bundle left temporary files: %v, %v", entries, err)
 	}
-	if _, err := fs.Stat(clrPublishFS, "clragent/publish/clrscan.dll"); errors.Is(err, fs.ErrNotExist) {
+	if _, err := fs.Stat(clr.PublishFS, "publish/clrscan.dll"); errors.Is(err, fs.ErrNotExist) {
 		previous := clrScanOn.Swap(true)
 		defer SetCLRScan(previous)
 		if hits, state, detail := clrScan(0); len(hits) != 0 || state != SourceMissingDep || !strings.Contains(detail, "make build-clr-agent") {

@@ -13,7 +13,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -31,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"guardian/assets"
 	"guardian/internal/ai"
 	"guardian/internal/buildinfo"
 	"guardian/internal/collector"
@@ -40,12 +40,6 @@ import (
 	"guardian/internal/report"
 	"guardian/internal/web"
 )
-
-// silverFoxSeedIOC 内置银狐(ValleyRAT/Winos) IOC 库，编译进二进制、默认始终生效，
-// 无需 -ioc 手动导入即可比对数千条 C2 域名/IP/哈希/文件名。
-//
-//go:embed silverfox-ioc-seed.txt
-var silverFoxSeedIOC string
 
 func main() {
 	cli := flag.Bool("cli", false, "在终端打印一次扫描摘要（不启动 Web 端）")
@@ -331,7 +325,7 @@ func main() {
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。
 func loadIOCSet(iocFile, feedURL, tfKey, tfMalware string) ioc.Set {
-	set := ioc.Parse(silverFoxSeedIOC) // 内置银狐 IOC 库默认载入；用户 -ioc / -feed / -threatfox-key 会在其上合并去重
+	set := ioc.Parse(assets.SilverfoxIOCSeed) // 内置银狐 IOC 库默认载入；用户 -ioc / -feed / -threatfox-key 会在其上合并去重
 	if iocFile != "" {
 		if data, err := os.ReadFile(iocFile); err != nil {
 			fmt.Fprintln(os.Stderr, "读取 IOC 文件失败:", err)

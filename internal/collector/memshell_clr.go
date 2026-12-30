@@ -2,7 +2,6 @@ package collector
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +15,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-)
 
-// clrPublishFS 内置的 .NET 内存马检测 helper(ClrMD)，编译自 clragent/。运行需宿主有 .NET 运行时。
-//
-//go:embed clragent/publish/*
-var clrPublishFS embed.FS
+	"guardian/agents/clr"
+)
 
 var clrScanOn atomic.Bool
 
@@ -50,11 +46,11 @@ func isDotNetProc(name string) bool {
 }
 
 func prepareCLRScanFiles() (helper, output string, err error) {
-	return prepareCLRScanFilesFrom(clrPublishFS)
+	return prepareCLRScanFilesFrom(clr.PublishFS)
 }
 
 func prepareCLRScanFilesFrom(fsys fs.FS) (helper, output string, err error) {
-	const publishDir = "clragent/publish"
+	const publishDir = "publish"
 	st, err := fs.Stat(fsys, publishDir+"/clrscan.dll")
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && st.IsDir()) {
 		return "", "", errCLRAgentNotBundled

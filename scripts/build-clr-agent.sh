@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-project="$root/internal/collector/clragent"
+project="$root/agents/clr"
 publish="$project/publish"
 
 publish_agent() (

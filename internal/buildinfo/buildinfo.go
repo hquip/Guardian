@@ -8,7 +8,7 @@
 //
 //	go build -ldflags "-X guardian/internal/buildinfo.Version=v1.2.0 \
 //	  -X guardian/internal/buildinfo.Commit=$(git rev-parse --short HEAD) \
-//	  -X guardian/internal/buildinfo.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+//	  -X guardian/internal/buildinfo.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" ./cmd/guardian
 //
 // 没传 ldflags 时会退到 Go 工具链自动嵌入的 VCS 信息（见 commit / buildTime）。这层兜底不是
 // 锦上添花：-X 的目标路径写错时链接器不会报错，注入只是静默失效，等发现时报告里已经是

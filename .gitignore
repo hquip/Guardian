@@ -5,10 +5,10 @@ dist/
 *.test
 *.out
 coverage.txt
-/internal/collector/clragent/bin/
-/internal/collector/clragent/obj/
-/internal/collector/clragent/publish/*.dll
-/internal/collector/clragent/publish/*.json
+/agents/clr/bin/
+/agents/clr/obj/
+/agents/clr/publish/*.dll
+/agents/clr/publish/*.json
 
 # 根目录常见编译输出
 /guardian

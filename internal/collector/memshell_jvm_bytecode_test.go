@@ -6,10 +6,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"guardian/agents/jvm"
 )
 
 func TestJVMRegistryPackaged(t *testing.T) {
-	jar, err := zip.NewReader(bytes.NewReader(jvmAgentJar), int64(len(jvmAgentJar)))
+	jar, err := zip.NewReader(bytes.NewReader(jvm.AgentJar), int64(len(jvm.AgentJar)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,8 +38,9 @@ func TestJVMBytecodeParser(t *testing.T) {
 		t.Skipf("no JDK compiler: %v", err)
 	}
 	dir := t.TempDir()
+	const sourceDir = "../../agents/jvm/"
 	if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
-		"jvmagent/GuardianClassFile.java", "jvmagent/GuardianClassFileTest.java").CombinedOutput(); err != nil {
+		sourceDir+"GuardianClassFile.java", sourceDir+"GuardianClassFileTest.java").CombinedOutput(); err != nil {
 		t.Fatalf("compile bytecode fixtures: %v\n%s", err, out)
 	}
 	if out, err := exec.Command(java, "-cp", dir, "GuardianClassFileTest").CombinedOutput(); err != nil {
@@ -45,7 +48,7 @@ func TestJVMBytecodeParser(t *testing.T) {
 	}
 	t.Run("StrutsRegistry", func(t *testing.T) {
 		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
-			"jvmagent/GuardianFrameworkRegistry.java", "jvmagent/testdata/StrutsPrepareAndExecuteFilter.java").CombinedOutput(); err != nil {
+			sourceDir+"GuardianFrameworkRegistry.java", sourceDir+"testdata/StrutsPrepareAndExecuteFilter.java").CombinedOutput(); err != nil {
 			t.Fatalf("compile registry fixtures: %v\n%s", err, out)
 		}
 		if out, err := exec.Command(java, "-cp", dir, "org.apache.struts2.dispatcher.filter.StrutsPrepareAndExecuteFilter").CombinedOutput(); err != nil {
@@ -54,8 +57,8 @@ func TestJVMBytecodeParser(t *testing.T) {
 	})
 	t.Run("ProxyProvenance", func(t *testing.T) {
 		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
-			"jvmagent/GuardianMemShellAgent.java", "jvmagent/GuardianFrameworkRegistry.java", "jvmagent/GuardianClassFile.java",
-			"jvmagent/testdata/Action.java", "jvmagent/testdata/GuardianProxyTest.java").CombinedOutput(); err != nil {
+			sourceDir+"GuardianMemShellAgent.java", sourceDir+"GuardianFrameworkRegistry.java", sourceDir+"GuardianClassFile.java",
+			sourceDir+"testdata/Action.java", sourceDir+"testdata/GuardianProxyTest.java").CombinedOutput(); err != nil {
 			t.Fatalf("compile proxy fixtures: %v\n%s", err, out)
 		}
 		if out, err := exec.Command(java, "-cp", dir, "GuardianProxyTest").CombinedOutput(); err != nil {
@@ -64,8 +67,8 @@ func TestJVMBytecodeParser(t *testing.T) {
 	})
 	t.Run("SpringControllerOrigin", func(t *testing.T) {
 		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
-			"jvmagent/GuardianFrameworkRegistry.java", "jvmagent/testdata/SpringControllerOriginTest.java",
-			"jvmagent/testdata/HandlerMethod.java", "jvmagent/testdata/FactoryBean.java").CombinedOutput(); err != nil {
+			sourceDir+"GuardianFrameworkRegistry.java", sourceDir+"testdata/SpringControllerOriginTest.java",
+			sourceDir+"testdata/HandlerMethod.java", sourceDir+"testdata/FactoryBean.java").CombinedOutput(); err != nil {
 			t.Fatalf("compile Spring controller fixtures: %v\n%s", err, out)
 		}
 		if out, err := exec.Command(java, "-cp", dir, "SpringControllerOriginTest").CombinedOutput(); err != nil {
@@ -74,8 +77,8 @@ func TestJVMBytecodeParser(t *testing.T) {
 	})
 	t.Run("TransformerEvidence", func(t *testing.T) {
 		if out, err := exec.Command(javac, "-encoding", "UTF-8", "-d", dir,
-			"jvmagent/GuardianMemShellAgent.java", "jvmagent/GuardianFrameworkRegistry.java",
-			"jvmagent/GuardianClassFile.java", "jvmagent/GuardianMemShellAgentTest.java").CombinedOutput(); err != nil {
+			sourceDir+"GuardianMemShellAgent.java", sourceDir+"GuardianFrameworkRegistry.java",
+			sourceDir+"GuardianClassFile.java", sourceDir+"GuardianMemShellAgentTest.java").CombinedOutput(); err != nil {
 			t.Fatalf("compile agent fixtures: %v\n%s", err, out)
 		}
 		if out, err := exec.Command(java, "-cp", dir, "GuardianMemShellAgentTest", t.TempDir()).CombinedOutput(); err != nil {
