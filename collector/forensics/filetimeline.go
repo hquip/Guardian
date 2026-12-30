@@ -107,6 +107,7 @@ func collectFileTimeline(roots []string, days, maxFiles int, src model.SourceSco
 	now := time.Now()
 	seen := map[string]bool{}
 	hashCache := map[string]string{}
+	pkgOwnedEtc := shared.LoadPkgOwnedEtc()
 	var out []model.FileTimelineItem
 	foundDir := false
 	unreadable := false
@@ -170,7 +171,7 @@ func collectFileTimeline(roots []string, days, maxFiles int, src model.SourceSco
 			if seen[path] {
 				return nil
 			}
-			item, ok := ScoreTimelineFile(path, info, now, cutoff, hashCache)
+			item, ok := scoreTimelineFile(path, info, now, cutoff, hashCache, pkgOwnedEtc)
 			if !ok {
 				return nil
 			}
@@ -303,6 +304,10 @@ func timelineTruncNotice(dropped, kept, days int) model.FileTimelineItem {
 // 时间戳篡改迹象分才收录：包管理器解包普遍造成 mtime << ctime，不设门槛的话每次系统更新
 // 后整个 /usr/bin 都会涌进时间线，把真信号淹掉。
 func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string) (model.FileTimelineItem, bool) {
+	return scoreTimelineFile(path, info, now, cutoff, hashCache, nil)
+}
+
+func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string, pkgOwnedEtc map[string]bool) (model.FileTimelineItem, bool) {
 	mode := info.Mode()
 	if !mode.IsRegular() {
 		return model.FileTimelineItem{}, false
@@ -312,11 +317,12 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	ext := strings.ToLower(filepath.Ext(name))
 	lpath := strings.ToLower(path)
 	stdBinPath := isSystemBinPath(lpath)
+	pkgManaged := stdBinPath || (pkgOwnedEtc != nil && pkgOwnedEtc[filepath.Clean(path)])
 
 	// 时间戳判据先跑：它只读已缓存的 stat 结果，不产生 IO，却能让 mtime 造假的文件在做
 	// 熵计算和哈希这些重活之前就被筛掉。
 	times := StatTimes(info)
-	tsScore, tsReasons, modUntrusted := timestompSignals(times, now, stdBinPath)
+	tsScore, tsReasons, modUntrusted := timestompSignals(times, now, pkgManaged)
 	staleMod := info.ModTime().Before(cutoff)
 	if staleMod && !modUntrusted {
 		// mtime 说这文件很旧，且没有任何理由不信 mtime → 它确实不属于本次回溯窗口。

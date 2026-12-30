@@ -3,6 +3,8 @@ package host
 import (
 	"strings"
 	"testing"
+
+	"guardian/model"
 )
 
 func TestSELinuxMode(t *testing.T) {
@@ -88,6 +90,20 @@ func TestApparmorVerdict(t *testing.T) {
 	}
 	if score, _ := apparmorVerdict("", 0); score != 0 {
 		t.Errorf("读不到启用状态时不应报，得到 %d", score)
+	}
+}
+
+func TestApparmorReadVerdict(t *testing.T) {
+	if score, _ := apparmorReadVerdict("Y", "", model.SourceRead); score != 60 {
+		t.Errorf("可读但 0 个 profile 应报 60，得到 %d", score)
+	}
+	if score, _ := apparmorReadVerdict("Y", "/usr/sbin/sshd (enforce)\n", model.SourceRead); score != 0 {
+		t.Errorf("存在已加载 profile 不应报，得到 %d", score)
+	}
+	for _, st := range []model.SourceState{model.SourceNotFound, model.SourceNoPermission, model.SourceUnavailable} {
+		if score, _ := apparmorReadVerdict("Y", "", st); score != 0 {
+			t.Errorf("profiles 不可读(state=%s) 不应误判为已卸载，得到 %d", st, score)
+		}
 	}
 }
 
@@ -193,6 +209,23 @@ func TestLogTruncVerdict(t *testing.T) {
 	}
 	if score, _ := logTruncVerdict("/var/log/nginx/access.log", false); score != 0 {
 		t.Errorf("不在关键日志清单内的文件不应报，得到 %d", score)
+	}
+}
+
+func TestLogTruncVerdictInContainer(t *testing.T) {
+	for _, p := range []string{"/var/log/wtmp", "/var/log/lastlog"} {
+		if score, _ := logTruncVerdictInEnv(p, false, true); score != 0 {
+			t.Errorf("容器内 0 字节 %s 属默认状态不应报，得到 %d", p, score)
+		}
+	}
+	if score, _ := logTruncVerdictInEnv("/var/log/auth.log", false, true); score != 60 {
+		t.Errorf("容器内被清空的 auth.log 仍应报 60，得到 %d", score)
+	}
+	if score, _ := logTruncVerdictInEnv("/var/log/audit/audit.log", false, true); score != 70 {
+		t.Errorf("容器内被清空的 audit.log 仍应报 70，得到 %d", score)
+	}
+	if score, _ := logTruncVerdictInEnv("/var/log/wtmp", false, false); score != 70 {
+		t.Errorf("非容器宿主上被清空的 wtmp 仍应报 70，得到 %d", score)
 	}
 }
 
