@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -181,15 +182,21 @@ func applyIOCToPhish(analyses []*email.EmailAnalysis, set ioc.Set) {
 	}
 }
 
-func matchURLAgainstIOC(u string, set ioc.Set) string {
-	low := strings.ToLower(u)
-	for ip := range set.IPs {
-		if shared.ContainsIP(low, strings.ToLower(ip)) {
-			return "IP " + ip
-		}
+func matchURLAgainstIOC(rawURL string, set ioc.Set) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return ""
+	}
+	if _, ok := set.IPs[host]; ok {
+		return "IP " + host
 	}
 	for d := range set.Domains {
-		if strings.Contains(low, d) {
+		dl := strings.ToLower(strings.TrimSuffix(d, "."))
+		if host == dl || strings.HasSuffix(host, "."+dl) {
 			return "域名 " + d
 		}
 	}

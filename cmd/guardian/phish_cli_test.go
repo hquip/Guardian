@@ -41,4 +41,15 @@ func TestPhishCLIRefusesOverwriteInputAndMatchesAttachmentURL(t *testing.T) {
 	if analyses[0].RiskLevel != model.RiskHigh || analyses[0].Attachments[0].RiskLevel != model.RiskHigh {
 		t.Fatalf("expected attachment URL IOC match to elevate risk to High, got %+v", analyses[0])
 	}
+
+	// Unrelated host or path-only mention must NOT match domain IOC.
+	if hit := matchURLAgainstIOC("https://docs.corp.example/notes/evil-c2.example", set); hit != "" {
+		t.Fatalf("path-only IOC mention should not match, got %q", hit)
+	}
+	if hit := matchURLAgainstIOC("https://not-evil-c2.example/page", set); hit != "" {
+		t.Fatalf("unrelated hostname suffix should not match, got %q", hit)
+	}
+	if hit := matchURLAgainstIOC("https://sub.evil-c2.example/page", set); hit == "" {
+		t.Fatalf("subdomain of IOC domain should match")
+	}
 }
