@@ -3,6 +3,7 @@ package cloud
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"guardian/collector/shared"
@@ -11,8 +12,17 @@ import (
 
 const PartCredentialFiles = "云凭据文件"
 
+func gcloudConfigDir() string {
+	if runtime.GOOS == "windows" {
+		return "AppData/Roaming/gcloud"
+	}
+	return ".config/gcloud"
+}
+
 func CollectCredentialFiles(homes []string, checkMode bool) []model.PersistenceItem {
 	scope := shared.SourceFor(model.DimPersistence, PartCredentialFiles)
+	gcloudDir := gcloudConfigDir()
+	gcloudCredentialsDB := gcloudDir + "/credentials.db"
 	var out []model.PersistenceItem
 	for _, home := range homes {
 		add := func(rel, label string, score int) {
@@ -34,6 +44,9 @@ func CollectCredentialFiles(homes []string, checkMode bool) []model.PersistenceI
 			if checkMode && fi.Mode().Perm()&0o044 != 0 {
 				score += 25
 				reason += "；组或其他账号可读，权限为 " + fi.Mode().Perm().String()
+			} else if checkMode && rel == filepath.FromSlash(gcloudCredentialsDB) && fi.Mode().Perm()&0o077 != 0 {
+				score += 25
+				reason += "；组或其他账号拥有权限，权限为 " + fi.Mode().Perm().String()
 			}
 			out = append(out, shared.BumpPersistence(shared.NewPersistItem("凭据/明文口令", filepath.Base(home)+" 的 "+rel, reason, path, ""), score, reason))
 			scope.Read(path, 1, detail)
@@ -50,6 +63,9 @@ func CollectCredentialFiles(homes []string, checkMode bool) []model.PersistenceI
 			{".azure/msal_token_cache.bin", "Azure CLI MSAL 令牌缓存（可能加密）", 25},
 			{".azure/azureProfile.json", "Azure CLI 账户配置（用于定位云身份）", 20},
 			{".azure/service_principal_entries.json", "Azure CLI 服务主体凭据", 45},
+			{gcloudDir + "/application_default_credentials.json", "Google Cloud 应用默认凭据", 45},
+			{gcloudCredentialsDB, "Google Cloud CLI 凭据数据库", 45},
+			{gcloudDir + "/access_tokens.db", "Google Cloud CLI 访问令牌数据库", 45},
 		} {
 			add(filepath.FromSlash(cf.rel), cf.label, cf.score)
 		}

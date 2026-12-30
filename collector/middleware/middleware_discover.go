@@ -165,7 +165,7 @@ func (r *middlewareReader) readConfig(path string, parse func([]byte) error) {
 	r.seen[key] = true
 	info, err := os.Stat(path)
 	if err != nil {
-		r.scope.RecordFileErr(path, err, "无法读取中间件配置")
+		recordJavaMiddlewareError(r.scope, path, err, "无法读取中间件配置")
 		return
 	}
 	if !info.Mode().IsRegular() || info.Size() > middlewareConfigSize {
@@ -174,13 +174,13 @@ func (r *middlewareReader) readConfig(path string, parse func([]byte) error) {
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		r.scope.RecordFileErr(path, err, "无法打开中间件配置")
+		recordJavaMiddlewareError(r.scope, path, err, "无法打开中间件配置")
 		return
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, middlewareConfigSize+1))
 	if err != nil {
-		r.scope.RecordFileErr(path, err, "无法读取中间件配置")
+		recordJavaMiddlewareError(r.scope, path, err, "无法读取中间件配置")
 		return
 	}
 	if len(data) > middlewareConfigSize {
@@ -632,7 +632,7 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 						r.readTomcatWebXML(middlewareConfig{c.kind, p, c.base}, true)
 					}
 					for _, p := range expandLogGlobs([]string{filepath.Join(base, "*.[wW][aA][rR]")}) {
-						r.readTomcatWAR(c, p)
+						r.readMiddlewareWAR(c, p)
 					}
 				}
 				for _, ctx := range host.Contexts {
@@ -641,7 +641,7 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 					if base != "" || filepath.IsAbs(doc) {
 						r.root(base, doc, ctx.Path)
 						if p := middlewarePath(base, doc); strings.EqualFold(filepath.Ext(p), ".war") {
-							r.readTomcatWAR(c, p)
+							r.readMiddlewareWAR(c, p)
 						} else if p != "" {
 							web := filepath.Join(p, "WEB-INF", "web.xml")
 							if _, err := os.Stat(web); !errors.Is(err, os.ErrNotExist) {

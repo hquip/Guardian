@@ -16,16 +16,25 @@ import (
 // 跳过动态/研判类项（隐藏进程、反弹shell、研判、加固审计等），只留可稳定复现的状态。
 func BaselineFingerprints(r *model.ScanResult) []string {
 	set := map[string]bool{}
+	windows := baselineHostOS(r) == "windows"
 	for _, a := range r.Accounts {
+		if windows && a.SID != "" {
+			set["ACCT|"+shared.BaselineField.Replace(strings.ToLower(a.Username))+"|"+shared.BaselineField.Replace(strings.ToUpper(a.SID))] = true
+			continue
+		}
 		set["ACCT|"+a.Username+"|"+strconv.Itoa(a.UID)+"|"+a.Shell] = true
 	}
 	for _, name := range r.KernelModules {
 		if name != "" {
-			set["KMOD|"+shared.BaselineField.Replace(name)] = true
+			if windows {
+				set["PERSIST|Windows 内核模块|"+shared.BaselineField.Replace(strings.ToLower(name))+"|"] = true
+			} else {
+				set["KMOD|"+shared.BaselineField.Replace(name)] = true
+			}
 		}
 	}
 	for _, fp := range r.EbpfInventory {
-		if fp != "" {
+		if fp != "" && !windows {
 			set[fp] = true
 		}
 	}
@@ -41,7 +50,14 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 		if p.Category == cloud.PartIMDS && p.Location != "" {
 			prefix += "endpoint=" + shared.BaselineField.Replace(p.Location) + "|"
 		}
-		set[stableBaselineFingerprint(prefix+p.Name+"|"+p.Command)] = true
+		if windows {
+			if p.Location != "" && p.Category != cloud.PartIMDS {
+				prefix += "location=" + shared.BaselineField.Replace(p.Location) + "|"
+			}
+			set[stableBaselineFingerprint(prefix+shared.BaselineField.Replace(p.Name)+"|"+shared.BaselineField.Replace(p.Command))] = true
+		} else {
+			set[stableBaselineFingerprint(prefix+p.Name+"|"+p.Command)] = true
+		}
 	}
 	for _, c := range r.Connections {
 		if strings.Contains(strings.ToUpper(c.Status), "LISTEN") {

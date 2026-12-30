@@ -14,21 +14,22 @@ import (
 // collectWMIPersistence 检测 WMI 事件订阅持久化（无文件持久化，MITRE T1546.003）：
 // __EventFilter（触发条件）+ CommandLineEventConsumer/ActiveScriptEventConsumer（执行体）+ 绑定。
 func collectWMIPersistence() []model.PersistenceItem {
-	body := `$ErrorActionPreference='SilentlyContinue'
+	scope := shared.SourceFor(model.DimPersistence, "WMI 持久化")
+	const source = `root\subscription`
+	body := `$ErrorActionPreference='Stop'
 $out=New-Object System.Collections.ArrayList
 foreach($f in Get-WmiObject -Namespace root\subscription -Class __EventFilter){ [void]$out.Add(@{kind='__EventFilter'; name=[string]$f.Name; detail=[string]$f.Query}) }
 foreach($c in Get-WmiObject -Namespace root\subscription -Class CommandLineEventConsumer){ [void]$out.Add(@{kind='CommandLineEventConsumer'; name=[string]$c.Name; detail=[string]$c.CommandLineTemplate}) }
 foreach($c in Get-WmiObject -Namespace root\subscription -Class ActiveScriptEventConsumer){ [void]$out.Add(@{kind='ActiveScriptEventConsumer'; name=[string]$c.Name; detail=(([string]$c.ScriptFileName)+' '+([string]$c.ScriptText))}) }
 foreach($b in Get-WmiObject -Namespace root\subscription -Class __FilterToConsumerBinding){ [void]$out.Add(@{kind='__FilterToConsumerBinding'; name=(([string]$b.Filter)+' -> '+([string]$b.Consumer)); detail=''}) }
-$json=$out | ConvertTo-Json -Compress -Depth 4`
+$json=ConvertTo-Json -InputObject ($out.ToArray()) -Compress -Depth 4`
 	data := shared.PSRunJSON(body, 60*time.Second)
-	if len(data) == 0 {
-		return nil
-	}
 	var rows []winWMIPersistRow
-	if json.Unmarshal(shared.JSONArrayBytes(data), &rows) != nil {
+	if json.Unmarshal(data, &rows) != nil || rows == nil {
+		scope.Unavailable(source, "未取得有效的 WMI 订阅清单")
 		return nil
 	}
+	scope.Read(source, len(rows), "")
 	return scoreWinWMIPersistence(rows)
 }
 
@@ -63,21 +64,22 @@ func scoreWinWMIPersistence(rows []winWMIPersistRow) []model.PersistenceItem {
 // collectDrivers 枚举运行中的内核驱动，仅上报可疑者：已知易受攻击驱动(BYOVD) 或 位于非标准路径。
 // 不按"未签名"判定——多数合法驱动走目录签名(catalog)，Get-AuthenticodeSignature 会误判。
 func collectDrivers() []model.PersistenceItem {
-	body := `$ErrorActionPreference='SilentlyContinue'
+	scope := shared.SourceFor(model.DimPersistence, "内核驱动")
+	const source = "Win32_SystemDriver"
+	body := `$ErrorActionPreference='Stop'
 $out=New-Object System.Collections.ArrayList
 foreach($d in Get-CimInstance Win32_SystemDriver){ if($d.State -ne 'Running'){continue}; $p=[string]$d.PathName; if(-not $p){continue}; $p=$p.Trim('"'); $p=$p -replace '^\\\?\?\\',''; [void]$out.Add(@{name=[string]$d.Name; path=$p}) }
-$json=$out | ConvertTo-Json -Compress -Depth 3`
+$json=ConvertTo-Json -InputObject ($out.ToArray()) -Compress -Depth 3`
 	data := shared.PSRunJSON(body, 60*time.Second)
-	if len(data) == 0 {
-		return nil
-	}
 	var rows []struct {
 		Name string `json:"name"`
 		Path string `json:"path"`
 	}
-	if json.Unmarshal(shared.JSONArrayBytes(data), &rows) != nil {
+	if json.Unmarshal(data, &rows) != nil || rows == nil {
+		scope.Unavailable(source, "未取得有效的运行中驱动清单")
 		return nil
 	}
+	scope.Read(source, len(rows), "")
 	var out []model.PersistenceItem
 	for _, r := range rows {
 		if r.Path == "" {

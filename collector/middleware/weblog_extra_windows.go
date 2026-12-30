@@ -87,10 +87,11 @@ var winAbsErrLogPatterns = []string{
 // 错误日志与中间件日志——Webshell 报错、反序列化异常栈、内存马注入痕迹在那里才看得到。
 func CollectWebServerLogs(days int) []model.EventLogItem {
 	scope := shared.SourceFor(model.DimLogAudit, PartServerLog)
-	return collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), model.SourceScope{}),
+	out := collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), model.SourceScope{}),
 		expandLogGlobs(shared.DedupPaths(winHTTPErrorLogPatterns(), winAbsErrLogPatterns, perDrivePatterns(winErrLogPatterns))),
 		expandLogGlobs(perDrivePatterns(winMiddlewareLogPatterns)),
 		scope)
+	return append(out, scanJavaMiddlewareLogs(days, scope)...)
 }
 
 func winHTTPErrorLogPatterns() []string {

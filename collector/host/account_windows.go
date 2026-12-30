@@ -31,7 +31,7 @@ type winAccts struct {
 func CollectAccounts() []model.AccountItem {
 	src := shared.SourceFor(model.DimAccounts, "账号")
 	body := `$ErrorActionPreference='SilentlyContinue'
-$admins=@(Get-LocalGroupMember -Group 'Administrators' | ForEach-Object { ($_.Name -split '\\')[-1] })
+$admins=@(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | ForEach-Object { ($_.Name -split '\\')[-1] })
 $users=Get-LocalUser -ErrorAction Stop | ForEach-Object { [pscustomobject]@{ name=$_.Name; enabled=[bool]$_.Enabled; sid=$_.SID.Value; pwReq=[bool]$_.PasswordRequired; desc=$_.Description } }
 $json=ConvertTo-Json -InputObject @{ users=@($users); admins=@($admins) } -Compress -Depth 4`
 
@@ -53,6 +53,7 @@ $json=ConvertTo-Json -InputObject @{ users=@($users); admins=@($admins) } -Compr
 		isAdmin := adminSet[strings.ToLower(u.Name)]
 		a := model.AccountItem{
 			Username: u.Name,
+			SID:      u.SID,
 			UID:      rid,
 			Shell:    "—",
 			HomeDir:  u.Desc,

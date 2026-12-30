@@ -56,11 +56,15 @@ func (b BaselineSnapshot) WasMissingDependency(source model.SourceStatus) bool {
 	return b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}]
 }
 
-func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
-	hostOS := r.Host.OS
-	if hostOS == "" {
-		hostOS = runtime.GOOS
+func baselineHostOS(r *model.ScanResult) string {
+	if hostOS := strings.ToLower(strings.TrimSpace(r.Host.OS)); hostOS != "" {
+		return hostOS
 	}
+	return runtime.GOOS
+}
+
+func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
+	hostOS := baselineHostOS(r)
 	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux", enabledProbes: slices.Clone(r.EnabledProbes)}
 	b.missingDeps = make(map[[3]string]bool)
 	for _, source := range r.Sources {

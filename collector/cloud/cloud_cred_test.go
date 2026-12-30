@@ -38,6 +38,7 @@ func TestCloudCredentialFiles(t *testing.T) {
 	rels := []string{".tccli/default.credential", ".tccli/work.credential", ".huaweicloud/credentials",
 		".huaweicloud/config.json", ".hcloud/config.json", ".azure/msal_token_cache.json",
 		".azure/msal_token_cache.bin", ".azure/azureProfile.json", ".azure/service_principal_entries.json"}
+	rels = append(rels, gcloudConfigDir()+"/application_default_credentials.json", gcloudConfigDir()+"/credentials.db", gcloudConfigDir()+"/access_tokens.db")
 	for _, rel := range rels {
 		p := filepath.Join(home, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -116,7 +117,10 @@ func TestCloudIMDS(t *testing.T) {
 	shared.WithSourceTracker(st, func() {
 		client := server.Client()
 		client.Timeout = 500 * time.Millisecond
-		items := probeCloudIMDS(client, []string{server.URL + "/open", server.URL + "/unauthorized", server.URL + "/forbidden", server.URL + "/unknown", closed.URL, server.URL + "/slow"})
+		items := probeCloudIMDS(client, []cloudIMDSProbe{
+			{endpoint: server.URL + "/open"}, {endpoint: server.URL + "/unauthorized"}, {endpoint: server.URL + "/forbidden"},
+			{endpoint: server.URL + "/unknown"}, {endpoint: closed.URL}, {endpoint: server.URL + "/slow"},
+		})
 		if len(items) != 1 || items[0].Location != server.URL+"/open" {
 			t.Fatalf("unexpected IMDS findings: %v", items)
 		}
@@ -127,7 +131,7 @@ func TestCloudIMDS(t *testing.T) {
 	for _, s := range st.List() {
 		want := model.SourceRead
 		switch s.Source {
-		case closed.URL:
+		case closed.URL, server.URL + "/unknown":
 			want = model.SourceMissingDep
 		case server.URL + "/slow":
 			want = model.SourceHitLimit
@@ -140,6 +144,52 @@ func TestCloudIMDS(t *testing.T) {
 		t.Fatalf("unexpected status count: %d", len(st.List()))
 	}
 }
+
+func TestCloudIMDSAzureAndGCP(t *testing.T) {
+	for _, tc := range []struct {
+		name, endpoint, header string
+		rejected               int
+	}{
+		{"azure", azureIMDS, "Metadata: true", http.StatusBadRequest},
+		{"gcp", gcpIMDS, "Metadata-Flavor: Google", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, status := range []int{tc.rejected, http.StatusOK, http.StatusNotFound} {
+				st := model.NewSourceTracker()
+				client := &http.Client{Transport: cloudIMDSTestTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.String() != tc.endpoint || req.Method != http.MethodGet ||
+						req.Header.Get("Metadata") != "" || req.Header.Get("Metadata-Flavor") != "" {
+						t.Errorf("unexpected request: %v", req)
+					}
+					return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+				})}
+				var findings []model.PersistenceItem
+				shared.WithSourceTracker(st, func() {
+					findings = probeCloudIMDS(client, []cloudIMDSProbe{{endpoint: tc.endpoint, requiredHeader: tc.header, rejected: tc.rejected}})
+				})
+				wantState := model.SourceRead
+				if status == http.StatusNotFound {
+					wantState = model.SourceMissingDep
+				}
+				if states := st.List(); len(states) != 1 || states[0].Source != tc.endpoint || states[0].Status != wantState {
+					t.Errorf("HTTP %d: unexpected source states: %+v", status, states)
+				}
+				if status == http.StatusOK {
+					if len(findings) != 1 || findings[0].RiskLevel != model.RiskHigh ||
+						!strings.Contains(strings.Join(findings[0].RiskReasons, " "), tc.header) {
+						t.Errorf("unexpected exposed endpoint findings: %+v", findings)
+					}
+				} else if len(findings) != 0 {
+					t.Errorf("HTTP %d: unexpected findings: %+v", status, findings)
+				}
+			}
+		})
+	}
+}
+
+type cloudIMDSTestTransport func(*http.Request) (*http.Response, error)
+
+func (f cloudIMDSTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestCloudIMDSOffByDefault(t *testing.T) {
 	st := model.NewSourceTracker()

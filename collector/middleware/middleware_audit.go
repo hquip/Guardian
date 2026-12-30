@@ -22,7 +22,8 @@ const PartAudit = "中间件配置与模块审计"
 func CollectMiddlewareAudit() []model.PersistenceItem {
 	scope := shared.SourceFor(model.DimPersistence, PartAudit)
 	d := discoverMiddleware(defaultMiddlewareConfigs(), scope)
-	return auditMiddlewareWithIntegrity(d, scope, shared.NewPackageVerifier())
+	return append(auditMiddlewareWithIntegrity(d, scope, shared.NewPackageVerifier()),
+		auditJavaMiddleware(discoverJavaMiddleware(scope), scope, time.Now())...)
 }
 
 func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) {
@@ -66,10 +67,10 @@ func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) 
 }
 
 func (r *middlewareReader) readTomcatWebXML(web middlewareConfig, app bool) {
-	r.readConfig(web.path, func(data []byte) error { return r.parseTomcatWebXML(web, data, app) })
+	r.readConfig(web.path, func(data []byte) error { return r.parseWebXML(web, data, app) })
 }
 
-func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
+func (r *middlewareReader) readMiddlewareWAR(c middlewareConfig, path string) {
 	const descriptor = "WEB-INF/web.xml"
 	web := middlewareConfig{c.kind, path + "!/" + descriptor, c.base}
 	key := webLogPathKey(path) + "!/" + descriptor
@@ -83,11 +84,11 @@ func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
 	r.seen[key] = true
 	info, err := os.Stat(path)
 	if err != nil {
-		r.scope.RecordFileErr(web.path, err, "无法读取 Tomcat WAR")
+		recordJavaMiddlewareError(r.scope, web.path, err, "无法读取中间件 WAR")
 		return
 	}
-	if !info.Mode().IsRegular() {
-		r.scope.HitLimit(web.path, 0, "WAR 不是常规文件")
+	if !info.Mode().IsRegular() || c.kind != "tomcat" && info.Size() > 128<<20 {
+		r.scope.HitLimit(web.path, 0, "WAR 不是常规文件或超过检查上限")
 		return
 	}
 	war, err := zip.OpenReader(path)
@@ -95,7 +96,7 @@ func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
 		if err == zip.ErrFormat {
 			r.scope.HitLimit(web.path, 0, "WAR 格式无效")
 		} else {
-			r.scope.RecordFileErr(web.path, err, "无法打开 Tomcat WAR")
+			recordJavaMiddlewareError(r.scope, web.path, err, "无法打开中间件 WAR")
 		}
 		return
 	}
@@ -115,7 +116,7 @@ func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
 		}
 		data, err := io.ReadAll(io.LimitReader(rc, middlewareConfigSize+1))
 		rc.Close()
-		if err != nil || len(data) > middlewareConfigSize || r.parseTomcatWebXML(web, data, true) != nil {
+		if err != nil || len(data) > middlewareConfigSize || r.parseWebXML(web, data, true) != nil {
 			r.scope.HitLimit(web.path, 0, "WAR 内的配置未完整读取或解析")
 			return
 		}
@@ -125,7 +126,7 @@ func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
 	r.scope.NotFound(web.path, "WAR 不含应用部署描述符")
 }
 
-func (r *middlewareReader) parseTomcatWebXML(web middlewareConfig, data []byte, app bool) error {
+func (r *middlewareReader) parseWebXML(web middlewareConfig, data []byte, app bool) error {
 	var config struct {
 		XMLName xml.Name `xml:"web-app"`
 		Filters []struct {
@@ -395,6 +396,10 @@ func auditMiddlewareWithPHPPaths(d middlewareDiscovery, src model.SourceScope, v
 				} else if !standardTomcatClass(value, true) {
 					score, reason = 55, "全局 web.xml 注册非标准 Web 组件，需核实来源"
 				}
+			}
+		case javaWildFly, javaWebLogic, javaWebSphere:
+			if strings.HasPrefix(x.name, "WEB-INF ") {
+				score, reason = 65, "应用 WEB-INF/web.xml 注册可疑 Web 组件，需核实来源"
 			}
 		}
 		add(x, x.value, value, score, reason)

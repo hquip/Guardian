@@ -67,6 +67,7 @@ type PersistenceItem struct {
 // 影子/克隆账号、空口令、隐藏字符用户名、系统账号可登录、sudo 提权、SSH 免密公钥等。
 type AccountItem struct {
 	Username     string    `json:"username"`
+	SID          string    `json:"sid,omitempty"`
 	UID          int       `json:"uid"`
 	GID          int       `json:"gid"`
 	Shell        string    `json:"shell"`

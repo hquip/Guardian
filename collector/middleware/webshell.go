@@ -59,23 +59,71 @@ const (
 
 // CollectWebshell 扫描 Web 目录中命中危险特征或近期修改的脚本文件，作为高危持久化项上报（可隔离）。
 func CollectWebshell() []model.PersistenceItem {
-	return collectWebshell(WebRoots, webshellMaxFiles, shared.SourceFor(model.DimPersistence, "Webshell 扫描"))
+	scope := shared.SourceFor(model.DimPersistence, "Webshell 扫描")
+	return collectWebshell(discoverWebshellRoots(WebRoots, defaultMiddlewareConfigs(), discoverJavaMiddleware(scope), scope), webshellMaxFiles, scope)
+}
+
+func discoverWebshellRoots(defaults []string, configs []middlewareConfig, javaRoots []javaMiddlewareRoot, scope model.SourceScope) []string {
+	roots := append([]string(nil), defaults...)
+	for _, root := range discoverMiddleware(configs, scope).roots {
+		roots = append(roots, root.directory)
+	}
+	for _, root := range javaRoots {
+		switch root.kind {
+		case javaWildFly:
+			roots = append(roots, filepath.Join(root.dir, "deployments"))
+		case javaWebLogic:
+			roots = append(roots, filepath.Join(root.dir, "autodeploy"), filepath.Join(root.dir, "upload"))
+			javaMiddlewareSubdirs(scope, filepath.Join(root.dir, "servers"), func(server string) {
+				roots = append(roots, filepath.Join(server, "upload"))
+			})
+		case javaWebSphere:
+			roots = append(roots, filepath.Join(root.dir, "installedApps"))
+		}
+	}
+	return roots
 }
 
 func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []model.PersistenceItem {
 	var out []model.PersistenceItem
 	seen := map[string]bool{}
+	seenRoots := map[string]bool{}
 	cutoff := time.Now().AddDate(0, 0, -webshellRecentDays)
 	allRootsMissing := true
 
 	for _, root := range roots {
-		fi, err := os.Lstat(root)
+		if shared.ScanAborted() {
+			allRootsMissing = false
+			break
+		}
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			root = real
+		}
+		if abs, err := filepath.Abs(root); err == nil {
+			root = abs
+		}
+		key := shared.PathKey(root)
+		if seenRoots[key] {
+			continue
+		}
+		seenRoots[key] = true
+		fi, err := os.Stat(root)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				allRootsMissing = false
 			}
 			if !src.RecordFileErr(root, err, "") {
 				src.NoPermission(root, "无法读取目录: "+err.Error())
+			}
+			continue
+		}
+		if fi.Mode().IsRegular() && strings.EqualFold(filepath.Ext(root), ".war") {
+			allRootsMissing = false
+			if !seen[key] {
+				seen[key] = true
+				if item, ok := scanWebshellArchive(root, fi.ModTime(), cutoff, src); ok {
+					out = append(out, item)
+				}
 			}
 			continue
 		}
@@ -96,6 +144,9 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 			}
 		}
 		walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if shared.ScanAborted() {
+				return fs.SkipAll
+			}
 			if err != nil {
 				rootFailed = rootFailed || path == root
 				recordPathErr(path, "无法遍历: ", err)
@@ -113,10 +164,11 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 			if !entry.Type().IsRegular() || !isArchive && !webshellExt[ext] {
 				return nil
 			}
-			if seen[path] {
+			key := shared.PathKey(path)
+			if seen[key] {
 				return nil
 			}
-			seen[path] = true
+			seen[key] = true
 			info, err := entry.Info()
 			if err != nil {
 				recordPathErr(path, "无法读取文件属性: ", err)
@@ -162,6 +214,8 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 			return nil
 		})
 		switch {
+		case shared.ScanAborted():
+			src.HitLimit(root, count, "站点扫描已中止")
 		case count >= maxFiles:
 			detail := fmt.Sprintf("站点文件数已达上限 %d", maxFiles)
 			if readFailures > 0 {
@@ -179,7 +233,7 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 		}
 	}
 	if allRootsMissing {
-		src.NotFound("常见 Web 根目录", "固定候选 Web 目录在本机均不存在")
+		src.NotFound("常见 Web 根目录", "未发现可扫描的 Web 目录")
 	}
 	return out
 }

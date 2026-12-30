@@ -2,10 +2,49 @@ package scan
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"guardian/model"
 )
+
+func TestWindowsBaselineFingerprints(t *testing.T) {
+	r := model.ScanResult{
+		Host:     model.HostInfo{OS: "Windows"},
+		Accounts: []model.AccountItem{{Username: "Operator", SID: "s-1-5-21-1001"}},
+		Persistence: []model.PersistenceItem{
+			{Category: "服务", Name: "svc", Command: "svc.exe"},
+			{Category: "注册表自启", Name: "run", Location: "HKCU", Command: "run.exe"},
+			{Category: "注册表自启", Name: "run", Location: "HKLM", Command: "run.exe"},
+			{Category: "WMI 持久化", Name: "consumer", Command: "script\r\nsecond line"},
+		},
+		Connections:   []model.Connection{{LocalPort: 445, Status: "listen"}, {LocalPort: 5000, Status: "ESTABLISHED"}},
+		KernelModules: []string{"DEMO.SYS"},
+		EbpfInventory: []string{"EBPF|xdp|stray|a1", "EBPF_PIN|/sys/fs/bpf/stray"},
+		Coverage:      baselinePersistenceCoverage(),
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Source: "Get-LocalUser", Status: model.SourceRead},
+			{Dimension: model.DimNetwork, Source: "网络连接表", Status: model.SourceRead},
+		},
+	}
+	want := []string{"ACCT|operator|S-1-5-21-1001", "LISTEN|445",
+		"PERSIST|WMI 持久化|consumer|script%0D%0Asecond line", "PERSIST|Windows 内核模块|demo.sys|",
+		"PERSIST|服务|svc|svc.exe", "PERSIST|注册表自启|location=HKCU|run|run.exe", "PERSIST|注册表自启|location=HKLM|run|run.exe"}
+	slices.Sort(want)
+	base := CaptureBaseline(&r)
+	if !slices.Equal(base.Fingerprints, want) {
+		t.Fatalf("fingerprints = %q, want %q", base.Fingerprints, want)
+	}
+	saved := ParseBaseline(strings.Join(base.Lines(), "\r\n"))
+	if got := CompareBaselines(saved, base); len(got.Uncompared)+len(got.Added)+len(got.Removed) != 0 {
+		t.Fatalf("unchanged Windows baseline: %+v", got)
+	}
+	r.Accounts[0].SID = "S-1-5-21-2001"
+	if got := CompareBaselines(saved, CaptureBaseline(&r)); !slices.Equal(got.Added, []string{"ACCT|operator|S-1-5-21-2001"}) ||
+		!slices.Equal(got.Removed, []string{"ACCT|operator|S-1-5-21-1001"}) {
+		t.Fatalf("Windows SID replacement: %+v", got)
+	}
+}
 
 func TestBaselineFingerprintsExcludeProcessCapabilities(t *testing.T) {
 	scan := model.ScanResult{

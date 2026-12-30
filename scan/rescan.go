@@ -48,6 +48,7 @@ type rescanFuncs struct {
 	fileTimeline func(days int) []model.FileTimelineItem
 	eventLogs    func(days int) []model.EventLogItem
 	webSrvLogs   func(days int) []model.EventLogItem
+	dnsTunnel    func(days int) []model.EventLogItem
 	browserHist  func() []model.EventLogItem
 	webAccessLog func(days int) []model.WebLogItem
 }
@@ -65,6 +66,7 @@ var rescanSrc = rescanFuncs{
 	},
 	eventLogs:    forensics.CollectEventLogs,
 	webSrvLogs:   middleware.CollectWebServerLogs,
+	dnsTunnel:    host.CollectDNSTunnelLogs,
 	browserHist:  forensics.CollectBrowserHistory,
 	webAccessLog: middleware.CollectWebAccessLog,
 }
@@ -102,6 +104,8 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			func() []model.EventLogItem { return src.eventLogs(days) })
 		el = append(el, runPart(tr, model.DimLogAudit, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return src.webSrvLogs(days) })...)
+		el = append(el, runPart(tr, model.DimLogAudit, host.PartDNSTunnel, 1,
+			func() []model.EventLogItem { return src.dnsTunnel(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, partBrowserHist, 1, src.browserHist)...)
 		if opt.CloudAuditPath != "" {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,

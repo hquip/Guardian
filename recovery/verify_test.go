@@ -330,7 +330,77 @@ func TestLinuxRecoveryPlanBaselineVerification(t *testing.T) {
 		}
 	}
 	options.OS = "windows"
-	if got := BuildPlan(model.ScanResult{}, options); got.BaselinePath != "" {
-		t.Fatal(got.BaselinePath)
+	plan = BuildPlan(model.ScanResult{}, options)
+	if plan.BaselinePath != options.BaselinePath || !slices.ContainsFunc(plan.Actions, func(a PlannedAction) bool {
+		return a.Stage == "verify" && strings.HasPrefix(a.Command, "& ") && strings.HasSuffix(a.Command, " -recover-baseline "+psQuote(options.BaselinePath))
+	}) {
+		t.Fatal(plan)
 	}
+	script, _, err = GenerateScript(plan)
+	if err != nil || !strings.Contains(string(script), `if ($Verify)`) ||
+		!strings.Contains(string(script), "-recover-baseline "+psQuote(options.BaselinePath)) ||
+		!strings.Contains(string(script), "exit $LASTEXITCODE") {
+		t.Fatalf("Windows baseline verification script: %s, %v", script, err)
+	}
+}
+
+func TestVerifyWindowsBaseline(t *testing.T) {
+	scan := model.ScanResult{
+		Host:        model.HostInfo{OS: "windows"},
+		Accounts:    []model.AccountItem{{Username: "Operator", SID: "S-1-5-21-1001"}},
+		Persistence: []model.PersistenceItem{{Category: "驱动", Name: "ExampleDriver", Command: `C:\Drivers\example.sys`}},
+		Connections: []model.Connection{{LocalPort: 443, Status: "LISTEN"}},
+		Coverage:    []model.CoverageItem{{Dimension: model.DimPersistence, Status: model.CoverageDone}},
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Source: "Get-LocalUser", Status: model.SourceRead},
+			{Dimension: model.DimNetwork, Source: "网络连接表", Status: model.SourceRead},
+			{Dimension: model.DimPersistence, Source: `root\subscription`, Status: model.SourceRead},
+		},
+	}
+	path := filepath.Join(t.TempDir(), "windows-baseline.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&scan).Lines(), "\r\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("unchanged", func(t *testing.T) {
+		if got := VerifyBaseline(clean, scan); !got.Passed || len(got.Uncompared) != 0 {
+			t.Fatalf("clean Windows baseline: %+v", got)
+		}
+	})
+	t.Run("drift", func(t *testing.T) {
+		cur := scan
+		cur.Accounts = append(slices.Clone(scan.Accounts), model.AccountItem{Username: "new", SID: "S-1-5-21-1002"})
+		cur.Persistence = append(slices.Clone(scan.Persistence), model.PersistenceItem{Category: "计划任务", Name: "new"})
+		cur.Connections = append(slices.Clone(scan.Connections), model.Connection{LocalPort: 3389, Status: "LISTEN"})
+		got := VerifyBaseline(clean, cur)
+		if got.Passed || got.AddedCount != 3 || len(got.Added.Accounts) != 1 || len(got.Added.Persistence) != 1 ||
+			len(got.Added.ListeningPorts) != 1 || len(got.Uncompared) != 0 {
+			t.Fatalf("Windows drift: %+v", got)
+		}
+	})
+	t.Run("remaining high", func(t *testing.T) {
+		cur := scan
+		cur.Accounts = slices.Clone(scan.Accounts)
+		cur.Accounts[0].RiskLevel = model.RiskHigh
+		if got := VerifyBaseline(clean, cur); got.Passed || len(got.RemainingHighRisk) != 1 || got.AddedCount != 0 {
+			t.Fatalf("Windows High risk: %+v", got)
+		}
+	})
+	t.Run("incomplete", func(t *testing.T) {
+		for i := range scan.Sources {
+			cur := scan
+			cur.Sources = slices.Clone(scan.Sources)
+			cur.Sources[i].Status = model.SourceNoPermission
+			if got := VerifyBaseline(clean, cur); got.Passed || len(got.IncompleteSources) != 1 ||
+				len(got.Uncompared) != 1 || got.AddedCount+got.RemovedCount != 0 {
+				t.Fatalf("Windows unread %s: %+v", cur.Sources[i].Source, got)
+			}
+			if got := VerifyBaseline(scanpkg.CaptureBaseline(&cur), scan); got.Passed || len(got.Uncompared) != 1 {
+				t.Fatalf("Windows baseline unread %s: %+v", cur.Sources[i].Source, got)
+			}
+		}
+	})
 }

@@ -46,6 +46,7 @@ type runKeyLoc struct {
 }
 
 func collectRunKeys() []model.PersistenceItem {
+	scope := shared.SourceFor(model.DimPersistence, "注册表自启")
 	locs := []runKeyLoc{
 		{registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Run`, `HKLM\...\Run`},
 		{registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce`, `HKLM\...\RunOnce`},
@@ -57,17 +58,35 @@ func collectRunKeys() []model.PersistenceItem {
 	for _, loc := range locs {
 		k, err := registry.OpenKey(loc.root, loc.path, registry.QUERY_VALUE)
 		if err != nil {
+			if !scope.RecordFileErr(loc.label, err, "") {
+				scope.Unavailable(loc.label, err.Error())
+			}
 			continue
 		}
-		names, _ := k.ReadValueNames(-1)
+		names, err := k.ReadValueNames(-1)
+		if err != nil {
+			k.Close()
+			if !scope.RecordFileErr(loc.label, err, "") {
+				scope.Unavailable(loc.label, err.Error())
+			}
+			continue
+		}
+		complete := true
 		for _, name := range names {
 			val, _, err := k.GetStringValue(name)
 			if err != nil {
+				if err != registry.ErrUnexpectedType {
+					complete = false
+					scope.Unavailable(loc.label+" / "+name, err.Error())
+				}
 				continue
 			}
 			out = append(out, shared.NewPersistItem("注册表自启", name, val, loc.label, ""))
 		}
 		k.Close()
+		if complete {
+			scope.Read(loc.label, len(names), "")
+		}
 	}
 	return out
 }

@@ -76,13 +76,13 @@ func main() {
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
 	runtimeAttach := flag.Bool("runtime-attach", false, "开启 Node.js / Python 运行时深度检测（可能暂停服务或在目标中执行检查代码，仅在授权排查时启用）")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
-	cloudIMDS := flag.Bool("cloud-imds", false, "开启云元数据 IMDSv1 检查(向 169.254.169.254 与 100.100.100.200 发无令牌请求)")
+	cloudIMDS := flag.Bool("cloud-imds", false, "检查云元数据端点是否拒绝缺少令牌或必需请求头的请求（向 169.254.169.254 与 100.100.100.200 发请求）")
 	k8sAPI := flag.Bool("k8s-api", false, "开启 Kubernetes API 检查(Linux：按当前 kubeconfig 运行 kubectl get，集群可能在远程)")
 	evidence := flag.String("evidence", "", "采集取证证据包（Linux: .tar.gz；Windows: .zip；传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
 	tlCSV := flag.String("timeline-csv", "", "把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）")
 	recoverOut := flag.String("recover", "", "生成 AI 快速恢复与溯源报告 HTML（基于扫描结果给出隔离、恢复、根因和验证步骤）")
 	recoverDir := flag.String("recover-dir", "", "生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量主机运行表")
-	recoverBaseline := flag.String("recover-baseline", "", "用干净基线文件复核 Linux 恢复后的主机；与 -recover-dir 一起使用时写入恢复计划")
+	recoverBaseline := flag.String("recover-baseline", "", "用干净基线文件复核 Linux/Windows 恢复后的主机；与 -recover-dir 一起使用时写入恢复计划")
 	recoverExec := flag.String("recover-exec", "", "执行恢复阶段（当前支持 contain；需 -recover-confirm "+recovery.ConfirmToken+"）")
 	recoverConfirm := flag.String("recover-confirm", "", "恢复执行确认令牌；防止误操作")
 	recoverProvider := flag.String("recover-provider", "auto", "备份/快照提供方：auto|wbadmin|vss|restic|borg|rsync|timeshift|snapper|veeam|vmware|hyperv|proxmox|cloud")
@@ -275,8 +275,8 @@ func main() {
 		}, *recoverConfirm)
 		return
 	case *recoverBaseline != "":
-		if runtime.GOOS != "linux" || strings.TrimSpace(*skip) != "" {
-			fmt.Fprintln(os.Stderr, "恢复基线复核需要在 Linux 恢复目标上完整扫描，不支持 -skip")
+		if (runtime.GOOS != "linux" && runtime.GOOS != "windows") || strings.TrimSpace(*skip) != "" {
+			fmt.Fprintln(os.Stderr, "恢复基线复核需要在 Linux 或 Windows 恢复目标上完整扫描，不支持 -skip")
 			os.Exit(1)
 		}
 		baseline, err := recovery.LoadBaseline(*recoverBaseline)
