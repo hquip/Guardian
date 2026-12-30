@@ -38,9 +38,8 @@ final class GuardianMemShellAgentTest {
 
     public static void main(String[] args) throws Exception {
         byte[] transformer = bytes(Transformer.class);
-        Class<?> memory = new ClassLoader(Transformer.class.getClassLoader()) {
-            Class<?> define() { return defineClass(Transformer.class.getName(), transformer, 0, transformer.length); }
-        }.define();
+        Class<?> memory = memoryTransformer(transformer);
+        checkCallOwners(memory, memoryTransformer(transformer));
         byte[] captured = bytes(Observed.class);
         byte[][] observed = {captured};
         Class<?>[] loaded = {Transformer.class, memory, Baseline.class};
@@ -94,6 +93,30 @@ final class GuardianMemShellAgentTest {
         proxy = inspect.invoke(null, inst, Proxy$$SpringCGLIB$$0.class, loaded, attribution, null);
         if (!((String) detail.invoke(proxy)).contains("javax.naming.InitialContext.lookup")) {
             throw new AssertionError("dangerous generated override missed");
+        }
+    }
+
+    private static Class<?> memoryTransformer(byte[] transformer) {
+        return new ClassLoader(Transformer.class.getClassLoader()) {
+            Class<?> define() { return defineClass(Transformer.class.getName(), transformer, 0, transformer.length); }
+        }.define();
+    }
+
+    private static void checkCallOwners(Class<?> target, Class<?> sibling) throws Exception {
+        Method resolve = GuardianMemShellAgent.class.getDeclaredMethod(
+                "resolveCallOwner", String.class, ClassLoader.class, Class[].class);
+        resolve.setAccessible(true);
+        ClassLoader child = new ClassLoader(target.getClassLoader()) {};
+        Class<?>[] duplicates = {sibling, Transformer.class, target};
+        Class<?>[] siblings = {sibling, target};
+        String name = target.getName();
+        if (resolve.invoke(null, name, child, duplicates) != target
+                || resolve.invoke(null, name, sibling.getClassLoader(), duplicates) != sibling
+                || resolve.invoke(null, name, Transformer.class.getClassLoader(), siblings) != null
+                || resolve.invoke(null, name, Transformer.class.getClassLoader(), new Class<?>[]{target}) != target
+                || resolve.invoke(null, name, child, new Class<?>[]{String.class}) != null
+                || resolve.invoke(null, String.class.getName(), child, new Class<?>[]{String.class}) != String.class) {
+            throw new AssertionError("wrong call owner for class loader ancestry");
         }
     }
 

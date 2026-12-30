@@ -18,10 +18,12 @@ import java.nio.file.StandardOpenOption;
 import java.security.CodeSource;
 import java.security.MessageDigest;
 import java.security.ProtectionDomain;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
@@ -219,12 +221,7 @@ public class GuardianMemShellAgent {
         for (String target : live.addedCalls(disk, methods)) {
             int separator = target.lastIndexOf('.');
             String owner = target.substring(0, separator).replace('/', '.');
-            Class<?> resolved = null;
-            for (Class<?> type : loaded) {
-                if (!owner.equals(type.getName())) continue;
-                if (resolved == null || type.getClassLoader() == c.getClassLoader()) resolved = type;
-                if (type.getClassLoader() == c.getClassLoader()) break;
-            }
+            Class<?> resolved = resolveCallOwner(owner, c.getClassLoader(), loaded);
             targets.add(owner + target.substring(separator)
                     + (resolved != null && location(resolved) == null ? " [无 CodeSource]" : ""));
         }
@@ -233,6 +230,20 @@ public class GuardianMemShellAgent {
         return new BytecodeFinding(changed.isEmpty() ? "" : "相对磁盘方法体发生变化: " + changed,
                 live.calls.isEmpty() ? "" : (disk == null ? "无基线，运行时危险调用: "
                         : "相对磁盘新增的危险调用: ") + live.calls, evidence);
+    }
+
+    private static Class<?> resolveCallOwner(String owner, ClassLoader caller, Class<?>[] loaded) {
+        List<Class<?>> matches = new ArrayList<Class<?>>();
+        for (Class<?> type : loaded) {
+            if (owner.equals(type.getName())) matches.add(type);
+        }
+        for (ClassLoader loader = caller; ; loader = loader.getParent()) {
+            for (Class<?> match : matches) {
+                if (match.getClassLoader() == loader) return match;
+            }
+            if (loader == null) break;
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
     }
 
     private static String dumpClass(Class<?> c, byte[] bytes, Path dumpDir) {
