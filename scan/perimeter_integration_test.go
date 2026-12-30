@@ -152,3 +152,41 @@ func TestPerimeterWindowsGroupAccountMultipleDomains(t *testing.T) {
 		t.Fatalf("correlation times %v, want only %s", times, r.EventLogs[0].Time)
 	}
 }
+
+func TestPerimeterAccountCandidatePriority(t *testing.T) {
+	const first = "2026-01-02T15:04:05Z"
+	const second = "2026-01-03T15:04:05Z"
+	for _, tc := range []struct {
+		name           string
+		perimeterUsers [2]string
+		hostUsers      []string
+		want           string
+	}{
+		{"bare host remains ambiguous after exact match", [2]string{`CORP\alice`, `OTHER\alice`}, []string{`CORP\alice`, "alice", `CORP\alice`}, first},
+		{"compatible domain precedes bare candidate", [2]string{"alice", `CORP\alice`}, []string{"alice@corp.local", "alice@corp.local"}, second},
+		{"exact domain precedes compatible candidate", [2]string{`CORP\alice`, "alice@corp.local"}, []string{"alice@corp.local"}, second},
+		{"bare fallback with no compatible candidate", [2]string{"alice", `OTHER\alice`}, []string{"alice@corp.local"}, first},
+		{"ambiguous compatible candidates", [2]string{"alice@corp.local", "alice@corp.example"}, []string{`CORP\alice`}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := model.ScanResult{EventLogs: []model.EventLogItem{
+				{Channel: perimeter.VPN, Time: first, Detail: "src=- dst=- user=" + strconv.Quote(tc.perimeterUsers[0])},
+				{Channel: perimeter.VPN, Time: second, Detail: "src=- dst=- user=" + strconv.Quote(tc.perimeterUsers[1])},
+			}}
+			for _, user := range tc.hostUsers {
+				r.EventLogs = append(r.EventLogs, model.EventLogItem{
+					Channel: "Security", EventID: 4732, Category: "加入本地组", Detail: "账户 " + user + " 加入本地组 Administrators（操作者 bob，4732）",
+				})
+			}
+			var times []string
+			for _, e := range CollectCorrelations(&r) {
+				if e.Category == "边界账号与主机行为关联" {
+					times = append(times, e.Time)
+				}
+			}
+			if tc.want == "" && len(times) != 0 || tc.want != "" && (len(times) != 1 || times[0] != tc.want) {
+				t.Fatalf("correlation times %v, want only %q", times, tc.want)
+			}
+		})
+	}
+}

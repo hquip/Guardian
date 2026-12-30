@@ -395,6 +395,7 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 				"边界日志与主机侧记录包含同一个外部 IP；核实两条活动是否相关")
 		}
 	}
+	seenUsers := map[[2]string]bool{}
 	matchUser := func(account, hostSource string) {
 		domain, user := perimeterAccountIdentity(account)
 		candidates := users[user]
@@ -402,7 +403,7 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 		event, found := candidates[domain]
 		if !found {
 			for candidate, item := range candidates {
-				if !perimeterDomainsMatch(domain, candidate) {
+				if candidate == "" || !perimeterDomainsMatch(domain, candidate) {
 					continue
 				}
 				if found {
@@ -412,12 +413,17 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 			}
 		}
 		if !found {
+			matchedDomain = ""
+			event, found = candidates[""]
+		}
+		if !found {
 			return
 		}
-		delete(candidates, matchedDomain)
-		if len(candidates) == 0 {
-			delete(users, user)
+		key := [2]string{user, matchedDomain}
+		if seenUsers[key] {
+			return
 		}
+		seenUsers[key] = true
 		emit(event, "边界账号与主机行为关联", fmt.Sprintf("账号 %q 同时出现在 %s 和 %s", user, event.Channel, hostSource),
 			"边界认证或审计记录与主机登录、提权或建号记录包含同名账号；核实是否为同一主体")
 	}
