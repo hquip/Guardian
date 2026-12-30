@@ -245,18 +245,26 @@ func pathTokenWithSlash(context, value string, windows, allowLeadingSlash bool) 
 	return false
 }
 
-func pathReference(context, file string, windows bool) string {
-	if pathToken(context, file, windows) {
-		return file
-	}
+func pathAbsolute(normalized string, windows bool) bool {
+	return path.IsAbs(normalized) || (windows && len(normalized) >= 3 &&
+		normalized[0] >= 'a' && normalized[0] <= 'z' && normalized[1:3] == ":/")
+}
+
+func pathReference(executable, command, file string, windows bool) string {
 	if file == "" {
 		return ""
 	}
+	if pathToken(executable, file, windows) || pathToken(command, file, windows) {
+		return file
+	}
 	normalized := pathNormalize(file, windows)
-	absolute := path.IsAbs(normalized) || (windows && len(normalized) >= 3 &&
-		normalized[0] >= 'a' && normalized[0] <= 'z' && normalized[1:3] == ":/")
+	absolute := pathAbsolute(normalized, windows)
 	base := path.Base(normalized)
-	if pathTokenWithSlash(context, base, windows, !absolute) {
+	exe := pathNormalize(executable, windows)
+	if absolute && pathAbsolute(exe, windows) && path.Base(exe) == base {
+		return ""
+	}
+	if pathTokenWithSlash(executable, base, windows, !absolute) || pathTokenWithSlash(command, base, windows, !absolute) {
 		return base
 	}
 	return ""
@@ -319,13 +327,11 @@ func directPathLink(a, b pathFinding, ips []string, windows bool) (string, strin
 		if a.Kind == "MemShell" && b.Kind == "Process" && a.pid > 0 && a.pid == b.pid {
 			return "payload-process", fmt.Sprintf("内存马与进程的 PID 相同：%d", a.pid)
 		}
-		for _, context := range []string{b.file, b.command} {
-			if name := pathReference(context, a.file, windows); name != "" {
-				if b.Kind == "ExecArtifact" {
-					return "payload-exec-artifact", "程序执行记录引用载荷：" + name
-				}
-				return "payload-process", "进程命令行或可执行文件引用载荷：" + name
+		if name := pathReference(b.file, b.command, a.file, windows); name != "" {
+			if b.Kind == "ExecArtifact" {
+				return "payload-exec-artifact", "程序执行记录引用载荷：" + name
 			}
+			return "payload-process", "进程命令行或可执行文件引用载荷：" + name
 		}
 	case (a.Kind == "Process" || a.Kind == "CmdHistory") && b.stage == pathPersistence:
 		values := []string{b.file, b.command, b.Label}

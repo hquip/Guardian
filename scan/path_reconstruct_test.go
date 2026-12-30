@@ -215,6 +215,7 @@ func TestIntrusionPathRejectsConflictingAbsolutePayloadReferences(t *testing.T) 
 		want                             bool
 	}{
 		{"linux", "/srv/agent.php", "/opt/agent.php", "/opt/agent.php", false},
+		{"linux", "/srv/agent.php", "/opt/agent.php", "agent.php", false},
 		{"linux", "/srv/agent.php", "/bin/php", "php /opt/agent.php", false},
 		{"linux", "/srv/agent.php", "/bin/php", "php /srv/agent.php", true},
 		{"linux", "/srv/agent.php", "/bin/php", "php agent.php", true},
