@@ -1300,11 +1300,11 @@ func isOutboundOnlyEvent(e model.EventLogItem) bool {
 }
 
 func isSuspiciousRemoteServiceEvent(e model.EventLogItem) bool {
-	if isCaseRisk(e.RiskLevel) {
+	if e.RiskLevel == model.RiskHigh {
 		return true
 	}
 	low := strings.ToLower(e.Detail + " " + e.Category)
-	for _, kw := range []string{"cmd.exe", "powershell", "pwsh", "admin$", "ipc$", "c$", "psexesvc", "paexec", "remcom", "%comspec%"} {
+	for _, kw := range []string{"cmd.exe", "powershell", "pwsh", "admin$", "ipc$", "c$", "psexesvc", "paexec", "remcom", "%comspec%", "rundll32", "mshta"} {
 		if strings.Contains(low, kw) {
 			return true
 		}
