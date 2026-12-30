@@ -419,12 +419,12 @@ const dashboardHTML = `<!DOCTYPE html>
     <table id="tw"><thead><tr><th>风险</th><th>来源 IP</th><th>请求数</th><th>4xx</th><th>路径数</th><th>User-Agent</th><th>代表请求</th><th>最近时间</th><th>处置</th></tr></thead><tbody>
     {{range .Res.WebLogs}}<tr>
       <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
-      <td class="mono">{{.ClientIP}}{{if .RiskReasons}}<br><span class="reasons">{{join .RiskReasons}}</span>{{end}}</td>
+      <td class="mono">{{if .ClientIP}}{{.ClientIP}}{{else}}未知{{end}}{{if .RiskReasons}}<br><span class="reasons">{{join .RiskReasons}}</span>{{end}}</td>
       <td>{{.Hits}}</td><td>{{.Bad4xx}}</td><td>{{.Paths}}</td>
       <td class="mono">{{.UserAgent}}</td>
       <td class="mono">{{.SamplePath}}</td>
       <td class="mono">{{.LastTime}}</td>
-      <td><form class="inline" method="post" action="/action/ban" onsubmit="return confirm('确认用防火墙封禁 {{.ClientIP}} ？')"><input type="hidden" name="ip" value="{{.ClientIP}}"><button class="act danger" type="submit">封禁IP</button></form></td>
+      <td>{{if .ClientIP}}<form class="inline" method="post" action="/action/ban" onsubmit="return confirm('确认用防火墙封禁 {{.ClientIP}} ？')"><input type="hidden" name="ip" value="{{.ClientIP}}"><button class="act danger" type="submit">封禁IP</button></form>{{end}}</td>
     </tr>{{end}}
     </tbody></table>
     {{if not .Res.WebLogs}}<div class="empty">✓ 未发现可疑 Web 访问（解析 apache/nginx/IIS access.log；无日志或无可疑来源时为空）</div>{{end}}

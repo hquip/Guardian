@@ -104,6 +104,21 @@ func TestDashboardAIReportFormPreservesOptionsAndAuth(t *testing.T) {
 	}
 }
 
+func TestDashboardOffersWebBanOnlyForKnownClient(t *testing.T) {
+	s := NewServer()
+	s.hasLast = true
+	s.last.WebLogs = []model.WebLogItem{{RiskLevel: model.RiskHigh}, {ClientIP: "192.0.2.7", RiskLevel: model.RiskHigh}}
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("dashboard status = %d", rr.Code)
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, `name="ip" value=""`) || !strings.Contains(body, `name="ip" value="192.0.2.7"`) {
+		t.Fatal("dashboard offered the wrong Web client ban actions")
+	}
+}
+
 func TestAuthMiddlewareRequiresToken(t *testing.T) {
 	s := NewServer()
 	s.SetAuthToken("secret")

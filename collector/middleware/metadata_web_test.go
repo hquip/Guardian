@@ -64,15 +64,22 @@ func TestCloudMetadataWebAccessLog(t *testing.T) {
 	}
 }
 
-func TestCloudMetadataWebAccessLogWithDashClient(t *testing.T) {
+func TestWebAccessLogWithoutClientChecksOnlyIndividualRequests(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "access.log")
-	line := `- - - [10/Jan/2025:00:00:00 +0000] "GET /test?url=http://169.254.169.254/ HTTP/1.1" 403 5 "-" "-"`
-	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+	lines := strings.Repeat(`- - - [10/Jan/2025:00:00:00 +0000] "GET /ordinary HTTP/1.1" 403 5 "-" "-"`+"\n", 50) +
+		`- - - [10/Jan/2025:00:00:00 +0000] "GET /test?url=http://169.254.169.254/ HTTP/1.1" 403 5 "-" "-"` + "\n" +
+		`{"uri":"/.env","status":403}`
+	if err := os.WriteFile(path, []byte(lines), 0600); err != nil {
 		t.Fatal(err)
 	}
 	items := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil)
-	if len(items) != 1 || items[0].ClientIP != "-" || items[0].SamplePath != "169.254.169.254" {
-		t.Fatalf("expected metadata finding for dash client, got %+v", items)
+	if len(items) != 2 || items[0].SamplePath != "169.254.169.254" || items[1].SamplePath != "/.env" {
+		t.Fatalf("expected only per-request metadata and sensitive path findings, got %+v", items)
+	}
+	for _, item := range items {
+		if item.ClientIP != "" || item.Hits != 1 || item.Bad4xx != 0 || item.Paths != 0 {
+			t.Fatalf("anonymous finding retained per-client information: %+v", item)
+		}
 	}
 }
 
