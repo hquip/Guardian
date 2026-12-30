@@ -25,7 +25,8 @@ var (
 	reRelType        = regexp.MustCompile(`(?i)\bType\s*=\s*["']([^"']+)["']`)
 	reRelExternal    = regexp.MustCompile(`(?i)\bTargetMode\s*=\s*["']External["']`)
 	reDDE            = regexp.MustCompile(`(?i)\bDDEAUTO\b|\bDDE\s+[^<]{0,40}(cmd|powershell|mshta|wscript|cscript)`)
-	reExcelDDELink   = regexp.MustCompile(`(?i)<ddeLink\b`)
+	reXMLComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reExcelDDELink   = regexp.MustCompile(`(?i)<(?:[a-z0-9_.\-]+:)?ddeLink\b`)
 	reRTFObj         = regexp.MustCompile(`(?i)\\objdata\b|\\objautlink\b|\\objupdate\b|\\objocx\b`)
 	reRTFExploit     = regexp.MustCompile(`(?i)(equation\.3|4571756174696f6e2e33|\\objclass\s+package)`)
 	reRTFExtLink     = regexp.MustCompile(`(?i)(includepicture|link)\s+["']?(https?://|\\\\\\\\)`)
@@ -147,7 +148,8 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 			if err != nil {
 				continue
 			}
-			if reExcelDDELink.Match(b) {
+			cleaned := reXMLComment.ReplaceAll(b, nil)
+			if reExcelDDELink.Match(cleaned) {
 				acc.Add(65, name+" 检出 Excel DDE 外部命令执行链接("+filepath.Base(f.Name)+")")
 			}
 
@@ -176,10 +178,10 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 }
 
 // AnalyzeLegacyOLE2Doc inspects legacy Office .doc/.xls/.ppt files.
-func AnalyzeLegacyOLE2Doc(name string, data []byte, acc *shared.RiskAccumulator) (urls []string) {
+func AnalyzeLegacyOLE2Doc(name string, data []byte, acc *shared.RiskAccumulator) (urls []string, truncated bool) {
 	ole, err := OpenOLE2(data)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	vba := AnalyzeVBAOLE2(ole)
 	if vba.HasMacros {
@@ -193,7 +195,9 @@ func AnalyzeLegacyOLE2Doc(name string, data []byte, acc *shared.RiskAccumulator)
 			acc.Add(65, name+" 包含 Equation Native 对象流（高危：疑似 CVE-2017-11882/CVE-2018-0802 公式编辑器漏洞利用）")
 		case low == "powerpoint document" && e.Type == ole2ObjStream:
 			if b, err := ole.ReadStream(e); err == nil {
-				urls = append(urls, inspectCompressedPPTStorages(name, b, acc)...)
+				u, trunc := inspectCompressedPPTStorages(name, b, acc)
+				urls = append(urls, u...)
+				truncated = truncated || trunc
 			}
 		case strings.Contains(low, "ole10native") || low == "package":
 			if e.Type == ole2ObjStream {
@@ -207,23 +211,42 @@ func AnalyzeLegacyOLE2Doc(name string, data []byte, acc *shared.RiskAccumulator)
 			}
 		}
 	}
-	return urls
+	return urls, truncated
 }
 
 // inspectCompressedPPTStorages scans a PowerPoint Document stream for zlib-compressed
 // embedded OLE2 storages (VBAProjectStg / ExOleObjStg) and inspects VBA macros or LNK payloads.
-func inspectCompressedPPTStorages(name string, stream []byte, acc *shared.RiskAccumulator) (urls []string) {
-	found := 0
-	for i := 0; i+2 < len(stream) && found < 8; i++ {
-		if stream[i] != 0x78 || (stream[i+1] != 0x9C && stream[i+1] != 0x01 && stream[i+1] != 0xDA) {
+func inspectCompressedPPTStorages(name string, stream []byte, acc *shared.RiskAccumulator) (urls []string, truncated bool) {
+	const (
+		maxZlibAttempts = 32
+		maxTotalDecomp  = 16 << 20
+	)
+	var attempts, found int
+	var totalDecomp int64
+	for i := 0; i+2 < len(stream); i++ {
+		if stream[i] != 0x78 || (stream[i+1] != 0x01 && stream[i+1] != 0x5E && stream[i+1] != 0x9C && stream[i+1] != 0xDA) {
 			continue
 		}
+		if attempts >= maxZlibAttempts || found >= 8 || totalDecomp >= maxTotalDecomp {
+			truncated = true
+			break
+		}
+		attempts++
 		zr, err := zlib.NewReader(bytes.NewReader(stream[i:]))
 		if err != nil {
 			continue
 		}
-		decomp, err := io.ReadAll(io.LimitReader(zr, maxOOXMLEntrySize))
+		budget := int64(maxOOXMLEntrySize)
+		if rem := maxTotalDecomp - totalDecomp; rem < budget {
+			budget = rem
+		}
+		decomp, err := io.ReadAll(io.LimitReader(zr, budget+1))
 		zr.Close()
+		totalDecomp += int64(len(decomp))
+		if int64(len(decomp)) > budget {
+			truncated = true
+			continue
+		}
 		if err != nil || len(decomp) < 64 {
 			continue
 		}
@@ -253,7 +276,7 @@ func inspectCompressedPPTStorages(name string, stream []byte, acc *shared.RiskAc
 			}
 		}
 	}
-	return urls
+	return urls, truncated
 }
 
 // AnalyzeRTF inspects RTF documents for embedded exploit objects and external links.

@@ -106,7 +106,9 @@ func AnalyzeAttachment(name, contentType string, data []byte, depth int, nestedI
 
 	case legacyOfficeExts[ext]:
 		if IsOLE2(data) {
-			att.ExtractedURLs = append(att.ExtractedURLs, AnalyzeLegacyOLE2Doc(name, data, &acc)...)
+			u, trunc := AnalyzeLegacyOLE2Doc(name, data, &acc)
+			att.ExtractedURLs = append(att.ExtractedURLs, u...)
+			att.Truncated = att.Truncated || trunc
 		} else if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{\\rtf")) {
 			// Attacker renamed an RTF exploit as .doc!
 			acc.Add(30, name+" 扩展名为 "+ext+" 但实际内容为 RTF 文档（常见漏洞利用伪装手法）")
