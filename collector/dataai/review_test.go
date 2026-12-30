@@ -151,6 +151,38 @@ func TestJupyterCLITokenWithConfiguredPassword(t *testing.T) {
 	}
 }
 
+func TestJupyterExplicitConfigDoesNotInheritPassword(t *testing.T) {
+	dir := t.TempDir()
+	fallback := fixture(t, dir, "jupyter_server_config.json", `{"PasswordIdentityProvider":{"hashed_password":"argon2:example"}}`)
+	for _, tc := range []struct {
+		name, config string
+		exposed      bool
+	}{
+		{"no password", "c.ServerApp.root_dir = 'notebooks'\n", true},
+		{"with password", "c.ServerApp.password = 'argon2:explicit'\n", false},
+		{"missing file", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, "explicit.py")
+			if tc.config != "" {
+				path = fixture(t, dir, tc.name+".py", tc.config)
+			}
+			c := testCheck("Jupyter")
+			c.processConfig(jupyterID, &service{}, []string{"jupyter-lab", "--config", path, "--IdentityProvider.token="}, map[string]string{"JUPYTER_CONFIG_DIR": dir}, "PID 1", nil)
+			if tc.exposed {
+				requireFindings(t, c, model.RiskHigh, "认证令牌为空")
+			} else if len(c.items) != 0 {
+				t.Fatalf("unexpected findings: %+v", c.items)
+			}
+			for _, status := range c.src.RecordedSources() {
+				if status.Source == fallback {
+					t.Fatalf("read inactive config: %+v", status)
+				}
+			}
+		})
+	}
+}
+
 func TestKafkaConnectRESTDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name, config string

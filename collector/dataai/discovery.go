@@ -321,20 +321,23 @@ func (c *check) processConfig(id int, s *service, args []string, env map[string]
 			userConfig = homeConfig
 		}
 		patterns := joinPatterns([]string{userConfig}, "jupyter*_config.py", "jupyter*_config.json")
-		var explicit []string
-		for _, path := range kv("--config") {
+		processConfigs := append(joinPatterns([]string{"/etc/jupyter"}, "jupyter*_config.py", "jupyter*_config.json"), patterns...)
+		if paths := kv("--config"); len(paths) > 0 {
+			processConfigs = nil
+			path := paths[len(paths)-1]
 			if localPath(path) {
-				explicit = append(explicit, path)
+				processConfigs = []string{path}
+				s.configs = append(s.configs, path)
 			}
+		} else {
+			s.configs = append(s.configs, patterns...)
 		}
-		s.configs = append(s.configs, append(patterns, explicit...)...)
 		s.extras = append(s.extras, joinPatterns([]string{env["JUPYTER_RUNTIME_DIR"], filepath.Join(env["HOME"], ".local", "share", "jupyter", "runtime")}, "nbserver-*.json", "jpserver-*.json")...)
 		cli := jupyterArgs(args)
 		s.extras = append(s.extras, joinPatterns([]string{workDir()}, "*.ipynb")...)
 		s.extras = append(s.extras, jupyterNotebookPatterns(cli, resolve)...)
-		processConfigs := append(joinPatterns([]string{"/etc/jupyter"}, "jupyter*_config.py", "jupyter*_config.json"), patterns...)
 		passwords := make(map[string]string)
-		c.configs(service{configs: append(processConfigs, explicit...)}, func(path string, b []byte) {
+		c.configs(service{configs: processConfigs}, func(path string, b []byte) {
 			cfg := c.jupyterConfig(path, b)
 			s.extras = append(s.extras, jupyterNotebookPatterns(cfg, resolve)...)
 			for _, key := range []string{"password", "hashed_password"} {
