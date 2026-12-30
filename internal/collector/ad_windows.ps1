@@ -71,6 +71,27 @@ function Get-SD($properties) {
 
 function Get-ADACL($properties) { Get-SDRules (Get-SD $properties) }
 
+# Nested members of a group, including accounts that hold it (or a nested group) as primary group,
+# which the in-chain rule cannot see because primaryGroupID is not stored as a member link.
+function Get-GroupMembers($base, $dn, $sid, $source, $prefix) {
+    $attributes = @('sAMAccountName','objectSid','objectClass')
+    $escaped = $dn.Replace('\','\5c').Replace('(','\28').Replace(')','\29').Replace('*','\2a')
+    $filter = "(|(memberOf:1.2.840.113556.1.4.1941:=$escaped)(primaryGroupID=$($sid.Substring($sid.LastIndexOf('-') + 1))))"
+    $members = @(Query-AD $base $filter $attributes $source 26 -prefix $prefix)
+    $nested = @(foreach ($member in $members) {
+        if ($member['objectclass'] -contains 'group') {
+            $value = [Security.Principal.SecurityIdentifier]::new([byte[]]$member['objectsid'][0], 0).Value
+            "(primaryGroupID=$($value.Substring($value.LastIndexOf('-') + 1)))"
+        }
+    })
+    if ($nested.Count) { $members += @(Query-AD $base "(|$($nested -join ''))" $attributes $source 26 -prefix $prefix) }
+    $seen = @{}
+    foreach ($member in $members) {
+        $key = [Convert]::ToBase64String([byte[]]$member['objectsid'][0])
+        if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $member }
+    }
+}
+
 # Children inherit InheritOnly ACEs, so folder checks keep them.
 function Get-SDRules($sd, [switch]$IncludeInheritOnly) {
     if ($null -eq $sd.DiscretionaryAcl) {
@@ -648,8 +669,7 @@ if ($snapshot.DC) {
                 if ($p['objectclass'] -contains 'group') {
                     $dn = [string]$p['distinguishedname'][0]
                     $base = $dn.Substring($dn.IndexOf('DC=', [StringComparison]::OrdinalIgnoreCase))
-                    $escaped = $dn.Replace('\','\5c').Replace('(','\28').Replace(')','\29').Replace('*','\2a')
-                    $members = @(Query-AD $base "(memberOf:1.2.840.113556.1.4.1941:=$escaped)" @('sAMAccountName','objectSid') $source 26 -prefix $prefix)
+                    $members = @(Get-GroupMembers $base $dn $sid $source $prefix)
                     # A deny can name a member or another of its groups, so each member needs its own token.
                     $principal.Members = @(foreach ($member in ($members | Select-Object -First 25)) {
                         $entry = @{Name = [string]$member['samaccountname'][0]; SID = ''; Token = @(); Resolved = $false}

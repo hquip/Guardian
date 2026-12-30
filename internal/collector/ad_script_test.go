@@ -85,3 +85,45 @@ ConvertTo-Json -InputObject @{State = $source.State; Services = $snapshot.Servic
 		t.Errorf("ces: %+v", enrollment)
 	}
 }
+
+func TestADScriptGroupMembersIncludePrimaryGroup(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	script, err := filepath.Abs("ad_windows.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(t.TempDir(), "harness.ps1")
+	// SecurityIdentifier 仅 Windows 可用，夹具用不含嵌套组的成员。
+	if err := os.WriteFile(harness, []byte(`$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('`+script+`', [ref]$tokens, [ref]$errors)
+$ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { . ([ScriptBlock]::Create($_.Extent.Text)) }
+function Query-AD($base, $filter, $attributes, $source, $max, $prefix) {
+    $script:filters += $filter
+    foreach ($i in 1, 2, 1) { @{samaccountname = @("u$i"); objectsid = @(,[byte[]]@($i)); objectclass = @('user')} }
+}
+$script:filters = @()
+$members = @(Get-GroupMembers 'DC=corp' 'CN=g(1),DC=corp' 'S-1-5-21-1-2-3-1105' @{} 'LDAP://')
+ConvertTo-Json -InputObject @{Filters = $script:filters; Count = $members.Count} -Compress
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-File", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var result struct {
+		Filters []string
+		Count   int
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	want := `(|(memberOf:1.2.840.113556.1.4.1941:=CN=g\281\29,DC=corp)(primaryGroupID=1105))`
+	if len(result.Filters) != 1 || result.Filters[0] != want || result.Count != 2 {
+		t.Fatalf("%s", out)
+	}
+}
