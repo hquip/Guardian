@@ -2,14 +2,47 @@ package middleware
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"guardian/collector/shared"
 	"guardian/model"
 )
+
+func TestWebFloodCountsExistingKeysAfterLimit(t *testing.T) {
+	at := time.Unix(1767225660, 0)
+	hit := webHit{host: "fixture", ip: "192.0.2.1", path: "/known", status: "503"}
+	var f webFlood
+	f.add(at, hit)
+	for i := 1; i <= webFloodMaxKeys-4; i++ {
+		f.add(at.Add(time.Duration(i)*time.Minute), webHit{host: hit.host, ip: hit.ip})
+		if f.keys == webFloodMaxKeys {
+			break
+		}
+	}
+	for range 699 {
+		f.add(at, hit)
+	}
+	f.add(at, webHit{host: hit.host, ip: "192.0.2.2", path: hit.path})
+	f.add(at, webHit{host: hit.host, ip: hit.ip, path: "/unknown"})
+	f.add(at.Add(1000000*time.Minute), hit)
+	key := webFloodKey{host: hit.host, minute: at.Unix() / 60}
+	b := f.minutes[key]
+	if f.keys != webFloodMaxKeys || !f.limited || b.hits != 702 || b.failures != 700 ||
+		len(b.clients) != 1 || b.clients[netip.MustParseAddr(hit.ip)] != 701 ||
+		len(b.routes) != 1 || b.routes[hit.path].hits != 701 || len(b.routes[hit.path].clients) != 1 ||
+		f.minutes[webFloodKey{host: hit.host, minute: key.minute + 1000000}] != nil {
+		t.Fatalf("unexpected budget or counts: keys=%d, bucket=%+v", f.keys, b)
+	}
+	got := f.findings("access.log")
+	if len(got) != 1 || got[0].Hits != 702 || got[0].RiskLevel != model.RiskHigh {
+		t.Fatalf("expected one high-confidence flood: %+v", got)
+	}
+}
 
 func TestWebFloodFromAccessLog(t *testing.T) {
 	for _, tc := range []struct {

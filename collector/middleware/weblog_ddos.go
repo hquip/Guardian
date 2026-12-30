@@ -60,44 +60,51 @@ func (f *webFlood) add(t time.Time, h webHit) {
 	if !ip.IsGlobalUnicast() && !ip.IsLoopback() {
 		return
 	}
-	if f.keys >= webFloodMaxKeys {
-		f.limited = true
-		return
-	}
 	key := webFloodKey{host: h.host, minute: t.Unix() / 60}
 	b := f.minutes[key]
 	if b == nil {
+		if !f.reserveKey() {
+			return
+		}
 		if f.minutes == nil {
 			f.minutes = make(map[webFloodKey]*webFloodBucket)
 		}
 		b = &webFloodBucket{clients: make(map[netip.Addr]int), routes: make(map[string]*webFloodRoute)}
 		f.minutes[key] = b
-		f.keys++
 	}
 	b.hits++
 	switch h.status {
 	case "500", "502", "503", "504":
 		b.failures++
 	}
-	if b.clients[ip] == 0 {
-		f.keys++
+	if b.clients[ip] > 0 || f.reserveKey() {
+		b.clients[ip]++
 	}
-	b.clients[ip]++
 	uri, _, _ := strings.Cut(h.path, "?")
 	if len(uri) == 0 || len(uri) > 512 || uri[0] != '/' {
 		return
 	}
 	r := b.routes[uri]
 	if r == nil {
+		if !f.reserveKey() {
+			return
+		}
 		r = &webFloodRoute{clients: make(map[netip.Addr]struct{})}
 		b.routes[uri] = r
-		f.keys++
 	}
 	r.hits++
-	if _, ok := r.clients[ip]; !ok {
+	if _, ok := r.clients[ip]; !ok && f.reserveKey() {
 		r.clients[ip] = struct{}{}
-		f.keys++
 	}
+}
+
+func (f *webFlood) reserveKey() bool {
+	if f.keys >= webFloodMaxKeys {
+		f.limited = true
+		return false
+	}
+	f.keys++
+	return true
 }
 
 func (f webFlood) findings(file string) []model.WebLogItem {
