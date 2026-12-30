@@ -66,10 +66,10 @@ func collectAuthLog(days int) []model.EventLogItem {
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
 	}
-	return collectTextAuth(files, time.Now().AddDate(0, 0, -shared.NormDays(days)), shared.SourceFor(model.DimLogAudit, shared.PartSysLog), shared.ScanLinuxLines)
+	return collectTextAuth(files, time.Now().AddDate(0, 0, -shared.NormDays(days)), shared.SourceFor(model.DimLogAudit, shared.PartSysLog), shared.VisitLinuxLines)
 }
 
-func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, read func(string) ([]string, error)) []model.EventLogItem {
+func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, visit func(string, func(string) bool) (int, error)) []model.EventLogItem {
 	var out []model.EventLogItem
 	failCount := 0
 	failures := shared.FailureTimes{}
@@ -78,21 +78,10 @@ func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, re
 	readAny, unreadable := false, false
 
 	for _, f := range files {
-		lines, err := read(f)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			unreadable = true
-			src.Record(f, model.SourceNoPermission, len(lines), "无法完整读取认证日志："+err.Error())
-		} else {
-			readAny = true
-			src.Read(f, len(lines), "")
-		}
-		for _, line := range lines {
+		n, err := visit(f, func(line string) bool {
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
-				continue
+				return true
 			}
 			low := strings.ToLower(line)
 			switch {
@@ -125,6 +114,17 @@ func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, re
 				}
 				userN++
 			}
+			return true
+		})
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			unreadable = true
+			src.Record(f, model.SourceNoPermission, n, "无法完整读取认证日志："+err.Error())
+		} else {
+			readAny = true
+			src.Read(f, n, "")
 		}
 	}
 

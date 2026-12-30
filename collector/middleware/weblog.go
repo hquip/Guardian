@@ -3,7 +3,9 @@ package middleware
 import (
 	"bufio"
 	"compress/gzip"
+	"container/list"
 	"encoding/json"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/url"
@@ -95,6 +97,10 @@ const (
 	weblogMaxFiles        = 60     // 解析文件数上限
 	weblogMaxItems        = 200    // 上报条数上限
 	webURIMaxClients      = 50000
+	webURIMaxKeyBytes     = 16 << 20
+	webLogMaxClients      = 8192
+	webLogRiskReserve     = 2048
+	webLogMaxPaths        = 200
 )
 
 // reAccess 解析 Apache/Nginx/Tomcat/Lighttpd 的 combined/common 日志：
@@ -281,9 +287,13 @@ func (g *gzLog) Close() error               { g.gz.Close(); return g.f.Close() }
 type webLogAgg struct {
 	hits         int
 	bad4xx       int
+	source       string
 	ua           string
 	lastTime     string
-	paths        map[string]bool
+	firstPath    uint64
+	paths        map[uint64]struct{}
+	distinct     int
+	evictable    *list.Element
 	scanner      bool
 	suspPath     string
 	sampleTime   string
@@ -291,6 +301,64 @@ type webLogAgg struct {
 	suspKinds    map[string]bool
 	sensitive    bool
 	metadata     string
+}
+
+type webLogClients struct {
+	aggs      map[string]*webLogAgg
+	evictable list.List
+	probation [1 << 16]uint64
+	seed      maphash.Seed
+	limited   bool
+}
+
+func (c *webLogClients) get(ip, source string, risk bool) *webLogAgg {
+	if a := c.aggs[ip]; a != nil {
+		return a
+	}
+	if len(c.aggs) >= webLogMaxClients {
+		c.limited = true
+		h := maphash.String(c.seed, ip) | 1
+		slot := &c.probation[(h>>1)%uint64(len(c.probation))]
+		repeated := *slot == h
+		*slot = h
+		if !risk && !repeated {
+			return nil
+		}
+		if oldest := c.evictable.Front(); oldest != nil {
+			delete(c.aggs, oldest.Value.(string))
+			c.evictable.Remove(oldest)
+		} else if !risk || len(c.aggs) >= webLogMaxClients+webLogRiskReserve {
+			return nil
+		}
+	}
+	ip = retainWebLogField(ip)
+	a := &webLogAgg{source: source}
+	a.evictable = c.evictable.PushBack(ip)
+	c.aggs[ip] = a
+	return a
+}
+
+func retainWebLogField(s string) string {
+	return strings.Clone(shared.Truncate(s, 1024))
+}
+
+func (a *webLogAgg) addPath(seed maphash.Seed, path string) {
+	if a.distinct >= webLogMaxPaths {
+		return
+	}
+	hash := maphash.String(seed, path)
+	if a.distinct == 0 {
+		a.firstPath = hash
+		a.distinct = 1
+	} else if a.firstPath != hash {
+		if a.paths == nil {
+			a.paths = make(map[uint64]struct{})
+		}
+		if _, seen := a.paths[hash]; !seen {
+			a.paths[hash] = struct{}{}
+			a.distinct++
+		}
+	}
 }
 
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
@@ -317,8 +385,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	}
 	files = selectWebLogFiles(files, weblogMaxFiles, time.Time{}, scope, "Web 访问日志文件列表")
 	roots = existingMiddlewareRoots(roots)
-	aggs := map[string]*webLogAgg{}
-	source := map[string]string{}
+	clients := webLogClients{aggs: make(map[string]*webLogAgg), seed: maphash.MakeSeed()}
 	type route struct{ log, host, uri string }
 	type request struct {
 		ip string
@@ -329,6 +396,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	fileRoots := map[string][]middlewareRoot{}
 	hostRoots := map[string]map[string][]middlewareRoot{}
 	uriLimit := false
+	uriKeyBytes := 0
 
 	for _, fp := range files {
 		key := webLogPathKey(fp)
@@ -368,7 +436,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				continue
 			}
 			h, ok := parseWebLine(line, w3cIdx)
-			if !ok || h.ip == "" {
+			if !ok || h.ip == "" || len(h.ip) > 1024 {
 				continue
 			}
 			ip, tm, path, status, ua := h.ip, h.tm, h.path, h.status, h.ua
@@ -377,34 +445,23 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					continue
 				}
 			}
-			a := aggs[ip]
-			if a == nil {
-				a = &webLogAgg{paths: map[string]bool{}, suspKinds: map[string]bool{}}
-				aggs[ip] = a
-				source[ip] = fp
-			}
-			a.hits++
-			a.lastTime = tm
 			var metadata string
 			for _, target := range []string{path, h.host, h.upstreamAddr, h.upstream} {
 				if metadata = shared.CloudMetadataIndicator(target, false); metadata != "" {
 					break
 				}
 			}
-			if metadata != "" {
-				a.metadata = metadata
-				a.suspPath = metadata
-				a.sampleTime, a.sampleSource = tm, fp
-			}
-			if ua != "" && metadata == "" {
-				a.ua = ua
-			}
-			a.paths[path] = true
 			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
 				if uri := webDiskURI(path); uri != "" {
 					k := request{ip, route{fp, h.host, uri}}
-					if _, seen := requests[k]; seen || len(requests) < webURIMaxClients {
-						requests[k] = tm
+					_, seen := requests[k]
+					keyBytes := len(ip) + len(h.host) + len(uri)
+					if seen || len(requests) < webURIMaxClients && uriKeyBytes+keyBytes <= webURIMaxKeyBytes {
+						if !seen {
+							uriKeyBytes += keyBytes
+							k = request{strings.Clone(ip), route{fp, strings.Clone(h.host), strings.Clone(uri)}}
+						}
+						requests[k] = retainWebLogField(tm)
 						if hits[k.route] < 3 {
 							hits[k.route]++
 						}
@@ -413,26 +470,52 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					}
 				}
 			}
+			lp := strings.ToLower(path)
+			hit, _ := shared.MatchAny(lp, suspiciousReqSigs)
+			_, sensitive := shared.MatchAny(lp, shared.SensitivePaths)
+			_, scanner := shared.MatchAny(strings.ToLower(ua), scannerUA)
+			scanner = scanner && metadata == ""
+			a := clients.get(ip, fp, scanner || hit != "" || sensitive || metadata != "")
+			if a == nil {
+				continue
+			}
+			a.hits++
+			a.lastTime = retainWebLogField(tm)
+			a.addPath(clients.seed, path)
+			if metadata != "" {
+				a.metadata = retainWebLogField(metadata)
+				a.suspPath = a.metadata
+				a.sampleTime, a.sampleSource = a.lastTime, fp
+			}
+			if ua != "" && metadata == "" && (scanner || !a.scanner) {
+				a.ua = retainWebLogField(ua)
+			}
 			if len(status) == 3 && status[0] == '4' {
 				a.bad4xx++
 			}
-			lp := strings.ToLower(path)
-			if _, ok := shared.MatchAny(strings.ToLower(ua), scannerUA); ok && metadata == "" {
+			if scanner {
 				a.scanner = true
 			}
-			if hit, ok := shared.MatchAny(lp, suspiciousReqSigs); ok {
+			if hit != "" {
+				if a.suspKinds == nil {
+					a.suspKinds = make(map[string]bool)
+				}
 				a.suspKinds[hit] = true
 				if a.suspPath == "" {
-					a.suspPath = path
-					a.sampleTime, a.sampleSource = tm, fp
+					a.suspPath = retainWebLogField(path)
+					a.sampleTime, a.sampleSource = a.lastTime, fp
 				}
 			}
-			if _, ok := shared.MatchAny(lp, shared.SensitivePaths); ok {
+			if sensitive {
 				a.sensitive = true
 				if a.suspPath == "" {
-					a.suspPath = path
-					a.sampleTime, a.sampleSource = tm, fp
+					a.suspPath = retainWebLogField(path)
+					a.sampleTime, a.sampleSource = a.lastTime, fp
 				}
+			}
+			if a.evictable != nil && (a.hits >= 20 || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "") {
+				clients.evictable.Remove(a.evictable)
+				a.evictable = nil
 			}
 		}
 		switch {
@@ -464,15 +547,25 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
 			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri &&
 				(req.log < picked.log || req.log == picked.log && req.host < picked.host)))) {
+			a := clients.get(req.ip, req.log, true)
+			if a == nil {
+				continue
+			}
+			if a.evictable != nil {
+				clients.evictable.Remove(a.evictable)
+				a.evictable = nil
+			}
 			samples[req.ip] = req.route
-			a := aggs[req.ip]
-			a.suspPath, a.lastTime, source[req.ip] = req.uri, tm, req.log
+			a.suspPath, a.lastTime, a.source = req.uri, tm, req.log
 			a.sampleTime, a.sampleSource = tm, req.log
 		}
 	}
+	if clients.limited {
+		scope.HitLimit(PartAccessLog, len(clients.aggs), "访问日志来源聚合达到上限，部分来源的计数或明细未保留")
+	}
 
 	var out []model.WebLogItem
-	for ip, a := range aggs {
+	for ip, a := range clients.aggs {
 		var r shared.RiskAccumulator
 		if uri := samples[ip].uri; uri != "" {
 			r.Add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
@@ -499,8 +592,8 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		case a.bad4xx >= 20:
 			r.Add(20, shared.Itoa(a.bad4xx)+" 个 4xx 响应，疑似探测")
 		}
-		if len(a.paths) >= 200 {
-			r.Add(30, "访问 "+shared.Itoa(len(a.paths))+" 个不同路径，疑似目录扫描")
+		if a.distinct >= webLogMaxPaths {
+			r.Add(30, "访问至少 "+shared.Itoa(webLogMaxPaths)+" 个不同路径，疑似目录扫描")
 		}
 		if r.Score == 0 {
 			continue // 只上报可疑来源
@@ -509,11 +602,11 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			r.Add(10, "来源为公网 IP")
 		}
 		item := model.WebLogItem{
-			Source:       source[ip],
+			Source:       a.source,
 			ClientIP:     ip,
 			Hits:         a.hits,
 			Bad4xx:       a.bad4xx,
-			Paths:        len(a.paths),
+			Paths:        a.distinct,
 			UserAgent:    a.ua,
 			SamplePath:   a.suspPath,
 			SampleTime:   a.sampleTime,

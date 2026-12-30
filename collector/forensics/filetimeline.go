@@ -3,6 +3,7 @@ package forensics
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -94,18 +95,32 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 	// 完全失效的原因：用户把窗口拉到 90 天，文件时间线仍只看 7 天，报告里也没有一句话
 	// 说明这个差别——而文件时间线恰恰是最主要的那个维度。
 	days = shared.EffectiveDays(days, TimelineRecentDays)
+	out := collectFileTimeline(TimelineDirs(), days, timelineMaxFilesPerDir, src)
+	if collectConfig != nil {
+		out = append(out, collectConfig(days)...)
+	}
+	return RankAndCapTimeline(out, days)
+}
+
+func collectFileTimeline(roots []string, days, maxFiles int, src model.SourceScope) []model.FileTimelineItem {
 	cutoff := time.Now().AddDate(0, 0, -days)
 	now := time.Now()
 	seen := map[string]bool{}
 	hashCache := map[string]string{}
 	var out []model.FileTimelineItem
 	foundDir := false
+	unreadable := false
+	walked := map[string]bool{}
 
-	for _, root := range TimelineDirs() {
+	for _, root := range timelineRootOrder(roots) {
 		fi, err := os.Stat(root)
 		if err != nil {
 			if st, ok := model.ClassifyFileErr(err); ok && st == model.SourceNoPermission {
 				src.NoPermission(root, "无权限访问目录："+err.Error())
+				unreadable = true
+			} else if !os.IsNotExist(err) {
+				src.Unavailable(root, err.Error())
+				unreadable = true
 			}
 			continue
 		}
@@ -115,27 +130,35 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 		foundDir = true
 		count := 0
 		hitLimit := false
-		permDenied := 0
-		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				if st, ok := model.ClassifyFileErr(err); ok && st == model.SourceNoPermission {
-					permDenied++
+		readErrors := false
+		walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			recordError := func(err error) {
+				readErrors = true
+				if state, _ := model.ClassifyFileErr(err); state == model.SourceNoPermission {
+					src.NoPermission(path, err.Error())
+				} else {
+					src.Unavailable(path, err.Error())
 				}
+			}
+			if err != nil {
+				recordError(err)
 				return nil
 			}
-			if info == nil {
-				return nil
-			}
-			if info.IsDir() {
-				if TimelineSkipDirNames[strings.ToLower(info.Name())] {
+			if entry.IsDir() {
+				if walked[shared.PathKey(path)] || TimelineSkipDirNames[strings.ToLower(entry.Name())] {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			count++
-			if count > timelineMaxFilesPerDir {
+			if count == maxFiles {
 				hitLimit = true
-				return filepath.SkipDir
+				return filepath.SkipAll
+			}
+			count++
+			info, err := entry.Info()
+			if err != nil {
+				recordError(err)
+				return nil
 			}
 			if info.ModTime().Before(cutoff) && !RecentByTrustedTime(info, cutoff) {
 				// mtime 在回溯窗口之外就跳过——但 mtime 恰恰是攻击者一次 utimes 调用就能改掉的，
@@ -155,23 +178,47 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 			out = append(out, item)
 			return nil
 		})
+		walked[shared.PathKey(root)] = true
 		switch {
+		case walkErr != nil:
+			src.Unavailable(root, walkErr.Error())
 		case hitLimit:
-			src.HitLimit(root, count, "单目录遍历达到上限 "+shared.Itoa(timelineMaxFilesPerDir)+" 文件，已截断")
-		case permDenied > 0:
-			src.NoPermission(root, "遍历时有 "+shared.Itoa(permDenied)+" 个子路径无权限读取")
-		default:
+			src.HitLimit(root, count, "单目录遍历达到上限 "+shared.Itoa(maxFiles)+" 文件，已截断")
+		case !readErrors:
 			src.Read(root, count, "")
 		}
 	}
-	if !foundDir {
+	if !foundDir && !unreadable {
 		src.NotFound("常见落地目录", "候选遍历目录在本机均不存在")
 	}
 
-	if collectConfig != nil {
-		out = append(out, collectConfig(days)...)
-	} // 敏感配置文件变更时间线（红队改账号/SSH/sudo/PAM 的取证）
-	return RankAndCapTimeline(out, days)
+	return out
+}
+
+// Walk explicit nested roots before their parents so each retains its own visit budget.
+func timelineRootOrder(roots []string) []string {
+	var ordered []string
+	added := map[string]bool{}
+	var add func(string)
+	add = func(root string) {
+		root = filepath.Clean(root)
+		key := shared.PathKey(root)
+		if added[key] {
+			return
+		}
+		for _, candidate := range roots {
+			rel, err := filepath.Rel(key, shared.PathKey(filepath.Clean(candidate)))
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				add(candidate)
+			}
+		}
+		added[key] = true
+		ordered = append(ordered, root)
+	}
+	for _, root := range roots {
+		add(root)
+	}
+	return ordered
 }
 
 func RankAndCapTimeline(out []model.FileTimelineItem, days int) []model.FileTimelineItem {
