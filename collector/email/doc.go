@@ -112,15 +112,14 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 				switch {
 				case strings.Contains(lowTarget, "ms-msdt:") || strings.Contains(lowTarget, "mhtml:"):
 					acc.Add(75, name+" 外部关系利用 ms-msdt/mhtml 协议（疑似 Follina/CVE-2022-30190: "+target+"）")
-					urls = appendUnique(urls, target)
 				case strings.Contains(relType, "attachedtemplate") || strings.Contains(relType, "oleobject") || strings.Contains(relType, "frame"):
 					acc.Add(65, name+" 存在远程模板注入/外部 OLE 关系("+target+")")
-					urls = appendUnique(urls, target)
 				case strings.HasPrefix(lowTarget, "file://") || strings.HasPrefix(lowTarget, "\\\\"):
 					acc.Add(55, name+" 外部关系指向 UNC/SMB 路径（疑似 NTLM 凭据窃取: "+target+"）")
-					urls = appendUnique(urls, target)
 				case strings.Contains(relType, "externallink"):
 					acc.Add(40, name+" 包含外部数据链接("+target+")")
+				}
+				if target != "" {
 					urls = appendUnique(urls, target)
 				}
 			}
@@ -150,9 +149,11 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 			if sub.Truncated {
 				truncated = true
 			}
+			for _, u := range sub.ExtractedURLs {
+				urls = appendUnique(urls, u)
+			}
 			if sub.RiskScore > 0 {
 				acc.Merge(sub.RiskScore, prefixReasons("嵌入对象("+embName+")", sub.RiskReasons))
-				urls = append(urls, sub.ExtractedURLs...)
 			}
 		}
 	}
