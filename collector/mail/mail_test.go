@@ -266,6 +266,32 @@ func TestPostfixDeliveryCorrelation(t *testing.T) {
 	}
 }
 
+func TestPostfixOpenRelayRestrictions(t *testing.T) {
+	for _, tc := range []struct {
+		name, relay, recipient, networks string
+		open                             bool
+	}{
+		{"recipient rejects", "permit", "permit_mynetworks, reject_unauth_destination", "127.0.0.0/8", false},
+		{"relay defers", "permit_sasl_authenticated, defer_unauth_destination", "permit", "", false},
+		{"both permit", "permit", "permit", "", true},
+		{"recipient permit short-circuits", "permit", "permit, reject_unauth_destination", "", true},
+		{"no explicit permit", "", "", "", false},
+		{"unrestricted trusted network", "permit_mynetworks, reject_unauth_destination", "permit_mynetworks, reject_unauth_destination", "0.0.0.0/0", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			putMailFile(t, root, "main.cf", fmt.Sprintf("smtpd_relay_restrictions = %s\nsmtpd_recipient_restrictions = %s\nmynetworks = %s\n",
+				tc.relay, tc.recipient, tc.networks))
+			c := mailCheck{product: "Postfix"}
+			c.postfixCompromise(root, "", "", "")
+			open := len(c.persist) == 1 && c.persist[0].Name == "Postfix 疑似开放中继"
+			if open != tc.open || !open && len(c.persist) != 0 {
+				t.Errorf("want open relay finding %v, got %+v", tc.open, c.persist)
+			}
+		})
+	}
+}
+
 func TestPostfixDateRotatedLogs(t *testing.T) {
 	for _, base := range []string{"mail.log", "maillog"} {
 		t.Run(base, func(t *testing.T) {

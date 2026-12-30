@@ -50,16 +50,16 @@ func settings(b []byte, continuation bool) map[string]string {
 
 var suspiciousCommand = regexp.MustCompile(`(?i)(?:/tmp/|/var/tmp/|/dev/shm/|(?:^|[/\s|=])(?:sh|bash|curl|wget|nc|ncat|python[23]?|perl)(?:\s|$))`)
 
-func relayAllowsAll(s string) bool {
+func relayDecision(s string) (permits, rejects bool) {
 	for _, word := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
 		switch word {
 		case "permit":
-			return true
+			return true, false
 		case "reject", "reject_unauth_destination", "defer_unauth_destination", "defer":
-			return false
+			return false, true
 		}
 	}
-	return false
+	return false, false
 }
 
 func (c *mailCheck) postfixCompromise(root, spool, aliases, postqueue string) {
@@ -75,9 +75,10 @@ func (c *mailCheck) postfixCompromise(root, spool, aliases, postqueue string) {
 				c.finding(main, "静默密送配置", k+" 已设置；核实邮件副本的目的地与授权", 45)
 			}
 		}
+		relayPermit, relayReject := relayDecision(cfg["smtpd_relay_restrictions"])
+		recipientPermit, recipientReject := relayDecision(cfg["smtpd_recipient_restrictions"])
 		if hasAny(cfg["mynetworks"], "0.0.0.0/0", "::/0", "::]/0") ||
-			relayAllowsAll(cfg["smtpd_relay_restrictions"]) ||
-			(cfg["smtpd_relay_restrictions"] == "" && relayAllowsAll(cfg["smtpd_recipient_restrictions"])) {
+			((relayPermit || recipientPermit) && !relayReject && !recipientReject) {
 			c.finding(main, "疑似开放中继", "可信网段或 SMTP 中继策略允许未经限制的转发", 75)
 		}
 		if suspiciousCommand.MatchString(cfg["mailbox_command"]) {
