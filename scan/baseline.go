@@ -8,11 +8,12 @@ import (
 
 	"guardian/collector/cloud"
 	"guardian/collector/host"
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 	"guardian/model"
 )
 
-// BaselineFingerprints 从扫描结果提取稳定指纹集合（账号 / 持久化 / 内核模块 / eBPF / 监听端口），用于基线 drift 对比。
+// BaselineFingerprints 从扫描结果提取稳定指纹集合（账号 / 持久化 / 内核模块 / eBPF / 监听端口 / Web 文件），用于基线 drift 对比。
 // 跳过动态/研判类项（隐藏进程、反弹shell、研判、加固审计等），只留可稳定复现的状态。
 func BaselineFingerprints(r *model.ScanResult) []string {
 	set := map[string]bool{}
@@ -29,9 +30,15 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 			set[fp] = true
 		}
 	}
+	for _, fp := range r.WebFileInventory {
+		if fp != "" {
+			set[fp] = true
+		}
+	}
 	skip := map[string]bool{
 		"隐藏进程": true, "反弹shell": true, "无文件进程(deleted)": true, "进程伪装": true,
 		"correlation": true, "加固审计": true, "容器": true, "进程能力": true,
+		middleware.PartWebTamper: true,
 	}
 	for _, p := range r.Persistence {
 		if skip[p.Category] {
