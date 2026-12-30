@@ -9,7 +9,7 @@ FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY main.go safefield.go silverfox-ioc-seed.txt ./
+COPY *.go silverfox-ioc-seed.txt ./
 COPY internal ./internal
 COPY --from=clragent /out/ ./internal/collector/clragent/publish/
 ARG TARGETOS

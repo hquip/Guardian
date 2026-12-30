@@ -40,6 +40,9 @@ jobs:
       - name: Test in UTC
         run: TZ=UTC go test -count=1 ./...
 
+      - name: Build Docker image
+        run: docker build --tag guardian:ci .
+
       - name: Cross-compile
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build .
