@@ -173,9 +173,11 @@ func analyzeZipAttachment(name string, data []byte, depth int, nestedIn string, 
 		if sub.Truncated {
 			truncated = true
 		}
+		for _, u := range sub.ExtractedURLs {
+			urls = appendUnique(urls, u)
+		}
 		if sub.RiskScore > 0 {
 			acc.Merge(sub.RiskScore, prefixReasons("压缩包("+name+")内文件 "+innerName, sub.RiskReasons))
-			urls = append(urls, sub.ExtractedURLs...)
 		}
 	}
 	if len(encryptedFiles) > 0 {
