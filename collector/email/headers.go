@@ -16,25 +16,25 @@ import (
 
 // HeaderSummary holds parsed mail header fields and authentication verdicts.
 type HeaderSummary struct {
-	From         string   `json:"from,omitempty"`
-	FromDisplay  string   `json:"fromDisplay,omitempty"`
-	FromAddr     string   `json:"fromAddr,omitempty"`
-	FromDomain   string   `json:"fromDomain,omitempty"`
-	ReplyTo      string   `json:"replyTo,omitempty"`
-	ReplyToAddr  string   `json:"replyToAddr,omitempty"`
-	ReplyToDom   string   `json:"replyToDomain,omitempty"`
-	ReturnPath   string   `json:"returnPath,omitempty"`
-	ReturnDom    string   `json:"returnPathDomain,omitempty"`
-	To           string   `json:"to,omitempty"`
-	Subject      string   `json:"subject,omitempty"`
-	Date         string   `json:"date,omitempty"`
+	From         string    `json:"from,omitempty"`
+	FromDisplay  string    `json:"fromDisplay,omitempty"`
+	FromAddr     string    `json:"fromAddr,omitempty"`
+	FromDomain   string    `json:"fromDomain,omitempty"`
+	ReplyTo      string    `json:"replyTo,omitempty"`
+	ReplyToAddr  string    `json:"replyToAddr,omitempty"`
+	ReplyToDom   string    `json:"replyToDomain,omitempty"`
+	ReturnPath   string    `json:"returnPath,omitempty"`
+	ReturnDom    string    `json:"returnPathDomain,omitempty"`
+	To           string    `json:"to,omitempty"`
+	Subject      string    `json:"subject,omitempty"`
+	Date         string    `json:"date,omitempty"`
 	DateTime     time.Time `json:"-"`
-	MessageID    string   `json:"messageId,omitempty"`
-	SPF          string   `json:"spf,omitempty"`
-	DKIM         string   `json:"dkim,omitempty"`
-	DMARC        string   `json:"dmarc,omitempty"`
-	OriginIPs    []string `json:"originIPs,omitempty"`
-	ReceivedHops int      `json:"receivedHops"`
+	MessageID    string    `json:"messageId,omitempty"`
+	SPF          string    `json:"spf,omitempty"`
+	DKIM         string    `json:"dkim,omitempty"`
+	DMARC        string    `json:"dmarc,omitempty"`
+	OriginIPs    []string  `json:"originIPs,omitempty"`
+	ReceivedHops int       `json:"receivedHops"`
 }
 
 var (

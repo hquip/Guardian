@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	PartPhishing           = "邮件钓鱼分析"
-	phishChannel           = "Email Phishing"
-	phishMaxFileBytes      = 32 << 20
-	phishMaxFiles          = 256
-	phishMaxFindings       = 1000
+	PartPhishing      = "邮件钓鱼分析"
+	phishChannel      = "Email Phishing"
+	phishMaxFileBytes = 32 << 20
+	phishMaxFiles     = 256
+	phishMaxFindings  = 1000
 )
 
 var supportedStandaloneExts = map[string]bool{

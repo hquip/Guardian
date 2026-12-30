@@ -33,15 +33,15 @@ var (
 
 // OLE2Entry represents a single storage or stream inside a Compound File Binary container.
 type OLE2Entry struct {
-	ID         int
-	Name       string
-	Path       string
-	Type       byte
-	StartSect  uint32
-	Size       uint64
-	LeftID     uint32
-	RightID    uint32
-	ChildID    uint32
+	ID        int
+	Name      string
+	Path      string
+	Type      byte
+	StartSect uint32
+	Size      uint64
+	LeftID    uint32
+	RightID   uint32
+	ChildID   uint32
 }
 
 // OLE2 is a read-only pure-Go parser for Microsoft Compound File Binary Format (MS-CFB),

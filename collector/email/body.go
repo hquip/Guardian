@@ -11,10 +11,10 @@ import (
 
 // BodyAnalysis captures suspicious URLs, anchor spoofing, forms, and HTML smuggling signals.
 type BodyAnalysis struct {
-	URLs          []string
-	MismatchedURL []string
-	SuspiciousURL []string
-	HTMLSmuggling bool
+	URLs           []string
+	MismatchedURL  []string
+	SuspiciousURL  []string
+	HTMLSmuggling  bool
 	CredentialForm bool
 }
 

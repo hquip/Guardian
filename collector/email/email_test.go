@@ -232,7 +232,7 @@ func utf16LEBytes(s string) []byte {
 
 func TestCleanEmailProducesZeroFindings(t *testing.T) {
 	cleanDocx := buildZipBytes(t, map[string][]byte{
-		"word/document.xml":           []byte(`<w:document><w:body><w:p><w:r><w:t>Quarterly report</w:t></w:r></w:p></w:body></w:document>`),
+		"word/document.xml":            []byte(`<w:document><w:body><w:p><w:r><w:t>Quarterly report</w:t></w:r></w:p></w:body></w:document>`),
 		"word/_rels/document.xml.rels": []byte(`<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://corp.example.com/q4" TargetMode="External"/></Relationships>`),
 	}, false)
 	cleanPDF := []byte("%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n")
