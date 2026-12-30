@@ -228,6 +228,24 @@ func TestOAResinHomeRequiresWeaverEvidence(t *testing.T) {
 	}
 }
 
+func TestOAResinHomeWithNumberedWeaverPatch(t *testing.T) {
+	base := t.TempDir()
+	writeFixture(t, base, "conf/resin.xml", "<resin/>")
+	patch := writeFixture(t, base, "WEB-INF/prop/weaver_fix_001.properties", "isFix=0")
+	log := writeFixture(t, base, "log/access.log", clf("/weaver/bsh.servlet.BshServlet"))
+	var roots []string
+	addProcessPath(&roots, "-Dresin.home="+base)
+	c := newCheck(model.SourceScope{})
+	c.collect(c.discover(roots, nil))
+	want := map[string]bool{patch: true, log: true}
+	for _, item := range c.items {
+		delete(want, item.Location)
+	}
+	if len(want) != 0 {
+		t.Fatalf("patch marker did not lead to auditing %v: %+v", want, c.items)
+	}
+}
+
 func TestOALogLookback(t *testing.T) {
 	base := t.TempDir()
 	writeFixture(t, base, "WEB-INF/web.xml", "<web-app/>")

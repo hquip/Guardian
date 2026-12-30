@@ -93,7 +93,7 @@ func (c *oaCheck) weaverRuntime(app installation) (runtime, weaver bool) {
 	if !runtime {
 		return false, false
 	}
-	for _, marker := range words("ecology/WEB-INF webapps/ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties") {
+	for _, marker := range words("ecology/WEB-INF webapps/ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties WEB-INF/prop/weaver_fix_001.properties") {
 		if c.exists(app, join(app.root, marker)) {
 			return true, true
 		}
