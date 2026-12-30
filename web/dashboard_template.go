@@ -247,6 +247,9 @@ const dashboardHTML = `<!DOCTYPE html>
     <ul>{{range .Scope}}<li>{{.}}</li>{{end}}</ul>
     {{if .Evidence}}<div style="margin-top:6px;opacity:.8;font-size:12px">判定依据：{{range .Evidence}}{{.}}；{{end}}</div>{{end}}
   </div>{{end}}
+  {{if .Blindspots}}<div class="banner info">本机存在本次采集进不去的环境：
+    <ul>{{range .Blindspots}}<li>{{.}}</li>{{end}}</ul>
+  </div>{{end}}
   {{end}}
   {{if .Res.TimeoutHeadline}}<div class="banner timeout">⚠ {{.Res.TimeoutHeadline}}——下面的数字是不完整的：
     <ul>{{range .Res.TimeoutScope}}<li>{{.}}</li>{{end}}</ul>
@@ -324,9 +327,6 @@ const dashboardHTML = `<!DOCTYPE html>
       <div class="eyebrow">采集视野</div>
       {{if .Res.Runtime.Kind}}{{with .Res.Runtime}}
       {{if not .Isolated}}<div class="tlhint">运行环境 <b>{{.Headline}}</b>{{range .Scope}}<br>{{.}}{{end}}</div>{{end}}
-      {{if .Blindspots}}<div class="banner info">本机存在本次采集进不去的环境：
-        <ul>{{range .Blindspots}}<li>{{.}}</li>{{end}}</ul>
-      </div>{{end}}
       {{end}}{{else}}<div class="tlhint">本次结果未附运行环境声明（可能来自旧版本导入）——无法确认采集是否受容器或 WSL 等隔离环境遮挡</div>{{end}}
   <div class="telemetry">
     <div class="btn" onclick="goTab('process')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.ProcessCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.ProcessCount}}{{end}}</div><div class="lbl">进程</div></div>

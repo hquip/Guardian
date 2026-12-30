@@ -87,3 +87,29 @@ func TestSOCWindowsEventEvidenceQueryMatchesRow(t *testing.T) {
 		}
 	}
 }
+
+func TestSOCCoverageKeepsWSLBlindspotVisible(t *testing.T) {
+	s := NewServer()
+	const blindspot = "本机注册了 1 个 WSL 发行版：Ubuntu-22.04（WSL2）"
+	s.last = model.ScanResult{
+		Host: model.HostInfo{Platform: "windows"},
+		Runtime: model.RuntimeEnv{
+			Kind:       "物理机",
+			Blindspots: []string{blindspot},
+		},
+	}
+	s.hasLast = true
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/?tab=coverage", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	_, main, ok := strings.Cut(rr.Body.String(), "<main>")
+	if !ok {
+		t.Fatal("dashboard is missing its main content")
+	}
+	shared, _, ok := strings.Cut(main, "<section ")
+	if !ok || !strings.Contains(shared, blindspot) {
+		t.Error("WSL blindspot is not in the shared notice above the dashboard tabs")
+	}
+}
