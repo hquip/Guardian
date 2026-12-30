@@ -209,8 +209,11 @@ func macScriptRunsPath(line string) bool {
 		fields := strings.Fields(cmd)
 		for len(fields) > 0 {
 			switch fields[0] {
-			case "if", "then", "do", "else", "elif", "!", "exec", "nohup":
+			case "if", "then", "do", "else", "elif", "!", "nohup":
 				fields = fields[1:]
+				continue
+			case "exec":
+				fields = macExecCommandFields(fields[1:])
 				continue
 			}
 			break
@@ -231,4 +234,23 @@ func macScriptRunsPath(line string) bool {
 		}
 	}
 	return false
+}
+
+func macExecCommandFields(fields []string) []string {
+	for len(fields) > 0 {
+		switch fields[0] {
+		case "--":
+			return fields[1:]
+		case "-c", "-l":
+			fields = fields[1:]
+		case "-a":
+			if len(fields) < 2 {
+				return nil
+			}
+			fields = fields[2:]
+		default:
+			return fields
+		}
+	}
+	return nil
 }

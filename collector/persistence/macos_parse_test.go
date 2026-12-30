@@ -40,6 +40,19 @@ func TestMacLaunchParse(t *testing.T) {
 	}
 }
 
+func TestMacScriptExecOptions(t *testing.T) {
+	for _, line := range []string{"exec -- /tmp/helper", "exec -c /tmp/helper", "exec -l /tmp/helper", "exec -a custom /tmp/helper", "then exec -c -l -a custom -- /tmp/helper"} {
+		if items := parseMacScript(line, "profile", ".zshrc", "", true); len(items) != 1 || items[0].RiskLevel != model.RiskHigh {
+			t.Errorf("%q: %+v", line, items)
+		}
+	}
+	for _, line := range []string{"exec -a /tmp/alias /usr/bin/id", "exec -a /tmp/alias", "exec --"} {
+		if items := parseMacScript(line, "profile", ".zshrc", "", true); len(items) != 0 {
+			t.Errorf("%q: %+v", line, items)
+		}
+	}
+}
+
 func TestMacScriptControlWords(t *testing.T) {
 	for _, line := range []string{"then /tmp/helper", "do /tmp/helper", "else /tmp/helper", "elif /tmp/helper; then", "then exec nohup /tmp/helper"} {
 		if items := parseMacScript(line, "profile", ".zshrc", "", true); len(items) != 1 || items[0].RiskLevel != model.RiskHigh {
