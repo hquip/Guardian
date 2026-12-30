@@ -3,6 +3,7 @@ package scan
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -486,5 +487,53 @@ func TestCorrelateCase_AcceptedServerConnDoesNotReverseDirection(t *testing.T) {
 	e := res.LateralEdges[0]
 	if e.FromLabel != "web-01" || e.ToLabel != "app-01" {
 		t.Errorf("edge direction = %s -> %s, want web-01 -> app-01", e.FromLabel, e.ToLabel)
+	}
+}
+
+func TestCorrelateCase_LinuxLoginFailuresBurstsPreserveAllSources(t *testing.T) {
+	sprayIP := netip.MustParseAddr("198.51.100.88")
+	noiseA := netip.MustParseAddr("203.0.113.10")
+	noiseB := netip.MustParseAddr("203.0.113.20")
+	ts := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	makeHost := func(name, lastDetail string, noise netip.Addr) LoadedScan {
+		return LoadedScan{
+			SourceFile: name + ".json",
+			Result: model.ScanResult{
+				Host:     model.HostInfo{Hostname: name, OS: "linux"},
+				ScanTime: "2026-12-30 10:05:00",
+				EventLogs: []model.EventLogItem{
+					{
+						Time:      "2026-12-30 10:01:00",
+						Channel:   "auth",
+						Category:  "登录失败 / 爆破",
+						Detail:    lastDetail,
+						RiskLevel: model.RiskHigh,
+						LoginFailures: []model.LoginFailure{
+							{Identity: model.LoginIdentity{IP: sprayIP, User: "ops"}, First: ts, Qualified: ts, Last: ts},
+							{Identity: model.LoginIdentity{IP: noise, User: "guest"}, First: ts, Last: ts},
+						},
+					},
+				},
+				Summary: model.Summary{HighCount: 1},
+			},
+		}
+	}
+
+	h1 := makeHost("lin-1", "Failed password for guest from 203.0.113.10 port 50001 ssh2", noiseA)
+	h2 := makeHost("lin-2", "Failed password for guest from 203.0.113.20 port 50002 ssh2", noiseB)
+	res := CorrelateCase([]LoadedScan{h1, h2}, nil, CaseOptions{Window: 24 * time.Hour})
+
+	found := false
+	for _, ind := range res.SharedIndicators {
+		if ind.Kind == model.IndicatorPasswordSpray && ind.Value == "198.51.100.88" {
+			found = true
+			if ind.RiskLevel != model.RiskHigh {
+				t.Errorf("spray risk = %s, want high", ind.RiskLevel)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected shared password_spray for 198.51.100.88 even when last sampled line differed, got: %+v", res.SharedIndicators)
 	}
 }

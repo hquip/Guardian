@@ -1381,10 +1381,34 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			acct, srcIP := extractEventSource(e)
 			unix, tstr := parseEventUnix(e.Time)
 
-			if srcIP.IsValid() {
+			if isFailedLoginEvent(e) && len(e.LoginFailures) > 0 {
+				for _, lf := range e.LoginFailures {
+					if !lf.Identity.IP.IsValid() || lf.Identity.IP.IsLoopback() || lf.Identity.IP.IsUnspecified() {
+						continue
+					}
+					ipStr := lf.Identity.IP.Unmap().String()
+					lfUnix, lfTime := unix, tstr
+					if !lf.Last.IsZero() {
+						lfUnix = lf.Last.Unix()
+						lfTime = lf.Last.UTC().Format("2006-01-02 15:04:05")
+					}
+					lfRisk := model.RiskMedium
+					if !lf.Qualified.IsZero() {
+						lfRisk = model.RiskHigh
+					}
+					lfAcct := normalizeAccount(lf.Identity.User)
+					add(model.IndicatorPasswordSpray, "跨主机密码喷洒/撞库", ipStr, c, lfRisk, lfUnix, lfTime,
+						model.DimLogAudit, fmt.Sprintf("%s（账号=%s）", e.Category, firstNonEmptyStr(lfAcct, "未知")))
+				}
+			} else if srcIP.IsValid() {
 				ipStr := srcIP.String()
 				if isFailedLoginEvent(e) {
-					add(model.IndicatorPasswordSpray, "跨主机密码喷洒/撞库", ipStr, c, maxRisk(e.RiskLevel, model.RiskMedium), unix, tstr,
+					sprayRisk := maxRisk(e.RiskLevel, model.RiskMedium)
+					// Linux auth 汇总事件的 Detail 仅采样最后一条失败日志，避免把整机累计高危直接归因到单个末条来源 IP。
+					if strings.EqualFold(e.Channel, "auth") && strings.Contains(e.Category, "登录失败") {
+						sprayRisk = model.RiskMedium
+					}
+					add(model.IndicatorPasswordSpray, "跨主机密码喷洒/撞库", ipStr, c, sprayRisk, unix, tstr,
 						model.DimLogAudit, fmt.Sprintf("%s（账号=%s）", e.Category, firstNonEmptyStr(acct, "未知")))
 				} else if isCaseRisk(e.RiskLevel) && len(ipToHosts[ipStr]) == 0 {
 					add(model.IndicatorAttackerIP, "共同攻击源 IP", ipStr, c, e.RiskLevel, unix, tstr,
