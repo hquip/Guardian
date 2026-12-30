@@ -25,7 +25,7 @@ const (
 )
 
 var (
-	siemensArchive = regexp.MustCompile(`^\.(?:z?ap1[5-9])$`)
+	siemensArchive = regexp.MustCompile(`^\.z?ap(?:1[5-9]|20)$`)
 	scriptMarker   = regexp.MustCompile(`(?im)\b(?:shell|system|exec|popen)\s*\(|\bforce_stop\b|\bunauthori[sz]ed\s+(?:coil\s+)?override\b`)
 )
 

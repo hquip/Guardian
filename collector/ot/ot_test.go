@@ -41,6 +41,20 @@ func writeOTFile(t *testing.T, path, data string) {
 	}
 }
 
+func TestProjectProductRecognizesTIAPortalV20(t *testing.T) {
+	for _, name := range []string{"project.ap20", "project.zap20", "project.ap19", "project.zap19"} {
+		t.Run(name, func(t *testing.T) {
+			p, ok := projectProduct(name, root{})
+			if !ok || p.name != "Siemens WinCC / TIA / STEP7" {
+				t.Fatalf("projectProduct(%q) = %+v, %t", name, p, ok)
+			}
+		})
+	}
+	if _, ok := projectProduct("project.ap21", root{}); ok {
+		t.Fatal("unlisted version recognized")
+	}
+}
+
 func TestCleanIT(t *testing.T) {
 	out := collectTest(Options{ExtraDirs: []string{t.TempDir()}},
 		[]model.ProcessInfo{{Name: "systemd"}}, []model.Connection{{LocalPort: 22, Status: "LISTEN"}})
