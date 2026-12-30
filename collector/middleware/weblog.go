@@ -403,8 +403,12 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		ip string
 		route
 	}
-	requests := map[request]string{}
-	hits := map[route]int{}
+	type requestSample struct {
+		time      string
+		routeHits *int
+	}
+	requests := map[request]*requestSample{}
+	hits := map[route]*int{}
 	fileRoots := map[string][]middlewareRoot{}
 	hostRoots := map[string]map[string][]middlewareRoot{}
 	uriLimit := false
@@ -466,19 +470,28 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
 				if uri := webDiskURI(path); uri != "" {
 					k := request{ip, route{fp, h.host, uri}}
-					_, seen := requests[k]
-					keyBytes := len(ip) + len(h.host) + len(uri)
-					if seen || len(requests) < webURIMaxClients && uriKeyBytes+keyBytes <= webURIMaxKeyBytes {
-						if !seen {
+					sample := requests[k]
+					if sample == nil {
+						keyBytes := len(ip) + len(h.host) + len(uri)
+						if len(requests) < webURIMaxClients && uriKeyBytes+keyBytes <= webURIMaxKeyBytes {
 							uriKeyBytes += keyBytes
 							k = request{strings.Clone(ip), route{fp, strings.Clone(h.host), strings.Clone(uri)}}
+							count := hits[k.route]
+							if count == nil {
+								count = new(int)
+								hits[k.route] = count
+							}
+							sample = &requestSample{routeHits: count}
+							requests[k] = sample
+						} else {
+							uriLimit = true
 						}
-						requests[k] = retainWebLogField(tm)
-						if hits[k.route] < 3 {
-							hits[k.route]++
+					}
+					if sample != nil {
+						sample.time = retainWebLogField(tm)
+						if *sample.routeHits < 3 {
+							(*sample.routeHits)++
 						}
-					} else {
-						uriLimit = true
 					}
 				}
 			}
@@ -550,12 +563,12 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if !ok {
 			bound = fileRoots[key.log]
 		}
-		if n >= 3 && missingWebURI(key.uri, bound) {
+		if *n >= 3 && missingWebURI(key.uri, bound) {
 			missing[key] = true
 		}
 	}
 	samples := map[string]route{}
-	for req, tm := range requests {
+	for req, sample := range requests {
 		picked := samples[req.ip]
 		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
 			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri &&
@@ -569,8 +582,8 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.evictable = nil
 			}
 			samples[req.ip] = req.route
-			a.suspPath, a.lastTime, a.source = req.uri, tm, req.log
-			a.sampleTime, a.sampleSource = tm, req.log
+			a.suspPath, a.lastTime, a.source = req.uri, sample.time, req.log
+			a.sampleTime, a.sampleSource = sample.time, req.log
 		}
 	}
 	if clients.limited {
