@@ -108,6 +108,14 @@ func parseCloudOverlayFile(rel string, raw []byte) []string {
 			keys["private_key"] = true
 		}
 	}
+	kubeConfig := path.Base(path.Dir(rel)) == ".kube"
+	if kubeConfig {
+		var config any
+		if json.Unmarshal(raw, &config) == nil {
+			matchKubeJSONCredentials(keys, config)
+			return sortedCloudEnvKeys(keys)
+		}
+	}
 	for _, line := range bytes.Split(raw, []byte{'\n'}) {
 		entry := strings.TrimSpace(string(line))
 		if strings.HasPrefix(entry, "#") || strings.HasPrefix(entry, ";") {
@@ -119,17 +127,39 @@ func parseCloudOverlayFile(rel string, raw []byte) []string {
 			value, _, _ = strings.Cut(value, " ;")
 			cloudEnvMatch(keys, strings.TrimSpace(key)+"="+strings.TrimSpace(value))
 		}
-		if path.Base(path.Dir(rel)) == ".kube" {
-			key, value, _ := strings.Cut(entry, ":")
-			switch key {
-			case "token", "client-key-data", "password":
-				if !isPlaceholderSecret(value) {
-					keys[key] = true
-				}
+		if kubeConfig {
+			if key, value, ok := kubeYAMLPair(kubeYAMLComment(entry), false); ok {
+				matchKubeCredential(keys, strings.Trim(key, `"'`), value)
 			}
 		}
 	}
 	return sortedCloudEnvKeys(keys)
+}
+
+func matchKubeCredential(keys map[string]bool, key, value string) {
+	switch key {
+	case "token", "client-key-data", "password":
+		if !isPlaceholderSecret(value) {
+			keys[key] = true
+		}
+	}
+}
+
+func matchKubeJSONCredentials(keys map[string]bool, node any) {
+	switch node := node.(type) {
+	case map[string]any:
+		for key, child := range node {
+			if value, ok := child.(string); ok {
+				matchKubeCredential(keys, key, value)
+			} else {
+				matchKubeJSONCredentials(keys, child)
+			}
+		}
+	case []any:
+		for _, child := range node {
+			matchKubeJSONCredentials(keys, child)
+		}
+	}
 }
 
 func parseCloudContainerEnv(runtime string, raw []byte) (string, []string, error) {

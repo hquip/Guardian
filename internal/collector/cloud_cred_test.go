@@ -11,6 +11,24 @@ import (
 	"testing"
 )
 
+func TestCloudOverlayKubeconfigCredentials(t *testing.T) {
+	for _, tt := range []struct {
+		name, config string
+		want         []string
+	}{
+		{"empty YAML value with comment", "users:\n- user:\n    token: # unset\n    password: '${PASSWORD}' # placeholder\n", []string{}},
+		{"quoted YAML credential with inline comment", "users:\n- user:\n    'token': 'synthetic#token' # comment\n", []string{"token"}},
+		{"JSON credential keys", `{"users":[{"user":{"token":"synthetic-token","client-key-data":"synthetic-inline-data","password":"synthetic-password"}}]}`, []string{"client-key-data", "password", "token"}},
+		{"JSON placeholders", `{"users":[{"user":{"token":"${TOKEN}","client-key-data":null,"password":""}}]}`, []string{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseCloudOverlayFile("root/.kube/config", []byte(tt.config)); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("credential keys = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCloudCredentialFiles(t *testing.T) {
 	home := t.TempDir()
 	rels := []string{".tccli/default.credential", ".tccli/work.credential", ".huaweicloud/credentials",
