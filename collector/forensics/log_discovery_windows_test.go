@@ -3,6 +3,7 @@ package forensics
 import (
 	"encoding/json"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -103,14 +104,32 @@ func TestDiscoveredWindowsEventQuery(t *testing.T) {
 		strings.Contains(first, "StartTime") {
 		t.Fatalf("unexpected query: %s", script)
 	}
-	_, ids, ok := strings.Cut(first, "Id=@(")
-	ids, _, closed := strings.Cut(ids, ")")
 	want := "104,1102,4104,4624,4625,4648,4656,4662,4663,4672,4688,4698,4699,4702,4719,4720,4722,4723,4724,4725,4726,4728,4732,4738,4742,4756,4765,4766,5136,5140,5145,7045"
-	if !ok || !closed || ids != want {
-		t.Errorf("event ID filter: %q, want %q", ids, want)
+	selector := regexp.MustCompile(`@\{Path=\$path; Id=@\(([^)]+)\)([^}]*)\}`)
+	for _, cutoff := range []time.Time{{}, time.Unix(12345, 0)} {
+		script := discoveredWindowsEventScript(cutoff, 500)
+		var ids []string
+		for _, match := range selector.FindAllStringSubmatch(script, -1) {
+			chunk := strings.Split(match[1], ",")
+			if len(chunk) > 12 {
+				t.Errorf("selector has %d IDs: %s", len(chunk), match[0])
+			}
+			ids = append(ids, chunk...)
+			wantTime := ""
+			if !cutoff.IsZero() {
+				wantTime = "; StartTime=[DateTimeOffset]::FromUnixTimeSeconds(12345).LocalDateTime"
+			}
+			if match[2] != wantTime {
+				t.Errorf("selector time filter: %q, want %q", match[2], wantTime)
+			}
+		}
+		if got := strings.Join(ids, ","); got != want {
+			t.Errorf("event ID filters: %q, want %q", got, want)
+		}
 	}
-	if !strings.Contains(discoveredWindowsEventScript(time.Unix(12345, 0), 500), "FromUnixTimeSeconds(12345)") {
-		t.Error("missing cutoff filter")
+	if !strings.Contains(script, "foreach($filter in $filters)") ||
+		!strings.Contains(script, "Sort-Object TimeCreated,RecordId -Descending | Select-Object -First ($max+1)") {
+		t.Error("missing selector loop or global newest-first cap")
 	}
 }
 

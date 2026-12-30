@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -285,11 +286,24 @@ func discoveredWindowsEventScript(cutoff time.Time, maxRecords int) string {
 	}
 	cutoffFilter := ""
 	if !cutoff.IsZero() {
-		cutoffFilter = fmt.Sprintf("$filter.StartTime = [DateTimeOffset]::FromUnixTimeSeconds(%d).LocalDateTime\n", cutoff.Unix())
+		cutoffFilter = fmt.Sprintf("; StartTime=[DateTimeOffset]::FromUnixTimeSeconds(%d).LocalDateTime", cutoff.Unix())
 	}
-	return fmt.Sprintf("$path=$env:%s\n$filter=@{Path=$path; Id=@(%s)}\n%s$max=%d\n", discoveredEVTXPathEnv, strings.Join(idStrings, ","), cutoffFilter, maxRecords) + fmt.Sprintf(`
+	var filters strings.Builder
+	fmt.Fprintf(&filters, "$path=$env:%s\n$max=%d\n$filters=@(\n", discoveredEVTXPathEnv, maxRecords)
+	for chunk := range slices.Chunk(idStrings, 12) {
+		fmt.Fprintf(&filters, "    @{Path=$path; Id=@(%s)%s}\n", strings.Join(chunk, ","), cutoffFilter)
+	}
+	filters.WriteString(")\n")
+	return filters.String() + fmt.Sprintf(`
+$failure=$null
 $r=ReadSource $path {
-    Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop | ForEach-Object {
+    $(foreach($filter in $filters){
+        try {
+            Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop
+        } catch {
+            if((SourceError $_) -ne 'read' -and -not $failure){ $failure=$_ }
+        }
+    }) | Sort-Object TimeCreated,RecordId -Descending | Select-Object -First ($max+1) | ForEach-Object {
         $e=$_
         $d=@{}
         $scriptLength=0
@@ -314,6 +328,7 @@ $r=ReadSource $path {
         }catch{}
         [pscustomobject]@{time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d; ProviderName=$e.ProviderName; Level=[int]$e.Level; LevelDisplayName=$e.LevelDisplayName; ScriptTextLength=$scriptLength}
     }
+    if($failure){ throw $failure }
 }
 $json = ConvertTo-Json -InputObject @($r) -Compress -Depth 6`, psEventScriptBlock, psFieldScriptText, psScriptTextLimit)
 }
@@ -327,7 +342,9 @@ func readDiscoveredWindowsEvents(log DiscoveredLog, cutoff time.Time, src model.
 		result.Detail = strings.TrimSpace(result.Detail + " 格式: EVTX; 来源: " + log.Origin)
 		if len(result.Rows) > maxRecords {
 			result.Rows = result.Rows[:maxRecords]
-			result.State = "incomplete"
+			if result.State == "read" {
+				result.State = "incomplete"
+			}
 			result.Detail += "；仅分析最新事件"
 		}
 		shared.RecordWinExtSource(src, result)
