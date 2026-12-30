@@ -40,13 +40,12 @@ type HeaderSummary struct {
 }
 
 var (
-	reAuthSPF        = regexp.MustCompile(`(?i)\bspf\s*=\s*(pass|fail|softfail|neutral|none|temperror|permerror)\b`)
-	reAuthDKIM       = regexp.MustCompile(`(?i)\bdkim\s*=\s*(pass|fail|neutral|none|policy|temperror|permerror)\b`)
-	reAuthDMARC      = regexp.MustCompile(`(?i)\bdmarc\s*=\s*(pass|fail|bestguesspass|none|temperror|permerror)\b`)
-	reRecSPF         = regexp.MustCompile(`(?i)^\s*(pass|fail|softfail|neutral|none|temperror|permerror)\b`)
-	reEmailAddr      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@([A-Za-z0-9\-]+\.)+[A-Za-z]{2,}`)
-	reEmptyAngleAddr = regexp.MustCompile(`<\s*>\s*$`)
-	reIPv4Token      = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reAuthSPF   = regexp.MustCompile(`(?i)\bspf\s*=\s*(pass|fail|softfail|neutral|none|temperror|permerror)\b`)
+	reAuthDKIM  = regexp.MustCompile(`(?i)\bdkim\s*=\s*(pass|fail|neutral|none|policy|temperror|permerror)\b`)
+	reAuthDMARC = regexp.MustCompile(`(?i)\bdmarc\s*=\s*(pass|fail|bestguesspass|none|temperror|permerror)\b`)
+	reRecSPF    = regexp.MustCompile(`(?i)^\s*(pass|fail|softfail|neutral|none|temperror|permerror)\b`)
+	reEmailAddr = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@([A-Za-z0-9\-]+\.)+[A-Za-z]{2,}`)
+	reIPv4Token = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 
 	freeWebmailDomains = map[string]bool{
 		"gmail.com":      true,
@@ -217,7 +216,7 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 
 	// 1b. Explicitly empty angle-bracket From address (e.g. From: "Facebook" <> or < >)
 	// Avoids false positives on internal Exchange X.500 DN strings in .msg files.
-	if hs.FromAddr == "" && !strings.Contains(hs.From, "@") && reEmptyAngleAddr.MatchString(hs.From) {
+	if hs.FromAddr == "" && hasEmptyAngleAddr(hs.From) {
 		acc.Add(50, "From 头包含空发件人地址 <>("+hs.From+")，疑似发件人伪造")
 		if hs.ReplyToDom != "" {
 			acc.Add(20, "空发件人地址但指定 Reply-To 域("+hs.ReplyToDom+")")
@@ -270,6 +269,68 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 	if strings.Contains(hs.ReplyToDom, "xn--") && hs.ReplyToDom != hs.FromDomain {
 		acc.Add(30, "Reply-To 域名包含 Punycode("+hs.ReplyToDom+")")
 	}
+}
+
+// hasEmptyAngleAddr reports whether the final unquoted angle-bracket addr-spec
+// in a From header is empty (allowing trailing whitespace or RFC 5322 comments).
+func hasEmptyAngleAddr(s string) bool {
+	var inQuote, escaped bool
+	lastOpen := -1
+	for i := 0; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' && inQuote {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			inQuote = !inQuote
+			continue
+		}
+		if !inQuote && s[i] == '<' {
+			lastOpen = i
+		}
+	}
+	if lastOpen < 0 {
+		return false
+	}
+	closeRel := strings.IndexByte(s[lastOpen+1:], '>')
+	if closeRel < 0 {
+		return false
+	}
+	if strings.TrimSpace(s[lastOpen+1:lastOpen+1+closeRel]) != "" {
+		return false
+	}
+	rest := strings.TrimSpace(s[lastOpen+1+closeRel+1:])
+	for len(rest) > 0 {
+		if rest[0] != '(' {
+			return false
+		}
+		depth := 0
+		end := -1
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '\\' && i+1 < len(rest) {
+				i++
+				continue
+			}
+			if rest[i] == '(' {
+				depth++
+			} else if rest[i] == ')' {
+				depth--
+				if depth == 0 {
+					end = i
+					break
+				}
+			}
+		}
+		if end < 0 {
+			return false
+		}
+		rest = strings.TrimSpace(rest[end+1:])
+	}
+	return true
 }
 
 func hasInvisibleSpoofRune(s string) bool {
