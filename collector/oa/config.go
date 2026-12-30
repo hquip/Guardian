@@ -262,33 +262,52 @@ func hasPlainCredential(base, data string) bool {
 }
 
 func attachmentPHP(data string) bool {
+	type block struct {
+		inAttach, plainAttach, phpRegex, attachPHPGuard bool
+		fastCGI, denied, attachmentPrefix, siblingPHP   bool
+		guarded                                         bool
+	}
 	var args []string
-	var attach []bool
+	stack := []block{{}}
 	for _, t := range nginxTokens.FindAllString(data, -1) {
 		switch {
 		case strings.HasPrefix(t, "#"):
 		case t == "{":
-			inAttach := len(attach) > 0 && attach[len(attach)-1]
+			b := block{inAttach: stack[len(stack)-1].inAttach}
 			if len(args) > 1 && args[0] == "location" {
-				if p := strings.ToLower(strings.Trim(args[len(args)-1], `"'`)); strings.HasPrefix(p, "/attach/") || p == "/attach" || strings.HasPrefix(p, "^/attach/") {
-					inAttach = true
-				}
+				p := strings.ToLower(strings.Trim(args[len(args)-1], `"'`))
+				attachment := p == "/attach" || strings.HasPrefix(p, "/attach/")
+				regex := len(args) == 3 && (args[1] == "~" || args[1] == "~*")
+				b.inAttach = b.inAttach || attachment || strings.HasPrefix(p, "^/attach/")
+				b.plainAttach = len(args) == 2 && (p == "/attach" || p == "/attach/")
+				b.phpRegex = regex && strings.HasPrefix(p, `\.php`)
+				b.attachPHPGuard = regex && p == `^/attach/.*\.php$`
 			}
-			attach = append(attach, inAttach)
+			stack = append(stack, b)
 			args = args[:0]
 		case t == "}":
-			if len(attach) > 0 {
-				attach = attach[:len(attach)-1]
+			if len(stack) > 1 {
+				b := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if (b.inAttach && b.fastCGI && !b.denied) || (b.attachmentPrefix && b.siblingPHP) {
+					return true
+				}
+				parent := &stack[len(stack)-1]
+				parent.attachmentPrefix = parent.attachmentPrefix || b.plainAttach
+				parent.siblingPHP = parent.siblingPHP || (b.phpRegex && b.fastCGI && !b.denied && !parent.guarded)
+				parent.guarded = parent.guarded || (b.attachPHPGuard && b.denied)
 			}
 			args = args[:0]
 		case t == ";":
-			if len(attach) > 0 && attach[len(attach)-1] && len(args) > 0 && args[0] == "fastcgi_pass" {
-				return true
+			if len(args) > 1 {
+				b := &stack[len(stack)-1]
+				b.fastCGI = b.fastCGI || args[0] == "fastcgi_pass"
+				b.denied = b.denied || (args[0] == "deny" && args[1] == "all") || args[0] == "return"
 			}
 			args = args[:0]
 		default:
 			args = append(args, t)
 		}
 	}
-	return false
+	return stack[0].attachmentPrefix && stack[0].siblingPHP
 }

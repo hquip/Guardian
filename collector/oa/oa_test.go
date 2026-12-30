@@ -205,10 +205,19 @@ func TestCredentialAudit(t *testing.T) {
 }
 
 func TestAttachmentRouting(t *testing.T) {
-	if attachmentPHP("server { location /attach/ { deny all; } location ~ \\.php$ { fastcgi_pass php; } } # /attach/") {
+	if attachmentPHP("server { location ^~ /attach/ { deny all; } location ~ \\.php$ { fastcgi_pass php; } } # /attach/") {
 		t.Fatal("unrelated PHP handler attributed to attachment location")
 	}
 	if !attachmentPHP("server { location /attach/ { location ~ \\.php$ { fastcgi_pass php; } } }") {
 		t.Fatal("nested attachment PHP handler not detected")
+	}
+	if !attachmentPHP(`server { location /attach/ { deny all; } location ~ \.php$ { fastcgi_pass php; } }`) {
+		t.Fatal("sibling PHP regex overrides an ordinary attachment prefix")
+	}
+	if attachmentPHP(`server { location /attach/ {} location ~ ^/attach/.*\.php$ { return 403; } location ~ \.php$ { fastcgi_pass php; } }`) {
+		t.Fatal("earlier attachment-specific PHP denial should win")
+	}
+	if attachmentPHP(`server { location /attach/ {} } server { location ~ \.php$ { fastcgi_pass php; } }`) {
+		t.Fatal("locations in different servers cannot override each other")
 	}
 }
