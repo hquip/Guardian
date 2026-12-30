@@ -86,6 +86,71 @@ ConvertTo-Json -InputObject @{State = $source.State; Services = $snapshot.Servic
 	}
 }
 
+func TestADScriptRemoteIISWebConfigPaths(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	script, err := filepath.Abs("ad_windows.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(t.TempDir(), "harness.ps1")
+	if err := os.WriteFile(harness, []byte(`$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('`+script+`', [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0].Message }
+$ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { . ([ScriptBlock]::Create($_.Extent.Text)) }
+function Read-XmlFile($path, $maxBytes) {
+    $script:opened += $path
+    [xml]'<configuration/>'
+}
+$results = foreach ($path in @('D:\web', '%SystemRoot%\web', '\\CA.CORP.TEST\web\app', '\\other.corp.test\web',
+                    '//other.corp.test/web', '\\?\UNC\other.corp.test\web', 'relative', 'D:relative', '')) {
+    $script:opened = @()
+    [xml]$iis = '<configuration><site name="enroll"><application path="/certsrv"><virtualDirectory path="/"/></application></site></configuration>'
+    $site = $iis.SelectSingleNode('/configuration/site')
+    $app = $site.SelectSingleNode('application')
+    $app.SelectSingleNode('virtualDirectory').SetAttribute('physicalPath', $path)
+    $source = @{State = 'read'; Count = 1}
+    $result = @{Notes = @()}
+    Read-WebConfigs $source $iis $site $app 'ca.corp.test' $result
+    @{Path = $path; State = $source.State; Detail = $source.Detail; Opened = $script:opened}
+}
+ConvertTo-Json -InputObject @($results) -Compress
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-File", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var results []struct {
+		Path, State, Detail string
+		Opened              []string
+	}
+	if err := json.Unmarshal(out, &results); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	allowed := map[string]string{
+		`D:\web`:                 `\\ca.corp.test\D$\web\web.config`,
+		`%SystemRoot%\web`:       `\\ca.corp.test\ADMIN$\web\web.config`,
+		`\\CA.CORP.TEST\web\app`: `\\CA.CORP.TEST\web\app\web.config`,
+	}
+	if len(results) != 9 {
+		t.Fatalf("missing path results: %s", out)
+	}
+	for _, result := range results {
+		if want, ok := allowed[result.Path]; ok {
+			if result.State != "read" || len(result.Opened) != 1 || result.Opened[0] != want {
+				t.Errorf("%+v; want one open of %q", result, want)
+			}
+		} else if result.State != "unavailable" || result.Detail == "" || len(result.Opened) != 0 {
+			t.Errorf("%+v; want a reported gap and no file open", result)
+		}
+	}
+}
+
 func TestADScriptGroupMembersIncludePrimaryGroup(t *testing.T) {
 	pwsh, err := exec.LookPath("pwsh")
 	if err != nil {

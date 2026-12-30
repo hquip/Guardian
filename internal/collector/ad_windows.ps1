@@ -179,8 +179,10 @@ function Read-XmlFile($file, $maxBytes) {
 
 function Resolve-IISPath($path, $hostName) {
     if (-not $hostName) { return [Environment]::ExpandEnvironmentVariables($path) }
-    $path = $path -replace '(?i)^%(windir|SystemRoot)%', "\\$hostName\ADMIN`$" -replace '(?i)^%SystemDrive%', "\\$hostName\C`$"
-    $path -replace '^([A-Za-z]):', "\\$hostName\`$1`$"
+    $path = $path.Replace('/', '\')
+    $path = $path -replace '^%(windir|SystemRoot)%(?=\\|$)', "\\$hostName\ADMIN`$" -replace '^%SystemDrive%(?=\\|$)', "\\$hostName\C`$"
+    $path = $path -replace '^([A-Za-z]):(?=\\)', "\\$hostName\`$1`$"
+    if ($path -match '^\\\\([^\\]+)\\[^\\]+(?:\\|$)' -and $Matches[1] -ieq $hostName) { $path }
 }
 
 # Security sections are locked by default: a web.config value only applies when unlocked.
@@ -215,7 +217,17 @@ function Read-WebConfigs($source, $iis, $site, $application, $hostName, $result)
     if ($appDir) { $layers += @{Dir = $appDir.GetAttribute('physicalPath'); Location = ''} }
     foreach ($layer in $layers) {
         try {
-            $file = (Resolve-IISPath $layer.Dir $hostName).TrimEnd('\') + '\web.config'
+            $dir = Resolve-IISPath $layer.Dir $hostName
+            if ($hostName -and -not $dir) {
+                $detail = '未读取 web.config：IIS 物理路径不是目标主机上的绝对路径'
+                if ($source.State -in ('read', 'absent')) {
+                    $source.State = 'unavailable'
+                    $source.Detail = $detail
+                }
+                $result.Notes += $detail
+                continue
+            }
+            $file = $dir.TrimEnd('\') + '\web.config'
             try { $config = Read-XmlFile $file 1048576 }
             catch [Management.Automation.ItemNotFoundException] { continue }
             $scopes = @($config.SelectSingleNode('/configuration'))
