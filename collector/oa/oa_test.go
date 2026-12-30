@@ -179,6 +179,28 @@ func TestOAExplicitAndProcessLocations(t *testing.T) {
 	}
 }
 
+func TestOACustomResinHome(t *testing.T) {
+	base := t.TempDir()
+	conf := writeFixture(t, base, "conf/resin.xml", `<servlet-class>other.ShellServlet</servlet-class>`)
+	log := writeFixture(t, base, "log/access.log", clf("/weaver/bsh.servlet.BshServlet"))
+	writeFixture(t, base, "webapps/ecology/WEB-INF/web.xml", "<web-app/>")
+	var roots []string
+	addProcessPath(&roots, "-Dresin.home="+base)
+	c := newCheck(model.SourceScope{})
+	apps := c.discover(roots, nil)
+	if len(apps) != 2 {
+		t.Fatalf("wanted runtime and application roots: %+v", apps)
+	}
+	c.collect(apps)
+	paths := make(map[string]bool)
+	for _, item := range c.items {
+		paths[item.Location] = true
+	}
+	if !paths[conf] || !paths[log] {
+		t.Fatalf("Resin home configuration or log skipped: %+v", c.items)
+	}
+}
+
 func hasStatus(tracker *model.SourceTracker, path string, state model.SourceState) bool {
 	for _, s := range tracker.List() {
 		if s.Source == path && s.Status == state {

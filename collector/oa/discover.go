@@ -10,26 +10,28 @@ import (
 )
 
 type product struct {
-	name       string
-	layouts    []string
-	children   []string
-	markers    []string
-	configs    []string
-	dataDirs   []string
-	logDirs    []string
-	extensions string
+	name           string
+	layouts        []string
+	children       []string
+	markers        []string
+	runtimeMarkers []string
+	configs        []string
+	dataDirs       []string
+	logDirs        []string
+	extensions     string
 }
 
 var products = []product{
 	{
-		name:       "泛微",
-		layouts:    words("weaver weaver/ecology ecology weaver/Resin weaver/eoffice eoffice e-office weaver/emobile emobile e-mobile E-mobile webapps/ecology webapps/eoffice webapps/emobile"),
-		children:   words("ecology eoffice e-office emobile e-mobile E-mobile Resin/webapps/ecology webapps/ecology webapps/eoffice webapps/emobile"),
-		markers:    words("ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties WEB-INF/web.xml eoffice e-office emobile e-mobile Resin conf/resin.conf conf/resin.xml general App mobile"),
-		configs:    words("WEB-INF/web.xml WEB-INF/weaver.properties WEB-INF/prop/weaver.properties weaver.properties WeaverSecurity.properties WEB-INF/WeaverSecurity.properties WEB-INF/prop/WeaverSecurity.properties WEB-INF/classes/WeaverSecurity.properties WEB-INF/prop/weaver_security_rules.xml WEB-INF/weaver_security_rules.xml WEB-INF/classes/weaver_security_rules.xml weaver_security_rules.xml WEB-INF/securityRule/E6/weaver_security_rules.xml WEB-INF/securityRule/E7/weaver_security_rules.xml WEB-INF/securityRule/E8/weaver_security_rules.xml WEB-INF/securityRule/E9/weaver_security_rules.xml WEB-INF/prop/weaver_fix.properties WEB-INF/prop/weaver_fix_001.properties conf/resin.conf conf/resin.xml Resin/conf/resin.conf Resin/conf/resin.xml"),
-		dataDirs:   words("upload uploads temp tmp attachment attachments filesystem webroot/upload webroot/attachment webroot/temp general/attachment web/attachment web/upload web/temp"),
-		logDirs:    words("logs log WEB-INF/log WEB-INF/logs Resin/log Resin/logs nginx/logs"),
-		extensions: ".jsp .jspx .php .phtml .class",
+		name:           "泛微",
+		layouts:        words("weaver weaver/ecology ecology weaver/Resin weaver/eoffice eoffice e-office weaver/emobile emobile e-mobile E-mobile webapps/ecology webapps/eoffice webapps/emobile"),
+		children:       words("ecology eoffice e-office emobile e-mobile E-mobile Resin/webapps/ecology webapps/ecology webapps/eoffice webapps/emobile"),
+		markers:        words("ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties WEB-INF/web.xml eoffice e-office emobile e-mobile Resin conf/resin.conf conf/resin.xml general App mobile"),
+		runtimeMarkers: words("conf/resin.conf conf/resin.xml"),
+		configs:        words("WEB-INF/web.xml WEB-INF/weaver.properties WEB-INF/prop/weaver.properties weaver.properties WeaverSecurity.properties WEB-INF/WeaverSecurity.properties WEB-INF/prop/WeaverSecurity.properties WEB-INF/classes/WeaverSecurity.properties WEB-INF/prop/weaver_security_rules.xml WEB-INF/weaver_security_rules.xml WEB-INF/classes/weaver_security_rules.xml weaver_security_rules.xml WEB-INF/securityRule/E6/weaver_security_rules.xml WEB-INF/securityRule/E7/weaver_security_rules.xml WEB-INF/securityRule/E8/weaver_security_rules.xml WEB-INF/securityRule/E9/weaver_security_rules.xml WEB-INF/prop/weaver_fix.properties WEB-INF/prop/weaver_fix_001.properties conf/resin.conf conf/resin.xml Resin/conf/resin.conf Resin/conf/resin.xml"),
+		dataDirs:       words("upload uploads temp tmp attachment attachments filesystem webroot/upload webroot/attachment webroot/temp general/attachment web/attachment web/upload web/temp"),
+		logDirs:        words("logs log WEB-INF/log WEB-INF/logs Resin/log Resin/logs nginx/logs"),
+		extensions:     ".jsp .jspx .php .phtml .class",
 	},
 	{
 		name:       "致远",
@@ -182,6 +184,17 @@ func (c *oaCheck) discover(bases []string, hints map[int][]string) []installatio
 			}
 			if !localPath(base) {
 				continue
+			}
+			if !seen[shared.PathKey(base)] {
+				for _, marker := range pr.runtimeMarkers {
+					path := join(base, marker)
+					if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+						probe(base, false, 0)
+						break
+					} else if err != nil && !os.IsNotExist(err) {
+						c.fileError(path, err)
+					}
+				}
 			}
 			for _, layout := range pr.layouts {
 				probe(join(base, layout), false, 0)
