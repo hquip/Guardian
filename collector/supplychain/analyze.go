@@ -10,7 +10,7 @@ import (
 	"guardian/collector/shared"
 )
 
-func (a *audit) analyze(path string, kind artifactKind, data []byte) error {
+func (a *audit) analyze(path string, kind artifactKind, data []byte, depth int) error {
 	text := strings.TrimPrefix(string(data), "\ufeff")
 	switch kind {
 	case npmManifest:
@@ -26,7 +26,7 @@ func (a *audit) analyze(path string, kind artifactKind, data []byte) error {
 	case pythonPTH, pythonStartup, pythonBuild:
 		a.pythonCode(path, kind, text)
 	case requirements, pipConfig:
-		return a.pipConfig(path, kind, text)
+		return a.pipConfig(path, kind, text, depth)
 	case mavenPOM, mavenSettings:
 		return a.mavenXML(path, kind, text)
 	case mavenJVM:

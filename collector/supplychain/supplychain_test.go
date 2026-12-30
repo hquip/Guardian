@@ -1,6 +1,7 @@
 package supplychain
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -173,6 +174,55 @@ func TestSupplyChainPNPMDependencyLinks(t *testing.T) {
 		if !rejected[filepath.Join(modules, name)] {
 			t.Errorf("unsafe dependency link %q was not reported as unavailable", name)
 		}
+	}
+}
+
+func TestSupplyChainPipIncludes(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"requirements.txt":   "-r extras/first.in\n--requirement=other.lock\n-c 'constraints one.in'\n--constraint missing.in\n",
+		"extras/first.in":    "-r ../requirements.txt\n--index-url http://registry.example/simple\n",
+		"other.lock":         "--trusted-host 203.0.113.42\n",
+		"constraints one.in": "-r nested-0.in\n",
+	}
+	for i := 0; i < maxRequirementDepth; i++ {
+		files[fmt.Sprintf("nested-%d.in", i)] = fmt.Sprintf("-r nested-%d.in\n", i+1)
+	}
+	writeArtifacts(t, root, files)
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		items = CollectSupplyChainInRoots([]string{root})
+	})
+	got := make(map[string]bool)
+	for _, item := range items {
+		got[item.Location] = item.RiskLevel == model.RiskHigh
+	}
+	if len(items) != 2 || !got[filepath.Join(root, "extras", "first.in")] || !got[filepath.Join(root, "other.lock")] {
+		t.Fatalf("unexpected pip include findings: %+v", items)
+	}
+	states := make(map[string]model.SourceState)
+	readRoots := 0
+	for _, source := range tracker.List() {
+		states[source.Source] = source.Status
+		if source.Source == filepath.Join(root, "requirements.txt") && source.Status == model.SourceRead {
+			readRoots++
+		}
+	}
+	for _, want := range []struct {
+		path   string
+		status model.SourceState
+	}{
+		{"constraints one.in", model.SourceRead},
+		{"missing.in", model.SourceNotFound},
+		{fmt.Sprintf("nested-%d.in", maxRequirementDepth-1), model.SourceHitLimit},
+	} {
+		if got := states[filepath.Join(root, want.path)]; got != want.status {
+			t.Errorf("%s: got %q, want %q", want.path, got, want.status)
+		}
+	}
+	if readRoots != 1 {
+		t.Fatalf("include cycle re-read requirements.txt %d times", readRoots)
 	}
 }
 

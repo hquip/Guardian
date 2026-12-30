@@ -24,7 +24,7 @@ const (
 type audit struct {
 	src   model.SourceScope
 	items []model.PersistenceItem
-	seen  map[string]bool
+	seen  map[artifactSource]bool
 }
 
 // CollectSupplyChain performs local, read-only inspection; it never runs package managers or scripts.
@@ -94,7 +94,7 @@ func CollectSupplyChainInRoots(roots []string) []model.PersistenceItem {
 }
 
 func newAudit() *audit {
-	return &audit{src: shared.SourceFor(model.DimPersistence, Part), seen: make(map[string]bool)}
+	return &audit{src: shared.SourceFor(model.DimPersistence, Part), seen: make(map[artifactSource]bool)}
 }
 
 func envPath(key, relative string) string {
@@ -420,15 +420,29 @@ func (a *audit) pnpmPackage(modules, link string) (string, bool) {
 	return path, true
 }
 
+type artifactSource struct {
+	path string
+	kind artifactKind
+}
+
 func (a *audit) inspect(path string, kind artifactKind) {
+	a.inspectAtDepth(path, kind, 0)
+}
+
+func (a *audit) inspectAtDepth(path string, kind artifactKind, depth int) {
 	if path == "" || shared.ScanAborted() {
 		return
 	}
 	path = filepath.Clean(path)
-	if a.seen[path] {
+	source := artifactSource{path, kind}
+	if a.seen[source] {
 		return
 	}
-	a.seen[path] = true
+	if depth > maxRequirementDepth {
+		a.src.HitLimit(path, 0, "达到 pip 依赖文件引用深度上限")
+		return
+	}
+	a.seen[source] = true
 	if excludedPath(path) {
 		a.src.Unavailable(path, "不读取设备或网络路径")
 		return
@@ -462,7 +476,7 @@ func (a *audit) inspect(path string, kind artifactKind) {
 		return
 	}
 	before := len(a.items)
-	if err := a.analyze(path, kind, data); err != nil {
+	if err := a.analyze(path, kind, data, depth); err != nil {
 		a.src.Unavailable(path, "供应链文件格式解析失败")
 		return
 	}

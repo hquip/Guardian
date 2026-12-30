@@ -3,15 +3,19 @@ package supplychain
 import (
 	"errors"
 	"net"
+	"path/filepath"
 	"regexp"
 	"strings"
 
 	"guardian/collector/shared"
 )
 
+const maxRequirementDepth = 8
+
 var (
 	pythonStartupSignal = regexp.MustCompile(`(?i)\b(?:os\s*\.\s*system|subprocess|urllib|requests|http\s*\.\s*client|socket|base64|curl|wget|powershell)\b|\b(?:exec|eval|compile)\s*\(|/dev/tcp/`)
 	pipOption           = regexp.MustCompile(`(?i)(?:^|[ \t])(--(?:index-url|extra-index-url|find-links|trusted-host)|-[if])(?:[ \t]*=[ \t]*|[ \t]+)("[^"]*"|'[^']*'|[^ \t]+)`)
+	pipInclude          = regexp.MustCompile(`^(?:--(?:requirement|constraint)(?:[ \t]*=[ \t]*|[ \t]+)|-[rc][ \t]*)(?:"([^"]+)"|'([^']+)'|([^ \t]+))(?:[ \t]|$)`)
 	ignoreLine          = regexp.MustCompile(`(?m)^\s*#[^\n]*`)
 )
 
@@ -37,7 +41,7 @@ func (a *audit) pythonCode(path string, kind artifactKind, text string) {
 	}
 }
 
-func (a *audit) pipConfig(path string, kind artifactKind, text string) error {
+func (a *audit) pipConfig(path string, kind artifactKind, text string, depth int) error {
 	text = strings.NewReplacer("\\\r\n", "", "\\\n", "").Replace(text)
 	configKey := ""
 	var insecure, trustIP bool
@@ -77,6 +81,16 @@ func (a *audit) pipConfig(path string, kind artifactKind, text string) error {
 			continue
 		}
 		if kind == requirements {
+			if include := pipInclude.FindStringSubmatch(value); include != nil {
+				target := strings.Join(include[1:], "")
+				if !strings.Contains(target, "://") {
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(filepath.Dir(path), target)
+					}
+					a.inspectAtDepth(target, requirements, depth+1)
+				}
+				continue
+			}
 			options := pipOption.FindAllStringSubmatch(value, -1)
 			for _, option := range options {
 				if err := check(strings.TrimPrefix(strings.ToLower(option[1]), "--"), configValue(option[2])); err != nil {
