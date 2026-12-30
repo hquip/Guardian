@@ -42,7 +42,5 @@ const (
 	dimLogAudit     = DimLogAudit
 	dimWebLog       = DimWebLog
 
-	partWebSrvLog   = "Web/中间件日志"
 	partBrowserHist = "浏览器历史"
-	partAccessLog   = "访问日志分析"
 )

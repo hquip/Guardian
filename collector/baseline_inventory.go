@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"guardian/collector/cloud"
 )
 
 const (
@@ -63,13 +65,13 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 		if source.Status == SourceMissingDep {
 			b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}] = true
 		}
-		if source.Dimension == DimPersistence && source.Part == partCloudIMDS && source.Incomplete() {
+		if source.Dimension == DimPersistence && source.Part == cloud.PartIMDS && source.Incomplete() {
 			key := imdsEndpointKey(baselineField.Replace(source.Source))
 			b.unread[key] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
 		}
 	}
 	for _, timeout := range r.Timeouts {
-		if timeout.Dimension == DimPersistence && timeout.Part == partCloudIMDS {
+		if timeout.Dimension == DimPersistence && timeout.Part == cloud.PartIMDS {
 			b.unread[cloudIMDSFlag] = BaselineInventoryIssue{"未采集", "云元数据采集片段超时或中止，结果未返回"}
 		}
 	}
@@ -126,7 +128,7 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 
 func baselineDimensionIssue(r *ScanResult, hostOS, dim string) BaselineInventoryIssue {
 	for _, timeout := range r.Timeouts {
-		if timeout.Dimension == dim && timeout.Part != kernelBaselinePart && timeout.Part != partCloudIMDS {
+		if timeout.Dimension == dim && timeout.Part != kernelBaselinePart && timeout.Part != cloud.PartIMDS {
 			if timeout.Aborted {
 				return BaselineInventoryIssue{"未采集", "采集片段已中断，结果未返回"}
 			}
@@ -157,7 +159,7 @@ func baselineDimensionIssue(r *ScanResult, hostOS, dim string) BaselineInventory
 	readRequired := false
 	var missing BaselineInventoryIssue
 	for _, src := range r.Sources {
-		if src.Dimension != dim || (dim == DimPersistence && (src.Part == kernelBaselinePart || src.Part == "eBPF" || src.Part == partCloudIMDS)) {
+		if src.Dimension != dim || (dim == DimPersistence && (src.Part == kernelBaselinePart || src.Part == "eBPF" || src.Part == cloud.PartIMDS)) {
 			continue
 		}
 		if src.Status == SourceMissingDep && missing.State == "" {

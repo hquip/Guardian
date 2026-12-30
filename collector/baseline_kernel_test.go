@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"guardian/collector/cloud"
 )
 
 func TestBaselineFingerprintsKernelInventory(t *testing.T) {
@@ -218,7 +220,7 @@ func TestBaselinePreservesLocalPersistenceWithIncompleteIMDS(t *testing.T) {
 			const endpoint = "http://169.254.169.254/latest/meta-data/"
 			current := scan
 			current.Sources = append(current.Sources, SourceStatus{
-				Dimension: DimPersistence, Part: partCloudIMDS, Source: endpoint, Status: state,
+				Dimension: DimPersistence, Part: cloud.PartIMDS, Source: endpoint, Status: state,
 			})
 			saved := CaptureBaseline(&current)
 			gaps := saved.UnreadInventories()
@@ -236,7 +238,7 @@ func TestBaselinePreservesLocalPersistenceWithIncompleteIMDS(t *testing.T) {
 			}
 		})
 	}
-	scan.Timeouts = []TimedOutPart{{Dimension: DimPersistence, Part: partCloudIMDS}}
+	scan.Timeouts = []TimedOutPart{{Dimension: DimPersistence, Part: cloud.PartIMDS}}
 	if got := CaptureBaseline(&scan); len(got.UnreadInventories()) != 1 || got.UnreadInventories()[0].Prefix != cloudIMDSFlag ||
 		!slices.Equal(got.Fingerprints, clean.Fingerprints) {
 		t.Fatalf("IMDS part timeout affected local inventory: %q; %+v", got.Fingerprints, got.UnreadInventories())
@@ -251,7 +253,7 @@ func TestBaselineIMDSGapDoesNotReportFindingRemoved(t *testing.T) {
 		Sources:       readableBaselineSources(),
 		EnabledProbes: []string{cloudIMDSFlag},
 		Persistence: []PersistenceItem{
-			{Category: partCloudIMDS, Name: "IMDSv1 仍开放", Location: endpoint},
+			{Category: cloud.PartIMDS, Name: "IMDSv1 仍开放", Location: endpoint},
 			{Category: "cron", Name: "backup", Command: "/bin/backup"},
 		},
 	}
@@ -270,7 +272,7 @@ func TestBaselineIMDSGapDoesNotReportFindingRemoved(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current.Sources = append(readableBaselineSources(), SourceStatus{
-				Dimension: DimPersistence, Part: partCloudIMDS, Source: endpoint, Status: tc.state,
+				Dimension: DimPersistence, Part: cloud.PartIMDS, Source: endpoint, Status: tc.state,
 			})
 			got := CompareBaselines(saved, CaptureBaseline(&current))
 			if !slices.Equal(got.Removed, tc.removed) || len(got.Added) != 0 || len(got.Uncompared) != tc.gaps ||
@@ -292,11 +294,11 @@ func TestBaselineIMDSGapPreservesOtherEndpoint(t *testing.T) {
 				Coverage:      baselinePersistenceCoverage(),
 				EnabledProbes: []string{cloudIMDSFlag},
 				Sources: append(readableBaselineSources(),
-					SourceStatus{Dimension: DimPersistence, Part: partCloudIMDS, Source: reachable, Status: SourceRead},
-					SourceStatus{Dimension: DimPersistence, Part: partCloudIMDS, Source: unreachable, Status: SourceMissingDep}),
+					SourceStatus{Dimension: DimPersistence, Part: cloud.PartIMDS, Source: reachable, Status: SourceRead},
+					SourceStatus{Dimension: DimPersistence, Part: cloud.PartIMDS, Source: unreachable, Status: SourceMissingDep}),
 			}
 			saved := ParseBaseline(strings.Join(CaptureBaseline(&scan).Lines(), "\n"))
-			scan.Persistence = []PersistenceItem{{Category: partCloudIMDS, Name: "IMDSv1 仍开放", Location: reachable}}
+			scan.Persistence = []PersistenceItem{{Category: cloud.PartIMDS, Name: "IMDSv1 仍开放", Location: reachable}}
 			current := ParseBaseline(strings.Join(CaptureBaseline(&scan).Lines(), "\n"))
 			want := []string{imdsPersistencePrefix + "endpoint=" + reachable + "|IMDSv1 仍开放|"}
 			if !slices.Equal(current.Fingerprints, want) {

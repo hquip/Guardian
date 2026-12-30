@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"guardian/collector/cloud"
+	"guardian/collector/middleware"
 )
 
 // CollectCredentialExposure Linux 明文/可窃取凭据残留：云厂商与 Git 凭据、.netrc/.pgpass/.my.cnf、
@@ -26,7 +29,7 @@ func CollectCredentialExposure() []PersistenceItem {
 	if home, err := os.UserHomeDir(); err == nil && !slices.Contains(homes, home) {
 		cloudHomes = append(cloudHomes, home)
 	}
-	out := collectCloudCredentialFiles(cloudHomes, true)
+	out := cloud.CollectCredentialFiles(cloudHomes, true)
 	add := func(score int, name, path, reason string) {
 		var r riskAccumulator
 		r.add(score, reason)
@@ -107,7 +110,7 @@ func CollectCredentialExposure() []PersistenceItem {
 
 	// 3. Web 应用配置里的明文口令。攻击者拿到 Webshell 后第一件事就是读这些文件，
 	// 因为里面的库口令往往在内网多台机器上复用。
-	for _, root := range webRoots {
+	for _, root := range middleware.WebRoots {
 		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
 			continue
 		}

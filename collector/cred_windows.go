@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"guardian/collector/cloud"
 	"guardian/oscodec"
 )
 
@@ -16,9 +17,9 @@ import (
 func CollectCredentialExposure() []PersistenceItem {
 	var out []PersistenceItem
 	if home, err := os.UserHomeDir(); err == nil {
-		out = append(out, collectCloudCredentialFiles([]string{home}, false)...)
+		out = append(out, cloud.CollectCredentialFiles([]string{home}, false)...)
 	} else {
-		SourceFor(DimPersistence, partCloudFiles).NotFound("用户主目录", "无法确定当前用户主目录")
+		SourceFor(DimPersistence, cloud.PartCredentialFiles).NotFound("用户主目录", "无法确定当前用户主目录")
 	}
 
 	// 1. 组策略首选项 cpassword（AES 固定密钥可离线解密，T1552.006）

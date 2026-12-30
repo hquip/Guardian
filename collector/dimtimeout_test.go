@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 func TestRunPartNormalReturn(t *testing.T) {
@@ -140,8 +142,8 @@ func TestTimeoutTrackerConcurrent(t *testing.T) {
 }
 
 func TestAbortSkipsRemainingParts(t *testing.T) {
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 	tr := newTimeoutTracker(5 * time.Second)
 
 	if got := runPart(tr, "进程", "进程列表", 1, func() []int { return []int{1} }); len(got) != 1 {
@@ -186,8 +188,8 @@ func TestAbortSkipsRemainingParts(t *testing.T) {
 // 上面那个测试照样绿，但按下 Ctrl+C 之后要干等当前片段跑到超时才有反应——文件
 // 遍历的上限是九分钟。等九分钟的中断，跟没有中断没区别。
 func TestAbortWakesWaitingPart(t *testing.T) {
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 	tr := newTimeoutTracker(30 * time.Second) // 上限远大于测试容忍度
 
 	go func() {
@@ -218,9 +220,9 @@ func TestAbortWakesWaitingPart(t *testing.T) {
 // Web 端可以连着扫很多次。漏掉重置的话，用户中断过一次之后，后面每一次扫描都会
 // 立刻「全部片段因中断未执行」——而且每次都产出一份格式完好、内容全空的报告。
 func TestAbortResetPerScan(t *testing.T) {
-	resetAbort()
+	shared.ResetAbort()
 	AbortScan()
-	resetAbort() // 模拟下一次 ScanAllWith 开头的重置
+	shared.ResetAbort() // 模拟下一次 ScanAllWith 开头的重置
 
 	tr := newTimeoutTracker(5 * time.Second)
 	got := runPart(tr, "进程", "进程列表", 1, func() []int { return []int{1, 2} })
@@ -280,8 +282,8 @@ func TestDefaultPartTimeoutOverride(t *testing.T) {
 //
 // 中断跳过它也省不下什么：这是毫秒级的本地读取，用户想省的是磁盘遍历那几分钟。
 func TestVitalPartSurvivesAbort(t *testing.T) {
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 	tr := newTimeoutTracker(5 * time.Second)
 	AbortScan()
 
@@ -310,8 +312,8 @@ func TestVitalPartSurvivesAbort(t *testing.T) {
 // 收益，不是因为它不会卡——两件事分开，否则一台卡住的机器会把整次扫描重新拖死，
 // 而这正是这套机制最初要解决的问题。
 func TestVitalPartStillTimesOut(t *testing.T) {
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 	tr := newTimeoutTracker(40 * time.Millisecond)
 
 	start := time.Now()

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 )
 
@@ -47,9 +48,9 @@ func TestRescanTimeoutShowsAsTimedOutDim(t *testing.T) {
 	cases := []struct{ dim, part string }{
 		{dimFileTimeline, shared.PartFileWalk},
 		{dimLogAudit, shared.PartSysLog},
-		{dimLogAudit, partWebSrvLog},
+		{dimLogAudit, middleware.PartServerLog},
 		{dimLogAudit, partBrowserHist},
-		{dimWebLog, partAccessLog},
+		{dimWebLog, middleware.PartAccessLog},
 	}
 	for _, c := range cases {
 		res := &ScanResult{Timeouts: []TimedOutPart{{Dimension: c.dim, Part: c.part, LimitMs: 540000}}}
@@ -80,7 +81,7 @@ func TestMergeRescanTimeoutsKeepsUnrescannedDims(t *testing.T) {
 		{Dimension: "进程", Part: "进程列表", LimitMs: 180000},
 		{Dimension: dimFileTimeline, Part: shared.PartFileWalk, LimitMs: 540000},
 		{Dimension: dimLogAudit, Part: shared.PartSysLog, LimitMs: 540000},
-		{Dimension: dimWebLog, Part: partAccessLog, LimitMs: 540000},
+		{Dimension: dimWebLog, Part: middleware.PartAccessLog, LimitMs: 540000},
 	}
 	fresh := []TimedOutPart{{Dimension: dimLogAudit, Part: partBrowserHist, LimitMs: 180000}}
 
@@ -120,7 +121,7 @@ func TestMergeRescanTimeoutsKeepsUnrescannedDims(t *testing.T) {
 func TestMergeRescanTimeoutsClearsStaleWhenNothingTimedOut(t *testing.T) {
 	old := []TimedOutPart{
 		{Dimension: dimFileTimeline, Part: shared.PartFileWalk, LimitMs: 540000},
-		{Dimension: dimWebLog, Part: partAccessLog, LimitMs: 540000},
+		{Dimension: dimWebLog, Part: middleware.PartAccessLog, LimitMs: 540000},
 	}
 	if got := mergeRescanTimeouts(old, nil, rescanDims); len(got) != 0 {
 		t.Errorf("重采全部跑通后仍留着 %d 条旧超时记录：%+v", len(got), got)
@@ -322,7 +323,7 @@ func rescanStubs(t *testing.T, delay time.Duration) (called *[]string, days *[]i
 			return []EventLogItem{{Channel: "auth.log", Detail: "sys"}}
 		},
 		webSrvLogs: func(d int) []EventLogItem {
-			mark(partWebSrvLog, d)
+			mark(middleware.PartServerLog, d)
 			return []EventLogItem{{Channel: "error.log", Detail: "websrv"}}
 		},
 		browserHist: func() []EventLogItem {
@@ -330,7 +331,7 @@ func rescanStubs(t *testing.T, delay time.Duration) (called *[]string, days *[]i
 			return []EventLogItem{{Channel: "browser", Detail: "hist"}}
 		},
 		webAccessLog: func(d int) []WebLogItem {
-			mark(partAccessLog, d)
+			mark(middleware.PartAccessLog, d)
 			return []WebLogItem{{Source: "access.log", ClientIP: "1.2.3.4"}}
 		},
 	}
@@ -348,7 +349,7 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 14})
 
-	want := []string{shared.PartFileWalk, shared.PartSysLog, partWebSrvLog, partBrowserHist, partAccessLog}
+	want := []string{shared.PartFileWalk, shared.PartSysLog, middleware.PartServerLog, partBrowserHist, middleware.PartAccessLog}
 	for _, w := range want {
 		found := false
 		for _, c := range *called {
@@ -382,14 +383,14 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 
 // TestRescanTimelineDimsResetsAbortState 上一次扫描被中断过，不能让这一次直接变空。
 //
-// 中断通道一旦 close 就一直是 close 状态，要到下一次 resetAbort 才重建。少了这一句，
+// 中断通道一旦 close 就一直是 close 状态，要到下一次 shared.ResetAbort 才重建。少了这一句，
 // 用户按过一次「停止」之后，往后每一次拖动天数滑块都会立刻「全部片段因中断未执行」，
 // 并产出一份格式完好、三个维度全空的结果，覆盖掉原来那份好的——而页面上看不出区别，
 // 只是证据没了。这条性质在 TestAbortResetPerScan 里已经为完整扫描钉过一次。
 func TestRescanTimelineDimsResetsAbortState(t *testing.T) {
 	called, _ := rescanStubs(t, 0)
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 	AbortScan() // 模拟用户在上一次扫描时按了停止
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 7})
@@ -412,8 +413,8 @@ func TestRescanTimelineDimsResetsAbortState(t *testing.T) {
 // 页面上还一直显示「正在扫描」。
 func TestRescanTimelineDimsPartsAreTimeboxed(t *testing.T) {
 	rescanStubs(t, 2*time.Second) // 桩故意跑得比下面的上限久
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 7, PartTimeout: 10 * time.Millisecond})
 
@@ -421,11 +422,11 @@ func TestRescanTimelineDimsPartsAreTimeboxed(t *testing.T) {
 		t.Fatalf("超时记录 = %d 条，应为 5 条（五个片段全部卡住）：%+v", len(got.Timeouts), got.Timeouts)
 	}
 	want := map[string]string{
-		shared.PartFileWalk: dimFileTimeline,
-		shared.PartSysLog:   dimLogAudit,
-		partWebSrvLog:       dimLogAudit,
-		partBrowserHist:     dimLogAudit,
-		partAccessLog:       dimWebLog,
+		shared.PartFileWalk:      dimFileTimeline,
+		shared.PartSysLog:        dimLogAudit,
+		middleware.PartServerLog: dimLogAudit,
+		partBrowserHist:          dimLogAudit,
+		middleware.PartAccessLog: dimWebLog,
 	}
 	for _, p := range got.Timeouts {
 		if want[p.Part] != p.Dimension {
@@ -471,8 +472,8 @@ func TestRescanTimelineDimsAnnotatesFreshData(t *testing.T) {
 		browserHist:  func() []EventLogItem { return nil },
 		webAccessLog: func(int) []WebLogItem { return nil },
 	}
-	resetAbort()
-	defer resetAbort()
+	shared.ResetAbort()
+	defer shared.ResetAbort()
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 7})
 

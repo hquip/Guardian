@@ -251,7 +251,7 @@ func p11ServerEKU(der []byte) (server, valid bool) {
 
 func isOpenSSLHashedCert(name string) bool {
 	hash, index, ok := strings.Cut(name, ".")
-	return ok && len(hash) == 8 && hexString(hash) && index != "" && strings.Trim(index, "0123456789") == ""
+	return ok && len(hash) == 8 && shared.IsHexString(hash) && index != "" && strings.Trim(index, "0123456789") == ""
 }
 
 func walkRootCerts(dir string, src SourceScope, hashed bool, visit func(string)) bool {
