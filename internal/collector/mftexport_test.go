@@ -3,6 +3,8 @@ package collector
 import (
 	"bytes"
 	"encoding/csv"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,6 +236,24 @@ func TestMFTInventoryFormulaCells(t *testing.T) {
 	} {
 		if got := csvText(in); got != want {
 			t.Errorf("csvText(%q) = %q; want %q", in, got, want)
+		}
+	}
+}
+
+func TestMFTCreateNewKeepsEarlierPartials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out")
+	for _, content := range []string{"first", "second"} {
+		err := createNew(path, func(w io.Writer) error {
+			_, _ = io.WriteString(w, content)
+			return errors.New("boom")
+		})
+		if err == nil {
+			t.Fatal("no error")
+		}
+	}
+	for name, want := range map[string]string{path + ".partial": "first", path + ".partial.1": "second"} {
+		if got, err := os.ReadFile(name); err != nil || string(got) != want {
+			t.Errorf("%s = %q %v; want %q", name, got, err, want)
 		}
 	}
 }

@@ -295,11 +295,28 @@ func createNew(path string, write func(io.Writer) error) error {
 		err = closeErr
 	}
 	if err != nil {
-		if renameErr := os.Rename(path, path+".partial"); renameErr == nil {
-			return fmt.Errorf("%w（不完整内容保留在 %s.partial）", err, path)
+		if partial, renameErr := keepPartial(path); renameErr == nil {
+			return fmt.Errorf("%w（不完整内容保留在 %s）", err, partial)
 		}
 	}
 	return err
+}
+
+// keepPartial 把失败的输出改名为未被占用的 .partial 名称，保留以前失败时留下的内容。
+func keepPartial(path string) (string, error) {
+	name := path + ".partial"
+	for i := 1; ; i++ {
+		// Unix 上 rename 会直接覆盖目标，先独占创建以占住名称。
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			f.Close()
+			return name, os.Rename(path, name)
+		}
+		if !errors.Is(err, os.ErrExist) || i >= 1000 {
+			return "", err
+		}
+		name = fmt.Sprintf("%s.partial.%d", path, i)
+	}
 }
 
 // ExportMFT 把卷（"C:"、设备路径或 NTFS 卷镜像）上的完整 $MFT 原样写入 outPath。
