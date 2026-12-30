@@ -11,8 +11,12 @@ import (
 // CollectConnections 枚举网络连接并做可疑度评分。
 // pidNames 可传入 pid->进程名 缓存（来自进程扫描）以省去重复查询，可为 nil。
 func CollectConnections(pidNames map[int32]string) []Connection {
+	src := SourceFor(DimNetwork, "网络连接")
 	conns, err := gopsnet.Connections("all")
 	if err != nil {
+		if !src.RecordFileErr("网络连接表", err, "") {
+			src.NoPermission("网络连接表", err.Error())
+		}
 		return []Connection{}
 	}
 	if pidNames == nil {
@@ -46,6 +50,7 @@ func CollectConnections(pidNames map[int32]string) []Connection {
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].RiskScore > out[j].RiskScore
 	})
+	src.Read("网络连接表", len(out), "")
 	return out
 }
 
