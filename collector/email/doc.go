@@ -227,15 +227,17 @@ func inspectCompressedPPTStorages(name string, stream []byte, acc *shared.RiskAc
 		if stream[i] != 0x78 || (stream[i+1] != 0x01 && stream[i+1] != 0x5E && stream[i+1] != 0x9C && stream[i+1] != 0xDA) {
 			continue
 		}
+		br := bytes.NewReader(stream[i:])
+		zr, err := zlib.NewReader(br)
+		if err != nil {
+			continue
+		}
 		if attempts >= maxZlibAttempts || found >= 8 || totalDecomp >= maxTotalDecomp {
+			zr.Close()
 			truncated = true
 			break
 		}
 		attempts++
-		zr, err := zlib.NewReader(bytes.NewReader(stream[i:]))
-		if err != nil {
-			continue
-		}
 		budget := int64(maxOOXMLEntrySize)
 		if rem := maxTotalDecomp - totalDecomp; rem < budget {
 			budget = rem
@@ -249,6 +251,9 @@ func inspectCompressedPPTStorages(name string, stream []byte, acc *shared.RiskAc
 		}
 		if err != nil || len(decomp) < 64 {
 			continue
+		}
+		if consumed := int(br.Size()) - br.Len(); consumed > 1 {
+			i += consumed - 1
 		}
 		if IsOLE2(decomp) {
 			found++
