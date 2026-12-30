@@ -135,6 +135,31 @@ func TestTongWebMiddlewareEvidence(t *testing.T) {
 	t.Error("the public webshell collector did not scan TongWeb's explicitly configured WAR")
 }
 
+func TestDomesticWebshellScansLinkedApplication(t *testing.T) {
+	root, target := t.TempDir(), t.TempDir()
+	middlewareFixture(t, root, "conf/tongweb.xml", "<tongweb/>")
+	middlewareFixture(t, target, "WEB-INF/web.xml", "<web-app/>")
+	script := middlewareFixture(t, target, "fixture.jsp", "fixture signature: runtime.getruntime")
+	link := filepath.Join(root, "deployment", "linked")
+	if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	script, err := filepath.EvalSymlinks(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TONGWEB_HOME", root)
+	for _, item := range CollectWebshell() {
+		if shared.PathKey(item.Command) == shared.PathKey(script) {
+			return
+		}
+	}
+	t.Error("the webshell collector did not scan the linked deployment")
+}
+
 func TestBESMiddlewareEvidence(t *testing.T) {
 	root := t.TempDir()
 	server := middlewareFixture(t, root, "conf/server.xml", `<Server><Service><Engine><Host name="app.test" appBase="bes serving">

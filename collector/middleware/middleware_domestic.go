@@ -277,6 +277,17 @@ func (r *middlewareReader) domesticWebRoot(c middlewareConfig, value, mount stri
 			}
 		} else if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			webXML(app)
+			if entry.Type()&os.ModeSymlink != 0 {
+				if info, err := os.Stat(app); err != nil {
+					r.recordMiddlewareFileErr(app, err, "无法读取中间件应用路径")
+				} else if info.IsDir() {
+					appMount := mount
+					if !strings.EqualFold(entry.Name(), "ROOT") {
+						appMount = strings.TrimSuffix(mount, "/") + "/" + entry.Name()
+					}
+					r.root(path, entry.Name(), appMount)
+				}
+			}
 		}
 		if strings.EqualFold(entry.Name(), "ROOT") && entry.IsDir() {
 			r.root(path, entry.Name(), mount)
