@@ -3,6 +3,7 @@ package memshell
 import (
 	"bytes"
 	"encoding/hex"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -260,6 +261,10 @@ func matchDiskRule(content []byte, low, ext string, r ScanRule) (int, []string) 
 
 // CollectRuleHits 用规则集扫描落地目录中的脚本 / 可执行文件，命中阈值即上报。
 func CollectRuleHits(rules []ScanRule) []model.RuleHitItem {
+	return collectRuleHits(rules, forensics.TimelineDirs(), ruleScanMaxFiles, shared.SourceFor("规则引擎", "文件规则扫描"))
+}
+
+func collectRuleHits(rules []ScanRule, roots []string, maxFiles int, src model.SourceScope) []model.RuleHitItem {
 	if len(rules) == 0 {
 		return nil
 	}
@@ -276,11 +281,23 @@ func ScanRuleDirs(roots []string, rules []ScanRule) []model.RuleHitItem {
 	cnt := 0
 	for _, root := range roots {
 		fi, err := os.Stat(root)
-		if err != nil || !fi.IsDir() {
+		if err != nil {
+			if !os.IsNotExist(err) {
+				if !src.RecordFileErr(root, err, "") {
+					src.Unavailable(root, err.Error())
+				}
+			}
 			continue
 		}
-		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info == nil {
+		if !fi.IsDir() {
+			continue
+		}
+		hitLimit := false
+		walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				if !src.RecordFileErr(path, err, "") {
+					src.Unavailable(path, err.Error())
+				}
 				return nil
 			}
 			if info.IsDir() {
@@ -289,18 +306,24 @@ func ScanRuleDirs(roots []string, rules []ScanRule) []model.RuleHitItem {
 				}
 				return nil
 			}
-			cnt++
-			if cnt > ruleScanMaxFiles {
-				return filepath.SkipDir
+			if cnt == maxFiles {
+				hitLimit = true
+				return filepath.SkipAll
 			}
-			if info.Size() <= 0 || info.Size() > ruleScanMaxFileSize {
+			cnt++
+			if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > ruleScanMaxFileSize {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(path))
 			if !ruleScanExt(ext) || seen[path] {
 				return nil
 			}
-			content := shared.ReadHead(path, int(info.Size()))
+			content, err := readRuleFile(path, info.Size())
+			if err != nil {
+				if !src.RecordFileErr(path, err, "") {
+					src.Unavailable(path, err.Error())
+				}
+			}
 			if len(content) == 0 {
 				return nil
 			}
@@ -321,13 +344,35 @@ func ScanRuleDirs(roots []string, rules []ScanRule) []model.RuleHitItem {
 				}
 			}
 			if len(out) >= ruleScanMaxItems {
-				return filepath.SkipDir
+				return filepath.SkipAll
 			}
 			return nil
 		})
+		if walkErr != nil {
+			src.Unavailable(root, walkErr.Error())
+		}
+		if hitLimit {
+			src.HitLimit(root, cnt, "文件规则扫描达到文件访问上限")
+			break
+		}
 		if len(out) >= ruleScanMaxItems {
+			src.HitLimit(root, len(out), "文件规则扫描达到上报条数上限")
 			break
 		}
 	}
 	return out
+}
+
+func readRuleFile(path string, size int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, size)
+	n, err := io.ReadFull(f, buf)
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		err = nil
+	}
+	return buf[:n], err
 }

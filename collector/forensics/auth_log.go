@@ -10,7 +10,7 @@ import (
 	"guardian/model"
 )
 
-func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, read func(string) ([]string, error)) []model.EventLogItem {
+func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, visit func(string, func(string) bool) (int, error)) []model.EventLogItem {
 	var out []model.EventLogItem
 	failCount := 0
 	failures := shared.FailureTimes{}
@@ -19,21 +19,10 @@ func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, re
 	readAny, unreadable := false, false
 
 	for _, f := range files {
-		lines, err := read(f)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			unreadable = true
-			src.Record(f, model.SourceNoPermission, len(lines), "无法完整读取认证日志："+err.Error())
-		} else {
-			readAny = true
-			src.Read(f, len(lines), "")
-		}
-		for _, line := range lines {
+		n, err := visit(f, func(line string) bool {
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
-				continue
+				return true
 			}
 			low := strings.ToLower(line)
 			switch {
@@ -66,6 +55,17 @@ func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, re
 				}
 				userN++
 			}
+			return true
+		})
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			unreadable = true
+			src.Record(f, model.SourceNoPermission, n, "无法完整读取认证日志："+err.Error())
+		} else {
+			readAny = true
+			src.Read(f, n, "")
 		}
 	}
 
@@ -129,43 +129,4 @@ func newAuthEvent(ts, cat, detail string, r shared.RiskAccumulator) model.EventL
 	it := model.EventLogItem{Time: ts, Channel: "auth.log", Category: cat, Detail: shared.CleanLine(detail)}
 	it.RiskLevel, it.RiskScore, it.RiskReasons = r.Result()
 	return it
-}
-
-// parseAuthTime 提取认证日志行的时间戳：返回展示字符串与解析后的时间。
-// 兼容现代 ISO8601/RFC3339（如 2026-06-21T00:00:03.885786+08:00）与传统 syslog（如 Jun 29 13:40:05，
-// 无年份按当前年推断、未来时间回退一年）。解析失败时时间为零值（调用方不据此过滤）。
-func parseAuthTime(line string) (string, time.Time) {
-	line = strings.TrimSpace(line)
-	if line == "" {
-		return "", time.Time{}
-	}
-	if len(line) >= 19 && line[4] == '-' && line[7] == '-' && (line[10] == 'T' || line[10] == ' ') {
-		tok := line
-		if sp := strings.IndexByte(line, ' '); sp > 0 {
-			tok = line[:sp]
-		}
-		for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05-0700"} {
-			if pt, err := time.Parse(layout, tok); err == nil {
-				return pt.Format(time.RFC3339Nano), pt
-			}
-		}
-		for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-			if pt, err := time.ParseInLocation(layout, line[:19], time.Local); err == nil {
-				return shared.FmtTime(pt), pt
-			}
-		}
-	}
-	if len(line) >= 15 {
-		disp := strings.TrimSpace(line[:15])
-		if pt, err := time.Parse("Jan _2 15:04:05", disp); err == nil {
-			now := time.Now()
-			pt = time.Date(now.Year(), pt.Month(), pt.Day(), pt.Hour(), pt.Minute(), pt.Second(), 0, time.Local)
-			if pt.After(now.Add(24 * time.Hour)) {
-				pt = pt.AddDate(-1, 0, 0)
-			}
-			return shared.FmtTime(pt), pt
-		}
-		return disp, time.Time{}
-	}
-	return line, time.Time{}
 }

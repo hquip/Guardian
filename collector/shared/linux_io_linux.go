@@ -53,18 +53,31 @@ func ReadLinuxLines(path string) []string {
 }
 
 func ScanLinuxLines(path string) ([]string, error) {
+	var lines []string
+	_, err := VisitLinuxLines(path, func(line string) bool {
+		lines = append(lines, line)
+		return true
+	})
+	return lines, err
+}
+
+// VisitLinuxLines streams lines until visit returns false or the input ends.
+func VisitLinuxLines(path string, visit func(string) bool) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	defer f.Close()
-	var lines []string
+	n := 0
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		lines = append(lines, sc.Text())
+		n++
+		if !visit(sc.Text()) {
+			break
+		}
 	}
-	return lines, sc.Err()
+	return n, sc.Err()
 }
 
 func LinuxHomeDirs() []string {

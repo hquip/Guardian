@@ -64,7 +64,7 @@ func collectAuthLog(days int) []model.EventLogItem {
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
 	}
-	return collectTextAuth(files, time.Now().AddDate(0, 0, -shared.NormDays(days)), shared.SourceFor(model.DimLogAudit, shared.PartSysLog), shared.ScanLinuxLines)
+	return collectTextAuth(files, time.Now().AddDate(0, 0, -shared.NormDays(days)), shared.SourceFor(model.DimLogAudit, shared.PartSysLog), shared.VisitLinuxLines)
 }
 
 // collectBashHistory 扫描各用户 shell 历史，提取含高危特征（反弹 shell/编码执行/下载执行/挖矿）的命令。

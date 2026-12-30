@@ -545,8 +545,13 @@ func scanDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScop
 		}
 	}
 	malformed += len(fragments)
-	auth := collectTextAuth([]string{log.Path}, cutoff, model.SourceScope{}, func(string) ([]string, error) {
-		return authLines, nil
+	auth := collectTextAuth([]string{log.Path}, cutoff, model.SourceScope{}, func(_ string, visit func(string) bool) (int, error) {
+		for i, line := range authLines {
+			if !visit(line) {
+				return i + 1, nil
+			}
+		}
+		return len(authLines), nil
 	})
 	for i := range auth {
 		auth[i].Detail += "（日志: " + shared.CleanLine(log.Path) + "）"

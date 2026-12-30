@@ -3,6 +3,7 @@
 package host
 
 import (
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"guardian/collector/shared"
 	"guardian/model"
 )
+
+const webConfigMaxEntries = 200000
 
 // CollectCredentialExposure Linux 明文/可窃取凭据残留：云厂商与 Git 凭据、.netrc/.pgpass/.my.cnf、
 // kubeconfig、无口令保护的 SSH 私钥、Web 应用配置里的数据库口令。
@@ -70,11 +73,9 @@ func CollectCredentialExposure() []model.PersistenceItem {
 
 	// 3. Web 应用配置里的明文口令。攻击者拿到 Webshell 后第一件事就是读这些文件，
 	// 因为里面的库口令往往在内网多台机器上复用。
+	src := shared.SourceFor(model.DimPersistence, "服务端取证补全")
 	for _, root := range middleware.WebRoots {
-		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
-			continue
-		}
-		out = append(out, scanWebConfigSecrets(root)...)
+		out = append(out, scanWebConfigSecrets(root, webConfigMaxEntries, src)...)
 	}
 
 	// 4. 系统级的服务配置口令。
@@ -107,20 +108,33 @@ var webConfigNames = map[string]bool{
 }
 
 // scanWebConfigSecrets 在一个 Web 根目录下查找配置文件里的明文凭据。
-func scanWebConfigSecrets(root string) []model.PersistenceItem {
+func scanWebConfigSecrets(root string, maxEntries int, src model.SourceScope) []model.PersistenceItem {
 	var out []model.PersistenceItem
 	const (
 		maxDepth = 4  // 站点目录常有很深的 vendor/node_modules，超过这个深度基本是依赖包自带的示例配置
 		maxHits  = 40 // 单个站点根目录的上报上限，防止一个仓库把整份报告撑爆
 	)
 	rootDepth := strings.Count(filepath.Clean(root), string(os.PathSeparator))
-	hits := 0
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	hits, visited := 0, 0
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil // 权限不足的子目录跳过，不中断整棵树
+			if !(p == root && os.IsNotExist(err)) && !src.RecordFileErr(p, err, "") {
+				src.Unavailable(p, err.Error())
+			}
+			return nil
 		}
 		if hits >= maxHits {
 			return filepath.SkipAll
+		}
+		if p == root && !d.IsDir() {
+			return filepath.SkipAll
+		}
+		if p != root {
+			if visited == maxEntries {
+				src.HitLimit(root, visited, "Web 配置扫描达到目录项访问上限")
+				return filepath.SkipAll
+			}
+			visited++
 		}
 		if d.IsDir() {
 			name := d.Name()
@@ -133,10 +147,16 @@ func scanWebConfigSecrets(root string) []model.PersistenceItem {
 			}
 			return nil
 		}
-		if !webConfigNames[strings.ToLower(d.Name())] {
+		if !webConfigNames[strings.ToLower(d.Name())] || d.Type() != 0 && d.Type() != fs.ModeSymlink {
 			return nil
 		}
-		found := credSecretHits(shared.ReadFileLimit(p, 512*1024))
+		data, err := readWebConfig(p)
+		if err != nil {
+			if !src.RecordFileErr(p, err, "") {
+				src.Unavailable(p, err.Error())
+			}
+		}
+		found := credSecretHits(string(data))
 		if len(found) == 0 {
 			return nil
 		}
@@ -147,10 +167,30 @@ func scanWebConfigSecrets(root string) []model.PersistenceItem {
 		out = append(out, shared.ScoredPersistence("凭据/明文口令", "Web 配置 "+d.Name(), p, p, r))
 		return nil
 	})
+	if walkErr != nil {
+		src.Unavailable(root, walkErr.Error())
+	}
 	if hits >= maxHits {
+		src.HitLimit(root, hits, "Web 配置凭据达到上报条数上限")
 		var r shared.RiskAccumulator
 		r.Add(10, "该站点根目录命中数已达上限 "+strconv.Itoa(maxHits)+" 条，剩余未列出——请手工复核整站配置")
 		out = append(out, shared.ScoredPersistence("凭据/明文口令", "命中已截断", root, root, r))
 	}
 	return out
+}
+
+func readWebConfig(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 512<<10))
 }
