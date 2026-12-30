@@ -412,6 +412,19 @@ func TestIntrusionPathParsesUnzonedTimesAsLocal(t *testing.T) {
 	}
 }
 
+func TestPathPersistenceProcessUsesWholeQuotedPaths(t *testing.T) {
+	process := pathFinding{file: "/usr/bin/python3", command: `python3 "/opt/My App/a.py"`}
+	for _, tc := range []struct{ command, want string }{
+		{`ExecStart=/usr/bin/python3 '/opt/My App/b.py'`, ""},
+		{`ExecStart=/usr/bin/python3 '/opt/My App/a.py'`, "/opt/My App/a.py"},
+		{`ExecStart=/usr/bin/python3 '/opt/My App/a.py`, ""},
+	} {
+		if got := pathPersistenceProcess(process, pathFinding{command: tc.command}); got != tc.want {
+			t.Errorf("pathPersistenceProcess(%q) = %q, want %q", tc.command, got, tc.want)
+		}
+	}
+}
+
 func TestIntrusionPathMatchesEquivalentPathSpellings(t *testing.T) {
 	r := model.ScanResult{
 		FileTimeline: []model.FileTimelineItem{{Path: "/tmp/./agent.sh", RiskLevel: model.RiskHigh}},

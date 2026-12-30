@@ -466,9 +466,32 @@ func pathWebChild(a, b pathFinding, fs []pathFinding, procs map[int32]int) (stri
 }
 
 func pathCommandFields(command string) []string {
-	return strings.FieldsFunc(command, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("\"';=|&()", r)
-	})
+	var fields []string
+	var field strings.Builder
+	var quote rune
+	for _, r := range command {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				field.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case unicode.IsSpace(r) || strings.ContainsRune(";=|&()", r):
+			if field.Len() != 0 {
+				fields = append(fields, field.String())
+				field.Reset()
+			}
+		default:
+			field.WriteRune(r)
+		}
+	}
+	if quote == 0 && field.Len() != 0 {
+		fields = append(fields, field.String())
+	}
+	return fields
 }
 
 func pathPersistenceProcess(a, b pathFinding) string {
