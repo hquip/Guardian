@@ -128,7 +128,7 @@ func CollectRootkitExtra() []PersistenceItem {
 func collectKernelModules() []PersistenceItem {
 	tree := kernelModuleTree()
 	src := SourceFor(DimPersistence, "内核模块")
-	return auditKernelModules("/proc", "/sys/module", tree, src, moduleSignerProbe(tree, src))
+	return auditKernelModules("/proc", "/sys/module", tree, src, moduleSignerProbe(tree, src), newPackageVerifier())
 }
 
 // collectHiddenPorts 比对 /proc/net/tcp 的 LISTEN 端口与 ss/netstat 输出，找出被隐藏的端口。

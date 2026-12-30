@@ -37,6 +37,7 @@ type dbCheck struct {
 	engine    string
 	items     []PersistenceItem
 	libraries map[string]dbLibraryEvidence
+	verify    pkgFileVerifier
 }
 
 // CollectDatabaseCompromise 检查本地数据库配置、日志及可读的运行时元数据。

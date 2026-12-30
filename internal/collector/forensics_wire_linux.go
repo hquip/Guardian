@@ -10,6 +10,7 @@ func CollectForensicsPersist(days int) forensicsPersistSnapshot {
 	out = append(out, CollectSSHExtra(days)...)
 	out = append(out, CollectPrivEsc()...)
 	out = append(out, CollectSchedAndModules()...)
+	out = append(out, collectRootCertificates()...)
 	out = append(out, CollectFilelessPersist()...)
 	out = append(out, CollectPersistT1()...)
 	out = append(out, CollectFirewallRules()...)
@@ -32,7 +33,7 @@ func forensicsCats() map[string]bool {
 		"SSH客户端后门": true, "SSH出站": true,
 		"SSH授权审计": true, "SSH登录脚本": true, "SSHD程序": true, "SSH库劫持": true,
 		"SUID": true, "SGID": true, "PAM后门": true, "PAM模块": true, "文件能力": true,
-		"at任务": true, "systemd timer": true, "内核模块": true,
+		"at任务": true, "systemd timer": true, rootCertCategory: true,
 		"防火墙规则": true, "eBPF": true,
 		"无文件进程(deleted)": true, "环境/登录劫持": true,
 		containerCategory: true, kubernetesCategory: true,

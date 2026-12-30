@@ -200,6 +200,7 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 
 ## 说明
 
+- **Windows 根证书信任基线**：Guardian 按证书指纹比对本机 Microsoft AuthRoot，不按颁发者或主题名称判断可信。可在启动前设置 `$env:GUARDIAN_TRUSTED_ROOTS = 'C:\Guardian\approved-roots.txt'`，指向经组织审核且受写权限保护的本地文件。支持 PEM 证书包、单张 DER 证书或文本清单（每行一个 SHA-256 或 SHA-1 十六进制指纹，可使用 `sha256:` / `sha1:` 前缀；`#` 开头的行被忽略）。优先使用 SHA-256；仅在需要兼容旧清单时使用 SHA-1。此配置不会安装证书或更新系统信任，不可读的基线会显示在采集源状态中。
 - **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
 - **实时云检查（默认关闭）**：`-cloud-live` 启用 AWS EC2/S3 或阿里云 ECS/OSS 的只读 API 盘点；`-cloud-provider auto|aws|aliyun` 默认按已配置凭据选择，若两者均已配置请明确指定。AWS 使用 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（临时凭据还需 `AWS_SESSION_TOKEN`）或共享凭据文件，区域默认 `us-east-1`，可用 `-cloud-account` 跳过 STS 查询。阿里云使用 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`（或 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`），请指定 `-cloud-region` 或配置 `ALIBABA_CLOUD_REGION_ID`。如需使用自定义端点（包括 AWS 的 `AWS_ENDPOINT_URL`），只将凭据发给可信服务；仅回环地址允许 HTTP。
 - 实时结果基于配置推导，不连接业务端口或下载对象内容。网络检查限所选地域和直接公网路径（公网地址、默认路由、已附加安全组和入站 ACL），不验证应用是否监听、返回路径或负载均衡等间接路径；对象存储只检查前 64 个桶及每桶最多 20 个对象 ACL（`-cloud-object-sample` 可调至 100）。权限不足、响应无法读取或达到采集上限时查看「数据来源状态」；无发现不等于全部私有。

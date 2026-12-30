@@ -34,12 +34,13 @@ func scoreWinTaskActions(actions []winTaskExec, relative, filename string) []Per
 }
 
 type winPersistRecord struct {
-	Kind, Name, Value, Location, User string
-	SystemRoot                        string
-	RegistryRID, EmbeddedRID          string
-	Cloned, MissingSD, MissingXML     bool
-	Subject, Issuer, Thumbprint       string
-	PublicRoot, KnownRoot, Expired    bool
+	Kind, Name, Value, Location, User    string
+	SystemRoot                           string
+	RegistryRID, EmbeddedRID             string
+	Cloned, MissingSD, MissingXML        bool
+	Subject, Issuer, Thumbprint          string
+	ThumbprintSHA256, RegistryThumbprint string
+	Expired                              bool
 }
 
 func winSystemBinary(value, root string) bool {
@@ -59,16 +60,31 @@ func winSystemBinary(value, root string) bool {
 	return strings.HasPrefix(normalized, root+`\system32\`) || strings.HasPrefix(normalized, root+`\syswow64\`)
 }
 
-func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistRecord, localUsersRead bool) []PersistenceItem {
+func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistRecord, localUsersRead bool, orgRoots winRootThumbprints, authRootRead bool) []PersistenceItem {
 	var out []PersistenceItem
 	local := make(map[string]bool)
 	for _, user := range localUsers {
 		local[strings.ToLower(user.Name)] = true
 	}
 	ridCounts := make(map[string]int)
+	authSHA256, authSHA1 := make(winRootThumbprints), make(winRootThumbprints)
 	for _, row := range rows {
 		if row.Kind == "sam-record" && row.EmbeddedRID != "" {
 			ridCounts[row.EmbeddedRID]++
+		}
+		if row.Kind == "authroot" {
+			registry := normalizeWinRootThumbprint(row.RegistryThumbprint, 40)
+			if registry == "" {
+				continue
+			}
+			sha1 := normalizeWinRootThumbprint(row.Thumbprint, 40)
+			sha256 := normalizeWinRootThumbprint(row.ThumbprintSHA256, 64)
+			switch {
+			case sha1 == registry && sha256 != "":
+				authSHA256[sha256] = true
+			case sha1 == "" && sha256 == "":
+				authSHA1[registry] = true
+			}
 		}
 	}
 	for _, row := range rows {
@@ -122,25 +138,34 @@ func scoreWinPersistRecords(rows []winPersistRecord, localUsers []winPersistReco
 			}
 		case "root":
 			cat = "根证书"
-			if row.Thumbprint == "" {
+			sha1 := normalizeWinRootThumbprint(row.Thumbprint, 40)
+			sha256 := normalizeWinRootThumbprint(row.ThumbprintSHA256, 64)
+			if orgRoots[sha256] || orgRoots[sha1] {
 				continue
 			}
-			value = "指纹=" + row.Thumbprint + "；签发者=" + row.Issuer
+			if sha1 == "" && sha256 == "" && row.RegistryThumbprint == "" {
+				continue
+			}
+			value = fmt.Sprintf("SHA-256=%s；SHA-1=%s；主体=%s；签发者=%s", sha256, sha1, row.Subject, row.Issuer)
 			if hit := winInterceptionRoot(row.Subject, row.Issuer); hit != "" {
 				risk.add(80, "根证书名称命中已知不安全或可用于 TLS 拦截的 CA 特征: "+hit+"；请核对指纹和授权")
 			}
-			if row.KnownRoot {
+			if authSHA256[sha256] || authSHA1[sha1] || winBuiltinMicrosoftRoots[sha1] {
 				break
 			}
-			if row.PublicRoot {
-				risk.add(15, "非 Microsoft AuthRoot 清单中的根证书，需核对组织信任基线")
-			} else {
-				risk.add(25, "根证书不在已知 Microsoft AuthRoot 清单，需核对来源")
+			switch {
+			case sha1 == "" && sha256 == "":
+				value += "；注册表键=" + row.RegistryThumbprint
+				risk.add(45, "无法从根证书内容取得指纹，需核实注册表记录")
+			case !authRootRead:
+				risk.add(max(0, 65-risk.score), "未匹配 Windows 内置根证书参考或组织信任基线，且 Microsoft AuthRoot 参考未完整读取")
+			default:
+				risk.add(max(0, 65-risk.score), "根证书指纹未匹配 Microsoft AuthRoot、Windows 内置根证书参考或组织信任基线")
 			}
-			if !row.PublicRoot && row.Subject != "" && strings.EqualFold(row.Subject, row.Issuer) {
+			if authRootRead && row.Subject != "" && strings.EqualFold(row.Subject, row.Issuer) {
 				risk.add(10, "证书主体与签发者相同；可能为自签名的私有根证书")
 			}
-			if row.Expired {
+			if authRootRead && row.Expired {
 				risk.add(10, "根证书已过期")
 			}
 		case "autorun":

@@ -806,9 +806,10 @@ func TestDBPostgresKnownExtensionLibraries(t *testing.T) {
 	elf := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 	stock := dbFixture(t, filepath.Join(dir, "stock.so"), elf+"cannot assign to system column\x00")
 	changed := dbFixture(t, filepath.Join(dir, "changed.so"), elf+"\x00popen\x00")
+	tampered := dbFixture(t, filepath.Join(dir, "tampered.so"), elf)
 	outside := dbFixture(t, filepath.Join(t.TempDir(), "outside.so"), elf)
 	missing := filepath.Join(dir, "missing.so")
-	rows := fmt.Sprintf("%x\t%x\n%x\t%x\n%x\t%x\n%x\t%x\n", "hstore", stock, "hstore", changed, "hstore", outside, "hstore", missing)
+	rows := fmt.Sprintf("%x\t%x\n%x\t%x\n%x\t%x\n%x\t%x\n%x\t%x\n", "hstore", stock, "hstore", changed, "hstore", outside, "hstore", missing, "plpgsql", tampered)
 	dbCLIStub(t, "psql", fmt.Sprintf(`case "$*" in
 *"pg_database"*) printf '706f737467726573\n' ;;
 *"SELECT DISTINCT"*"pg_depend"*) printf '%%s' '%s' ;;
@@ -816,7 +817,19 @@ func TestDBPostgresKnownExtensionLibraries(t *testing.T) {
 *"pg_roles"*) printf '0\n' ;;
 *) exit 0 ;;
 esac`, rows, dir))
-	items, states := dbCheckFixture(t, "PostgreSQL", (*dbCheck).pgRuntime)
+	items, states := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.verify = func(path string, _ SourceScope) pkgFileStatus {
+			switch path {
+			case stock:
+				return pkgVerified
+			case tampered:
+				return pkgModified
+			default:
+				return pkgUnknown
+			}
+		}
+		d.pgRuntime()
+	})
 	const source = "psql: db:postgres / 扩展库文件"
 	dbAssertState(t, states, source, SourceRead)
 	dbAssertState(t, states, stock, SourceRead)
@@ -824,9 +837,141 @@ esac`, rows, dir))
 	dbAssertEvidence(t, items, source, changed, "popen", "SHA256=")
 	dbAssertEvidence(t, items, source, outside, "PKGLIBDIR")
 	dbAssertEvidence(t, items, source, missing, "未找到")
-	if len(items) != 3 {
+	dbAssertEvidence(t, items, source, tampered, "与软件包校验和不符", "SHA256=")
+	if len(items) != 4 {
 		t.Fatalf("clean stock library must not produce findings: %+v", items)
 	}
+}
+
+func TestDBRedisModulePackageEvidence(t *testing.T) {
+	elf := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00RedisModule_CreateCommand\x00"
+	path := dbFixture(t, filepath.Join(t.TempDir(), "module.so"), elf)
+	for _, pkg := range []pkgFileStatus{pkgVerified, pkgUnowned, pkgModified, pkgUnknown} {
+		items, _ := dbCheckFixture(t, "Redis", func(d *dbCheck) {
+			d.verify = func(string, SourceScope) pkgFileStatus { return pkg }
+			if got := d.inspectLibrary(path, true); got.suspicious != pkg.suspicious() {
+				t.Fatalf("package status %v: unexpected library evidence %+v", pkg, got)
+			}
+			d.redisModule("fixture", path, "")
+		})
+		if len(items) != 1 || (items[0].RiskScore >= 65) != (pkg.suspicious() || dbSuspiciousLibraryPath(path)) {
+			t.Fatalf("package status %v: %+v", pkg, items)
+		}
+		dbAssertEvidence(t, items, "fixture", pkg.detail(), "SHA256=")
+	}
+}
+
+func TestDBRedisMappedLibraryEvidence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "older redis module.so")
+	for _, tc := range []struct {
+		mapping string
+		want    string
+	}{
+		{"001-002 r-xp 000 00:00 1 " + path, path},
+		{"001-002 r-xp 000 00:00 1 " + path + " (deleted)", path},
+		{"001-002 r--p 000 00:00 1 " + path, ""},
+		{"001-002 r-xp 000 00:00 1 [heap]", ""},
+		{"", ""},
+	} {
+		if got := redisMappedLibrary(tc.mapping); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.mapping, got, tc.want)
+		}
+	}
+	if redisModuleELF([]byte("RedisModule_OnLoad\x00")) {
+		t.Error("symbol-like text alone must not identify a loaded Redis module")
+	}
+	if runtime.GOOS == "linux" {
+		proc := t.TempDir()
+		_, states := dbCheckFixture(t, "Redis", func(d *dbCheck) {
+			if got := d.redisMappedModules(proc, 5, "fixture"); got != 0 {
+				t.Fatalf("unexpected mapped modules: %d", got)
+			}
+		})
+		dbAssertState(t, states, filepath.Join(proc, "5", "maps"), SourceNotFound)
+	}
+}
+
+func TestDBPostgresRuntimePreloadPackageEvidence(t *testing.T) {
+	dir := t.TempDir()
+	path := pgLibraryPath("pg_stat_statements", dir)
+	dbFixture(t, path, "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	dbCLIStub(t, "psql", fmt.Sprintf(`case "$*" in
+*"current_setting('shared_preload_libraries')"*) printf '%x\n' ;;
+*"SHOW dynamic_library_path"*) printf '%%s\n' '$libdir' ;;
+*"PKGLIBDIR"*) printf '%x\n' ;;
+*"pg_roles"*) printf '0\n' ;;
+*) exit 0 ;;
+esac`, "pg_stat_statements", dir))
+	const source = "psql: shared_preload_libraries"
+	items, states := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.verify = func(got string, _ SourceScope) pkgFileStatus {
+			if got != path {
+				t.Fatalf("unexpected library %s", got)
+			}
+			return pkgModified
+		}
+		d.pgRuntime()
+	})
+	dbAssertState(t, states, source, SourceRead)
+	dbAssertFindings(t, items, "预加载库完整性异常")
+	dbAssertEvidence(t, items, source, path, "与软件包校验和不符", "SHA256=")
+}
+
+func TestDBPostgresDynamicPreloadSearch(t *testing.T) {
+	dir := t.TempDir()
+	pkg := filepath.Join(dir, "pkg")
+	extra := filepath.Join(dir, "extra")
+	for _, path := range []string{pkg, extra} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const library = "pg_stat_statements"
+	const elf = "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	stock := dbFixture(t, pgLibraryPath(library, pkg), elf)
+	external := dbFixture(t, pgLibraryPath(library, extra), elf)
+	pathList := strings.Join([]string{filepath.Join(dir, "missing"), extra, "$libdir"}, string(os.PathListSeparator))
+	verify := func(path string, _ SourceScope) pkgFileStatus {
+		if path == external || path == stock {
+			return pkgVerified
+		}
+		t.Fatalf("unexpected library %q", path)
+		return pkgUnknown
+	}
+	config := dbFixture(t, filepath.Join(dir, "postgresql.conf"), "shared_preload_libraries = '"+library+"'\ndynamic_library_path = '"+pathList+"'\n")
+	items, _ := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.verify = func(path string, _ SourceScope) pkgFileStatus {
+			if path != external {
+				t.Fatalf("config selected %q instead of %q", path, external)
+			}
+			return pkgModified
+		}
+		d.pgFiles([]string{config}, nil, nil)
+	})
+	dbAssertEvidence(t, items, config, external, "SHA256=")
+
+	dbCLIStub(t, "psql", fmt.Sprintf(`case "$*" in
+*"current_setting('shared_preload_libraries')"*) printf '%x\n' ;;
+*"SHOW dynamic_library_path"*) printf '%%s\n' '%s' ;;
+*"PKGLIBDIR"*) printf '%x\n' ;;
+*"pg_roles"*) printf '0\n' ;;
+*) exit 0 ;;
+esac`, library, pathList, pkg))
+	items, states := dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.verify = verify
+		d.pgRuntime()
+	})
+	dbAssertState(t, states, "psql: dynamic_library_path", SourceRead)
+	dbAssertFindings(t, items, "预加载库完整性异常")
+	dbAssertEvidence(t, items, "psql: shared_preload_libraries", external, "库路径位于 PKGLIBDIR 外")
+
+	items, states = dbCheckFixture(t, "PostgreSQL", func(d *dbCheck) {
+		d.pgPreloadLibrary("fixture", library, pkg, "", "")
+	})
+	if len(items) != 0 {
+		t.Fatalf("an empty search path selected a library: %+v", items)
+	}
+	dbAssertState(t, states, "PostgreSQL 库路径: "+library, SourceNoPermission)
 }
 
 func TestDBMySQLEffectivePrivileges(t *testing.T) {
