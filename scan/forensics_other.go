@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && !darwin
 
 package scan
 
@@ -6,8 +6,7 @@ import (
 	"guardian/model"
 )
 
-// 这批服务端取证功能在 Linux 与 Windows 上都有实现，本文件是**第三平台**（macOS、
-// 各 BSD 等）的空实现——构建标签 !linux && !windows 就是这个意思。
+// 本文件是其他平台（如各 BSD）的空实现；macOS 的持久化取证在 forensics_darwin.go。
 //
 // 这段话原本说的是相反的意思：它把这七项描述成 Linux 专有，而它们当时已经全部有了
 // Windows 实现（forensics_windows.go、conffiles_windows.go、weblog_extra_windows.go）。

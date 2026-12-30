@@ -72,8 +72,10 @@ var coverageDims = []coverageDim{
 	{name: "账号安全", plats: []string{"windows", "linux"}},
 	{
 		name:  DimLogAudit,
-		plats: []string{"windows", "linux"},
-		note: "Windows 侧含事件日志、PowerShell 脚本块正文（4104，未开启 ScriptBlockLogging 时" +
+		plats: []string{"windows", "linux", "darwin"},
+		note: "macOS 侧包括 Unified Log 与 FSEvents；FSEvents 按日志分片的修改时间回溯，" +
+			"读取受限时会声明权限缺口。" +
+			"Windows 侧含事件日志、PowerShell 脚本块正文（4104，未开启 ScriptBlockLogging 时" +
 			"本维度会给出取证盲区声明）、USBSTOR/WPD 外接设备接入历史，以及回收站 $I 删除记录" +
 			"（后两者取自注册表与文件系统，是全量历史，不受回溯天数限制）；" +
 			"Linux 侧为 auth.log/auditd/wtmp、可疑命令历史，以及回收站删除记录" +
