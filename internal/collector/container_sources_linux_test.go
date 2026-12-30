@@ -555,6 +555,27 @@ esac
 	checkRuntimeStatus(t, tr, "/proc/43/mountinfo", SourceNotFound)
 }
 
+func TestDockerAttributionOmitsAccessKeyShapedName(t *testing.T) {
+	s, _ := runtimeTestScope(t)
+	inv := newRuntimeAttribution()
+	const name = "AKIA0123456789ABCDXY"
+	const id = "0123456789abcdef"
+	c := dockerArtifact{ID: id, Name: "/" + name}
+	c.GraphDriver.Data.UpperDir = "/var/lib/docker/overlay2/online/diff"
+	inv.addDocker(c)
+	if inv.names[id] != "" || inv.layers["/var/lib/docker/overlay2/online"] != id {
+		t.Fatal("inspect attribution exposed the access-key-shaped name")
+	}
+
+	const offline = "abcdef0123456789"
+	runtimeTestFile(t, s.root, dockerOverlayMountsDir+"/"+offline+"/mount-id", "offline\n", 0o644)
+	runtimeTestFile(t, s.root, "/var/lib/docker/containers/"+offline+"/config.v2.json", `{"Name":"/`+name+`"}`, 0o644)
+	s.completeDockerAttribution(inv)
+	if inv.names[offline] != "" || inv.layers["/var/lib/docker/overlay2/offline"] != offline {
+		t.Fatal("offline attribution exposed the access-key-shaped name")
+	}
+}
+
 func TestReleaseAgentAndPersistenceRuntimeEvidence(t *testing.T) {
 	s, _ := runtimeTestScope(t)
 	const docker = "0123456789abcdef"

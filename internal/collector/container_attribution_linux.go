@@ -186,12 +186,18 @@ func (a *runtimeAttribution) owner(id string) string {
 	return id
 }
 
-func (a *runtimeAttribution) addDocker(c dockerArtifact) {
-	if name := strings.TrimPrefix(c.Name, "/"); name != "" && a.names[c.ID] == "" {
-		a.names[c.ID] = name
-	} else if _, ok := a.names[c.ID]; !ok {
-		a.names[c.ID] = ""
+func (a *runtimeAttribution) rememberDockerName(id, name string) {
+	name = strings.TrimPrefix(name, "/")
+	if cloudAKPattern.MatchString(name) {
+		name = ""
 	}
+	if a.names[id] == "" {
+		a.names[id] = name
+	}
+}
+
+func (a *runtimeAttribution) addDocker(c dockerArtifact) {
+	a.rememberDockerName(c.ID, c.Name)
 	if layer := overlayLayerUpperDir(c.GraphDriver.Data.UpperDir); layer != "" {
 		a.layers[layer] = a.owner(c.ID)
 		a.roots[filepath.Dir(filepath.Dir(layer))] = true
@@ -252,7 +258,7 @@ func (s runtimeSources) completeDockerAttribution(a *runtimeAttribution) {
 			if _, known := a.names[id]; !known {
 				var c dockerArtifact
 				s.jsonFile(filepath.Join(root, "containers", id, "config.v2.json"), &c)
-				a.names[id] = strings.TrimPrefix(c.Name, "/")
+				a.rememberDockerName(id, c.Name)
 			}
 			if _, exists := a.layers[layer]; !exists {
 				a.layers[layer] = a.owner(id)
@@ -294,7 +300,7 @@ func (s runtimeSources) readDockerLayerDB(a *runtimeAttribution, root string) {
 			if _, known := a.names[id]; !known {
 				var c dockerArtifact
 				s.jsonFile(filepath.Join(root, "containers", id, "config.v2.json"), &c)
-				a.names[id] = strings.TrimPrefix(c.Name, "/")
+				a.rememberDockerName(id, c.Name)
 			}
 			a.layers[filepath.Join(overlay, layer)] = a.owner(id)
 			attributed = true
