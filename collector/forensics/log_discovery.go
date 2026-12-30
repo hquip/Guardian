@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -74,6 +75,9 @@ func allowedDiscoveredPath(path string) bool {
 }
 
 func defaultDiscoveredLog(path string) bool {
+	if defaultPlatformDiscoveredLog(path) {
+		return true
+	}
 	switch path {
 	case "/var/log/auth.log", "/var/log/auth.log.1", "/var/log/secure", "/var/log/secure.1":
 		return true
@@ -156,7 +160,7 @@ func recordUnknownLog(src model.SourceScope, log DiscoveredLog) {
 func uniqueDiscoveredLogs(logs []DiscoveredLog, src model.SourceScope) []DiscoveredLog {
 	var out []DiscoveredLog
 	seen := map[string]int{}
-	priority := map[string]int{"auditd": 3, "auth": 2, "container": 1}
+	priority := map[string]int{"auditd": 3, "evtx": 3, "auth": 2, "container": 1}
 	for _, candidate := range logs {
 		candidate.Path = filepath.Clean(candidate.Path)
 		if !allowedDiscoveredPath(candidate.Path) {
@@ -180,6 +184,9 @@ func uniqueDiscoveredLogs(logs []DiscoveredLog, src model.SourceScope) []Discove
 					continue
 				}
 			}
+			if runtime.GOOS == "windows" {
+				key = strings.ToLower(key)
+			}
 			if i, ok := seen[key]; ok {
 				if priority[log.Hint] > priority[out[i].Hint] {
 					out[i] = log
@@ -200,6 +207,10 @@ func collectDiscoveredLogs(logs []DiscoveredLog, cutoff, auditCutoff time.Time, 
 	for _, log := range uniqueDiscoveredLogs(logs, src) {
 		if shared.ScanAborted() {
 			return out
+		}
+		if events, handled := collectNativeDiscoveredLog(log, auditCutoff, src); handled {
+			out = append(out, events...)
+			continue
 		}
 		events, audit := scanDiscoveredLog(log, cutoff, src)
 		out = append(out, events...)

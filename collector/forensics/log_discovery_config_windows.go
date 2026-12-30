@@ -1,0 +1,297 @@
+package forensics
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+
+	"guardian/collector/shared"
+	"guardian/model"
+)
+
+const (
+	winEventRoot   = "SYSTEM\\CurrentControlSet\\Services\\EventLog"
+	winChannelRoot = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Channels"
+	winServiceRoot = "SYSTEM\\CurrentControlSet\\Services"
+)
+
+func walkWindowsLogRegistry(root string, src model.SourceScope, visit func(string, registry.Key)) {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, root, registry.ENUMERATE_SUB_KEYS|registry.WOW64_64KEY)
+	if err != nil {
+		if !errors.Is(err, registry.ErrNotExist) {
+			recordDiscoveryError(src, "HKLM\\"+root, "Windows 日志配置", err)
+		}
+		return
+	}
+	defer k.Close()
+	names, err := k.ReadSubKeyNames(-1)
+	if err != nil {
+		recordDiscoveryError(src, "HKLM\\"+root, "Windows 日志配置", err)
+		return
+	}
+	for _, name := range names {
+		if shared.ScanAborted() {
+			break
+		}
+		entry, err := registry.OpenKey(k, name, registry.QUERY_VALUE|registry.ENUMERATE_SUB_KEYS)
+		if err == nil {
+			visit(name, entry)
+			entry.Close()
+		} else if !errors.Is(err, registry.ErrNotExist) {
+			recordDiscoveryError(src, "HKLM\\"+root+"\\"+name, "Windows 日志配置", err)
+		}
+	}
+}
+
+func windowsRegistryLogValue(key registry.Key, value, origin string, src model.SourceScope) string {
+	s, _, err := key.GetStringValue(value)
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		recordDiscoveryError(src, origin+" "+value, "Windows 日志配置", err)
+	}
+	return s
+}
+
+func windowsSystemRoot() string {
+	if root := os.Getenv("SystemRoot"); root != "" {
+		return root
+	}
+	return "C:\\Windows"
+}
+
+func windowsDefaultEventLog(path, systemRoot string) bool {
+	standard := filepath.Join(systemRoot, "System32", "winevt", "Logs")
+	if !strings.EqualFold(filepath.Dir(path), standard) {
+		return false
+	}
+	switch strings.ToLower(filepath.Base(path)) {
+	case "security.evtx", "system.evtx", "microsoft-windows-powershell%4operational.evtx":
+		return true
+	}
+	return false
+}
+
+func defaultPlatformDiscoveredLog(path string) bool {
+	return windowsDefaultEventLog(path, windowsSystemRoot())
+}
+
+func windowsRegisteredEventLog(path, origin, systemRoot string) (DiscoveredLog, bool) {
+	path = windowsLogPath(path, "")
+	if path == "" || !strings.EqualFold(filepath.Ext(path), ".evtx") || windowsDefaultEventLog(path, systemRoot) {
+		return DiscoveredLog{}, false
+	}
+	return DiscoveredLog{Path: path, Origin: origin, Hint: "evtx"}, true
+}
+
+func windowsServiceLogs(stdout, stderr, base, origin string) []DiscoveredLog {
+	var logs []DiscoveredLog
+	for _, path := range []string{stdout, stderr} {
+		if path := windowsLogPath(path, base); path != "" {
+			logs = append(logs, DiscoveredLog{Path: path, Origin: origin, Hint: "app"})
+		}
+	}
+	return logs
+}
+
+func discoverWindowsRegistryLogs(src model.SourceScope) []DiscoveredLog {
+	var logs []DiscoveredLog
+	systemRoot := windowsSystemRoot()
+	readEventLog := func(key registry.Key, value, origin string) {
+		if log, ok := windowsRegisteredEventLog(windowsRegistryLogValue(key, value, origin, src), origin, systemRoot); ok {
+			logs = append(logs, log)
+		}
+	}
+	walkWindowsLogRegistry(winEventRoot, src, func(name string, key registry.Key) {
+		readEventLog(key, "File", "HKLM\\"+winEventRoot+"\\"+name)
+	})
+	walkWindowsLogRegistry(winChannelRoot, src, func(name string, key registry.Key) {
+		origin := "HKLM\\" + winChannelRoot + "\\" + name
+		for _, value := range []string{"File", "LogFileName"} {
+			readEventLog(key, value, origin)
+		}
+		logging, err := registry.OpenKey(key, "Logging", registry.QUERY_VALUE)
+		if err == nil {
+			defer logging.Close()
+			for _, value := range []string{"File", "LogFileName"} {
+				readEventLog(logging, value, origin+"\\Logging")
+			}
+		} else if !errors.Is(err, registry.ErrNotExist) {
+			recordDiscoveryError(src, origin+"\\Logging", "Windows 日志配置", err)
+		}
+	})
+	walkWindowsLogRegistry(winServiceRoot, src, func(name string, key registry.Key) {
+		origin := "HKLM\\" + winServiceRoot + "\\" + name + "\\Parameters"
+		params, err := registry.OpenKey(key, "Parameters", registry.QUERY_VALUE)
+		if err != nil {
+			if !errors.Is(err, registry.ErrNotExist) {
+				recordDiscoveryError(src, origin, "Windows 服务日志配置", err)
+			}
+			return
+		}
+		defer params.Close()
+		value := func(name string) string { return windowsRegistryLogValue(params, name, origin, src) }
+		logs = append(logs, windowsServiceLogs(value("AppStdout"), value("AppStderr"), windowsLogPath(value("AppDirectory"), ""), origin)...)
+	})
+	return logs
+}
+
+func readWindowsLogConfig(path string, src model.SourceScope) ([]byte, bool) {
+	const limit = 1 << 20
+	f, err := openDiscoveredLog(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			recordDiscoveryError(src, path, "日志配置", err)
+		}
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		recordDiscoveryError(src, path, "日志配置", err)
+		return nil, false
+	}
+	if len(data) > limit {
+		src.HitLimit(path, 0, "日志配置超过大小上限")
+		return nil, false
+	}
+	return data, true
+}
+
+func parseWindowsDockerRoot(data []byte, fallback string) (string, error) {
+	var cfg struct {
+		Root string `json:"data-root"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return fallback, err
+	}
+	if root := windowsLogPath(cfg.Root, ""); root != "" {
+		return root, nil
+	}
+	return fallback, nil
+}
+
+func discoverWindowsContainerLogs(src model.SourceScope) []DiscoveredLog {
+	data := os.Getenv("ProgramData")
+	if data == "" {
+		data = "C:\\ProgramData"
+	}
+	root := filepath.Join(data, "docker")
+	config := filepath.Join(root, "config", "daemon.json")
+	if raw, ok := readWindowsLogConfig(config, src); ok {
+		var err error
+		if root, err = parseWindowsDockerRoot(raw, root); err != nil {
+			src.Record(config, model.SourceUnsupported, 0, "无法解析 Docker 日志路径配置")
+		}
+	}
+	dir := filepath.Join(root, "containers")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			recordDiscoveryError(src, dir, config, err)
+		}
+		return nil
+	}
+	var logs []DiscoveredLog
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		containerDir := filepath.Join(dir, entry.Name())
+		children, err := os.ReadDir(containerDir)
+		if err != nil {
+			recordDiscoveryError(src, containerDir, config, err)
+			continue
+		}
+		for _, child := range children {
+			if !child.IsDir() && strings.HasSuffix(strings.ToLower(child.Name()), "-json.log") {
+				logs = append(logs, DiscoveredLog{Path: filepath.Join(containerDir, child.Name()), Origin: config, Hint: "container"})
+			}
+		}
+	}
+	return logs
+}
+
+func collectNativeDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.SourceScope) ([]model.EventLogItem, bool) {
+	if !strings.EqualFold(filepath.Ext(log.Path), ".evtx") {
+		return nil, false
+	}
+	f, err := openDiscoveredLog(log.Path)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+			src.NoPermission(log.Path, "事件文件被独占（来源: "+log.Origin+"）")
+		} else {
+			recordDiscoveryError(src, log.Path, log.Origin, err)
+		}
+		return nil, true
+	}
+	var magic [8]byte
+	_, err = io.ReadFull(f, magic[:])
+	f.Close()
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		recordDiscoveryError(src, log.Path, log.Origin, err)
+		return nil, true
+	}
+	if !bytes.Equal(magic[:], []byte("ElfFile\x00")) {
+		recordUnknownLog(src, log)
+		return nil, true
+	}
+	return readDiscoveredWindowsEvents(log, cutoff, src), true
+}
+
+func readDiscoveredWindowsEvents(log DiscoveredLog, cutoff time.Time, src model.SourceScope) []model.EventLogItem {
+	path := "'" + strings.ReplaceAll(log.Path, "'", "''") + "'"
+	cutoffFilter := ""
+	if !cutoff.IsZero() {
+		cutoffFilter = fmt.Sprintf("$filter.StartTime = [DateTimeOffset]::FromUnixTimeSeconds(%d).LocalDateTime\n", cutoff.Unix())
+	}
+	const maxRecords = 500
+	script := fmt.Sprintf("$path=%s\n$filter=@{Path=$path}\n%s$max=%d\n", path, cutoffFilter, maxRecords) + `
+$r=ReadSource $path {
+    Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop | ForEach-Object {
+        $e=$_
+        $d=@{}
+        try{
+            $x=[xml]$e.ToXml()
+            foreach($n in $x.Event.EventData.Data){
+                if($n.Name){ $v=[string]$n.'#text'; $d[[string]$n.Name]=$v.Substring(0,[Math]::Min(4096,$v.Length)) }
+            }
+        }catch{}
+        $m=''
+        try{
+            $v=[string]$e.Message
+            $m=$v.Substring(0,[Math]::Min(512,$v.Length))
+        }catch{}
+        [pscustomobject]@{time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d}
+    }
+}
+$json = ConvertTo-Json -InputObject @($r) -Compress -Depth 6`
+	results := shared.ReadWinExtSources[rawWinEvent](src, []string{log.Path}, script, 15*time.Second)
+	var out []model.EventLogItem
+	for _, result := range results {
+		result.Detail = strings.TrimSpace(result.Detail + " 格式: EVTX; 来源: " + log.Origin)
+		if len(result.Rows) > maxRecords {
+			result.Rows = result.Rows[:maxRecords]
+			result.State = "incomplete"
+			result.Detail += "；仅分析最新事件"
+		}
+		shared.RecordWinExtSource(src, result)
+		noEvents := func() []model.EventLogItem { return nil }
+		noNotice := func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false }
+		out = append(out, collectEventLogs(result.Rows, noEvents, noEvents, noEvents, noNotice)...)
+		for _, row := range result.Rows {
+			if signal := discoveredLogSignal(row.Msg); signal != "" {
+				out = append(out, discoveredLogEvent(log, row.Time, "可疑日志特征", signal, 40))
+				break
+			}
+		}
+	}
+	return out
+}
