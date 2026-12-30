@@ -603,7 +603,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 	// 2b. 入站事件日志与 Web 访问日志（Host A -> Host B 或 EXT -> Host B）。
 	for _, dst := range ctxs {
 		for _, e := range dst.res.EventLogs {
-			if e.Channel == "correlation" || isOutboundOnlyEvent(e) {
+			if e.Channel == "correlation" || isOutboundOnlyEvent(e) || isCloudAuditEvent(e) {
 				continue
 			}
 			account, srcIP := extractEventSource(e)
@@ -1302,6 +1302,19 @@ func extractEventSource(e model.EventLogItem) (account string, ip netip.Addr) {
 
 func isWinRMChannel(ch string) bool {
 	return strings.Contains(strings.ToLower(ch), "winrm")
+}
+
+func isCloudAuditEvent(e model.EventLogItem) bool {
+	ch := strings.ToLower(strings.TrimSpace(e.Channel))
+	if ch == "" {
+		return false
+	}
+	for _, kw := range []string{"cloudtrail", "actiontrail", "cloudaudit", "cloud audit", "huawei cts", "azure activity", "gcp audit"} {
+		if strings.Contains(ch, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func isOutboundOnlyEvent(e model.EventLogItem) bool {

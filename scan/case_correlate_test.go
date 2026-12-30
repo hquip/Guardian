@@ -968,4 +968,19 @@ func TestCorrelateCase_WindowsMojibake4625SprayAndDesktopIniFilter(t *testing.T)
 			t.Fatalf("built-in Startup desktop.ini hash must not be emitted as shared indicator: %+v", ind)
 		}
 	}
+
+	// Imported cloud audit events must not fabricate inbound host intrusion edges.
+	h1.Result.EventLogs = append(h1.Result.EventLogs, model.EventLogItem{
+		Channel:   "AWS CloudTrail",
+		Category:  "CreateAccessKey",
+		Time:      "2026-12-30T14:55:00Z",
+		Detail:    "事件: CreateAccessKey；主体: admin；来源 IP: 198.51.100.77",
+		RiskLevel: model.RiskHigh,
+	})
+	resWithCloud := CorrelateCase([]LoadedScan{h1, h2}, nil, CaseOptions{Window: 24 * time.Hour})
+	for _, e := range resWithCloud.LateralEdges {
+		if strings.Contains(e.FromID, "198.51.100.77") || strings.Contains(e.FromLabel, "198.51.100.77") {
+			t.Fatalf("cloud audit event must not create inbound host edge: %+v", e)
+		}
+	}
 }
