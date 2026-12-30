@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -204,36 +205,74 @@ func parseMacScript(s, category, path, user string, suspiciousOnly bool) []model
 	return out
 }
 
+var macScriptToken = regexp.MustCompile(`(?:[0-9]*(?:<<<|<<-?|<>|<&|>\||>>?&?|<)|&>>?)|[;&|]|(?:[^[:space:];&|<>"'\\]+|\\.|"(?:[^"\\]|\\.)*"|'[^']*')+`)
+
 func macScriptRunsPath(line string) bool {
-	for _, cmd := range strings.FieldsFunc(line, func(r rune) bool { return r == ';' || r == '&' || r == '|' }) {
-		fields := strings.Fields(cmd)
-		for len(fields) > 0 {
-			switch fields[0] {
-			case "if", "then", "do", "else", "elif", "!", "nohup":
-				fields = fields[1:]
-				continue
-			case "exec":
-				fields = macExecCommandFields(fields[1:])
-				continue
-			}
-			break
-		}
-		if len(fields) == 0 {
-			continue
-		}
-		switch filepath.Base(fields[0]) {
-		case "source", ".", "eval", "command", "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "env":
-			if len(fields) > 1 && !strings.HasPrefix(fields[1], "${ZDOTDIR:-$HOME}/.zkbd/") {
+	fields := []string{}
+	redirect := false
+	for _, token := range macScriptToken.FindAllString(line, -1) {
+		switch token {
+		case ";", "&", "|":
+			if macScriptCommandRunsPath(fields) {
 				return true
 			}
+			fields = fields[:0]
+			redirect = false
 		default:
-			p := strings.Trim(fields[0], "\"'")
-			if !strings.Contains(p, "=") && strings.Contains(p, "/") && shared.MacRiskyExecutionPath(strings.TrimPrefix(p, "~/")) {
-				return true
+			op := strings.TrimLeft(token, "0123456789&")
+			if redirect {
+				redirect = false
+			} else if strings.HasPrefix(op, "<") || strings.HasPrefix(op, ">") {
+				redirect = true
+			} else {
+				fields = append(fields, token)
 			}
 		}
 	}
+	return macScriptCommandRunsPath(fields)
+}
+
+func macScriptCommandRunsPath(fields []string) bool {
+	for len(fields) > 0 {
+		switch fields[0] {
+		case "if", "then", "do", "else", "elif", "!", "nohup":
+			fields = fields[1:]
+			continue
+		case "exec":
+			fields = macExecCommandFields(fields[1:])
+			continue
+		}
+		break
+	}
+	if len(fields) == 0 {
+		return false
+	}
+	exe := strings.Trim(fields[0], "\"'")
+	if macScriptRiskyPath(exe) {
+		return true
+	}
+	switch filepath.Base(exe) {
+	case "source", ".", "eval", "command", "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "env":
+		options := true
+		for _, arg := range fields[1:] {
+			p := strings.Trim(arg, "\"'")
+			switch {
+			case options && (p == "-c" || p == "-e" || p == "-m" || p == "-"):
+				return false
+			case options && p == "--":
+				options = false
+				continue
+			case options && strings.HasPrefix(p, "-"):
+				continue
+			}
+			return !strings.HasPrefix(p, "${ZDOTDIR:-$HOME}/.zkbd/") && macScriptRiskyPath(p)
+		}
+	}
 	return false
+}
+
+func macScriptRiskyPath(p string) bool {
+	return !strings.Contains(p, "=") && strings.Contains(p, "/") && shared.MacRiskyExecutionPath(strings.TrimPrefix(p, "~/"))
 }
 
 func macExecCommandFields(fields []string) []string {

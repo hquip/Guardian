@@ -53,6 +53,31 @@ func TestMacScriptExecOptions(t *testing.T) {
 	}
 }
 
+func TestMacScriptExecIgnoresArgumentsAndRedirections(t *testing.T) {
+	for _, line := range []string{
+		"exec -- /bin/zsh -l 2>/tmp/zsh.log",
+		"exec -- /bin/zsh 2> /tmp/zsh.log",
+		"exec -- /bin/zsh /usr/local/job /tmp/argument",
+		"exec -- /bin/zsh &>/tmp/zsh.log",
+		"exec -- > /tmp/zsh.log",
+		"exec -- /usr/bin/id '/tmp/argument; /tmp/not-a-command'",
+	} {
+		if items := parseMacScript(line, "profile", ".zshrc", "", true); len(items) != 0 {
+			t.Errorf("%q: %+v", line, items)
+		}
+	}
+	for _, line := range []string{
+		"exec -- /bin/zsh -l 2>/dev/null /tmp/job",
+		"exec -- /tmp/zsh 2>/dev/null",
+		"exec -- /bin/zsh -- '/tmp/job with spaces'",
+		"/bin/zsh >/dev/null; /tmp/job",
+	} {
+		if items := parseMacScript(line, "profile", ".zshrc", "", true); len(items) != 1 || items[0].RiskLevel != model.RiskHigh {
+			t.Errorf("%q: %+v", line, items)
+		}
+	}
+}
+
 func TestMacScriptControlWords(t *testing.T) {
 	for _, line := range []string{"then /tmp/helper", "do /tmp/helper", "else /tmp/helper", "elif /tmp/helper; then", "then exec nohup /tmp/helper"} {
 		if items := parseMacScript(line, "profile", ".zshrc", "", true); len(items) != 1 || items[0].RiskLevel != model.RiskHigh {
