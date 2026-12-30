@@ -98,12 +98,17 @@ type officeAudit struct {
 	cutoff   time.Time
 	findings []model.EventLogItem
 	activity []officeEvent
+	seen     map[officeEventID]struct{}
 	records  int
 	clipped  bool
 }
 
 type officeExportContext struct {
 	provider, tenant string
+}
+
+type officeEventID struct {
+	provider, id string
 }
 
 func (a *officeAudit) add(item model.EventLogItem) {
@@ -220,7 +225,7 @@ func (a *officeAudit) readValue(raw json.RawMessage, ctx officeExportContext, de
 		if explicit := officeProvider(o.text("provider", "platform", "vendor")); explicit != "" {
 			ctx.provider = explicit
 		}
-		if o.field("auditData") != nil || officeEventName(o) != "" || officeGraphSignIn(o) {
+		if o.field("auditData") != nil || officeEventName(o) != "" || officeGraphSignIn(o) || officeWeComNumeric(o) {
 			return a.readRecord(o, ctx)
 		}
 		if tenant := officeTenant(o); tenant != "" {
@@ -228,7 +233,7 @@ func (a *officeAudit) readValue(raw json.RawMessage, ctx officeExportContext, de
 		}
 		for _, wrapper := range []struct{ key, provider string }{
 			{"value", officeM365}, {"data", officeFeishu}, {"items", officeFeishu}, {"events", officeFeishu},
-			{"result", officeDingTalk}, {"recordList", officeWeCom}, {"records", ""}, {"list", ""},
+			{"result", officeDingTalk}, {"logList", officeDingTalk}, {"recordList", officeWeCom}, {"records", ""}, {"list", ""},
 		} {
 			nested := bytes.TrimSpace(o.field(wrapper.key))
 			if len(nested) == 0 || nested[0] != '[' && (nested[0] != '{' || wrapper.key != "data" && wrapper.key != "result") {
@@ -265,6 +270,20 @@ func officeColumn(header string) string {
 		return "riskState"
 	case "ipaddress":
 		return "ipAddress"
+	case "resourcetenantid":
+		return "resourceTenantId"
+	case "hometenantid":
+		return "homeTenantId"
+	case "recordid":
+		return "recordId"
+	case "requestid":
+		return "requestId"
+	case "eventid":
+		return "eventId"
+	case "auditid":
+		return "auditId"
+	case "uniqueid":
+		return "uniqueId"
 	default:
 		return strings.TrimSpace(header)
 	}
@@ -284,9 +303,12 @@ func (a *officeAudit) readCSV(rd io.Reader) bool {
 		}
 		schema[headers[i]] = json.RawMessage(`"header"`)
 	}
-	if officeEventName(schema) == "" && schema.field("auditData") == nil &&
-		!officeGraphSignIn(schema) {
+	if officeEventName(schema) == "" && schema.field("auditData") == nil && !officeGraphSignIn(schema) && !officeWeComNumeric(schema) {
 		return false
+	}
+	var ctx officeExportContext
+	if schema.field("auditData") != nil {
+		ctx.provider = officeM365
 	}
 	valid := true
 	for !a.clipped && !shared.ScanAborted() {
@@ -314,7 +336,7 @@ func (a *officeAudit) readCSV(rd io.Reader) bool {
 			}
 		}
 		if o != nil {
-			valid = a.readRecord(o, officeExportContext{}) && valid
+			valid = a.readRecord(o, ctx) && valid
 		}
 	}
 	return false
@@ -354,6 +376,16 @@ func (a *officeAudit) readRecord(o cloudAuditObject, ctx officeExportContext) bo
 	if !a.cutoff.IsZero() && !e.at.IsZero() && e.at.Before(a.cutoff) {
 		return true
 	}
+	if id := officeRecordID(o, e.provider); id != "" {
+		if a.seen == nil {
+			a.seen = make(map[officeEventID]struct{})
+		}
+		key := officeEventID{e.provider, id}
+		if _, seen := a.seen[key]; seen {
+			return true
+		}
+		a.seen[key] = struct{}{}
+	}
 	a.applyRules(o, e)
 	if e.signIn && e.outcome != officeUnknown || e.download {
 		if e.tenant == "" {
@@ -363,4 +395,17 @@ func (a *officeAudit) readRecord(o cloudAuditObject, ctx officeExportContext) bo
 		a.activity = append(a.activity, e)
 	}
 	return true
+}
+
+func officeRecordID(o cloudAuditObject, provider string) string {
+	if provider == officeFeishu {
+		if id := officeIdentifier(o.text("uniqueId")); id != "" {
+			return id
+		}
+		if o.field("eventModule", "operatorValue") != nil {
+			// Feishu behavior audit event_id is not unique.
+			return officeIdentifier(o.text("id", "recordId", "auditId"))
+		}
+	}
+	return officeIdentifier(o.text("id", "eventId", "auditId", "recordId", "requestId"))
 }

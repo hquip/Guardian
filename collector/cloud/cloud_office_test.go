@@ -244,3 +244,156 @@ func TestOfficeAuditFindingLimit(t *testing.T) {
 		t.Fatalf("finding limit: %d findings, statuses: %+v", len(items), statuses)
 	}
 }
+
+func TestOfficeAuditPurviewFailedSignIns(t *testing.T) {
+	dir := t.TempDir()
+	rows := [][]string{{"CreationDate", "Operations", "AuditData"}}
+	for i := range 5 {
+		rows = append(rows, []string{"2025-06-10T10:11:12Z", "UserLoginFailed",
+			fmt.Sprintf(`{"Operation":"UserLoginFailed","ResultStatus":"Success","ErrorNumber":"50126","ClientIP":"192.0.2.7","UserId":"acct%d"}`, i%3)})
+	}
+	rows = append(rows, []string{"2025-06-10T10:12:12Z", "New-InboxRule", ""})
+	items, statuses := trackedOfficeAudit(officeCSV(t, dir, "ual.csv", rows...), 0)
+	scores := make(map[string]int)
+	for _, item := range items {
+		scores[item.Category] = item.RiskScore
+	}
+	if len(items) != 2 || scores["密码喷洒"] != 75 || scores["New-InboxRule"] != 70 ||
+		len(statuses) != 1 || statuses[0].Count != 6 || statuses[0].Status != model.SourceRead {
+		t.Fatalf("unexpected UAL result: %+v %+v", items, statuses)
+	}
+	record := cloudAuditObject{"action": json.RawMessage(`"login_fail"`), "resultStatus": json.RawMessage(`"Success"`)}
+	event, ok := parseOfficeEvent(record, officeDingTalk)
+	if !ok || !event.signIn || event.outcome != officeFailure || !event.passwordFailure {
+		t.Errorf("failure event name must take precedence: %+v", event)
+	}
+}
+
+func TestOfficeAuditInteractiveChallengesDoNotCountAsPasswordFailures(t *testing.T) {
+	var rows []string
+	for i, code := range []string{"50072", "50074", "50076", "50078", "50079", "500121", "50140", "50158", "interrupt", "mfa", "65001", "50058"} {
+		for _, user := range []string{"one", "two", "three"} {
+			rows = append(rows, fmt.Sprintf(`{"userPrincipalName":%q,"createdDateTime":"2025-06-10T10:%02d:00Z","ipAddress":"192.0.2.7","status":{"errorCode":%q}}`, user, i, code))
+		}
+	}
+	rows = append(rows, `{"userPrincipalName":"one","createdDateTime":"2025-06-10T10:30:00Z","ipAddress":"192.0.2.7","status":{"errorCode":0}}`)
+	path := putCloudAuditTestFile(t, t.TempDir(), "challenge.jsonl", strings.Join(rows, "\n"))
+	if items := CollectOfficeAudit(path, 0); len(items) != 0 {
+		t.Fatalf("non-password errors generated password findings: %+v", items)
+	}
+}
+
+func TestOfficeAuditDeduplicatesOverlappingExports(t *testing.T) {
+	const timestamp = "2025-06-10T10:00:00Z"
+	dir := t.TempDir()
+	for _, file := range []string{"a.jsonl", "b.jsonl"} {
+		var rows []string
+		for i, alias := range []string{"Id", "event_id", "eventId", "audit_id", "RecordId"} {
+			rows = append(rows, fmt.Sprintf(`{"%s":"login-%d","provider":"M365","event":"UserLoginFailed","ErrorNumber":"50126",
+				"userId":"same","ipAddress":"192.0.2.7","time":%q}`, alias, i, timestamp))
+		}
+		for i := range 10 {
+			rows = append(rows, fmt.Sprintf(`{"unique_id":"download-%d","event_id":"shared-event-type","event_name":"space_download_file","operator_value":"same","operator_tenant":"org","event_time":%q}`, i, timestamp))
+		}
+		rows = append(rows, `{"Id":"policy","activityDisplayName":"Delete conditional access policy"}`,
+			`{"RecordId":"policy","provider":"DingTalk","event":"disable_watermark"}`)
+		for i := range rows {
+			rows[i] = strings.ReplaceAll(rows[i], "\n", "")
+		}
+		putCloudAuditTestFile(t, dir, file, strings.Join(rows, "\n"))
+	}
+	items := CollectOfficeAudit(dir, 0)
+	if len(items) != 2 || items[0].Category != "Delete conditional access policy" || items[1].Category != "disable_watermark" {
+		t.Fatalf("overlapping exports duplicated findings or correlation: %+v", items)
+	}
+}
+
+func TestOfficeAuditEntraTenantFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	var rows []string
+	csvRows := [][]string{{"Date (UTC)", "Username", "IP address", "Sign-in error code", "Resource tenant ID", "Home tenant ID"}}
+	for i := range 6 {
+		resource := fmt.Sprintf("resource-%d", i%2)
+		home := fmt.Sprintf("home-%d", i%2)
+		user := fmt.Sprintf("user-%d", i)
+		rows = append(rows, fmt.Sprintf(`{"userPrincipalName":%q,"createdDateTime":"2025-06-10T10:00:00Z","ipAddress":"192.0.2.7","resourceTenantId":%q,"homeTenantId":"shared-home","status":{"errorCode":50126}}`, user, resource))
+		rows = append(rows, fmt.Sprintf(`{"userPrincipalName":%q,"createdDateTime":"2025-06-10T10:00:00Z","ipAddress":"192.0.2.8","homeTenantId":%q,"status":{"errorCode":50126}}`, user, home))
+		csvRows = append(csvRows, []string{"2025-06-10T10:00:00Z", user, "192.0.2.9", "50126", resource, "shared-home"})
+	}
+	putCloudAuditTestFile(t, dir, "entra.jsonl", strings.Join(rows, "\n"))
+	officeCSV(t, dir, "entra.csv", csvRows...)
+	items := CollectOfficeAudit(dir, 0)
+	if len(items) != 0 {
+		t.Fatalf("separate Entra tenants must not share a password-spray bucket: %+v", items)
+	}
+}
+
+func TestOfficeAuditAppRoleValue(t *testing.T) {
+	path := putCloudAuditTestFile(t, t.TempDir(), "roles.json", `{"value":[
+		{"activityDisplayName":"Add app role assignment to service principal","targetResources":[{"modifiedProperties":[{"displayName":"AppRole.Value","newValue":"\"Mail.Read\""}]}]},
+		{"activityDisplayName":"Add app role assignment to service principal","modifiedProperties":[{"Name":"AppRole.Value","NewValue":"Files.Read.All"}]},
+		{"activityDisplayName":"Add app role assignment to service principal","modifiedProperties":[{"Name":"AppRole.Value","NewValue":"Files.Read.Selected"}]}
+	]}`)
+	items := CollectOfficeAudit(path, 0)
+	if len(items) != 3 || items[0].RiskScore != 80 || items[1].RiskScore != 80 || items[2].RiskScore != 60 ||
+		!strings.Contains(strings.Join(items[0].RiskReasons, " "), "广泛授权范围") {
+		t.Fatalf("AppRole.Value should boost only broad permissions: %+v", items)
+	}
+}
+
+func TestOfficeAuditVendorPayloadShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		records    int
+	}{
+		// https://open.feishu.cn/document/server-docs/security_and_compliance-v1/audit_log/audit_data_get.md
+		{"feishu", `{"code":0,"data":{"has_more":false,"items":[{"event_id":"7254062411181719572","unique_id":"7254062413199179796",
+			"event_name":"space_edit_doc","event_module":1,"operator_value":"operator","operator_tenant":"tenant","event_time":1688968015,
+			"audit_context":{"web_context":{"IP":"192.0.2.7"}}}]}}`, 1},
+		// https://open.dingtalk.com/document/orgapp/query-file-operation-logs-of-a-project.md
+		{"ding-project", `{"errcode":0,"result":{"log_list":[{"action":"查看文件","bizId":21,"dingTalkId":123,"empId":"123","gmtCreate":1604371898000},
+			{"action":"分享","bizId":33,"dingTalkId":123,"empId":"123","gmtCreate":1604386447000,"receiverName":"钉钉项空间"}]}}`, 2},
+		// https://open.dingtalk.com/document/app/queries-file-audit-logs.md
+		{"ding-drive", `{"list":[{"action":0,"actionView":"企业群","status":0,"platform":11,"userId":"123","gmtCreate":1577601221260,"bizId":"11258620701"}]}`, 1},
+		// https://developer.work.weixin.qq.com/document/path/100179 and /100178
+		{"wecom-admin", `{"errcode":0,"record_list":[{"time":1724256000,"userid":"admin","oper_type":1,"detail_type":2,"ip":"192.0.2.7"}]}`, 1},
+		{"wecom-member", `{"errcode":0,"record_list":[{"time":1724256000,"userid":"user","oper_type":1,"ip":"192.0.2.*"}]}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := putCloudAuditTestFile(t, t.TempDir(), tc.name+".json", tc.body)
+			items, statuses := trackedOfficeAudit(path, 0)
+			if len(items) != 0 || len(statuses) != 1 || statuses[0].Status != model.SourceRead || statuses[0].Count != tc.records {
+				t.Fatalf("routine documented event should be read with no findings: %+v %+v", items, statuses)
+			}
+		})
+	}
+}
+
+func TestOfficeAuditVendorSensitiveOperations(t *testing.T) {
+	dir := t.TempDir()
+	var downloads []string
+	for i := range 20 {
+		downloads = append(downloads, fmt.Sprintf(`{"event_id":"same-type","unique_id":"operation-%d","event_module":1,"event_name":"space_download_file","operator_value":"operator","operator_tenant":"tenant","event_time":%d,"audit_context":{"web_context":{"IP":"192.0.2.7"}}}`, i, 1688968015+i))
+	}
+	putCloudAuditTestFile(t, dir, "feishu.json", `{"code":0,"data":{"items":[`+strings.Join(downloads, ",")+`]}}`)
+	putCloudAuditTestFile(t, dir, "ding.json", `{"list":[{"action":5,"actionView":"创建外链分享","status":0,"userId":"operator","bizId":"123","gmtCreate":1577601221260}]}`)
+	putCloudAuditTestFile(t, dir, "wecom.json", `{"errcode":0,"record_list":[
+		{"time":1724256000,"userid":"admin","oper_type":2,"detail_type":5,"ip":"192.0.2.7"},
+		{"time":1724256400,"userid":"admin","oper_type":11,"detail_type":30,"ip":"192.0.2.7"},
+		{"time":1724256600,"userid":"admin","oper_type":8,"detail_type":59,"ip":"192.0.2.7"}
+	]}`)
+	want := map[string]string{"批量文件下载": officeFeishu, "file_external_share": officeDingTalk,
+		"add_admin": officeWeCom, "export_address_book": officeWeCom, "grant_app_auth": officeWeCom}
+	for _, item := range CollectOfficeAudit(dir, 0) {
+		if want[item.Category] != item.Channel || !strings.Contains(item.Detail, "主体: ") {
+			t.Fatalf("unexpected vendor event: %+v", item)
+		}
+		if item.Category == "批量文件下载" && !strings.Contains(item.Detail, "192.0.2.7") {
+			t.Errorf("missing Feishu audit_context IP: %+v", item)
+		}
+		delete(want, item.Category)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing vendor-rule hits: %v", want)
+	}
+}

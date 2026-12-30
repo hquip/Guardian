@@ -26,6 +26,7 @@ const (
 	officeUnknown officeOutcome = iota
 	officeSuccess
 	officeFailure
+	officeInterrupted
 )
 
 type officeEvent struct {
@@ -34,6 +35,7 @@ type officeEvent struct {
 	at                                 time.Time
 	ip                                 netip.Addr
 	signIn, download                   bool
+	passwordFailure                    bool
 	outcome                            officeOutcome
 }
 
@@ -63,7 +65,7 @@ func officeProvider(s string) string {
 }
 
 func officeEventName(o cloudAuditObject) string {
-	return o.text("activityDisplayName", "operation", "eventName", "eventType", "action", "actionType", "opType", "event", "eventKey", "operationType", "logType")
+	return o.text("activityDisplayName", "operation", "operations", "eventName", "eventType", "action", "actionType", "opType", "event", "eventKey", "operationType", "logType")
 }
 
 func officeGraphSignIn(o cloudAuditObject) bool {
@@ -84,12 +86,47 @@ func officeIdentifier(s string) string {
 }
 
 func officeTenant(o cloudAuditObject) string {
-	return officeIdentifier(o.text("tenantId", "organizationId", "tenantKey", "corpId"))
+	return officeIdentifier(o.text("tenantId", "organizationId", "resourceTenantId", "Resource tenant ID",
+		"homeTenantId", "Home tenant ID", "tenantKey", "operatorTenant", "corpId"))
+}
+
+func officeWeComNumeric(o cloudAuditObject) bool {
+	return o.field("operType") != nil && o.field("userid") != nil && o.field("time") != nil
+}
+
+func officeWeComAction(o cloudAuditObject) string {
+	if detail := o.text("detailType"); detail != "" {
+		switch detail {
+		case "4":
+			return "changepassword"
+		case "5":
+			return "addadmin"
+		case "7", "34", "35", "36", "37":
+			return "changeadminrole"
+		case "23":
+			return "loginsuccess"
+		case "26", "42", "45":
+			return "installthirdapp"
+		case "30":
+			return "exportaddressbook"
+		case "59":
+			return "grantappauth"
+		}
+	} else {
+		switch o.text("operType") {
+		case "4", "13":
+			return "loginsuccess"
+		}
+	}
+	return "wecomoperation"
 }
 
 func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
 	action := officeKey(officeEventName(o))
 	graphSignIn := action == "" && officeGraphSignIn(o)
+	if action == "" && officeWeComNumeric(o) {
+		action, hint = officeWeComAction(o), officeWeCom
+	}
 	if action == "" && !graphSignIn {
 		return officeEvent{}, false
 	}
@@ -102,9 +139,11 @@ func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
 			provider = hint
 		case o.field("corpId") != nil && o.field("staffId", "dingId") != nil:
 			provider = officeDingTalk
+		case o.field("gmtCreate") != nil && o.field("bizId", "operateModule") != nil:
+			provider = officeDingTalk
 		case o.field("wecomUserId", "wwUserId", "operatorUserid") != nil:
 			provider = officeWeCom
-		case o.field("openId", "tenantKey") != nil:
+		case o.field("openId", "tenantKey", "operatorTenant") != nil:
 			provider = officeFeishu
 		default:
 			provider = officeRules[action].provider
@@ -122,13 +161,22 @@ func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
 	if user := actor.object("user"); user != nil {
 		actor = user
 	}
-	account := o.text("userPrincipalName", "account", "userName", "userId", "operatorId", "operatorUserid", "staffId", "openId", "wecomUserId", "wwUserId", "userKey", "actorId", "operator", "user")
+	account := o.text("userPrincipalName", "account", "userName", "userId", "operatorId", "operatorUserid", "operatorValue",
+		"staffId", "empId", "openId", "wecomUserId", "wwUserId", "userKey", "actorId", "operator", "user", "dingTalkId")
 	if account == "" {
 		account = actor.text("userPrincipalName", "account", "userId", "userName", "openId", "staffId", "id")
 	}
-	ipText := o.text("ipAddress", "clientIP", "sourceIP", "sourceIPAddress", "remoteIP", "loginIP", "operatorIP", "ip")
+	ipText := o.text("ipAddress", "clientIP", "actorIpAddress", "sourceIP", "sourceIPAddress", "remoteIP", "loginIP", "operatorIP", "ip")
 	if ipText == "" {
 		ipText = actor.text("ipAddress", "ip")
+	}
+	if ipText == "" && provider == officeFeishu {
+		context := o.object("auditContext")
+		for _, device := range []string{"webContext", "pcContext", "iosContext", "androidContext", "appContext", "mobileContext"} {
+			if ipText = context.object(device).text("ip"); ipText != "" {
+				break
+			}
+		}
 	}
 	ip, err := netip.ParseAddr(ipText)
 	if err != nil {
@@ -166,14 +214,28 @@ func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
 		}
 	}
 	signIn, inferred := officeSignIn(action)
-	outcome := officeEventOutcome(o)
-	if outcome == officeUnknown {
+	code := officeErrorCode(o)
+	outcome := officeEventOutcome(o, code)
+	if inferred == officeFailure && outcome != officeInterrupted || outcome == officeUnknown {
 		outcome = inferred
+	}
+	if provider == officeFeishu && signIn && outcome == officeUnknown {
+		outcome = officeFeishuOutcome(o)
+	}
+	if provider == officeDingTalk {
+		switch action {
+		case "2", "12", "下载文件", "导出文档":
+			action = "dingdrivedownload"
+		case "5", "创建外链分享":
+			action = "fileexternalshare"
+		}
 	}
 	return officeEvent{
 		provider: provider, tenant: officeTenant(o),
 		account: officeIdentifier(account), country: country, action: action, at: timestamp, ip: ip,
-		signIn: signIn || graphSignIn, outcome: outcome, download: officeDownloads[action] && outcome != officeFailure,
+		signIn: signIn || graphSignIn, outcome: outcome,
+		passwordFailure: outcome == officeFailure && (provider != officeM365 || officePasswordError(code)),
+		download:        officeDownloads[action] && outcome != officeFailure && outcome != officeInterrupted,
 	}, true
 }
 
@@ -183,20 +245,35 @@ func officeSignIn(action string) (bool, officeOutcome) {
 		return true, officeUnknown
 	case "userloggedin", "loginsuccess", "signinsuccess", "userloginsuccess":
 		return true, officeSuccess
-	case "userloginfailed", "loginfailed", "loginfailure", "signinfailed", "signinfailure", "accountloginfailed":
+	case "userloginfailed", "loginfail", "loginfailed", "loginfailure", "signinfail", "signinfailed", "signinfailure", "accountloginfailed":
 		return true, officeFailure
 	}
 	return false, officeUnknown
 }
 
-func officeEventOutcome(o cloudAuditObject) officeOutcome {
-	for _, obj := range []cloudAuditObject{o.object("status", "result"), o} {
-		if code := obj.text("errorCode", "errCode", "resultCode"); code != "" {
-			if n, err := strconv.ParseInt(code, 10, 64); err == nil && n == 0 {
-				return officeSuccess
-			}
-			return officeFailure
+func officeErrorCode(o cloudAuditObject) string {
+	for _, obj := range []cloudAuditObject{o.object("status"), o.object("result"), o} {
+		if code := obj.text("errorCode", "errCode", "resultCode", "errorNumber", "signInErrorCode"); code != "" {
+			return strings.TrimPrefix(strings.ToLower(code), "aadsts")
 		}
+	}
+	return ""
+}
+
+func officePasswordError(code string) bool {
+	switch code {
+	case "", "0", "50053", "50056", "50064", "50126":
+		return true
+	default:
+		n, err := strconv.ParseInt(code, 10, 64)
+		return err != nil || n > 0 && n < 10000
+	}
+}
+
+func officeEventOutcome(o cloudAuditObject, code string) officeOutcome {
+	switch code {
+	case "50072", "50074", "50076", "50078", "50079", "500121", "50140", "50158", "interrupt", "interrupted", "mfa":
+		return officeInterrupted
 	}
 	for _, s := range []string{
 		o.text("resultStatus", "result", "status", "outcome", "loginStatus", "loginResult"),
@@ -205,10 +282,34 @@ func officeEventOutcome(o cloudAuditObject) officeOutcome {
 		string(o.field("success", "isSuccess")),
 	} {
 		switch officeKey(s) {
+		case "interrupt", "interrupted", "mfa", "mfarequired", "challenge", "challengerequired":
+			return officeInterrupted
 		case "success", "succeeded", "successful", "ok", "true", "0", "成功":
-			return officeSuccess
+			if code == "" {
+				return officeSuccess
+			}
 		case "fail", "failed", "failure", "denied", "blocked", "false", "失败", "拒绝":
-			return officeFailure
+			if code == "" {
+				return officeFailure
+			}
+		}
+	}
+	if code != "" {
+		if n, err := strconv.ParseInt(code, 10, 64); err == nil && n == 0 {
+			return officeSuccess
+		}
+		return officeFailure
+	}
+	return officeUnknown
+}
+
+func officeFeishuOutcome(o cloudAuditObject) officeOutcome {
+	var drawers []cloudAuditObject
+	_ = json.Unmarshal(o.object("commonDrawers").field("commonDrawInfoList"), &drawers)
+	for _, item := range drawers {
+		switch officeKey(item.text("infoKey")) {
+		case "ccmopstatus", "loginstatus", "loginresult":
+			return officeEventOutcome(cloudAuditObject{"result": item.field("infoVal")}, "")
 		}
 	}
 	return officeUnknown
@@ -281,6 +382,7 @@ var officeRules = func() map[string]officeRule {
 var officeDownloads = map[string]bool{
 	"filedownloaded": true, "filesyncdownloadedfull": true, "docdownload": true,
 	"drivefiledownload": true, "dingdrivedownload": true, "spacefiledownload": true, "wedrivedownload": true,
+	"spacedownloadfile": true, "spacedownloadhistory": true,
 }
 
 var officeBroadScopes = map[string]bool{
@@ -354,7 +456,7 @@ func officeFieldMatches(o cloudAuditObject, keys []string, matches func(string) 
 }
 
 func officeHasBroadScope(o cloudAuditObject) bool {
-	return officeFieldMatches(o, []string{"scope", "scopes", "permissions", "permissionscope", "grantedscope", "grantedscopes", "consentactionpermissions"}, func(s string) bool {
+	return officeFieldMatches(o, []string{"scope", "scopes", "permissions", "permissionscope", "grantedscope", "grantedscopes", "consentactionpermissions", "approlevalue"}, func(s string) bool {
 		for _, token := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
 			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == ':')
 		}) {
@@ -506,7 +608,7 @@ func (a *officeAudit) correlate() {
 		ak := officeAccountKey{e.provider, e.tenant, account}
 		if e.signIn && e.ip.IsValid() {
 			lk := officeLoginKey{ak, e.ip}
-			if e.outcome == officeFailure {
+			if e.passwordFailure {
 				ik := officeIPKey{e.provider, e.tenant, e.ip}
 				s := sources[ik]
 				if s == nil {
