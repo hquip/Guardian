@@ -207,17 +207,25 @@ func parseMacScript(s, category, path, user string, suspiciousOnly bool) []model
 func macScriptRunsPath(line string) bool {
 	for _, cmd := range strings.FieldsFunc(line, func(r rune) bool { return r == ';' || r == '&' || r == '|' }) {
 		fields := strings.Fields(cmd)
+		for len(fields) > 0 {
+			switch fields[0] {
+			case "if", "then", "do", "else", "elif", "!", "exec", "nohup":
+				fields = fields[1:]
+				continue
+			}
+			break
+		}
 		if len(fields) == 0 {
 			continue
 		}
 		switch filepath.Base(fields[0]) {
-		case "source", ".", "exec", "eval", "command", "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "env":
+		case "source", ".", "eval", "command", "sh", "bash", "zsh", "python", "python3", "perl", "ruby", "env":
 			if len(fields) > 1 && !strings.HasPrefix(fields[1], "${ZDOTDIR:-$HOME}/.zkbd/") {
 				return true
 			}
 		default:
 			p := strings.Trim(fields[0], "\"'")
-			if !strings.Contains(p, "=") && strings.Contains(p, "/") && shared.MacRiskyExecutionPath(p) {
+			if !strings.Contains(p, "=") && strings.Contains(p, "/") && shared.MacRiskyExecutionPath(strings.TrimPrefix(p, "~/")) {
 				return true
 			}
 		}
