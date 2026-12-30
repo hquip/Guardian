@@ -409,6 +409,8 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	}
 	in, out := make([][]int, len(fs)), make([][]int, len(fs))
 	parent := make(map[int]int)
+	type crossStageLink struct{ from, to, edge int }
+	var crossLinks []crossStageLink
 	directFromEarlier := make([]bool, len(fs))
 	root := func(i int) int {
 		for groups[i] != i {
@@ -440,13 +442,9 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 			add(i, j, relation, "进程谱系", model.PathEvidenced, reason, ev, true)
 			return true
 		}
-		if a.RiskLevel != model.RiskHigh && b.RiskLevel != model.RiskHigh {
-			add(i, j, relation, "待核实关联", model.PathEvidenced, reason, ev, true)
-			return true
-		}
-		add(i, j, relation, "有证据", model.PathEvidenced, reason, ev, false)
+		crossLinks = append(crossLinks, crossStageLink{i, j, len(g.Edges)})
+		add(i, j, relation, "待核实关联", model.PathEvidenced, reason, ev, true)
 		groups[root(j)] = root(i)
-		directFromEarlier[j] = true
 		return true
 	}
 	for i, f := range fs {
@@ -480,6 +478,23 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 			}
 		}
 	}
+	anchored := make([]bool, len(fs))
+	for i, f := range fs {
+		groups[i] = root(i)
+		if f.RiskLevel == model.RiskHigh {
+			anchored[groups[i]] = true
+		}
+	}
+	for _, link := range crossLinks {
+		if !anchored[groups[link.from]] {
+			continue
+		}
+		e := &g.Edges[link.edge]
+		e.Context, e.Label = false, "有证据"
+		in[link.to] = append(in[link.to], link.edge)
+		out[link.from] = append(out[link.from], link.edge)
+		directFromEarlier[link.to] = true
+	}
 	for stage := 1; stage < len(byStage); stage++ {
 		prev := byStage[stage-1]
 		sort.SliceStable(prev, func(i, j int) bool { return fs[prev[i]].Unix < fs[prev[j]].Unix })
@@ -496,14 +511,12 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 				}
 				if eligible(fs[i]) {
 					add(i, j, "time-window", "推测", model.PathInferred,
-						fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{}, root(i) != root(j))
+						fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{},
+						groups[i] != groups[j] || !anchored[groups[j]])
 					break
 				}
 			}
 		}
-	}
-	for i := range groups {
-		groups[i] = root(i)
 	}
 	return extractPathChains(g, in, out), groups
 }

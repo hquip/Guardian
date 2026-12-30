@@ -227,6 +227,22 @@ func TestIntrusionPathKeepsMediumOnlyCrossStageMatchesAsCandidates(t *testing.T)
 	}
 }
 
+func TestIntrusionPathKeepsMediumEntryAndPayloadInAnchoredGroup(t *testing.T) {
+	res := model.ScanResult{
+		WebLogs:      []model.WebLogItem{{SamplePath: "/agent.php", RiskLevel: model.RiskMedium}},
+		FileTimeline: []model.FileTimelineItem{{Path: "/srv/agent.php", RiskLevel: model.RiskMedium}},
+		Processes:    []model.ProcessInfo{{PID: 21, Cmdline: "php /srv/agent.php", RiskLevel: model.RiskHigh}},
+	}
+	g := BuildIntrusionPath(&res)
+	if len(g.Chains) != 1 || !slices.Equal(g.Chains[0].NodeIDs, []string{g.Nodes[0].ID, g.Nodes[1].ID, g.Nodes[2].ID}) ||
+		len(g.Edges) != 2 || g.Edges[0].Context || g.Edges[1].Context {
+		t.Fatalf("high-risk execution did not anchor the evidenced entry and payload: %+v", g)
+	}
+	if slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool { return gap.Stage == model.PathEntry }) {
+		t.Fatalf("linked request was reported as missing: %+v", g.Gaps)
+	}
+}
+
 func TestIntrusionPathLinksHistoricalExecution(t *testing.T) {
 	r := model.ScanResult{
 		FileTimeline: []model.FileTimelineItem{{Path: "/srv/marker", RiskLevel: model.RiskHigh}},
