@@ -649,6 +649,7 @@ func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]b
 			}
 			return logs
 		}
+		var hasHost, hasAutomaticHost bool
 		for _, service := range server.Services {
 			engineLogs := valves(service.Engine.Valves, nil, nil)
 			for _, host := range service.Engine.Hosts {
@@ -660,9 +661,8 @@ func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]b
 				}
 				base = tomcatPath(c.base, base)
 				if domestic {
-					if domesticDisabled(host.AutoDeploy) {
-						r.disableDomesticAutoDeployment(c, "autodeploy")
-					}
+					hasHost = true
+					hasAutomaticHost = hasAutomaticHost || !domesticDisabled(host.AutoDeploy)
 					base = r.domesticWebRoot(c, base, "", true, false)
 				} else if base = middlewarePath(c.base, base); base != "" {
 					r.root(c.base, base, "")
@@ -707,6 +707,9 @@ func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]b
 			}
 		}
 		if domestic {
+			if hasHost && !hasAutomaticHost {
+				r.disableDomesticAutoDeployment(c, "autodeploy")
+			}
 			return nil
 		}
 		logDirs := []string{filepath.Join(c.base, "logs")}

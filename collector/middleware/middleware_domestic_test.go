@@ -228,6 +228,25 @@ func TestDomesticDisabledAutodeploymentStillInspectsWARs(t *testing.T) {
 	}
 }
 
+func TestBESAutodeploymentRemainsEnabledWithMixedHosts(t *testing.T) {
+	for _, host := range []struct{ name, setting string }{
+		{"explicit", ` autoDeploy="true"`},
+		{"default", ""},
+	} {
+		t.Run(host.name, func(t *testing.T) {
+			root := t.TempDir()
+			config := middlewareFixture(t, root, "conf/server.xml", `<Server>
+				<Service><Engine><Host name="disabled" autoDeploy="false"/></Engine></Service>
+				<Service><Engine><Host name="enabled"`+host.setting+`/></Engine></Service>
+			</Server>`)
+			war := middlewareFixture(t, root, "autodeploy/webshell.war", "")
+			writeWebshellZip(t, war, webshellZipEntry{"WEB-INF/web.xml", "<web-app/>"})
+			items := auditMiddleware(discoverMiddleware([]middlewareConfig{{kind: "bes", path: config}}, model.SourceScope{}))
+			domesticAssertFinding(t, items, war, "可疑自动部署 WAR", model.RiskHigh)
+		})
+	}
+}
+
 func TestBESStartupIgnoresXMLComments(t *testing.T) {
 	root := t.TempDir()
 	config := middlewareFixture(t, root, "conf/server.config", `<bes-server>
