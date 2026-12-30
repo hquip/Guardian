@@ -212,8 +212,9 @@ process_protect on`},
 func TestParseKysecStatusVariants(t *testing.T) {
 	cases := map[string]string{
 		"enabled": "enable", "enable": "enable", "normal": "enable", "1": "enable",
-		"强制模式":     "enable",
-		"softmode": "softmode", "warning": "softmode", "2": "softmode", "软模式": "softmode",
+		"强制模式":      "enable",
+		"enforcing": "enable", "2": "enable",
+		"softmode": "softmode", "warning": "softmode", "permissive": "softmode", "4": "softmode", "软模式": "softmode",
 		"disabled": "disable", "disable": "disable", "0": "disable", "关闭": "disable",
 		" Enabled ": "enable", "ENABLED.": "enable",
 		"whatever": "", "": "",
@@ -250,9 +251,11 @@ func TestParseKysecConf(t *testing.T) {
 	}{
 		{"数字0表示关闭", "kysec_status = 0\nkysec_kid = 1\n", "disable", true},
 		{"数字1表示开启", "# 注释\nkysec_status=1\n", "enable", true},
-		{"数字2表示软模式", "kysec_status = 2", "softmode", true},
+		{"V10 SP3 数字2表示强制模式", "kysec_status = 2", "enable", true},
+		{"V10 SP3 数字4表示软模式", "security = \"kysec\"\nkysec = {\n  kysec_status = 4\n}\n", "softmode", true},
 		{"写成单词", "kysec_status = enable", "enable", true},
 		{"没有这个键", "kysec_kid = 0\n", "", false},
+		{"未知状态", "kysec_status = 9", "", true},
 		{"空文件", "", "", false},
 	}
 	for _, c := range cases {
@@ -342,6 +345,14 @@ func TestKysecVerdictUserlandKernelMismatch(t *testing.T) {
 // security=kysec。把这些报成高危，等于在整个信创机房里刷屏，而刷屏的结果是
 // 使用者学会跳过这个维度——包括跳过上面那两条真正有价值的判据。
 func TestKysecVerdictNoFalsePositives(t *testing.T) {
+	t.Run("内核未加载KYSEC的服务器", func(t *testing.T) {
+		runtime := kysecState{Status: "disable", KernelInactive: true}
+		f := kysecVerdict(runtime, "enable", true, false, true, map[string]string{"status": "0"})
+		if shared.LevelFromScore(f.Score) == model.RiskHigh || reasonContains(f.Reasons, "setstatus disable") {
+			t.Errorf("内核未加载 KYSEC 不应被判为运行期放行：%+v", f)
+		}
+	})
+
 	t.Run("交付时就关着KYSEC的服务器", func(t *testing.T) {
 		runtime := parseKysecGetStatus("kysec status: disabled")
 		f := kysecVerdict(runtime, "disable", true, false, true, nil)
