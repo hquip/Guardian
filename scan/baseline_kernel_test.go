@@ -332,7 +332,7 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	}}
 	b := CaptureBaseline(&r)
 	lines := b.Lines()
-	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux, baselineReadHeader + "ACCT", baselineReadHeader + "PERSIST", baselineReadHeader + "LISTEN"}) {
+	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux, baselineWindows, baselineReadHeader + "ACCT", baselineReadHeader + "PERSIST", baselineReadHeader + "LISTEN"}) {
 		t.Fatalf("Windows baseline reported Linux inventory status: %q", lines)
 	}
 	saved := ParseBaseline(strings.Join(lines, "\r\n"))

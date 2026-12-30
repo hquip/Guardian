@@ -337,7 +337,7 @@ func TestLinuxRecoveryPlanBaselineVerification(t *testing.T) {
 		t.Fatal(plan)
 	}
 	script, _, err = GenerateScript(plan)
-	if err != nil || !strings.Contains(string(script), `if ($Verify)`) ||
+	if err != nil || !strings.HasPrefix(string(script), "\xEF\xBB\xBF") || !strings.Contains(string(script), `if ($Verify)`) ||
 		!strings.Contains(string(script), "-recover-baseline "+psQuote(options.BaselinePath)) ||
 		!strings.Contains(string(script), "exit $LASTEXITCODE") {
 		t.Fatalf("Windows baseline verification script: %s, %v", script, err)
@@ -379,6 +379,57 @@ func TestVerifyWindowsBaseline(t *testing.T) {
 		if got.Passed || got.AddedCount != 3 || len(got.Added.Accounts) != 1 || len(got.Added.Persistence) != 1 ||
 			len(got.Added.ListeningPorts) != 1 || len(got.Uncompared) != 0 {
 			t.Fatalf("Windows drift: %+v", got)
+		}
+	})
+	t.Run("SAM access denied still compares Run keys", func(t *testing.T) {
+		base := scan
+		base.Sources = append(slices.Clone(scan.Sources),
+			model.SourceStatus{Dimension: model.DimPersistence, Source: `HKLM\SAM\SAM\Domains\Account\Users (RID/F)`, Status: model.SourceNoPermission},
+			model.SourceStatus{Dimension: model.DimPersistence, Source: `HKLM\SAM\SAM\Domains\Account\Users\Names`, Status: model.SourceNoPermission},
+			model.SourceStatus{Dimension: model.DimPersistence, Source: `HKLM\...\Run`, Status: model.SourceRead},
+		)
+		snapshot := scanpkg.CaptureBaseline(&base)
+		if !slices.ContainsFunc(snapshot.Fingerprints, func(s string) bool { return strings.HasPrefix(s, "PERSIST|驱动|") }) {
+			t.Fatalf("observed persistence not saved: %+v", snapshot.Fingerprints)
+		}
+		path := filepath.Join(t.TempDir(), "partial.txt")
+		if err := os.WriteFile(path, []byte(strings.Join(snapshot.Lines(), "\r\n")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := LoadBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := VerifyBaseline(saved, base); got.Passed || got.AddedCount+got.RemovedCount != 0 ||
+			len(got.IncompleteSources) != 2 || len(got.Uncompared) != 1 {
+			t.Fatalf("unchanged partial baseline: %+v", got)
+		}
+		cur := base
+		cur.Persistence = []model.PersistenceItem{{Category: "注册表自启", Name: "ExampleRun", Location: `HKLM\...\Run`, Command: "example.exe"}}
+		got := VerifyBaseline(saved, cur)
+		want := `PERSIST|注册表自启|location=HKLM\...\Run|ExampleRun|example.exe`
+		if got.Passed || !slices.Equal(got.Added.Persistence, []string{want}) || len(got.IncompleteSources) != 2 ||
+			len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != "PERSIST" || len(got.Removed.Persistence) != 0 {
+			t.Fatalf("Run drift with unread SAM: %+v", got)
+		}
+	})
+	t.Run("dynamic listener identity", func(t *testing.T) {
+		base := scan
+		base.Connections = append(slices.Clone(scan.Connections), model.Connection{LocalPort: 50095, Status: "LISTEN", ProcessName: "svchost.exe", PID: 100})
+		snapshot := scanpkg.ParseBaseline(strings.Join(scanpkg.CaptureBaseline(&base).Lines(), "\n"))
+		cur := base
+		cur.Connections = append(slices.Clone(scan.Connections), model.Connection{LocalPort: 50137, Status: "LISTEN", ProcessName: "SVCHOST.EXE", PID: 108})
+		if got := VerifyBaseline(snapshot, cur); !got.Passed || got.AddedCount+got.RemovedCount != 0 {
+			t.Fatalf("same owner after port rotation: %+v", got)
+		}
+		cur.Connections = append(cur.Connections,
+			model.Connection{LocalPort: 55555, Status: "LISTEN", ProcessName: "backdoor.exe"},
+			model.Connection{LocalPort: 55556, Status: "LISTEN"},
+			model.Connection{LocalPort: 8080, Status: "LISTEN", ProcessName: "server.exe"},
+		)
+		want := []string{"LISTEN|55556", "LISTEN|8080", "LISTEN|ephemeral|backdoor.exe"}
+		if got := VerifyBaseline(snapshot, cur); got.Passed || !slices.Equal(got.Added.ListeningPorts, want) || got.RemovedCount != 0 {
+			t.Fatalf("new listeners: %+v", got)
 		}
 	})
 	t.Run("remaining high", func(t *testing.T) {

@@ -213,6 +213,9 @@ func GenerateScript(plan Plan) ([]byte, string, error) {
 		return nil, "", err
 	}
 	var buf bytes.Buffer
+	if name == "guardian-recovery.ps1" {
+		buf.WriteString("\xEF\xBB\xBF")
+	}
 	if err := t.Execute(&buf, plan); err != nil {
 		return nil, "", err
 	}

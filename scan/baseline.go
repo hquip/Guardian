@@ -70,6 +70,10 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 	}
 	for _, c := range r.Connections {
 		if strings.Contains(strings.ToUpper(c.Status), "LISTEN") {
+			if name := strings.ToLower(strings.TrimSpace(c.ProcessName)); windows && windowsDynamicListener(c.LocalPort) && name != "" {
+				set["LISTEN|ephemeral|"+shared.BaselineField.Replace(name)] = true
+				continue
+			}
 			set["LISTEN|"+strconv.FormatUint(uint64(c.LocalPort), 10)] = true
 		}
 	}
@@ -79,6 +83,10 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+func windowsDynamicListener(port uint32) bool {
+	return port >= 49152 && port <= 65535
 }
 
 func stableFirewallBaseline(fingerprint string) string {
