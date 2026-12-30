@@ -505,6 +505,15 @@ func pathPersistenceProcess(a, b pathFinding) string {
 		fields = append(fields, a.file)
 	}
 	targets := pathCommandFields(b.command)
+	for i, n := 0, len(targets); i+2 < n; i++ {
+		switch path.Base(targets[i]) {
+		case "sh", "bash", "dash", "ash", "ksh", "zsh":
+			switch targets[i+1] {
+			case "-c", "-lc", "-cl":
+				targets = append(targets, pathCommandFields(targets[i+2])...)
+			}
+		}
+	}
 	for _, field := range fields {
 		if !path.IsAbs(field) {
 			continue
