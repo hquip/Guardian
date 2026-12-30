@@ -241,18 +241,34 @@ func TestJupyterPositionalNotebookRoot(t *testing.T) {
 
 func TestKafkaConnectRESTDefault(t *testing.T) {
 	for _, tc := range []struct {
-		name, config string
-		want         bool
+		name, config, process string
+		want                  bool
 	}{
-		{"default", "# listeners and rest.host.name are omitted\n", true},
-		{"loopback host", "rest.host.name=127.0.0.1\n", false},
-		{"loopback listener", "listeners=http://localhost:8083\n", false},
-		{"authentication extension", "rest.extension.classes=example.AuthExtension\n", false},
+		{"default", "# listeners and rest.host.name are omitted\n", "ConnectDistributed", true},
+		{"standalone default", "", "ConnectStandalone", true},
+		{"bundled example", "# listeners and rest.host.name are omitted\n", "", false},
+		{"broker only", "", "broker", false},
+		{"loopback host", "rest.host.name=127.0.0.1\n", "ConnectDistributed", false},
+		{"loopback listener", "listeners=http://localhost:8083\n", "ConnectDistributed", false},
+		{"authentication extension", "rest.extension.classes=example.AuthExtension\n", "ConnectDistributed", false},
+		{"explicit host", "rest.host.name=192.0.2.1\n", "", true},
+		{"explicit listener", "listeners=http://[2001:db8::1]:8083\n", "", true},
+		{"explicit wildcard", "listeners=http://:8083\n", "", true},
+		{"listener takes precedence", "listeners=http://[::1]:8083\nrest.host.name=0.0.0.0\n", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := fixture(t, t.TempDir(), "connect-distributed.properties", tc.config)
+			dir := t.TempDir()
+			path := fixture(t, dir, "connect-distributed.properties", tc.config)
 			c := testCheck("Kafka")
-			kafka(c, service{configs: []string{path}})
+			s := service{configs: []string{path}}
+			if tc.process != "" {
+				class := "org.apache.kafka.connect.cli." + tc.process
+				if tc.process == "broker" {
+					class = "kafka.Kafka"
+				}
+				c.processConfig(kafkaID, &s, []string{"java", class, filepath.Base(path)}, nil, "PID 1", func() (string, error) { return dir, nil })
+			}
+			kafka(c, s)
 			if tc.want {
 				requireFindings(t, c, model.RiskHigh, "Connect REST 未配置认证扩展")
 			} else if len(c.items) != 0 {

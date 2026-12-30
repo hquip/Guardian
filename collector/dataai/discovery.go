@@ -113,7 +113,7 @@ func identify(args []string) int {
 			return activeID
 		case arg == "org.apache.rocketmq.namesrv.NamesrvStartup", arg == "org.apache.rocketmq.broker.BrokerStartup":
 			return rocketID
-		case arg == "kafka.Kafka", arg == "org.apache.kafka.connect.cli.ConnectDistributed", arg == "org.apache.kafka.connect.cli.ConnectStandalone":
+		case arg == "kafka.Kafka", kafkaConnectClass(arg):
 			return kafkaID
 		case arg == "org.elasticsearch.bootstrap.Elasticsearch", arg == "org.elasticsearch.server/org.elasticsearch.bootstrap.Elasticsearch":
 			return elasticID
@@ -253,8 +253,15 @@ func (c *check) processConfig(id int, s *service, args []string, env map[string]
 		s.logs = append(s.logs, joinPatterns([]string{env["HOME"]}, "logs/rocketmqlogs/*.log")...)
 	case kafkaID:
 		for i, arg := range args {
-			if (arg == "kafka.Kafka" || strings.HasPrefix(arg, "org.apache.kafka.connect.cli.Connect")) && i+1 < len(args) {
-				if path := resolve(args[i+1]); localPath(path) && strings.HasSuffix(path, ".properties") {
+			connect := kafkaConnectClass(arg)
+			if (arg == "kafka.Kafka" || connect) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				if path := resolve(args[i+1]); localPath(path) && (connect || strings.HasSuffix(path, ".properties")) {
+					if connect {
+						if s.kafkaConnectConfigs == nil {
+							s.kafkaConnectConfigs = make(map[string]bool)
+						}
+						s.kafkaConnectConfigs[filepath.Clean(path)] = true
+					}
 					s.configs = append(s.configs, path)
 				}
 			}

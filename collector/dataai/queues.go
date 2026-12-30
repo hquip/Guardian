@@ -2,6 +2,7 @@ package dataai
 
 import (
 	"bytes"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -89,7 +90,6 @@ func rocketMQ(c *check, s service) {
 }
 
 var kafkaOpen = regexp.MustCompile(`(?i)(?:^|,)\s*PLAINTEXT://(?:0\.0\.0\.0|\[::\])?:[0-9]+`)
-var kafkaConnectOpen = regexp.MustCompile(`(?i)(?:^|,)\s*https?://(?:0\.0\.0\.0|\[::\])?:[0-9]+`)
 var kafkaJNDI = regexp.MustCompile(`(?i)\bsasl\.jaas\.config\b[^\r\n]*(?:\bJndiLoginModule\b|(?:ldap|rmi)://)`)
 var kafkaSignals = []signal{
 	sig(kafkaJNDI.String(), "CVE-2023-25194 相关日志", high),
@@ -97,14 +97,35 @@ var kafkaSignals = []signal{
 }
 var kafkaAuth = regexp.MustCompile(`(?i)\bSaslAuthenticationException\b|Authentication failed`)
 
+func kafkaConnectClass(arg string) bool {
+	return arg == "org.apache.kafka.connect.cli.ConnectDistributed" || arg == "org.apache.kafka.connect.cli.ConnectStandalone"
+}
+
+func kafkaConnectExposed(cfg map[string]string, running bool) bool {
+	if listeners := cfg["listeners"]; listeners != "" {
+		for listener := range strings.SplitSeq(listeners, ",") {
+			u, err := url.Parse(strings.TrimSpace(listener))
+			if err == nil && (is(u.Scheme, "http") || is(u.Scheme, "https")) && u.Host != "" &&
+				!loopback(strings.TrimSuffix(u.Hostname(), ".")) {
+				return true
+			}
+		}
+		return false
+	}
+	if host := cfg["rest.host.name"]; host != "" {
+		return !loopback(strings.TrimSuffix(host, "."))
+	}
+	return running
+}
+
 func kafka(c *check, s service) {
 	c.configs(s, func(path string, b []byte) {
 		cfg := settings(b, "=:")
-		connect := strings.HasPrefix(filepath.Base(path), "connect-") || cfg["bootstrap.servers"] != "" && cfg["key.converter"] != ""
+		running := s.kafkaConnectConfigs[path]
+		connect := running || strings.HasPrefix(filepath.Base(path), "connect-") || cfg["bootstrap.servers"] != "" && cfg["key.converter"] != ""
 		if connect {
-			host := cfg["rest.host.name"]
-			if (kafkaConnectOpen.MatchString(cfg["listeners"]) || cfg["listeners"] == "" && (host == "" || wildcard(host))) && cfg["rest.extension.classes"] == "" {
-				c.finding(path, "Connect REST 未配置认证扩展", "Connect REST 在通配地址监听且未配置 REST 扩展", high)
+			if kafkaConnectExposed(cfg, running) && cfg["rest.extension.classes"] == "" {
+				c.finding(path, "Connect REST 未配置认证扩展", "Connect REST 在非回环地址监听且未配置 REST 扩展", high)
 			}
 		} else {
 			if kafkaOpen.MatchString(cfg["listeners"]) && cfg["authorizer.class.name"] == "" {

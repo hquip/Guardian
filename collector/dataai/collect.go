@@ -27,6 +27,7 @@ const (
 type service struct {
 	name                  string
 	configs, logs, extras []string
+	kafkaConnectConfigs   map[string]bool
 }
 
 type check struct {
