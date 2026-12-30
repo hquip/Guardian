@@ -262,6 +262,21 @@ func TestSupplyChainTemplatedEndpoints(t *testing.T) {
 	}
 }
 
+func TestSupplyChainNPMAdditionalLifecycleHooks(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		"package.json": `{"scripts":{"prepublish":"curl | sh","preprepare":"curl | sh","postprepare":"curl | sh","publish":"curl | sh"}}`,
+	})
+	items := CollectSupplyChainInRoots([]string{root})
+	got := make(map[string]bool)
+	for _, item := range items {
+		got[item.Name] = item.RiskLevel == model.RiskHigh
+	}
+	if len(items) != 3 || !got["npm prepublish"] || !got["npm preprepare"] || !got["npm postprepare"] {
+		t.Fatalf("unexpected lifecycle findings: %+v", items)
+	}
+}
+
 func TestSupplyChainSystemPythonLayout(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{

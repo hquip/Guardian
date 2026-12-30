@@ -15,7 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var lifecycle = []string{"preinstall", "install", "postinstall", "prepare", "preuninstall", "postuninstall"}
+var lifecycle = []string{"preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare", "preuninstall", "postuninstall"}
 
 var (
 	scriptFile      = regexp.MustCompile(`(?i)(?:^|[;&|]\s*|\b(?:start|exec)\s+(?:/b\s+)?)(?:node(?:\.exe)?|(?:ba)?sh)\s+["']?([\w./-]+\.(?:js|cjs|mjs|sh))["']?(?:\s|$)`)
