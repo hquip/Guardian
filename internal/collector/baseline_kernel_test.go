@@ -242,6 +242,44 @@ func TestBaselinePreservesLocalPersistenceWithIncompleteIMDS(t *testing.T) {
 	}
 }
 
+func TestBaselineIMDSGapDoesNotReportFindingRemoved(t *testing.T) {
+	const endpoint = "http://169.254.169.254/latest/meta-data/"
+	previous := ScanResult{
+		Host:          HostInfo{OS: "linux"},
+		Coverage:      baselinePersistenceCoverage(),
+		Sources:       readableBaselineSources(),
+		EnabledProbes: []string{cloudIMDSFlag},
+		Persistence: []PersistenceItem{
+			{Category: partCloudIMDS, Name: "IMDSv1 仍开放", Command: endpoint},
+			{Category: "cron", Name: "backup", Command: "/bin/backup"},
+		},
+	}
+	saved := ParseBaseline(strings.Join(CaptureBaseline(&previous).Lines(), "\n"))
+	current := previous
+	current.Persistence = nil
+	const local = "PERSIST|cron|backup|/bin/backup"
+	for _, tc := range []struct {
+		name    string
+		state   SourceState
+		removed []string
+		gaps    int
+	}{
+		{"timeout", SourceHitLimit, []string{local}, 1},
+		{"read", SourceRead, saved.Fingerprints, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current.Sources = append(readableBaselineSources(), SourceStatus{
+				Dimension: DimPersistence, Part: partCloudIMDS, Source: endpoint, Status: tc.state,
+			})
+			got := CompareBaselines(saved, CaptureBaseline(&current))
+			if !slices.Equal(got.Removed, tc.removed) || len(got.Added) != 0 || len(got.Uncompared) != tc.gaps ||
+				(tc.gaps != 0 && got.Uncompared[0].Prefix != cloudIMDSFlag) {
+				t.Fatalf("unexpected comparison: %+v", got)
+			}
+		})
+	}
+}
+
 func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	r := ScanResult{Host: HostInfo{OS: "windows"}, Coverage: baselinePersistenceCoverage(), Sources: []SourceStatus{
 		{Dimension: DimAccounts, Source: "Get-LocalUser", Status: SourceRead},

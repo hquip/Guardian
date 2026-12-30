@@ -338,8 +338,12 @@ func baselineComparable(fingerprints []string, blocked map[string]BaselineInvent
 	out := make([]string, 0, len(fingerprints))
 	_, programsBlocked := blocked["EBPF"]
 	_, pinsBlocked := blocked["EBPF_PIN"]
+	_, imdsBlocked := blocked[cloudIMDSFlag]
 	for _, fp := range fingerprints {
 		if (programsBlocked || pinsBlocked) && strings.HasPrefix(fp, ebpfPersistencePrefix) {
+			continue
+		}
+		if imdsBlocked && strings.HasPrefix(fp, "PERSIST|"+partCloudIMDS+"|") {
 			continue
 		}
 		prefix, _, _ := strings.Cut(fp, "|")
