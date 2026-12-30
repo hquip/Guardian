@@ -3,6 +3,7 @@ package scan
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -94,6 +95,37 @@ func TestPerimeterHostCorrelation(t *testing.T) {
 			}
 			if ip != tc.ip || user != tc.user {
 				t.Fatalf("got %d IP and %d user matches, want %d and %d", ip, user, tc.ip, tc.user)
+			}
+		})
+	}
+}
+
+func TestPerimeterWindowsGroupAccountNames(t *testing.T) {
+	for _, tc := range []struct {
+		perimeterUser, groupMember string
+		want                       int
+	}{
+		{"alice", "CN=alice,CN=Users,DC=corp,DC=local", 1},
+		{"alice", `CORP\alice`, 1},
+		{"alice@corp.local", `CORP\alice`, 1},
+		{`CORP\alice`, "alice@corp.local", 1},
+		{"alice", "CN=malice,CN=Users,DC=corp,DC=local", 0},
+		{"alice", "CN=,CN=Users,DC=corp,DC=local", 0},
+		{"", `CORP\alice`, 0},
+	} {
+		t.Run(tc.perimeterUser+"/"+tc.groupMember, func(t *testing.T) {
+			r := model.ScanResult{EventLogs: []model.EventLogItem{
+				{Channel: perimeter.VPN, Detail: "src=- dst=- user=" + strconv.Quote(tc.perimeterUser)},
+				{Channel: "Security", EventID: 4732, Category: "加入本地组", Detail: "账户 " + tc.groupMember + " 加入本地组 Administrators（操作者 bob，4732）"},
+			}}
+			var got int
+			for _, e := range CollectCorrelations(&r) {
+				if e.Category == "边界账号与主机行为关联" {
+					got++
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("got %d account correlations, want %d", got, tc.want)
 			}
 		})
 	}

@@ -371,6 +371,7 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 				ips[ip] = event
 			}
 		}
+		user = perimeterAccountName(user)
 		if (event.Channel == perimeter.VPN || event.Channel == perimeter.Bastion) && usablePerimeterUser(user) {
 			users[user] = event
 		}
@@ -392,6 +393,7 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 		}
 	}
 	matchUser := func(user, hostSource string) {
+		user = perimeterAccountName(user)
 		if event, ok := users[user]; ok {
 			delete(users, user)
 			emit(event, "边界账号与主机行为关联", fmt.Sprintf("账号 %q 同时出现在 %s 和 %s", user, event.Channel, hostSource),
@@ -441,6 +443,19 @@ func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
 		matchIP(shared.CorrelationIP(conn.RemoteAddr), "主机网络连接")
 	}
 	return out
+}
+
+func perimeterAccountName(user string) string {
+	user = strings.TrimSpace(user)
+	if len(user) >= 3 && strings.EqualFold(user[:3], "CN=") {
+		name, _, _ := strings.Cut(user[3:], ",")
+		return strings.TrimSpace(name)
+	}
+	if _, name, ok := strings.Cut(user, "\\"); ok {
+		user = name
+	}
+	name, _, _ := strings.Cut(user, "@")
+	return name
 }
 
 func usablePerimeterUser(user string) bool {
