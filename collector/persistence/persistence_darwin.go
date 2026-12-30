@@ -157,13 +157,13 @@ func CollectPersistence() []model.PersistenceItem {
 			}
 		})
 	}
-	for _, path := range []string{"/etc/profile", "/etc/zshrc", "/etc/bashrc"} {
+	for _, path := range []string{"/etc/profile", "/etc/zshenv", "/etc/zshrc", "/etc/bashrc"} {
 		script(path, "macOS Shell 配置", "", true)
 	}
 	for _, home := range shared.MacHomes(src) {
 		launch(filepath.Join(home.Path, "Library/LaunchAgents"), "LaunchAgent", home.User)
 		hooks(filepath.Join(home.Path, "Library/Preferences/com.apple.loginwindow.plist"), home.User)
-		for _, name := range []string{".zshrc", ".zprofile", ".bash_profile", ".bashrc", ".profile"} {
+		for _, name := range []string{".zshenv", ".zshrc", ".zprofile", ".bash_profile", ".bashrc", ".profile"} {
 			script(filepath.Join(home.Path, name), "macOS Shell 配置", home.User, true)
 		}
 	}

@@ -118,7 +118,7 @@ func fseventFinding(e fsEvent, mtime string, executable bool) (model.EventLogIte
 	case secureKey == "/etc/sudoers" || strings.HasPrefix(secureKey, "/etc/sudoers.d/") || secureKey == "/etc/crontab" ||
 		strings.HasPrefix(secureKey, "/etc/periodic/") || strings.HasPrefix(secureKey, "/var/at/tabs/"):
 		category = "sudo / 计划任务文件变动"
-	case secureKey == "/etc/zshrc" || secureKey == "/etc/profile" || secureKey == "/etc/bashrc" ||
+	case secureKey == "/etc/zshenv" || secureKey == "/etc/zshrc" || secureKey == "/etc/profile" || secureKey == "/etc/bashrc" ||
 		isMacShellProfile(path.Base(key)):
 		category = "Shell 配置文件变动"
 	case fsEventWritableRoot(p):
@@ -143,7 +143,7 @@ func fseventFinding(e fsEvent, mtime string, executable bool) (model.EventLogIte
 
 func isMacShellProfile(base string) bool {
 	switch base {
-	case ".zshrc", ".zprofile", ".bash_profile", ".bashrc", ".profile":
+	case ".zshenv", ".zshrc", ".zprofile", ".bash_profile", ".bashrc", ".profile":
 		return true
 	}
 	return false

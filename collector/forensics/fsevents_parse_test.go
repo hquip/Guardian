@@ -23,6 +23,15 @@ func fsTestPage(magic, name string, width int) []byte {
 	return data
 }
 
+func TestFSEventsZshenv(t *testing.T) {
+	for _, p := range []string{"etc/zshenv", "private/etc/zshenv", "Users/test/.zshenv"} {
+		item, ok := fseventFinding(fsEvent{Path: p}, "", false)
+		if !ok || item.Category != "Shell 配置文件变动" {
+			t.Errorf("%s: %+v, found=%v", p, item, ok)
+		}
+	}
+}
+
 func TestFSEventsParse(t *testing.T) {
 	name := "Library/LaunchAgents/example.plist"
 	data := append(fsTestPage("DLP1", name, 12), fsTestPage("DLP2", name, 20)...)
