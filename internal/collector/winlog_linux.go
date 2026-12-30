@@ -155,16 +155,28 @@ func sudoAuthLogLine(line string) bool {
 	if !ok {
 		return false
 	}
-	for _, token := range strings.Fields(prefix) {
-		if token == "sudo:" {
-			return true
-		}
+	for token := range strings.FieldsSeq(prefix) {
+		isSudo := token == "sudo:"
 		if strings.HasPrefix(token, "sudo[") && strings.HasSuffix(token, "]:") {
 			pid := strings.TrimSuffix(strings.TrimPrefix(token, "sudo["), "]:")
-			if pid != "" && strings.Trim(pid, "0123456789") == "" {
-				return true
+			isSudo = pid != "" && strings.Trim(pid, "0123456789") == ""
+		}
+		_, prefix, _ = strings.Cut(prefix, token)
+		if !isSudo {
+			continue
+		}
+		message, _, _ := strings.Cut(prefix, ";")
+		message = strings.ToLower(message)
+		for _, denial := range []string{
+			"not in sudoers", "command not allowed", "authentication failure",
+			"incorrect password attempt", "not allowed to execute", "not allowed to run sudo",
+			"not allowed to run on", "a password is required", "no password was provided",
+		} {
+			if strings.Contains(message, denial) {
+				return false
 			}
 		}
+		return true
 	}
 	return false
 }
