@@ -10,6 +10,7 @@ import (
 	"guardian/collector/ad"
 	"guardian/collector/cloud"
 	"guardian/collector/database"
+	"guardian/collector/email"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
 	"guardian/collector/memshell"
@@ -35,6 +36,7 @@ type ScanOptions struct {
 	LogDirs           []string // 额外扫描的日志目录。
 	CloudAuditPath    string   // 离线云控制面审计日志文件或目录；留空不导入。
 	PerimeterLogPath  string   // 离线边界设备日志文件或目录；留空不导入。
+	EmailPhishPath    string   // 离线邮件钓鱼样本（.eml/.msg/.mbox 及宏文档/附件）文件或目录；留空不导入。
 	CloudLive         bool
 	CloudProvider     string
 	CloudRegion       string
@@ -222,6 +224,10 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		if opt.CloudLive {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)
+		}
+		if opt.EmailPhishPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, email.PartPhishing, 1,
+				func() []model.EventLogItem { return email.CollectPhishing(opt.EmailPhishPath, opt.TimelineDays) })...)
 		}
 	}
 	var fileTimeline []model.FileTimelineItem

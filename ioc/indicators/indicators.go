@@ -212,7 +212,9 @@ func Annotate(res *model.ScanResult, s Set) int {
 
 	for i := range res.EventLogs {
 		e := &res.EventLogs[i]
-		if kw := matchText(s, e.Detail); kw != "" {
+		if h := matchHashInText(s, e.Detail); h != "" {
+			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, "哈希 "+shortHash(h))
+		} else if kw := matchText(s, e.Detail); kw != "" {
 			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, kw)
 		} else if matchHiddenCommand(s, e.HiddenCommandContains) {
 			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, "已隐藏的命令内容")
@@ -381,6 +383,19 @@ func matchText(s Set, text string) string {
 	for _, kw := range s.Keywords {
 		if strings.Contains(low, kw) {
 			return "关键词 " + kw
+		}
+	}
+	return ""
+}
+
+func matchHashInText(s Set, text string) string {
+	if len(s.Hashes) == 0 || text == "" {
+		return ""
+	}
+	low := strings.ToLower(text)
+	for h := range s.Hashes {
+		if strings.Contains(low, h) {
+			return h
 		}
 	}
 	return ""
