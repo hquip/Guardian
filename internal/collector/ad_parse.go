@@ -85,6 +85,8 @@ type adACE struct {
 	SID, ObjectType string
 	Rights          uint32
 	Allow           bool
+	// PropertySet 是 ObjectType 所指属性归属的属性集。
+	PropertySet string
 	// Flags 是 ACE 继承标志。
 	Flags uint8
 }

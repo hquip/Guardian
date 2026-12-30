@@ -8,6 +8,7 @@ import (
 func TestADEffectiveRights(t *testing.T) {
 	const user, group, edit, dacl = "S-1-5-21-1-2-3-1100", "S-1-5-21-1-2-3-1200", 0x20, 0x40000
 	const attr = "f30e3bbe-9ff0-11d1-b603-0000f80367c1"
+	const propertySet = "77b5b886-944a-11d1-aebd-0000f80367c1"
 	token := map[string]bool{user: true, group: true}
 	cases := []struct {
 		name  string
@@ -19,6 +20,8 @@ func TestADEffectiveRights(t *testing.T) {
 		{"deny before allow", []adACE{{SID: user, Rights: edit}, {SID: group, Rights: edit, Allow: true}}, "", 0},
 		{"allow before deny", []adACE{{SID: group, Rights: edit, Allow: true}, {SID: user, Rights: edit}}, "", edit},
 		{"object deny is scoped", []adACE{{SID: user, Rights: edit, ObjectType: attr}, {SID: group, Rights: edit, Allow: true}}, "", edit},
+		{"property set deny covers attribute allow", []adACE{{SID: user, Rights: edit, ObjectType: propertySet}, {SID: group, Rights: edit, ObjectType: attr, PropertySet: propertySet, Allow: true}}, "", 0},
+		{"attribute deny leaves property set allow", []adACE{{SID: user, Rights: edit, ObjectType: attr}, {SID: group, Rights: edit, ObjectType: propertySet, Allow: true}}, "", edit},
 		{"full deny covers object allow", []adACE{{SID: user, Rights: edit}, {SID: group, Rights: edit, ObjectType: attr, Allow: true}}, "", 0},
 		{"generic write", []adACE{{SID: user, Rights: adGenericWrite, Allow: true}}, "", edit},
 		{"owner", nil, group, dacl},

@@ -305,7 +305,7 @@ if ($snapshot.DC) {
         Add-Type -AssemblyName System.DirectoryServices
         $root = [DirectoryServices.DirectoryEntry]::new($ldap + 'RootDSE')
         try {
-            foreach ($property in @('defaultNamingContext', 'rootDomainNamingContext', 'configurationNamingContext')) {
+            foreach ($property in @('defaultNamingContext', 'rootDomainNamingContext', 'configurationNamingContext', 'schemaNamingContext')) {
                 $naming[$property] = [string]$root.Properties[$property].Value
             }
         } finally { $root.Dispose() }
@@ -599,6 +599,25 @@ if ($snapshot.DC) {
                 $gpo.SYSVOLOwner = [string]$sd.Owner.Value
                 $source.Count++
             } catch { Catch-Source $source $_ }
+        }
+        # A deny on a property set also covers its attributes, which only the schema relates.
+        $propertySets = @{}
+        foreach ($gpo in $snapshot.GPOs) {
+            if (-not @($gpo.ACL | Where-Object { -not $_.Allow -and $_.ObjectType }).Count) { continue }
+            foreach ($ace in $gpo.ACL) {
+                if (-not $ace.Allow -or -not $ace.ObjectType) { continue }
+                if (-not $propertySets.ContainsKey($ace.ObjectType)) {
+                    $propertySets[$ace.ObjectType] = ''
+                    try {
+                        $escaped = ([Guid]$ace.ObjectType).ToByteArray() | ForEach-Object { '\{0:X2}' -f $_ }
+                        $attribute = Query-AD $naming.schemaNamingContext "(schemaIDGUID=$($escaped -join ''))" @('attributeSecurityGUID') $source 1
+                        if ($attribute -and $attribute['attributesecurityguid'].Count) {
+                            $propertySets[$ace.ObjectType] = [Guid]::new([byte[]]$attribute['attributesecurityguid'][0]).ToString()
+                        }
+                    } catch { Catch-Source $source $_ }
+                }
+                $ace.PropertySet = $propertySets[$ace.ObjectType]
+            }
         }
         # GENERIC_ALL/WRITE, WRITE_DAC/OWNER, DELETE and object or file write bits.
         $writeMask = 0x500D0066L

@@ -53,7 +53,7 @@ func (m adRightsModel) expand(rights uint32) uint32 {
 }
 
 // effective 按 DACL 顺序计算令牌实际得到的写权限：排在前面的拒绝 ACE 抵消后面的允许，
-// 对象级拒绝只抵消同一对象类型；所有者在没有 OWNER RIGHTS ACE 时隐含 WRITE_DAC。
+// 对象级拒绝只抵消同一对象类型及其属性集内的属性；所有者在没有 OWNER RIGHTS ACE 时隐含 WRITE_DAC。
 func (m adRightsModel) effective(acl []adACE, owner string, token map[string]bool) uint32 {
 	owns := owner != "" && token[owner]
 	ownerRights := slices.ContainsFunc(acl, func(a adACE) bool { return a.SID == adOwnerRights })
@@ -72,7 +72,7 @@ func (m adRightsModel) effective(acl []adACE, owner string, token map[string]boo
 			denied[object] |= bits
 			continue
 		}
-		granted |= bits &^ denied[""] &^ denied[object]
+		granted |= bits &^ denied[""] &^ denied[object] &^ denied[strings.ToLower(ace.PropertySet)]
 	}
 	if owns && !ownerRights {
 		granted |= adWriteDACL
