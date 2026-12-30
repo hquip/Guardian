@@ -128,6 +128,54 @@ func TestSupplyChainReferencedNPMScript(t *testing.T) {
 	}
 }
 
+func TestSupplyChainPNPMDependencyLinks(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		"node_modules/.pnpm/plain@1/node_modules/plain/package.json":   `{"scripts":{"install":"curl | sh"}}`,
+		"node_modules/.pnpm/@s+pkg@1/node_modules/@s/pkg/package.json": `{"scripts":{"postinstall":"curl | sh"}}`,
+		"outside/package.json": `{"scripts":{"prepare":"curl | sh"}}`,
+	})
+	modules := filepath.Join(root, "node_modules")
+	if err := os.Mkdir(filepath.Join(modules, "@s"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{
+		{".pnpm/plain@1/node_modules/plain", "plain"},
+		{"../.pnpm/@s+pkg@1/node_modules/@s/pkg", "@s/pkg"},
+		{"../outside", "escape"},
+		{"../loop", ".pnpm/loop"},
+		{".pnpm/loop", "loop"},
+	} {
+		if err := os.Symlink(filepath.FromSlash(pair[0]), filepath.Join(modules, filepath.FromSlash(pair[1]))); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("creating symbolic links: %v", err)
+			}
+			t.Fatal(err)
+		}
+	}
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		items = CollectSupplyChainInRoots([]string{modules})
+	})
+	got := make(map[string]bool)
+	for _, item := range items {
+		got[item.Name] = item.RiskLevel == model.RiskHigh
+	}
+	if len(items) != 2 || !got["npm install"] || !got["npm postinstall"] {
+		t.Fatalf("unexpected pnpm findings: %+v", items)
+	}
+	rejected := make(map[string]bool)
+	for _, source := range tracker.List() {
+		rejected[source.Source] = source.Status == model.SourceUnavailable
+	}
+	for _, name := range []string{"escape", "loop"} {
+		if !rejected[filepath.Join(modules, name)] {
+			t.Errorf("unsafe dependency link %q was not reported as unavailable", name)
+		}
+	}
+}
+
 func TestSupplyChainSystemPythonLayout(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{

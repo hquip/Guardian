@@ -288,7 +288,7 @@ func (a *audit) walk(path string, depth int, remaining *int, limited *bool) {
 			child := filepath.Join(path, entry.Name())
 			if name == "node_modules" && (entry.IsDir() || entry.Type()&fs.ModeSymlink != 0) && !strings.HasPrefix(entry.Name(), ".") {
 				*remaining--
-				a.nodePackage(child, strings.HasPrefix(entry.Name(), "@"), remaining, limited)
+				a.nodePackage(path, child, strings.HasPrefix(entry.Name(), "@"), remaining, limited)
 				continue
 			}
 			if !entry.IsDir() {
@@ -331,7 +331,7 @@ func isPackageDir(name string) bool {
 	return false
 }
 
-func (a *audit) nodePackage(path string, scope bool, remaining *int, limited *bool) {
+func (a *audit) nodePackage(modules, path string, scope bool, remaining *int, limited *bool) {
 	if shared.ScanAborted() {
 		return
 	}
@@ -341,8 +341,15 @@ func (a *audit) nodePackage(path string, scope bool, remaining *int, limited *bo
 		return
 	}
 	if !info.IsDir() {
-		a.src.Unavailable(path, "不跟随符号链接包目录")
-		return
+		if scope || info.Mode()&fs.ModeSymlink == 0 {
+			a.src.Unavailable(path, "不跟随符号链接包目录")
+			return
+		}
+		var ok bool
+		path, ok = a.pnpmPackage(modules, path)
+		if !ok {
+			return
+		}
 	}
 	if !scope {
 		a.inspect(filepath.Join(path, "package.json"), npmManifest)
@@ -362,7 +369,7 @@ func (a *audit) nodePackage(path string, scope bool, remaining *int, limited *bo
 			}
 			*remaining--
 			if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
-				a.nodePackage(filepath.Join(path, entry.Name()), false, remaining, limited)
+				a.nodePackage(modules, filepath.Join(path, entry.Name()), false, remaining, limited)
 			}
 		}
 		if err != nil {
@@ -375,6 +382,42 @@ func (a *audit) nodePackage(path string, scope bool, remaining *int, limited *bo
 	if *remaining == 0 {
 		*limited = true
 	}
+}
+
+func (a *audit) pnpmPackage(modules, link string) (string, bool) {
+	target, err := os.Readlink(link)
+	if err != nil {
+		a.fileError(link, err)
+		return "", false
+	}
+	if !filepath.IsAbs(target) {
+		if target == "" || filepath.VolumeName(target) != "" || os.IsPathSeparator(target[0]) {
+			a.src.Unavailable(link, "包链接不是本地 pnpm 存储目录")
+			return "", false
+		}
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	store := filepath.Join(modules, ".pnpm")
+	rel, err := filepath.Rel(store, target)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		a.src.Unavailable(link, "包链接不在项目的 pnpm 存储目录内")
+		return "", false
+	}
+	// Check each component without following a second link, including the store itself.
+	path := modules
+	for component := range strings.SplitSeq(filepath.Join(".pnpm", rel), string(filepath.Separator)) {
+		path = filepath.Join(path, component)
+		entry, err := os.Lstat(path)
+		if err != nil {
+			a.fileError(path, err)
+			return "", false
+		}
+		if !entry.IsDir() {
+			a.src.Unavailable(link, "pnpm 存储路径包含非目录或符号链接")
+			return "", false
+		}
+	}
+	return path, true
 }
 
 func (a *audit) inspect(path string, kind artifactKind) {
