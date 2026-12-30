@@ -333,6 +333,31 @@ func TestSupplyChainPipRemoteIncludes(t *testing.T) {
 	}
 }
 
+func TestSupplyChainPipTemplatedIncludeURLs(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		"requirements-templated.txt": "-r https://${TOKEN}@example.com/reqs.txt\n--constraint https://203.0.113.42/$FILENAME\n",
+		"requirements.txt":           "-r https://${TOKEN}@example.com/reqs.txt\n-c http://repo.example/constraints.in\n",
+	})
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		items = CollectSupplyChainInRoots([]string{root})
+	})
+	if len(items) != 1 || items[0].Location != filepath.Join(root, "requirements.txt") || items[0].RiskLevel != model.RiskHigh {
+		t.Fatalf("unexpected findings after templated pip include URLs: %+v", items)
+	}
+	if sources := tracker.List(); len(sources) != 2 {
+		t.Errorf("expected two local requirements files: %+v", sources)
+	} else {
+		for _, source := range sources {
+			if source.Status != model.SourceRead {
+				t.Errorf("templated URL prevented reading its source: %+v", source)
+			}
+		}
+	}
+}
+
 func TestSupplyChainTemplatedEndpoints(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{

@@ -104,17 +104,7 @@ func configValue(value string) string {
 
 func analyzeEndpoint(value string) (*url.URL, error) {
 	raw := remoteToken.FindString(value)
-	if raw == "" {
-		return nil, nil
-	}
-	_, host, _ := strings.Cut(raw, "://")
-	if i := strings.IndexAny(host, "/?#"); i >= 0 {
-		host = host[:i]
-	}
-	if i := strings.LastIndexByte(host, '@'); i >= 0 {
-		host = host[i+1:]
-	}
-	if endpointPlaceholder.MatchString(host) {
+	if raw == "" || endpointPlaceholder.MatchString(raw) {
 		return nil, nil
 	}
 	u, err := url.Parse(raw)
