@@ -85,17 +85,29 @@ type AccountItem struct {
 // EventLogItem 单条 Windows 事件日志的研判结果（日志审计）：
 // 日志清除、账户增删、提权组变更、登录爆破、特权登录、计划任务、服务安装、可疑进程等。
 type EventLogItem struct {
-	Time               string         `json:"time"`
-	Channel            string         `json:"channel"` // Security / System
-	EventID            int            `json:"eventId"`
-	Category           string         `json:"category"` // 事件中文含义
-	Detail             string         `json:"detail"`   // 事件消息摘要
-	RiskLevel          RiskLevel      `json:"riskLevel"`
-	RiskScore          int            `json:"riskScore"`
-	RiskReasons        []string       `json:"riskReasons"`
-	LoginFailures      []LoginFailure `json:"-"`
-	WinFailures        []time.Time    `json:"-"`
+	Time               string                `json:"time"`
+	Channel            string                `json:"channel"` // Security / System
+	EventID            int                   `json:"eventId"`
+	Category           string                `json:"category"` // 事件中文含义
+	Detail             string                `json:"detail"`   // 事件消息摘要
+	RiskLevel          RiskLevel             `json:"riskLevel"`
+	RiskScore          int                   `json:"riskScore"`
+	RiskReasons        []string              `json:"riskReasons"`
+	LoginFailures      []LoginFailure        `json:"-"`
+	WinFailures        []time.Time           `json:"-"`
+	WindowsEvidence    *WindowsEventEvidence `json:"-"`
 	matchHiddenCommand func(string) bool
+}
+
+// WindowsEventEvidence holds correlation fields that must not be serialized as raw event data.
+type WindowsEventEvidence struct {
+	PID, ParentPID             int32
+	ProcessGUID, ParentGUID    string
+	Image, Command, ScriptPath string
+	Script                     string
+	User, Domain, SID          string
+	Endpoint, Object           string
+	Port                       uint16
 }
 
 // LoginIdentity identifies the source and account in a login event.

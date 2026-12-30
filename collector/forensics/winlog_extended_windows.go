@@ -96,7 +96,10 @@ $results=@(foreach($channel in $channels){
     $rows=New-Object 'System.Collections.Generic.List[object]'
     try {
         $log=Get-WinEvent -ListLog $name -ErrorAction Stop
-        if(-not $log.IsEnabled){ $detail='Windows channel is disabled; only retained records are available' }
+        if(-not $log.IsEnabled){
+            $state='incomplete'
+            $detail='Windows channel is disabled; only retained records are available'
+        }
         foreach($filter in $channel.Filters){
             try {
                 $n=0

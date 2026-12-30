@@ -443,7 +443,12 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 // 而攻击者的一段脚本往常同时具备两类特征——正文里既有 shellcode 注入 API，
 // 也有 Mimikatz 这种 wlCmdSigs 已覆盖的关键词。只跑一张表就会少半边证据。
 func psScriptBlockItems(blocks []psScriptBlock) []model.EventLogItem {
+	return psScriptBlockEvidenceItems(blocks, false)
+}
+
+func psScriptBlockEvidenceItems(blocks []psScriptBlock, includeContext bool) []model.EventLogItem {
 	var out []model.EventLogItem
+	var context []model.EventLogItem
 	for _, b := range psMergeFragments(blocks) {
 		if strings.TrimSpace(b.Script) == "" {
 			continue
@@ -453,7 +458,14 @@ func psScriptBlockItems(blocks []psScriptBlock) []model.EventLogItem {
 		r.Merge(psCmdSigHits(b.Script))
 		lvl, sc, rr := r.Result()
 		if sc == 0 {
-			continue // 没有任何命中就不上报：4104 在开了日志的机器上量极大
+			if includeContext {
+				context = append(context, model.EventLogItem{
+					Time: b.Time, Channel: psChannelLabel, EventID: psEventScriptBlock,
+					Category: "PowerShell 脚本块", RiskLevel: model.RiskInfo,
+					WindowsEvidence: &model.WindowsEventEvidence{ScriptPath: b.Path, Script: b.Script},
+				})
+			}
+			continue
 		}
 
 		// 正文被截断时必须说清，否则「已检查」这个印象会盖过「只检查了前 4000 字符」的事实。
@@ -472,18 +484,19 @@ func psScriptBlockItems(blocks []psScriptBlock) []model.EventLogItem {
 		detail += "：" + psScriptSummary(b.Script, 200)
 
 		out = append(out, model.EventLogItem{
-			Time:        b.Time,
-			Channel:     psChannelLabel,
-			EventID:     psEventScriptBlock,
-			Category:    "PowerShell 脚本块",
-			Detail:      detail,
-			RiskLevel:   lvl,
-			RiskScore:   sc,
-			RiskReasons: rr,
+			Time:            b.Time,
+			Channel:         psChannelLabel,
+			EventID:         psEventScriptBlock,
+			Category:        "PowerShell 脚本块",
+			Detail:          detail,
+			RiskLevel:       lvl,
+			RiskScore:       sc,
+			RiskReasons:     rr,
+			WindowsEvidence: &model.WindowsEventEvidence{ScriptPath: b.Path, Script: b.Script},
 		})
 		if len(out) >= psMaxItems {
 			break
 		}
 	}
-	return out
+	return append(out, context...)
 }

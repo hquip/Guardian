@@ -40,6 +40,7 @@ type pathFinding struct {
 	user      string
 	pid, ppid int32
 	event     *model.EventLogItem
+	win       *model.WindowsEventEvidence
 }
 
 // BuildIntrusionPath links observations from one scan. Even a direct link
@@ -116,6 +117,9 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 	}
 	for i := range r.EventLogs {
 		e := &r.EventLogs[i]
+		if e.WindowsEvidence != nil {
+			continue
+		}
 		category := strings.ToLower(e.Category)
 		if pathRisk(e.RiskLevel) && e.Channel != "correlation" &&
 			(len(e.LoginFailures) != 0 || e.EventID == 4624 || e.EventID == 4625 ||
@@ -215,6 +219,9 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 			add(pathFinding{stage: pathImpact, pid: c.PID}, "Connection", label, "", 0, c.RiskLevel,
 				model.DimNetwork, detail, c.RiskReasons)
 		}
+	}
+	if corrWindows(r) {
+		addWindowsPathFindings(r.EventLogs, add)
 	}
 	return out
 }
@@ -350,6 +357,9 @@ func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows b
 }
 
 func directPathLink(a, b pathFinding, ips []string, windows bool) (string, string) {
+	if windows && (a.win != nil || b.win != nil) {
+		return windowsPathLink(a, b)
+	}
 	switch {
 	case a.Kind == "WebLog" && (b.Kind == "Webshell" || b.Kind == "FileTimeline" || b.Kind == "RuleHit"):
 		req, file := pathNormalize(a.file, windows), pathNormalize(b.file, windows)
@@ -582,7 +592,11 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 			ev = append(ev, model.PathEvidence{Source: model.DimNetwork, Detail: fmt.Sprintf("PID=%d；%s", b.pid, reason)})
 		}
 		if a.stage == b.stage {
-			add(i, j, relation, "进程谱系", model.PathEvidenced, reason, ev, true)
+			label := "进程谱系"
+			if a.stage == pathEntry {
+				label = "账号关联"
+			}
+			add(i, j, relation, label, model.PathEvidenced, reason, ev, true)
 			return true
 		}
 		crossLinks = append(crossLinks, crossStageLink{i, j, len(g.Edges)})
@@ -610,16 +624,19 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 				}
 			}
 		}
-		if !eligible(f) {
+		if !eligible(f) && f.win == nil {
 			continue
 		}
 		for _, stage := range pathDirectTargets(f) {
 			for _, j := range byStage[stage] {
-				if eligible(fs[j]) {
+				if eligible(fs[j]) || fs[j].win != nil {
 					direct(i, j)
 				}
 			}
 		}
+	}
+	if windows {
+		linkWindowsPathContext(fs, direct)
 	}
 	anchored := make([]bool, len(fs))
 	for i, f := range fs {
@@ -773,12 +790,16 @@ func pathDirectTargets(f pathFinding) []int {
 		return []int{pathPayload}
 	case "EventLog":
 		return []int{pathExecution, pathPersistence}
+	case "WindowsLogon", "WindowsAccount":
+		return []int{pathExecution}
 	case "FileTimeline", "RuleHit":
 		return []int{pathExecution, pathPersistence}
 	case "Webshell", "MemShell":
 		return []int{pathExecution}
 	case "Process":
 		return []int{pathPersistence, pathImpact}
+	case "WindowsProcess", "WindowsScriptBlock":
+		return []int{pathPersistence}
 	case "CmdHistory":
 		return []int{pathPersistence}
 	}
@@ -861,6 +882,7 @@ func pathSourceStages(dim, part string) []int {
 func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.PathGap {
 	issues := make([]map[string]string, len(pathStages))
 	known := make(map[string]bool)
+	windows := corrWindows(r)
 	record := func(dim, part, source, reason string) {
 		known[dim] = true
 		if source == "" {
@@ -869,7 +891,24 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 		if source == "" {
 			source = dim
 		}
-		for _, s := range pathSourceStages(dim, part) {
+		stages := pathSourceStages(dim, part)
+		if dim == model.DimLogAudit && windows {
+			switch strings.ToLower(source) {
+			case "security":
+				stages = []int{pathEntry, pathExecution, pathPersistence}
+			case "system":
+				stages = []int{pathPersistence}
+			case "microsoft-windows-powershell/operational":
+				stages = []int{pathExecution}
+			case "microsoft-windows-sysmon/operational":
+				stages = []int{pathExecution, pathPersistence, pathImpact}
+			default:
+				if part == "" || strings.Contains(part, "Windows") {
+					stages = []int{pathEntry, pathExecution, pathPersistence, pathImpact}
+				}
+			}
+		}
+		for _, s := range stages {
 			if issues[s] == nil {
 				issues[s] = make(map[string]string)
 			}
@@ -877,7 +916,8 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 		}
 	}
 	for _, s := range r.Sources {
-		if s.Incomplete() {
+		if s.Incomplete() || windows && s.Dimension == model.DimLogAudit && s.Status == model.SourceNotFound &&
+			strings.EqualFold(s.Source, "Microsoft-Windows-Sysmon/Operational") {
 			record(s.Dimension, s.Part, s.Source, string(s.Status)+" "+s.Detail)
 		}
 	}

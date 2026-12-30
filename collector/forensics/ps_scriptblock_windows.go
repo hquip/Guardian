@@ -39,7 +39,7 @@ func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 			Warning: strings.TrimSpace(wlData(e, psFieldLevel)) == strconv.Itoa(psLevelWarning),
 		})
 	}
-	return psScriptBlockItems(blocks)
+	return psScriptBlockEvidenceItems(blocks, true)
 }
 
 // psSBLPolicyKey 脚本块日志的组策略位置，与 hardening_windows.go 查的是同一处。
