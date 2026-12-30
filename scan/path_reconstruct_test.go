@@ -51,6 +51,9 @@ func TestBuildIntrusionPathDirectEvidence(t *testing.T) {
 		if e.Confidence != model.PathEvidenced || len(e.Evidence) < 2 {
 			t.Fatalf("missing direct evidence: %+v", e)
 		}
+		if e.Context != (e.Relation == "parent-process") {
+			t.Fatalf("unexpected context classification: %+v", e)
+		}
 		edges[e.Relation+" "+nodes[e.From].Kind+" "+nodes[e.To].Kind] = true
 	}
 	for _, want := range []string{
@@ -89,6 +92,9 @@ func TestBuildIntrusionPathInferenceUsesTrustedTime(t *testing.T) {
 	if len(g.Edges) != 1 || g.Edges[0].To != g.Nodes[1].ID || g.Edges[0].Confidence != model.PathInferred ||
 		!strings.Contains(g.Edges[0].Reason, "时间窗推测") || len(g.Edges[0].Evidence) != 0 {
 		t.Fatalf("expected only one time-window edge, got %+v", g.Edges)
+	}
+	if !g.Edges[0].Context || len(g.Chains) != 0 {
+		t.Fatalf("time alone must not create a path: %+v", g)
 	}
 }
 
@@ -160,10 +166,64 @@ func TestIntrusionPathStandaloneFindingsAreNotChains(t *testing.T) {
 	if len(g.Nodes) != 3 || len(g.Chains) != 1 || !slices.Equal(g.Chains[0].NodeIDs, []string{g.Nodes[0].ID, g.Nodes[1].ID}) {
 		t.Fatalf("standalone finding is included in a chain: %+v", g)
 	}
-	if !slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool {
+	if slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool {
 		return gap.Stage == model.PathEntry && gap.Between == "链起点 → 执行"
 	}) {
-		t.Fatalf("standalone finding lost its upstream gap: %+v", g.Gaps)
+		t.Fatalf("standalone finding was reported as a path break: %+v", g.Gaps)
+	}
+}
+
+func TestIntrusionPathSeparatesProcessContextAndGroupsBranches(t *testing.T) {
+	res := model.ScanResult{
+		Processes: []model.ProcessInfo{
+			{PID: 1, RiskLevel: model.RiskHigh, Cmdline: "/etc/cron.d/marker"},
+			{PID: 10, PPID: 1, RiskLevel: model.RiskMedium},
+			{PID: 11, PPID: 10, RiskLevel: model.RiskMedium},
+			{PID: 20, PPID: 1, RiskLevel: model.RiskInfo, Cmdline: "/etc/cron.d/marker"},
+			{PID: 21, PPID: 20, RiskLevel: model.RiskHigh, Cmdline: "worker /srv/marker.php /etc/cron.d/marker"},
+		},
+	}
+	clean := BuildIntrusionPath(&res)
+	if len(clean.Chains) != 0 || len(clean.Gaps) != 0 || len(clean.Nodes) != 5 || len(clean.Edges) != 2 {
+		t.Fatalf("process context was counted as a path or discarded: %+v", clean)
+	}
+	for _, e := range clean.Edges {
+		if !e.Context || e.From == clean.Nodes[0].ID || e.To == clean.Nodes[0].ID {
+			t.Fatalf("unexpected process context link: %+v", e)
+		}
+	}
+
+	res.WebLogs = []model.WebLogItem{{SamplePath: "/marker.php", RiskLevel: model.RiskMedium}}
+	res.Persistence = []model.PersistenceItem{
+		{Category: "Webshell", Name: "marker.php", Command: "/srv/marker.php", RiskLevel: model.RiskHigh},
+		{Name: "marker", Location: "/etc/cron.d/marker", RiskLevel: model.RiskHigh},
+	}
+	res.Connections = []model.Connection{{PID: 21, RiskLevel: model.RiskHigh}}
+	g := BuildIntrusionPath(&res)
+	if len(g.Chains) != 1 || len(g.Chains[0].Branches) != 1 {
+		t.Fatalf("expected one group with two routes: %+v", g.Chains)
+	}
+	trunk := []string{g.Nodes[0].ID, g.Nodes[6].ID, g.Nodes[5].ID}
+	if !slices.Equal(g.Chains[0].NodeIDs, append(slices.Clone(trunk), g.Nodes[7].ID)) ||
+		!slices.Equal(g.Chains[0].Branches[0], append(slices.Clone(trunk), g.Nodes[8].ID)) {
+		t.Fatalf("unexpected routes: %+v", g.Chains)
+	}
+	for _, e := range g.Edges {
+		if !e.Context && (e.From == g.Nodes[1].ID || e.From == g.Nodes[4].ID) {
+			t.Fatalf("initial or context-only parent joined a route: %+v", e)
+		}
+	}
+}
+
+func TestIntrusionPathKeepsMediumOnlyCrossStageMatchesAsCandidates(t *testing.T) {
+	res := model.ScanResult{
+		FileTimeline: []model.FileTimelineItem{{Path: "/opt/app/runtime", RiskLevel: model.RiskMedium}},
+		Processes:    []model.ProcessInfo{{PID: 21, Exe: "/opt/app/runtime", RiskLevel: model.RiskMedium}},
+	}
+	g := BuildIntrusionPath(&res)
+	if len(g.Chains) != 0 || len(g.Nodes) != 2 || len(g.Edges) != 1 || !g.Edges[0].Context ||
+		g.Edges[0].Relation != "payload-process" || len(g.Edges[0].Evidence) == 0 {
+		t.Fatalf("uncorroborated cross-stage match was presented as a path or discarded: %+v", g)
 	}
 }
 

@@ -41,6 +41,7 @@ type PathEdge struct {
 	Relation   string         `json:"relation"`
 	Label      string         `json:"label"`
 	Confidence string         `json:"confidence"`
+	Context    bool           `json:"context,omitempty"`
 	Reason     string         `json:"reason"`
 	Evidence   []PathEvidence `json:"evidence"`
 }
@@ -54,7 +55,8 @@ type PathGap struct {
 	Impact         string   `json:"impact"`
 }
 
-// IntrusionChain is an ordered, connected route through the graph.
+// IntrusionChain is a group of connected routes supported by cross-stage evidence.
 type IntrusionChain struct {
-	NodeIDs []string `json:"nodeIds"`
+	NodeIDs  []string   `json:"nodeIds"`
+	Branches [][]string `json:"branches,omitempty"`
 }

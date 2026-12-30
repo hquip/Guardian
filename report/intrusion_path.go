@@ -26,6 +26,32 @@ type pathDiagram struct {
 	Height int
 }
 
+type pathReport struct {
+	Linked, Unlinked []model.PathNode
+	Links, Context   []model.PathEdge
+}
+
+func splitPathReport(g *model.IntrusionPathGraph) pathReport {
+	var view pathReport
+	linked := make(map[string]bool)
+	for _, e := range g.Edges {
+		if e.Context {
+			view.Context = append(view.Context, e)
+		} else {
+			view.Links = append(view.Links, e)
+			linked[e.From], linked[e.To] = true, true
+		}
+	}
+	for _, n := range g.Nodes {
+		if linked[n.ID] {
+			view.Linked = append(view.Linked, n)
+		} else {
+			view.Unlinked = append(view.Unlinked, n)
+		}
+	}
+	return view
+}
+
 func layoutIntrusionPath(g *model.IntrusionPathGraph) pathDiagram {
 	d := pathDiagram{Height: 92}
 	stageIndex := map[string]int{
@@ -44,6 +70,9 @@ func layoutIntrusionPath(g *model.IntrusionPathGraph) pathDiagram {
 		d.Nodes = append(d.Nodes, cell)
 	}
 	for _, e := range g.Edges {
+		if e.Context {
+			continue
+		}
 		a, okA := nodes[e.From]
 		b, okB := nodes[e.To]
 		if !okA || !okB {
@@ -74,11 +103,13 @@ func orderPathDiagramNodes(g *model.IntrusionPathGraph) []model.PathNode {
 	}
 	ordered := make([]rankedChain, 0, len(g.Chains))
 	for _, chain := range g.Chains {
-		stages := make(map[string]bool)
-		for _, id := range chain.NodeIDs {
-			stages[stageByID[id]] = true
+		for _, route := range append([][]string{chain.NodeIDs}, chain.Branches...) {
+			stages := make(map[string]bool)
+			for _, id := range route {
+				stages[stageByID[id]] = true
+			}
+			ordered = append(ordered, rankedChain{route, len(stages)})
 		}
-		ordered = append(ordered, rankedChain{chain.NodeIDs, len(stages)})
 	}
 	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].stages > ordered[j].stages })
 	rank := make(map[string]int)
@@ -102,7 +133,10 @@ func orderPathDiagramNodes(g *model.IntrusionPathGraph) []model.PathNode {
 // AddIntrusionPathTemplate registers the shared inline report section.
 func AddIntrusionPathTemplate(t *template.Template) (*template.Template, error) {
 	return t.Funcs(template.FuncMap{
-		"pathDiagram": layoutIntrusionPath,
+		"pathDiagram": func(g *model.IntrusionPathGraph, view pathReport) pathDiagram {
+			return layoutIntrusionPath(&model.IntrusionPathGraph{Nodes: view.Linked, Edges: view.Links, Chains: g.Chains})
+		},
+		"pathReport":  splitPathReport,
 		"pathSources": func(s []string) string { return strings.Join(s, "、") },
 	}).Parse(intrusionPathTemplate)
 }
@@ -111,9 +145,10 @@ const intrusionPathTemplate = `{{define "intrusionPath"}}
 <h2>入侵路径还原</h2>
 {{if not .}}<p>暂无路径还原数据。</p>{{else}}
 <p>{{.Summary}}</p>
-{{if .Nodes}}
+{{$view := pathReport .}}
+{{if $view.Linked}}
 <p>实线：有证据（观测值匹配，不等于证明因果）；虚线：推测（仅时间接近）。</p>
-{{with pathDiagram .}}
+{{with pathDiagram . $view}}
 <div style="overflow:auto">
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="{{.Height}}" viewBox="0 0 1000 {{.Height}}" role="img" aria-label="单机入侵路径图">
 <defs><marker id="intrusion-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 Z" fill="#64748b"/></marker></defs>
@@ -127,13 +162,19 @@ const intrusionPathTemplate = `{{define "intrusionPath"}}
 </svg>
 </div>
 {{end}}
-{{if .Chains}}<h3>关联路径</h3><ul>{{range .Chains}}<li>{{range $i, $id := .NodeIDs}}{{if $i}} → {{end}}{{$id}}{{end}}</li>{{end}}</ul>{{end}}
+{{if .Chains}}<h3>关联路径</h3><ol>{{range .Chains}}<li>{{template "intrusionRoute" .NodeIDs}}
+{{if .Branches}}<ul>{{range .Branches}}<li>分支：{{template "intrusionRoute" .}}</li>{{end}}</ul>{{end}}</li>{{end}}</ol>{{end}}
 <h3>逐步证据</h3>
-<ol>{{range .Nodes}}<li><strong>{{.ID}} · {{.StageLabel}} · {{.Label}}</strong>（{{.Kind}}）{{with .Time}} · {{.}}{{end}}
-<ul>{{range .Evidence}}<li>{{.Source}}：{{.Detail}}</li>{{end}}</ul></li>{{end}}</ol>
-{{if .Edges}}<h3>关联依据</h3>
-<ul>{{range .Edges}}<li><strong>{{.From}} → {{.To}} · {{.Label}}</strong>：{{.Reason}}
-{{if .Evidence}}<ul>{{range .Evidence}}<li>{{.Source}}：{{.Detail}}</li>{{end}}</ul>{{end}}</li>{{end}}</ul>{{end}}
+{{template "intrusionObservations" $view.Linked}}
+<h3>关联依据</h3>
+{{template "intrusionLinks" $view.Links}}
+{{end}}
+{{if or $view.Unlinked $view.Context}}
+<details style="margin:1em 0"><summary>未纳入路径的线索（{{len $view.Unlinked}} 个观测点，{{len $view.Context}} 条上下文关联）</summary>
+<p>单独发现、进程谱系、没有高危线索的匹配及未获证据支持的时间推测保留供核查，不计为入侵路径。</p>
+{{if $view.Unlinked}}{{template "intrusionObservations" $view.Unlinked}}{{end}}
+{{if $view.Context}}{{template "intrusionLinks" $view.Context}}{{end}}
+</details>
 {{end}}
 {{if .Gaps}}<h3>断链 / 缺日志</h3>
 {{range .Gaps}}<div style="border-left:4px solid {{if .MissingSources}}#e05a56{{else}}#d29228{{end}};padding:0.5em 0.8em;margin:0.5em 0">
@@ -142,4 +183,9 @@ const intrusionPathTemplate = `{{define "intrusionPath"}}
 </div>{{end}}
 {{end}}
 {{end}}
-{{end}}`
+{{end}}
+{{define "intrusionRoute"}}{{range $i, $id := .}}{{if $i}} → {{end}}{{$id}}{{end}}{{end}}
+{{define "intrusionObservations"}}<ol>{{range .}}<li><strong>{{.ID}} · {{.StageLabel}} · {{.Label}}</strong>（{{.Kind}}）{{with .Time}} · {{.}}{{end}}
+<ul>{{range .Evidence}}<li>{{.Source}}：{{.Detail}}</li>{{end}}</ul></li>{{end}}</ol>{{end}}
+{{define "intrusionLinks"}}<ul>{{range .}}<li><strong>{{.From}} → {{.To}} · {{.Label}}</strong>：{{.Reason}}
+{{if .Evidence}}<ul>{{range .Evidence}}<li>{{.Source}}：{{.Detail}}</li>{{end}}</ul>{{end}}</li>{{end}}</ul>{{end}}`

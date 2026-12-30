@@ -13,10 +13,12 @@ func TestIntrusionPathReports(t *testing.T) {
 			{ID: "N1", Stage: model.PathEntry, Label: "<script>alert(1)</script>", Evidence: []model.PathEvidence{{Source: "access.log", Detail: "request sample"}}},
 			{ID: "N2", Stage: model.PathPayload},
 			{ID: "N3", Stage: model.PathExecution},
+			{ID: "N4", Stage: model.PathExecution, Label: "unlinked observation"},
 		},
 		Edges: []model.PathEdge{
 			{From: "N1", To: "N2", Label: "有证据", Confidence: model.PathEvidenced, Reason: "filename match"},
 			{From: "N2", To: "N3", Label: "推测", Confidence: model.PathInferred, Reason: "time window"},
+			{From: "N4", To: "N3", Label: "进程谱系", Confidence: model.PathEvidenced, Reason: "parent context", Context: true},
 		},
 		Chains: []model.IntrusionChain{{NodeIDs: []string{"N1", "N2", "N3"}}},
 		Gaps: []model.PathGap{
@@ -33,13 +35,14 @@ func TestIntrusionPathReports(t *testing.T) {
 			html := string(b)
 			for _, want := range []string{"入侵路径还原", "<svg", "marker-end=", "有证据", "推测",
 				"N1 → N2 → N3", "request sample", "filename match", "time window", "denied.log",
-				"#e05a56", "#d29228", "no matching observation", "&lt;script&gt;"} {
+				"#e05a56", "#d29228", "no matching observation", "&lt;script&gt;", "未纳入路径的线索",
+				"parent context", "unlinked observation"} {
 				if !strings.Contains(html, want) {
 					t.Errorf("missing %q", want)
 				}
 			}
 			if strings.Count(html, `stroke-dasharray="6 4"`) != 1 || strings.Contains(html, "<script>alert(1)</script>") ||
-				strings.Contains(html, "ZgotmplZ") {
+				strings.Contains(html, "ZgotmplZ") || strings.Contains(html, "<title>N4") {
 				t.Error("incorrect SVG edge styling or escaping")
 			}
 			gapOnly, err := render(model.ScanResult{IntrusionPath: &model.IntrusionPathGraph{Gaps: g.Gaps}})

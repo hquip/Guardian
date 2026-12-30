@@ -54,18 +54,26 @@ func BuildIntrusionPath(res *model.ScanResult) *model.IntrusionPathGraph {
 	for _, f := range findings {
 		g.Nodes = append(g.Nodes, f.PathNode)
 	}
-	chains := linkPathFindings(g, findings, res.Connections, corrWindows(res))
-	g.Gaps = pathGaps(res, findings, chains, g.Edges)
-	for _, chain := range chains {
+	routes, groups := linkPathFindings(g, findings, res.Connections, corrWindows(res))
+	g.Gaps = pathGaps(res, findings, routes)
+	groupIndex := make(map[int]int)
+	for _, chain := range routes {
 		ids := make([]string, 0, len(chain))
 		for _, i := range chain {
 			ids = append(ids, findings[i].ID)
 		}
-		g.Chains = append(g.Chains, model.IntrusionChain{NodeIDs: ids})
+		group := groups[chain[0]]
+		if i, ok := groupIndex[group]; ok {
+			g.Chains[i].Branches = append(g.Chains[i].Branches, ids)
+		} else {
+			groupIndex[group] = len(g.Chains)
+			g.Chains = append(g.Chains, model.IntrusionChain{NodeIDs: ids})
+		}
 	}
-	g.Summary = fmt.Sprintf("已还原 %d 条关联路径（%d 个观测点），标记 %d 处断链/采集盲区。", len(g.Chains), len(g.Nodes), len(g.Gaps))
-	if len(g.Nodes) == 0 {
-		g.Summary = fmt.Sprintf("已读取的证据中未发现高危或可疑路径节点；%d 处采集盲区。", len(g.Gaps))
+	if len(g.Chains) == 0 {
+		g.Summary = fmt.Sprintf("未发现同时具备高危线索和跨阶段证据的入侵路径；%d 处采集盲区。", len(g.Gaps))
+	} else {
+		g.Summary = fmt.Sprintf("发现 %d 组有跨阶段证据支持的关联路径（不代表确认入侵）；%d 处断链/采集盲区。", len(g.Chains), len(g.Gaps))
 	}
 	return g
 }
@@ -135,7 +143,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 	}
 	parents := make(map[int32]bool)
 	for _, p := range r.Processes {
-		if pathRisk(p.RiskLevel) && p.PPID > 0 {
+		if pathRisk(p.RiskLevel) && p.PPID > 1 && p.PID != 1 {
 			parents[p.PPID] = true
 		}
 	}
@@ -382,11 +390,13 @@ func pathAccountCommand(a pathFinding, windows bool) bool {
 	return false
 }
 
-func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) [][]int {
+func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) ([][]int, []int) {
 	byStage := make([][]int, len(pathStages))
+	groups := make([]int, len(fs))
 	procs := map[int32]int{}
 	remote := map[int32][]string{}
 	for i, f := range fs {
+		groups[i] = i
 		byStage[f.stage] = append(byStage[f.stage], i)
 		if f.Kind == "Process" && f.pid > 0 {
 			procs[f.pid] = i
@@ -400,12 +410,22 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	in, out := make([][]int, len(fs)), make([][]int, len(fs))
 	parent := make(map[int]int)
 	directFromEarlier := make([]bool, len(fs))
-	add := func(i, j int, relation, label, confidence, reason string, ev []model.PathEvidence) {
+	root := func(i int) int {
+		for groups[i] != i {
+			groups[i] = groups[groups[i]]
+			i = groups[i]
+		}
+		return i
+	}
+	add := func(i, j int, relation, label, confidence, reason string, ev []model.PathEvidence, context bool) {
 		k := len(g.Edges)
 		g.Edges = append(g.Edges, model.PathEdge{From: fs[i].ID, To: fs[j].ID, Relation: relation,
-			Label: label, Confidence: confidence, Reason: reason, Evidence: ev})
-		in[j], out[i] = append(in[j], k), append(out[i], k)
+			Label: label, Confidence: confidence, Reason: reason, Evidence: ev, Context: context})
+		if !context {
+			in[j], out[i] = append(in[j], k), append(out[i], k)
+		}
 	}
+	eligible := func(f pathFinding) bool { return pathRisk(f.RiskLevel) && (f.Kind != "Process" || f.pid != 1) }
 	direct := func(i, j int) bool {
 		a, b := fs[i], fs[j]
 		relation, reason := directPathLink(a, b, remote[b.pid], windows)
@@ -416,14 +436,21 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		if relation == "event-ip" {
 			ev = append(ev, model.PathEvidence{Source: model.DimNetwork, Detail: fmt.Sprintf("PID=%d；%s", b.pid, reason)})
 		}
-		add(i, j, relation, "有证据", model.PathEvidenced, reason, ev)
-		if a.stage < b.stage {
-			directFromEarlier[j] = true
+		if a.stage == b.stage {
+			add(i, j, relation, "进程谱系", model.PathEvidenced, reason, ev, true)
+			return true
 		}
+		if a.RiskLevel != model.RiskHigh && b.RiskLevel != model.RiskHigh {
+			add(i, j, relation, "待核实关联", model.PathEvidenced, reason, ev, true)
+			return true
+		}
+		add(i, j, relation, "有证据", model.PathEvidenced, reason, ev, false)
+		groups[root(j)] = root(i)
+		directFromEarlier[j] = true
 		return true
 	}
 	for i, f := range fs {
-		if f.Kind == "Process" {
+		if f.Kind == "Process" && f.pid != 1 && f.ppid > 1 && pathRisk(f.RiskLevel) {
 			if j, ok := procs[f.ppid]; ok && j != i {
 				cycle := false
 				for p := j; ; {
@@ -442,9 +469,14 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 				}
 			}
 		}
+		if !eligible(f) {
+			continue
+		}
 		for _, stage := range pathDirectTargets(f) {
 			for _, j := range byStage[stage] {
-				direct(i, j)
+				if eligible(fs[j]) {
+					direct(i, j)
+				}
 			}
 		}
 	}
@@ -453,7 +485,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		sort.SliceStable(prev, func(i, j int) bool { return fs[prev[i]].Unix < fs[prev[j]].Unix })
 		for _, j := range byStage[stage] {
 			f := fs[j]
-			if !pathRisk(f.RiskLevel) || f.Unix <= 0 || directFromEarlier[j] {
+			if !eligible(f) || f.Unix <= 0 || directFromEarlier[j] {
 				continue
 			}
 			pos := sort.Search(len(prev), func(k int) bool { return fs[prev[k]].Unix > f.Unix })
@@ -462,15 +494,18 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 				if fs[i].Unix <= 0 || f.Unix-fs[i].Unix > pathWindow {
 					break
 				}
-				if pathRisk(fs[i].RiskLevel) {
+				if eligible(fs[i]) {
 					add(i, j, "time-window", "推测", model.PathInferred,
-						fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{})
+						fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{}, root(i) != root(j))
 					break
 				}
 			}
 		}
 	}
-	return extractPathChains(g, in, out)
+	for i := range groups {
+		groups[i] = root(i)
+	}
+	return extractPathChains(g, in, out), groups
 }
 
 func pathDirectTargets(f pathFinding) []int {
@@ -564,17 +599,7 @@ func pathSourceStages(dim, part string) []int {
 	return nil
 }
 
-func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int, edges []model.PathEdge) []model.PathGap {
-	linked := make(map[string]bool)
-	for _, edge := range edges {
-		linked[edge.From], linked[edge.To] = true, true
-	}
-	paths := slices.Clone(chains)
-	for i, f := range fs {
-		if !linked[f.ID] {
-			paths = append(paths, []int{i})
-		}
-	}
+func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.PathGap {
 	issues := make([]map[string]string, len(pathStages))
 	known := make(map[string]bool)
 	record := func(dim, part, source, reason string) {
@@ -621,7 +646,7 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int, edges []mod
 			reasons = append(reasons, source+"："+strings.TrimSpace(issues[stage][source]))
 		}
 		locations := make(map[string]bool)
-		for _, chain := range paths {
+		for _, chain := range chains {
 			before, after, present := "链起点", "链终点", false
 			for _, i := range chain {
 				switch {

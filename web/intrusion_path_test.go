@@ -38,9 +38,12 @@ func TestPathEndpointAndDashboard(t *testing.T) {
 		t.Fatalf("unexpected path endpoint: %s (%v)", response.Body.String(), err)
 	}
 	body := request("/?tab=path").Body.String()
-	for _, want := range []string{`data-tab="path"`, `id="path"`, "入侵路径还原", "<svg", "request &lt;example&gt;", "denied.log"} {
+	for _, want := range []string{`data-tab="path"`, `id="path"`, "入侵路径还原", "未纳入路径的线索", "request &lt;example&gt;", "denied.log"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("dashboard is missing %q", want)
 		}
+	}
+	if strings.Contains(body, `aria-label="单机入侵路径图"`) {
+		t.Error("an unlinked finding should not appear in the path diagram")
 	}
 }
