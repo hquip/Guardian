@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"guardian/model"
 )
 
 // 本文件是防御绕过检测的判定逻辑，不带平台标签、不碰文件系统与注册表，
@@ -71,6 +73,22 @@ func apparmorVerdict(enabled string, profileCount int) (int, string) {
 		return 60, "AppArmor 已启用但没有任何 profile 处于加载状态，疑似被 aa-teardown/aa-disable 整体卸载（T1562.001）"
 	}
 	return 0, ""
+}
+
+// apparmorReadVerdict 结合读取状态判定 AppArmor profile 是否被卸载。
+// 容器内未挂载 securityfs（ENOENT）或非 root 无权限读取（EACCES）时 profiles 不可读，
+// 不可将「读不到」当成「0 个 profile（被卸载）」。
+func apparmorReadVerdict(enabled, profilesBody string, state model.SourceState) (int, string) {
+	if state != model.SourceRead {
+		return 0, ""
+	}
+	n := 0
+	for _, l := range strings.Split(profilesBody, "\n") {
+		if strings.TrimSpace(l) != "" {
+			n++
+		}
+	}
+	return apparmorVerdict(enabled, n)
 }
 
 // histDisableHits 在 shell 启动脚本内容里找禁用命令历史的手法（T1070.003）。
@@ -174,7 +192,17 @@ var criticalLogs = []struct {
 // 0 字节。不做这个区分的话，每台按天轮转日志的机器都会在轮转后的那几分钟里
 // 被报成「日志被清空」——这类必然发生的误报比漏报更能摧毁一个检测项的可信度。
 func logTruncVerdict(path string, rotatedRecently bool) (int, string) {
+	return logTruncVerdictInEnv(path, rotatedRecently, false)
+}
+
+// logTruncVerdictInEnv 在 logTruncVerdict 基础上考虑运行环境：
+// 容器基础镜像默认带 0 字节的 wtmp/lastlog 且不会产生交互式登录会话，
+// 因此容器内这两个文件为空属正常现象；其余关键日志（如 auth.log、audit.log）在容器内被清空仍告警。
+func logTruncVerdictInEnv(path string, rotatedRecently, inContainer bool) (int, string) {
 	base := filepath.ToSlash(path)
+	if inContainer && (base == "/var/log/wtmp" || base == "/var/log/lastlog") {
+		return 0, ""
+	}
 	for _, c := range criticalLogs {
 		if c.path != base {
 			continue

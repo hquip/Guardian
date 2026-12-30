@@ -265,11 +265,12 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	ext := strings.ToLower(filepath.Ext(name))
 	lpath := strings.ToLower(path)
 	stdBinPath := isSystemBinPath(lpath)
+	pkgManaged := stdBinPath || isPkgManagedConfigPath(lpath)
 
 	// 时间戳判据先跑：它只读已缓存的 stat 结果，不产生 IO，却能让 mtime 造假的文件在做
 	// 熵计算和哈希这些重活之前就被筛掉。
 	times := StatTimes(info)
-	tsScore, tsReasons, modUntrusted := timestompSignals(times, now, stdBinPath)
+	tsScore, tsReasons, modUntrusted := timestompSignals(times, now, pkgManaged)
 	staleMod := info.ModTime().Before(cutoff)
 	if staleMod && !modUntrusted {
 		// mtime 说这文件很旧，且没有任何理由不信 mtime → 它确实不属于本次回溯窗口。
@@ -421,6 +422,13 @@ func isSystemBinPath(lpath string) bool {
 		}
 	}
 	return false
+}
+
+// isPkgManagedConfigPath 判断路径是否位于包管理器接管的系统配置目录（/etc/）。
+// 与 conffiles_linux.go 一致：容器镜像、WSL rootfs 与 dpkg/rpm 解包会保留打包时的旧 mtime，
+// 而 inode ctime 是解包时刻；不视作包管理目录会让整个 /etc 在文件时间线里批量误报 timestomp。
+func isPkgManagedConfigPath(lpath string) bool {
+	return strings.HasPrefix(lpath, "/etc/")
 }
 
 // isWebPath 判断路径是否落在常见 Web 站点目录（用于 Webshell 落地加权）。

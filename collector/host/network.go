@@ -84,8 +84,13 @@ func scoreConnection(c *model.Connection) {
 		r.Add(10, "与公网建立的活动连接")
 	}
 
-	if listen && (c.LocalAddr == "0.0.0.0" || c.LocalAddr == "::") && c.LocalPort >= 1024 {
-		r.Add(15, "在所有网卡上监听高位端口（可能为后门）")
+	if listen {
+		if shared.SuspiciousListenPorts[c.LocalPort] {
+			r.Add(35, "监听常见后门/C2/反弹端口（含本地隧道与回环监听）")
+		}
+		if (c.LocalAddr == "0.0.0.0" || c.LocalAddr == "::") && c.LocalPort >= 1024 {
+			r.Add(15, "在所有网卡上监听高位端口（可能为后门）")
+		}
 	}
 
 	c.RiskLevel, c.RiskScore, c.RiskReasons = r.Result()

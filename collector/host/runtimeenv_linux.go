@@ -19,18 +19,27 @@ import (
 //
 // 本函数只负责读，判定全在 runtimeenv_parse.go——我们手上没有容器、没有 WSL、
 // 没有各家云的虚拟机，判据写进这个带 //go:build linux 的文件就只能靠上真环境碰运气。
+func readContainerInputs() containerInputs {
+	return containerInputs{
+		DockerEnv:     shared.FileExists("/.dockerenv"),
+		PodmanEnv:     shared.FileExists("/run/.containerenv"),
+		K8sSecretDir:  shared.FileExists("/var/run/secrets/kubernetes.io/serviceaccount"),
+		K8sEnvHost:    os.Getenv("KUBERNETES_SERVICE_HOST"),
+		Proc1Cgroup:   shared.ReadFileLimit("/proc/1/cgroup", 64*1024),
+		Proc1Environ:  readProcEnviron("/proc/1/environ"),
+		Proc1Comm:     strings.TrimSpace(shared.ReadFileLimit("/proc/1/comm", 256)),
+		SelfMountinfo: shared.ReadFileLimit("/proc/self/mountinfo", 512*1024),
+	}
+}
+
+func inContainerEnv() bool {
+	in, _, _ := detectContainer(readContainerInputs())
+	return in
+}
+
 func CollectRuntimeEnv() (model.RuntimeEnv, []model.PersistenceItem) {
 	in := runtimeEnvInputs{
-		Container: containerInputs{
-			DockerEnv:     shared.FileExists("/.dockerenv"),
-			PodmanEnv:     shared.FileExists("/run/.containerenv"),
-			K8sSecretDir:  shared.FileExists("/var/run/secrets/kubernetes.io/serviceaccount"),
-			K8sEnvHost:    os.Getenv("KUBERNETES_SERVICE_HOST"),
-			Proc1Cgroup:   shared.ReadFileLimit("/proc/1/cgroup", 64*1024),
-			Proc1Environ:  readProcEnviron("/proc/1/environ"),
-			Proc1Comm:     strings.TrimSpace(shared.ReadFileLimit("/proc/1/comm", 256)),
-			SelfMountinfo: shared.ReadFileLimit("/proc/self/mountinfo", 512*1024),
-		},
+		Container:   readContainerInputs(),
 		ProcVersion: shared.ReadFileLimit("/proc/version", 4*1024),
 		OSRelease:   shared.ReadFileLimit("/proc/sys/kernel/osrelease", 256),
 		RunWSLDir:   shared.FileExists("/run/WSL"),

@@ -21,6 +21,7 @@ import (
 // 「防护被人关掉了」（入侵痕迹）。同一台机器上「从未装过 auditd」和
 // 「装了 auditd 但有人把它停了」是完全不同的两件事，前者是运维债，后者是现行犯。
 func CollectDefenseEvasion() []model.PersistenceItem {
+	src := shared.SourceFor(model.DimPersistence, "防御绕过")
 	var out []model.PersistenceItem
 	add := func(score int, name, location, reason string) {
 		var r shared.RiskAccumulator
@@ -38,14 +39,9 @@ func CollectDefenseEvasion() []model.PersistenceItem {
 
 	// 2. AppArmor：模块启用但 profile 被卸空。
 	if enabled := shared.ReadFileLimit("/sys/module/apparmor/parameters/enabled", 16); strings.TrimSpace(enabled) != "" {
-		profiles := shared.ReadFileLimit("/sys/kernel/security/apparmor/profiles", 256*1024)
-		n := 0
-		for _, l := range strings.Split(profiles, "\n") {
-			if strings.TrimSpace(l) != "" {
-				n++
-			}
-		}
-		if score, reason := apparmorVerdict(enabled, n); score > 0 {
+		profiles, state, detail := shared.ReadLinuxSnapshot("/sys/kernel/security/apparmor/profiles", 256*1024)
+		src.Record("/sys/kernel/security/apparmor/profiles", state, 0, detail)
+		if score, reason := apparmorReadVerdict(enabled, profiles, state); score > 0 {
 			add(score, "AppArmor profile 被卸载", "/sys/kernel/security/apparmor/profiles", reason)
 		}
 	}
@@ -64,7 +60,7 @@ func CollectDefenseEvasion() []model.PersistenceItem {
 	}
 	// 审计规则被清空：auditd 在跑但没有任何规则，等于开着录像机没装带子。
 	if auditInstalled && auditRulesEmpty("/etc/audit/audit.rules", "/etc/audit/rules.d",
-		shared.SourceFor(model.DimPersistence, "防御绕过"), shared.ReadLinuxSnapshot, os.ReadDir) {
+		src, shared.ReadLinuxSnapshot, os.ReadDir) {
 		add(45, "auditd 规则为空", "/etc/audit/rules.d",
 			"auditd 已安装但未配置任何审计规则，execve/关键文件改动不会被记录")
 	}
@@ -93,12 +89,13 @@ func CollectDefenseEvasion() []model.PersistenceItem {
 	}
 
 	// 6. 关键日志被截断为 0 字节。
+	inContainer := inContainerEnv()
 	for _, c := range criticalLogs {
 		fi, err := os.Stat(c.path)
 		if err != nil || fi.IsDir() || fi.Size() != 0 {
 			continue
 		}
-		if score, reason := logTruncVerdict(c.path, rotatedRecently(c.path)); score > 0 {
+		if score, reason := logTruncVerdictInEnv(c.path, rotatedRecently(c.path), inContainer); score > 0 {
 			add(score, "日志被清空: "+filepath.Base(c.path), c.path, reason)
 		}
 	}

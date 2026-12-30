@@ -293,3 +293,17 @@ func TestApplyTimestompSignalsPkgManagedTarUnpack(t *testing.T) {
 		t.Errorf("pkgManaged=false 只给了 %d 分，达不到 medium", rawScore)
 	}
 }
+
+func TestIsPkgManagedConfigPath(t *testing.T) {
+	if !isPkgManagedConfigPath("/etc/adduser.conf") {
+		t.Error("/etc/adduser.conf 应视为包管理配置路径")
+	}
+	if !isPkgManagedConfigPath("/etc/pam.d/common-auth") {
+		t.Error("/etc/pam.d/common-auth 应视为包管理配置路径")
+	}
+	for _, p := range []string{"/tmp/payload.sh", "/var/www/html/shell.php", "/root/.bashrc", "/etcetera/foo"} {
+		if isPkgManagedConfigPath(p) {
+			t.Errorf("%s 不应视为包管理配置路径", p)
+		}
+	}
+}
