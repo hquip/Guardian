@@ -225,6 +225,7 @@ function Read-WebConfigs($source, $iis, $site, $application, $hostName, $result)
                     $source.Detail = $detail
                 }
                 $result.Notes += $detail
+                $result.Incomplete = $true
                 continue
             }
             $file = $dir.TrimEnd('\') + '\web.config'
@@ -261,7 +262,10 @@ function Read-WebConfigs($source, $iis, $site, $application, $hostName, $result)
                     }
                 }
             }
-        } catch { Catch-Source $source $_ }
+        } catch {
+            $result.Incomplete = $true
+            Catch-Source $source $_
+        }
     }
 }
 
@@ -283,9 +287,15 @@ function Read-IIS($source, $hostName) {
                 SSL = Resolve-IISAttribute $sslByLocation $siteName $path
                 Auth = Resolve-IISAttribute $authByLocation $siteName $path
                 EPA = Resolve-IISAttribute $epaByLocation $siteName $path
-                Notes = @(); CES = $false; WCF = ''
+                Notes = @(); CES = $false; WCF = ''; Incomplete = $false
             }
             Read-WebConfigs $source $iis $site $application $hostName $result
+            if ($result.Incomplete) {
+                $result.Auth = $null
+                $result.EPA = ''
+                $result.CES = $false
+                $result.WCF = ''
+            }
             $requireSSL = $result.SSL -match '(?:^|,)\s*Ssl\s*(?:,|$)'
             $windowsAuth = $null
             if ($result.Auth -eq 'true') { $windowsAuth = $true }
@@ -298,7 +308,7 @@ function Read-IIS($source, $hostName) {
                     $name = $Matches[2]
                     if (-not $name) { $name = $(if ($hostName) { $hostName } else { [Net.Dns]::GetHostEntry('').HostName }) }
                     $probe += "${protocol}://${name}:${port}$($path.TrimEnd('/'))/"
-                    if (-not ($requireSSL -and $protocol -eq 'http')) { "${protocol}://${name}:${port}$path" }
+                    if (-not $result.Incomplete -and -not ($requireSSL -and $protocol -eq 'http')) { "${protocol}://${name}:${port}$path" }
                 }
             })
             $snapshot.Services.Add(@{

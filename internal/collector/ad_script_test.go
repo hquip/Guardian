@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // 只提取 ad_windows.ps1 中的函数，用本地夹具执行 IIS/web.config 解析。
@@ -148,6 +149,97 @@ ConvertTo-Json -InputObject @($results) -Compress
 		} else if result.State != "unavailable" || result.Detail == "" || len(result.Opened) != 0 {
 			t.Errorf("%+v; want a reported gap and no file open", result)
 		}
+	}
+}
+
+func TestADScriptIISIncompleteConfigMakesSettingsUnknown(t *testing.T) {
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh not installed")
+	}
+	script, err := filepath.Abs("ad_windows.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(t.TempDir(), "harness.ps1")
+	if err := os.WriteFile(harness, []byte(`$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile('`+script+`', [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0].Message }
+$ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { . ([ScriptBlock]::Create($_.Extent.Text)) }
+function Read-XmlFile($path, $maxBytes) {
+    if ($path -like '*applicationHost.config') { return $script:iis }
+    if ($path -notlike '\\ca.corp.test\D$\web\web.config') { throw "Unexpected open: $path" }
+    if ($script:mode -eq 'denied') { throw [UnauthorizedAccessException]::new('fixture denied') }
+    throw [Management.Automation.ItemNotFoundException]::new('fixture file absent')
+}
+$results = foreach ($mode in @('skipped', 'denied', 'absent')) {
+    [xml]$iis = '<configuration>
+      <system.webServer><security><authentication><windowsAuthentication enabled="true">
+        <extendedProtection tokenChecking="None"/>
+      </windowsAuthentication></authentication></security></system.webServer>
+      <system.applicationHost><sites><site name="enroll">
+        <application path="/certsrv"><virtualDirectory path="/"/></application>
+        <bindings><binding protocol="http" bindingInformation="*:80:"/><binding protocol="https" bindingInformation="*:443:"/></bindings>
+      </site></sites></system.applicationHost>
+    </configuration>'
+    $path = if ($mode -eq 'skipped') { '\\other.corp.test\web' } else { 'D:\web' }
+    $iis.SelectSingleNode('//virtualDirectory').SetAttribute('physicalPath', $path)
+    $source = @{Key = 'remoteWeb'; State = 'read'; Count = 0}
+    $snapshot = @{DC = $true; Services = [Collections.Generic.List[object]]::new(); Sources = @($source)}
+    Read-IIS $source 'ca.corp.test'
+    @{Mode = $mode; Snapshot = $snapshot}
+}
+ConvertTo-Json -InputObject @($results) -Depth 6 -Compress
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(pwsh, "-NoProfile", "-NonInteractive", "-File", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	var results []struct {
+		Mode     string
+		Snapshot json.RawMessage
+	}
+	if err := json.Unmarshal(out, &results); err != nil || len(results) != 3 {
+		t.Fatalf("invalid fixture results: %v: %s", err, out)
+	}
+	for _, result := range results {
+		t.Run(result.Mode, func(t *testing.T) {
+			var snap adSnapshot
+			if err := json.Unmarshal(result.Snapshot, &snap); err != nil || len(snap.Services) != 1 {
+				t.Fatalf("invalid snapshot: %v: %s", err, result.Snapshot)
+			}
+			service := snap.Services[0]
+			if len(service.ProbeURLs) != 2 {
+				t.Fatalf("explicit probes lost their targets: %+v", service)
+			}
+			items, statuses := parseADTriage(result.Snapshot, time.Time{})
+			want := SourceRead
+			switch result.Mode {
+			case "skipped":
+				want = SourceMissingDep
+			case "denied":
+				want = SourceNoPermission
+			}
+			var got SourceState
+			for _, status := range statuses {
+				if status.Source == adRemoteWeb {
+					got = status.Status
+				}
+			}
+			if got != want {
+				t.Errorf("source = %s, want %s", got, want)
+			}
+			if result.Mode == "absent" {
+				if len(items) != 1 || service.WindowsAuthEnabled == nil || !*service.WindowsAuthEnabled || service.ExtendedProtection != "None" {
+					t.Fatalf("missing web.config should preserve inherited settings: %+v, findings: %+v", service, items)
+				}
+			} else if len(items) != 0 || service.WindowsAuthEnabled != nil || service.ExtendedProtection != "" || len(service.Endpoints) != 0 {
+				t.Fatalf("reported effective settings from incomplete config: %+v, findings: %+v", service, items)
+			}
+		})
 	}
 }
 
