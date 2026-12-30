@@ -635,6 +635,46 @@ func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testin
 	if len(got) != 2 || !got[dropHash] || !got[localBackdoorHash] || got[pkgHash] || got[localBenignHash] {
 		t.Fatalf("shared file_hash = %v, want /tmp and suspicious /usr/local/bin hashes only", got)
 	}
+
+	// 跨主机同名改路径场景：h1 上为高危载荷，h2 上以普通名字落在 /usr/local/bin（仅 medium），仍应命中共享恶意哈希。
+	renamedHash := strings.Repeat("f", 64)
+	h1 := LoadedScan{
+		SourceFile: "r1.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "r1", OS: "linux"},
+			ScanTime: "2026-12-30 10:00:00",
+			FileTimeline: []model.FileTimelineItem{
+				{Path: "/tmp/backdoor.sh", SHA256: renamedHash, RiskLevel: model.RiskHigh},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+	h2 := LoadedScan{
+		SourceFile: "r2.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "r2", OS: "linux"},
+			ScanTime: "2026-12-30 10:05:00",
+			FileTimeline: []model.FileTimelineItem{
+				{
+					Path:        "/usr/local/bin/helper.sh",
+					SHA256:      renamedHash,
+					RiskLevel:   model.RiskMedium,
+					RiskReasons: []string{"近期落地脚本文件(.sh)", "系统可执行目录中的文件近期被修改/新增"},
+				},
+			},
+			Summary: model.Summary{MediumCount: 1},
+		},
+	}
+	res2 := CorrelateCase([]LoadedScan{h1, h2}, nil, CaseOptions{Window: 24 * time.Hour})
+	foundRenamed := false
+	for _, ind := range res2.SharedIndicators {
+		if ind.Kind == model.IndicatorFileHash && ind.Value == renamedHash && len(ind.HostIDs) == 2 {
+			foundRenamed = true
+		}
+	}
+	if !foundRenamed {
+		t.Fatalf("expected high-risk hash %s on r1 to correlate with medium /usr/local/bin copy on r2", renamedHash)
+	}
 }
 
 func TestCorrelateCase_IISW3CWebLogStaysUTCOnNonUTCHost(t *testing.T) {

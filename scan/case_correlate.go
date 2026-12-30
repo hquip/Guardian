@@ -1480,6 +1480,28 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 		}
 	}
 
+	// 预收集「至少在一台主机上具备高危/可疑落地证据」的 SHA256，
+	// 使同一恶意载荷在其他主机被改名/落入 /usr/local/ 等目录（仅标为 medium/low）时仍能跨主机命中。
+	correlatableHashes := make(map[string]bool)
+	for _, c := range ctxs {
+		for _, p := range c.res.Processes {
+			if !isCaseRisk(p.RiskLevel) {
+				continue
+			}
+			if h := strings.ToLower(strings.TrimSpace(p.SHA256)); reSHA256.MatchString(h) {
+				correlatableHashes[h] = true
+			}
+		}
+		for _, f := range c.res.FileTimeline {
+			if !isCorrelatableFileHash(f) {
+				continue
+			}
+			if h := strings.ToLower(strings.TrimSpace(f.SHA256)); reSHA256.MatchString(h) {
+				correlatableHashes[h] = true
+			}
+		}
+	}
+
 	for _, c := range ctxs {
 		// 1. 共同攻击源 IP & 密码喷洒/跨主机撞库。
 		for _, e := range c.res.EventLogs {
@@ -1581,21 +1603,19 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			}
 		}
 		for _, f := range c.res.FileTimeline {
-			if !isCorrelatableFileHash(f) {
+			h := strings.ToLower(strings.TrimSpace(f.SHA256))
+			if !reSHA256.MatchString(h) || !correlatableHashes[h] {
 				continue
 			}
-			h := strings.ToLower(strings.TrimSpace(f.SHA256))
-			if reSHA256.MatchString(h) {
-				unix, tstr := f.ModUnix, f.ModTime
-				if f.Timestomp && f.TrustUnix > 0 {
-					unix, tstr = f.TrustUnix, f.TrustTime
-				}
-				if unix > 0 {
-					tstr = time.Unix(unix, 0).UTC().Format("2006-01-02 15:04:05")
-				}
-				add(model.IndicatorFileHash, "跨主机相同恶意哈希", h, c, f.RiskLevel, unix, tstr,
-					model.DimFileTimeline, fmt.Sprintf("落地文件 %s", f.Path))
+			unix, tstr := f.ModUnix, f.ModTime
+			if f.Timestomp && f.TrustUnix > 0 {
+				unix, tstr = f.TrustUnix, f.TrustTime
 			}
+			if unix > 0 {
+				tstr = time.Unix(unix, 0).UTC().Format("2006-01-02 15:04:05")
+			}
+			add(model.IndicatorFileHash, "跨主机相同恶意哈希", h, c, f.RiskLevel, unix, tstr,
+				model.DimFileTimeline, fmt.Sprintf("落地文件 %s", f.Path))
 		}
 
 		// 4. 跨主机可疑本地账号与命令历史用户。
