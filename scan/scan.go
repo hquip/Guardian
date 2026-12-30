@@ -10,6 +10,7 @@ import (
 	"guardian/collector/ad"
 	"guardian/collector/cloud"
 	"guardian/collector/database"
+	"guardian/collector/devops"
 	"guardian/collector/email"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
@@ -214,6 +215,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, database.Part, slowPartMult, database.CollectDatabaseCompromise)...)
 		persist = append(persist, runPart(tr, dim, mail.Part, slowPartMult, mail.CollectMailCompromise)...)
 		persist = append(persist, runPart(tr, dim, supplychain.Part, slowPartMult, supplychain.CollectSupplyChain)...)
+		persist = append(persist, runPart(tr, dim, devops.Part, slowPartMult, devops.CollectDevOpsCompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, host.CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, persistence.CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
