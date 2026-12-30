@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,31 @@ func TestPHPDescriptorTarget(t *testing.T) {
 		hit, deleted := phpScriptFD(tc.target)
 		if (hit != "") != tc.hit || deleted != tc.deleted {
 			t.Errorf("%q: %q, %v; want hit=%v, deleted=%v", tc.target, hit, deleted, tc.hit, tc.deleted)
+		}
+	}
+}
+
+func TestPHPMemoryExecTokenBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		call string
+		want bool
+	}{
+		{"curl_exec(", false},
+		{"$pdo->exec(", false},
+		{"$pdo?-> exec(", false},
+		{"PDO::exec(", false},
+		{"$exec(", false},
+		{"prefix1exec(", false},
+		{"exec(", true},
+		{"\\exec(", true},
+		{"shell_exec(", true},
+		{"curl_exec( ; exec(", true},
+		{"", false},
+	} {
+		buf := []byte(strings.ToLower("ob_start( 'php://input' " + tc.call))
+		hits := runtimeMemoryHits(memRuntimePHP, buf)
+		if high, medium := phpMemoryBackdoorHit(buf), slices.Contains(hits, phpHookExecSignal); high != tc.want || medium != tc.want {
+			t.Errorf("%q: high=%v hook=%v, want %v", tc.call, high, medium, tc.want)
 		}
 	}
 }

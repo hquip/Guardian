@@ -254,12 +254,12 @@ func nearMemoryMarkerGroups(buf []byte, anchor string, distance int, groups ...[
 			return false
 		}
 		i += base
-		window := buf[max(0, i-distance):min(len(buf), i+len(anchor)+distance)]
+		start, end := max(0, i-distance), min(len(buf), i+len(anchor)+distance)
 		matched := true
 		for _, group := range groups {
 			found := false
 			for _, marker := range group {
-				if bytes.Contains(window, []byte(marker)) {
+				if containsMemoryMarker(buf, start, end, marker) {
 					found = true
 					break
 				}
@@ -275,4 +275,35 @@ func nearMemoryMarkerGroups(buf []byte, anchor string, distance int, groups ...[
 		base = i + len(anchor)
 	}
 	return false
+}
+
+func containsMemoryMarker(buf []byte, start, end int, marker string) bool {
+	needle := []byte(marker)
+	if marker != "exec(" {
+		return bytes.Contains(buf[start:end], needle)
+	}
+	for start < end {
+		off := bytes.Index(buf[start:end], needle)
+		if off < 0 {
+			return false
+		}
+		pos := start + off
+		if phpBareExec(buf[:pos]) {
+			return true
+		}
+		start = pos + len(needle)
+	}
+	return false
+}
+
+func phpBareExec(prefix []byte) bool {
+	if len(prefix) == 0 {
+		return true
+	}
+	b := prefix[len(prefix)-1]
+	if b >= 0x80 || b == '_' || b == '$' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' {
+		return false
+	}
+	prefix = bytes.TrimRight(prefix, " \t\r\n")
+	return !bytes.HasSuffix(prefix, []byte("->")) && !bytes.HasSuffix(prefix, []byte("::"))
 }
