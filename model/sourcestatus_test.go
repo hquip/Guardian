@@ -21,6 +21,9 @@ func TestSourceStateValidityAndIncomplete(t *testing.T) {
 		{SourceNoPermission, true, true},
 		{SourceMissingDep, true, true},
 		{SourceHitLimit, true, true},
+		{SourceError, true, true},
+		{SourcePartial, true, true},
+		{SourceFormatUnsupported, true, true},
 		{"", false, false},
 		{"自定义未知状态", false, false},
 	}

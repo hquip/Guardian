@@ -1,0 +1,78 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"guardian/model"
+	"guardian/scan"
+)
+
+func TestOfflineCLIOptions(t *testing.T) {
+	flags := flag.NewFlagSet("test", flag.ContinueOnError)
+	options := registerOfflineFlags(flags)
+	if selected, err := offlineFlagsSelected(flags); selected || err != nil {
+		t.Fatalf("unexpected offline selection: %v %v", selected, err)
+	}
+	if err := flags.Parse([]string{"-offline-disk=disk.raw", "-offline-mem=memory.core", "-offline-evidence=evidence.tgz", "-offline-evtx=logs"}); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := offlineFlagsSelected(flags); !selected || err != nil ||
+		options.DiskPath != "disk.raw" || options.MemDumpPath != "memory.core" || options.EvidencePath != "evidence.tgz" || options.EVTXPath != "logs" {
+		t.Fatalf("unexpected offline selection: %+v %v %v", options, selected, err)
+	}
+	if err := flags.Set("offline-evtx", ""); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := offlineFlagsSelected(flags); !selected || err == nil {
+		t.Fatalf("explicit empty input must not start web mode: %v %v", selected, err)
+	}
+}
+
+func TestOfflineCLIOutputs(t *testing.T) {
+	dir := t.TempDir()
+	put := func(name, data string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	input := put("memory.raw", "fixture-rule-marker allowed.example")
+	ioc := put("ioc.txt", "allowed.example\n")
+	allow := put("allow.txt", "allowed.example\n")
+	rules := put("rules.txt", "[CLI_Fixture|test|1]\nstr:fixture-rule-marker\n")
+	opts := scan.OfflineOptions{MemDumpPath: input}
+	var buf bytes.Buffer
+	jsonFile, csvFile := filepath.Join(dir, "result.json"), filepath.Join(dir, "timeline.csv")
+	if err := runOfflineCLI(&buf, opts, ioc, allow, rules, offlineOutput{json: true, out: jsonFile, csv: csvFile, cli: true}); err != nil {
+		t.Fatal(err)
+	}
+	var r model.ScanResult
+	if err := json.Unmarshal(buf.Bytes(), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Runtime.Kind != model.EnvOffline || len(r.RuleHits) != 1 || r.RuleHits[0].Rule != "CLI_Fixture" ||
+		len(r.MemoryAnomalies) != 1 || r.MemoryAnomalies[0].RiskLevel != model.RiskInfo ||
+		r.Summary.HighCount != 1 || len(r.Findings) != 1 {
+		t.Fatalf("unexpected report: %+v", r)
+	}
+	if data, err := os.ReadFile(jsonFile); err != nil || !bytes.Equal(data, buf.Bytes()) {
+		t.Fatalf("JSON file differs from stdout: %v", err)
+	}
+	if data, err := os.ReadFile(csvFile); err != nil || !strings.HasPrefix(string(data), "time,unix,kind,risk,summary,detail\n") {
+		t.Fatalf("unexpected CSV: %q %v", data, err)
+	}
+	buf.Reset()
+	if err := runOfflineCLI(&buf, opts, "", "", "", offlineOutput{}); err != nil || !strings.Contains(buf.String(), "离线取证") {
+		t.Fatalf("missing default CLI summary: %v %s", err, buf.String())
+	}
+	if err := runOfflineCLI(&buf, opts, filepath.Join(dir, "missing"), "", "", offlineOutput{}); err == nil {
+		t.Fatal("missing IOC file produced no error")
+	}
+}

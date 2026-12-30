@@ -198,28 +198,10 @@ collect:
 				hitLineLimit = true
 				break
 			}
-			line := strings.TrimSpace(sc.Text())
+			line, ts := historyLine(sc.Text(), &lastTS)
 			if line == "" {
 				continue
 			}
-			ts := ""
-			if len(line) > 1 && line[0] == '#' && shared.IsAllDigitsStr(line[1:]) { // bash: "#1718000000"
-				lastTS = epochToStr(line[1:])
-				continue
-			}
-			if strings.HasPrefix(line, ": ") { // zsh 扩展历史: ": 1609459200:0;cmd"
-				if i := strings.IndexByte(line, ';'); i > 0 {
-					meta := line[2:i]
-					if c := strings.IndexByte(meta, ':'); c > 0 {
-						ts = epochToStr(strings.TrimSpace(meta[:c]))
-					}
-					line = line[i+1:]
-				}
-			}
-			if ts == "" {
-				ts = lastTS
-			}
-			lastTS = ""
 			score, reasons := scoreHistoryCmd(line)
 			if score <= 0 {
 				continue
@@ -229,20 +211,7 @@ collect:
 				continue
 			}
 			seen[key] = true
-			command := shared.RedactCloudMetadataCommand(line)
-			item := model.CmdHistoryItem{
-				User:        user,
-				Shell:       shell,
-				Command:     command,
-				Source:      fp,
-				Time:        ts,
-				RiskLevel:   shared.LevelFromScore(score),
-				RiskScore:   score,
-				RiskReasons: reasons,
-			}
-			if command != line {
-				item.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(line))
-			}
+			item := historyItem(line, ts, fp, user, shell, score, reasons)
 			out = append(out, item)
 			if len(out) >= cmdHistMaxItems {
 				hitItemLimit = true
@@ -277,4 +246,70 @@ func epochToStr(s string) string {
 		return ""
 	}
 	return time.Unix(n, 0).Format("2006-01-02 15:04:05")
+}
+
+func historyLine(line string, lastTS *string) (string, string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", ""
+	}
+	ts := ""
+	if len(line) > 1 && line[0] == '#' && shared.IsAllDigitsStr(line[1:]) { // bash: "#1718000000"
+		*lastTS = epochToStr(line[1:])
+		return "", ""
+	}
+	if strings.HasPrefix(line, ": ") { // zsh 扩展历史: ": 1609459200:0;cmd"
+		if i := strings.IndexByte(line, ';'); i > 0 {
+			meta := line[2:i]
+			if c := strings.IndexByte(meta, ':'); c > 0 {
+				ts = epochToStr(strings.TrimSpace(meta[:c]))
+			}
+			line = line[i+1:]
+		}
+	}
+	if ts == "" {
+		ts = *lastTS
+	}
+	*lastTS = ""
+	return line, ts
+}
+
+func historyItem(line, ts, fp, user, shell string, score int, reasons []string) model.CmdHistoryItem {
+	command := shared.RedactCloudMetadataCommand(line)
+	item := model.CmdHistoryItem{
+		User:        user,
+		Shell:       shell,
+		Command:     command,
+		Source:      fp,
+		Time:        ts,
+		RiskLevel:   shared.LevelFromScore(score),
+		RiskScore:   score,
+		RiskReasons: reasons,
+	}
+	if command != line {
+		item.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(line))
+	}
+	return item
+}
+
+// AnalyzeHistoryLines applies the command-history rules without opening host files.
+func AnalyzeHistoryLines(lines []string, source, user, shell string, cutoff time.Time) []model.CmdHistoryItem {
+	var out []model.CmdHistoryItem
+	var lastTS string
+	seen := make(map[string]bool)
+	for _, raw := range lines {
+		line, ts := historyLine(raw, &lastTS)
+		if line == "" || seen[line] {
+			continue
+		}
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", ts, time.Local); err == nil && t.Before(cutoff) {
+			continue
+		}
+		score, reasons := scoreHistoryCmd(line)
+		if score > 0 {
+			seen[line] = true
+			out = append(out, historyItem(line, ts, source, user, shell, score, reasons))
+		}
+	}
+	return out
 }

@@ -41,8 +41,15 @@ func CollectHostsTamper() []model.PersistenceItem {
 		f.Close()
 	}
 
-	var out []model.PersistenceItem
 	lines := shared.ReadTextLines(path)
+	out := AnalyzeHostsLines(path, lines)
+	src.Read(path, len(lines), "")
+	return out
+}
+
+// AnalyzeHostsLines checks hosts mappings from a caller-supplied source.
+func AnalyzeHostsLines(path string, lines []string) []model.PersistenceItem {
+	var out []model.PersistenceItem
 	for _, raw := range lines {
 		line := raw
 		if i := strings.IndexByte(line, '#'); i >= 0 {
@@ -88,6 +95,5 @@ func CollectHostsTamper() []model.PersistenceItem {
 			out = append(out, item)
 		}
 	}
-	src.Read(path, len(lines), "")
 	return out
 }

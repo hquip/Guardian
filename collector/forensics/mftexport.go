@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"guardian/collector/shared"
 )
@@ -134,6 +135,10 @@ func (a ntfsAttr) runs(totalClusters int64) []mftRun {
 // openMFTStream 从 NTFS 卷（或卷镜像）的引导扇区定位完整的 $MFT，
 // 包括记录 0 用 $ATTRIBUTE_LIST 延伸出去的数据区。
 func openMFTStream(volume io.ReaderAt) (*mftStream, error) {
+	return openMFTStreamWithin(volume, -1)
+}
+
+func openMFTStreamWithin(volume io.ReaderAt, limit int64) (*mftStream, error) {
 	boot := make([]byte, 4096)
 	if _, err := volume.ReadAt(boot, 0); err != nil {
 		return nil, fmt.Errorf("读取引导扇区: %w", err)
@@ -157,6 +162,9 @@ func openMFTStream(volume io.ReaderAt) (*mftStream, error) {
 	sectors, lcn := winLE.Uint64(boot[40:]), winLE.Uint64(boot[48:])
 	if record < 512 || record > 64<<10 || record&(record-1) != 0 || sectors == 0 || sectors > 1<<50 {
 		return nil, errors.New("NTFS 引导扇区参数无效")
+	}
+	if limit >= 0 && sectors > uint64(limit/sector) {
+		return nil, errors.New("NTFS 引导扇区声明的卷大小超出分区")
 	}
 	clusters := int64(sectors) * sector / cluster
 	if lcn == 0 || lcn >= uint64(clusters) {
@@ -532,27 +540,31 @@ func csvText(s string) string {
 }
 
 // writeMFTInventory 为每个非空记录槽位输出一行。扩展记录单独成行，其属性同时并入基础记录。
-func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTInventoryResult, error) {
-	var result MFTInventoryResult
-	walk := func(visit func(index uint64, e mftEntry)) error {
-		buf := make([]byte, mftIOChunk)
-		for off := int64(0); off < size; {
-			chunk := buf[:min(int64(len(buf)), size-off)]
-			if _, err := mft.ReadAt(chunk, off); err != nil && !(err == io.EOF && off+int64(len(chunk)) == size) {
-				return fmt.Errorf("读取 $MFT 偏移 %d: %w", off, err)
-			}
-			for i := int64(0); i+record <= int64(len(chunk)); i += record {
-				visit(uint64((off+i)/record), parseMFTEntry(chunk[i:i+record]))
-			}
-			off += int64(len(chunk))
+func walkMFTRecords(mft io.ReaderAt, size, record int64, visit func(index uint64, e mftEntry)) error {
+	buf := make([]byte, mftIOChunk)
+	for off := int64(0); off < size; {
+		chunk := buf[:min(int64(len(buf)), size-off)]
+		n, err := mft.ReadAt(chunk, off)
+		for i := int64(0); i+record <= int64(n); i += record {
+			visit(uint64((off+i)/record), parseMFTEntry(chunk[i:i+record]))
 		}
-		return nil
+		if n < len(chunk) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("读取 $MFT 偏移 %d: %w", off+int64(n), err)
+		}
+		off += int64(len(chunk))
 	}
+	return nil
+}
+
+func indexMFTNames(mft io.ReaderAt, size, record int64) (map[uint64]mftDirectory, map[uint64][]mftEntry, error) {
 	dirs := make(map[uint64]mftDirectory)
 	extensions := make(map[uint64][]mftEntry)
 	dirExtensions := make(map[uint64][]mftEntry)
 	// 第一遍收集目录名与扩展记录，父目录和扩展记录可能排在引用它们的记录之后。
-	err := walk(func(index uint64, e mftEntry) {
+	err := walkMFTRecords(mft, size, record, func(index uint64, e mftEntry) {
 		switch {
 		case e.status != "ok" && e.status != "truncated":
 		case e.base != 0:
@@ -564,7 +576,7 @@ func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTI
 		}
 	})
 	if err != nil {
-		return result, err
+		return dirs, extensions, err
 	}
 	for index, dir := range dirs {
 		if dir.name.name == "" {
@@ -581,12 +593,87 @@ func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTI
 			}
 		}
 	}
+	return dirs, extensions, nil
+}
+
+// MFTVolumeRecord is a named base record from an offline NTFS volume.
+type MFTVolumeRecord struct {
+	MFTRecordInfo
+	Path  string
+	Size  uint64
+	Index uint64
+}
+
+// WalkNTFSVolumeMFT visits named base records, including inactive entries.
+// The count includes readable metadata records; an error signals incomplete coverage.
+func WalkNTFSVolumeMFT(volume io.ReaderAt, volumeSize int64, visit func(MFTVolumeRecord)) (int, error) {
+	if volumeSize <= 0 {
+		return 0, errors.New("invalid NTFS volume size")
+	}
+	stream, err := openMFTStreamWithin(io.NewSectionReader(volume, 0, volumeSize), volumeSize)
+	if err != nil {
+		return 0, err
+	}
+	dirs, extensions, indexErr := indexMFTNames(stream, stream.size, stream.record)
+	valid, corrupt, firstCorrupt := 0, 0, uint64(0)
+	readTime := func(ticks uint64) time.Time {
+		t, _ := shared.FiletimeUint64ToTime(ticks)
+		return t
+	}
+	err = walkMFTRecords(stream, stream.size, stream.record, func(index uint64, e mftEntry) {
+		if e.status != "ok" && e.status != "empty" {
+			if corrupt == 0 {
+				firstCorrupt = index
+			}
+			corrupt++
+		}
+		if e.status != "ok" && e.status != "truncated" {
+			return
+		}
+		valid++
+		if index == 5 || e.base != 0 {
+			return
+		}
+		for _, ext := range extensions[index] {
+			if mftRefMatches(ext.base, e.sequence, e.flags) {
+				e.merge(ext)
+			}
+		}
+		name, ok := e.primaryName()
+		if !ok {
+			return
+		}
+		path, _ := mftPath(dirs, name)
+		visit(MFTVolumeRecord{
+			MFTRecordInfo: MFTRecordInfo{
+				Filename: name.name, SICreated: readTime(e.si[0]), SIModified: readTime(e.si[1]),
+				FNCreated: readTime(name.times[0]), FNModified: readTime(name.times[1]),
+				InUse: e.flags&1 != 0, IsDir: e.flags&2 != 0,
+			},
+			Path: path, Size: e.size, Index: index,
+		})
+	})
+	if err == nil {
+		err = indexErr
+	}
+	if corrupt != 0 {
+		err = errors.Join(err, fmt.Errorf("%d corrupt MFT records, first at index %d", corrupt, firstCorrupt))
+	}
+	return valid, err
+}
+
+func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTInventoryResult, error) {
+	var result MFTInventoryResult
+	dirs, extensions, err := indexMFTNames(mft, size, record)
+	if err != nil {
+		return result, err
+	}
 	w := csv.NewWriter(out)
 	if err := w.Write(mftInventoryHeader); err != nil {
 		return result, err
 	}
 	number := func(v uint64) string { return strconv.FormatUint(v, 10) }
-	err = walk(func(index uint64, e mftEntry) {
+	err = walkMFTRecords(mft, size, record, func(index uint64, e mftEntry) {
 		result.Slots++
 		row := make([]string, len(mftInventoryHeader))
 		row[0], row[2] = number(index), e.status

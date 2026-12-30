@@ -310,20 +310,22 @@ func Resummarize(r *model.ScanResult) {
 
 func summarize(r model.ScanResult) model.Summary {
 	s := model.Summary{
-		ProcessCount:      len(r.Processes),
-		ConnectionCount:   len(r.Connections),
-		PersistenceCount:  len(r.Persistence),
-		AccountCount:      len(r.Accounts),
-		EventLogCount:     len(r.EventLogs),
-		FileTimelineCount: len(r.FileTimeline),
-		WebLogCount:       len(r.WebLogs),
-		TimelineCount:     len(r.Timeline),
-		CmdHistoryCount:   len(r.CmdHistory),
-		IntegrityCount:    len(r.Integrity),
-		RuleHitCount:      len(r.RuleHits),
-		MemShellScanned:   len(r.MemShell),
-		ExecArtifactCount: len(r.ExecArtifacts),
-		NetReconCount:     len(r.NetRecon),
+		ProcessCount:       len(r.Processes),
+		ConnectionCount:    len(r.Connections),
+		PersistenceCount:   len(r.Persistence),
+		AccountCount:       len(r.Accounts),
+		EventLogCount:      len(r.EventLogs),
+		FileTimelineCount:  len(r.FileTimeline),
+		WebLogCount:        len(r.WebLogs),
+		TimelineCount:      len(r.Timeline),
+		CmdHistoryCount:    len(r.CmdHistory),
+		IntegrityCount:     len(r.Integrity),
+		RuleHitCount:       len(r.RuleHits),
+		MemoryAnomalyCount: len(r.MemoryAnomalies),
+		FindingCount:       len(r.Findings),
+		MemShellScanned:    len(r.MemShell),
+		ExecArtifactCount:  len(r.ExecArtifacts),
+		NetReconCount:      len(r.NetRecon),
 	}
 	if r.IntrusionPath != nil {
 		s.IntrusionPathCount = len(r.IntrusionPath.Chains)
@@ -400,6 +402,16 @@ func summarize(r model.ScanResult) model.Summary {
 	for _, rh := range r.RuleHits {
 		count(rh.RiskLevel)
 		sf(rh.RiskReasons)
+	}
+	for _, a := range r.MemoryAnomalies {
+		count(a.RiskLevel)
+		sf(a.RiskReasons)
+	}
+	for _, f := range r.Findings {
+		if f.Standalone {
+			count(f.RiskLevel)
+			sf(f.RiskReasons)
+		}
 	}
 	for _, a := range r.ExecArtifacts {
 		count(a.RiskLevel)

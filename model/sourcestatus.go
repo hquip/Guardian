@@ -40,16 +40,22 @@ const (
 //   - SourceHitLimit:     触发上限（已读取但触及文件数、行数、字节数或条数上限，结果可能不完整）
 //   - SourceUnsupported: 不支持（目标运行时或平台无法提供该来源）
 //   - SourceUnavailable: 不可用（已发现来源，但服务或接口无法访问）
+//   - SourceError: 证据源读取失败，未恢复到任何记录
+//   - SourcePartial: 证据源读取不完整，但恢复到了部分记录
+//   - SourceFormatUnsupported: 离线证据格式不支持或已加密
 type SourceState string
 
 const (
-	SourceRead         SourceState = "已读"
-	SourceNotFound     SourceState = "未发现"
-	SourceNoPermission SourceState = "无权限"
-	SourceMissingDep   SourceState = "依赖缺失"
-	SourceHitLimit     SourceState = "触发上限"
-	SourceUnsupported  SourceState = "不支持"
-	SourceUnavailable  SourceState = "不可用"
+	SourceRead              SourceState = "已读"
+	SourceNotFound          SourceState = "未发现"
+	SourceNoPermission      SourceState = "无权限"
+	SourceMissingDep        SourceState = "依赖缺失"
+	SourceHitLimit          SourceState = "触发上限"
+	SourceUnsupported       SourceState = "不支持"
+	SourceUnavailable       SourceState = "不可用"
+	SourceError             SourceState = "error"
+	SourcePartial           SourceState = "partial"
+	SourceFormatUnsupported SourceState = "unsupported"
 )
 
 // SourceStatus 单个采集源在本次扫描中的实际读取状态。
@@ -73,7 +79,7 @@ type SourceStatus struct {
 // Valid 报告状态值是否属于规范状态。
 func (s SourceStatus) Valid() bool {
 	switch s.Status {
-	case SourceRead, SourceNotFound, SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported, SourceUnavailable:
+	case SourceRead, SourceNotFound, SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported, SourceUnavailable, SourceError, SourcePartial, SourceFormatUnsupported:
 		return true
 	default:
 		return false
@@ -85,7 +91,7 @@ func (s SourceStatus) Valid() bool {
 // 「未发现」不算盲区：目标路径或中间件在这台机器上本来就不存在，与「读不动/没读完」性质不同。
 func (s SourceStatus) Incomplete() bool {
 	switch s.Status {
-	case SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported, SourceUnavailable:
+	case SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported, SourceUnavailable, SourceError, SourcePartial, SourceFormatUnsupported:
 		return true
 	default:
 		return false
@@ -267,7 +273,7 @@ func (r ScanResult) SourceHeadline() string {
 }
 
 func sourceHeadline(sources []SourceStatus) string {
-	var nPerm, nDep, nLimit, nUnsupported, nUnavailable int
+	var nPerm, nDep, nLimit, nUnsupported, nUnavailable, nError, nPartial int
 	dims := map[string]bool{}
 	for _, s := range sources {
 		if !s.Incomplete() {
@@ -283,13 +289,17 @@ func sourceHeadline(sources []SourceStatus) string {
 			nDep++
 		case SourceHitLimit:
 			nLimit++
-		case SourceUnsupported:
+		case SourceUnsupported, SourceFormatUnsupported:
 			nUnsupported++
 		case SourceUnavailable:
 			nUnavailable++
+		case SourceError:
+			nError++
+		case SourcePartial:
+			nPartial++
 		}
 	}
-	total := nPerm + nDep + nLimit + nUnsupported + nUnavailable
+	total := nPerm + nDep + nLimit + nUnsupported + nUnavailable + nError + nPartial
 	if total == 0 {
 		return ""
 	}
@@ -308,6 +318,12 @@ func sourceHeadline(sources []SourceStatus) string {
 	}
 	if nUnavailable > 0 {
 		parts = append(parts, fmt.Sprintf("%d 项不可用", nUnavailable))
+	}
+	if nError > 0 {
+		parts = append(parts, fmt.Sprintf("%d 项读取失败", nError))
+	}
+	if nPartial > 0 {
+		parts = append(parts, fmt.Sprintf("%d 项读取不完整", nPartial))
 	}
 	names := make([]string, 0, len(dims))
 	for d := range dims {

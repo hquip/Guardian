@@ -531,7 +531,7 @@ const reportHTML = `<!DOCTYPE html>
     <td class="mono">{{.Issue}}</td>
   </tr>{{end}}
   </tbody></table>
-  {{else}}<div class="empty">✓ 关键系统命令完整性正常</div>{{end}}
+  {{else if ne .Res.Runtime.Kind "离线证据"}}<div class="empty">✓ 关键系统命令完整性正常</div>{{end}}
 
   <h2>重点风险 · 规则命中（{{len .HighRules}}）</h2>
   {{if .HighRules}}
@@ -544,6 +544,26 @@ const reportHTML = `<!DOCTYPE html>
   </tr>{{end}}
   </tbody></table>
   {{else}}<div class="empty">✓ 规则引擎未命中</div>{{end}}
+
+  {{with .Res.MemoryAnomalies}}
+  <h2>离线内存异常（{{len .}}）</h2>
+  <table><thead><tr><th>风险</th><th>类型</th><th>路径</th><th>地址</th><th>原因</th></tr></thead><tbody>
+  {{range .}}<tr>
+    <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
+    <td>{{.Kind}}</td><td>{{.Path}}</td><td>{{printf "0x%x" .Address}}</td><td>{{join .RiskReasons}}</td>
+  </tr>{{end}}
+  </tbody></table>
+  {{end}}
+
+  {{with .Res.Findings}}
+  <h2>离线发现（{{len .}}）</h2>
+  <table><thead><tr><th>风险</th><th>维度</th><th>发现</th><th>来源</th><th>原因</th></tr></thead><tbody>
+  {{range .}}<tr>
+    <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
+    <td>{{.Category}}</td><td>{{.Title}}</td><td>{{.Source}}</td><td>{{join .RiskReasons}}</td>
+  </tr>{{end}}
+  </tbody></table>
+  {{end}}
 
   {{if .Res.Coverage}}
   <h2>本次采集范围（{{len .Res.Coverage}} 个维度）</h2>
