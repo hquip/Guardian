@@ -313,7 +313,8 @@ func TestGitLabAuditPasswordReset(t *testing.T) {
 	expectFindings(t, d.items, map[string]model.RiskLevel{"GitLab 可疑密码重置": model.RiskHigh})
 }
 
-func TestDevOpsWorldReadableSecrets(t *testing.T) {
+func permissionTestRoot(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("requires Unix permissions")
 	}
@@ -325,6 +326,11 @@ func TestDevOpsWorldReadableSecrets(t *testing.T) {
 	if err := os.Chmod(root, 0711); err != nil {
 		t.Fatal(err)
 	}
+	return root
+}
+
+func TestDevOpsWorldReadableSecrets(t *testing.T) {
+	root := permissionTestRoot(t)
 	d := devopsCheck{platform: "GitLab"}
 	path := putFile(t, root, "config.toml", "[[runners]]\nexecutor = 'shell'\ntoken = 'placeholder'\n", 0644)
 	d.gitlabRunner(path)
@@ -340,6 +346,22 @@ func TestDevOpsWorldReadableSecrets(t *testing.T) {
 	}
 	d.jenkins([]string{root}, nil)
 	expectFindings(t, d.items, nil)
+}
+
+func TestDevOpsWorldReadableFollowsSymlinkTarget(t *testing.T) {
+	root := permissionTestRoot(t)
+	target := putFile(t, root, "public.toml", "[[runners]]\nexecutor = 'shell'\ntoken = 'placeholder'\n", 0644)
+	private := filepath.Join(root, "private")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(private, "config.toml")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	d := devopsCheck{platform: "GitLab"}
+	d.gitlabRunner(alias)
+	expectFindings(t, d.items, map[string]model.RiskLevel{"GitLab Runner Token 文件可被其他用户读取": model.RiskMedium})
 }
 
 func TestDevOpsWorldReadRequiresTraversableAncestors(t *testing.T) {

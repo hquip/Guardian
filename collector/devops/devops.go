@@ -286,21 +286,12 @@ func (d *devopsCheck) worldReadable(path string, mode os.FileMode) bool {
 	if !ok {
 		return false
 	}
-	path, err := filepath.Abs(path)
+	resolved, err := filepath.Abs(resolved)
 	if err != nil {
 		d.fileError(path, err)
 		return false
 	}
-	resolved, err = filepath.Abs(resolved)
-	if err != nil {
-		d.fileError(path, err)
-		return false
-	}
-	return d.worldTraversable(path) && (path == resolved || d.worldTraversable(resolved))
-}
-
-func (d *devopsCheck) worldTraversable(path string) bool {
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
 		st, err := os.Stat(dir)
 		if err != nil {
 			d.fileError(dir, err)
