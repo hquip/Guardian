@@ -256,12 +256,8 @@ func (s RuntimeSources) collectReleaseAgents(inv *RuntimeAttribution) (out []mod
 }
 
 func stockSystemdReleaseAgent(dir, path string, localPath func(string) string, verify shared.PkgFileVerifier, src model.SourceScope) bool {
-	if dir != "systemd" || path != "/usr/lib/systemd/systemd-cgroups-agent" {
-		return false
-	}
-	target := localPath(path)
-	real, err := filepath.EvalSymlinks(target)
-	if err != nil || real != target {
+	target := resolveStockSystemdReleaseAgent(dir, path, localPath)
+	if target == "" {
 		return false
 	}
 	info, err := os.Lstat(target)
@@ -272,6 +268,23 @@ func stockSystemdReleaseAgent(dir, path string, localPath func(string) string, v
 	return ok && verifiedReleaseAgent(info.Mode(), st.Uid, st.Gid, func() shared.PkgFileStatus {
 		return verify(target, src)
 	})
+}
+
+func resolveStockSystemdReleaseAgent(dir, path string, localPath func(string) string) string {
+	const usrAgent = "/usr/lib/systemd/systemd-cgroups-agent"
+	const libAgent = "/lib/systemd/systemd-cgroups-agent"
+	if dir != "systemd" || (path != usrAgent && path != libAgent) {
+		return ""
+	}
+	target := localPath(path)
+	real, err := filepath.EvalSymlinks(target)
+	if err != nil || (real != localPath(usrAgent) && real != localPath(libAgent)) {
+		return ""
+	}
+	if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return real
 }
 
 func verifiedReleaseAgent(mode os.FileMode, uid, gid uint32, verify func() shared.PkgFileStatus) bool {

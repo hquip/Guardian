@@ -20,6 +20,44 @@ import (
 	"guardian/model"
 )
 
+func TestResolveStockSystemdReleaseAgent(t *testing.T) {
+	const usrAgent = "/usr/lib/systemd/systemd-cgroups-agent"
+	const libAgent = "/lib/systemd/systemd-cgroups-agent"
+	s, _ := runtimeTestScope(t)
+	if got := resolveStockSystemdReleaseAgent("systemd", libAgent, s.Path); got != "" {
+		t.Fatalf("missing agent resolved to %q", got)
+	}
+	for _, path := range []string{usrAgent, libAgent} {
+		runtimeTestFile(t, s.root, path, "fixture", 0755)
+		if got := resolveStockSystemdReleaseAgent("systemd", path, s.Path); got != s.Path(path) {
+			t.Errorf("standalone path %s resolved to %q", path, got)
+		}
+	}
+	if got := resolveStockSystemdReleaseAgent("cpu", libAgent, s.Path); got != "" {
+		t.Errorf("non-systemd hierarchy resolved to %q", got)
+	}
+	if got := resolveStockSystemdReleaseAgent("systemd", "/opt/systemd-cgroups-agent", s.Path); got != "" {
+		t.Errorf("non-stock path resolved to %q", got)
+	}
+	alias, _ := runtimeTestScope(t)
+	runtimeTestFile(t, alias.root, usrAgent, "fixture", 0755)
+	if err := os.Symlink("usr/lib", alias.Path("/lib")); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveStockSystemdReleaseAgent("systemd", libAgent, alias.Path); got != alias.Path(usrAgent) {
+		t.Errorf("merged /usr path resolved to %q", got)
+	}
+	if err := os.Remove(s.Path(libAgent)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(s.Path(usrAgent), s.Path(libAgent)); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveStockSystemdReleaseAgent("systemd", libAgent, s.Path); got != "" {
+		t.Errorf("agent replaced by symlink resolved to %q", got)
+	}
+}
+
 func TestVerifiedReleaseAgent(t *testing.T) {
 	for _, tt := range []struct {
 		name string
