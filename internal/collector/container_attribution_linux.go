@@ -204,7 +204,7 @@ func (a *runtimeAttribution) addDocker(c dockerArtifact) {
 	}
 }
 
-func localDockerEndpoint(endpoint string) bool {
+func localUnixEndpoint(endpoint string) bool {
 	absolute, ok := strings.CutPrefix(endpoint, "unix://")
 	return ok && filepath.IsAbs(absolute) && !strings.ContainsAny(absolute, "\r\n\x00?#")
 }
@@ -220,7 +220,7 @@ func (s runtimeSources) localDockerHost(ctx context.Context) string {
 			return 1, false, nil
 		})
 	}
-	if localDockerEndpoint(host) {
+	if localUnixEndpoint(host) {
 		if !explicit && (host == "unix:///var/run/docker.sock" || host == "unix:///run/docker.sock") {
 			systemSocket, err := os.Stat(s.path(strings.TrimPrefix(host, "unix://")))
 			if errors.Is(err, os.ErrNotExist) || err == nil && systemSocket.Mode()&os.ModeSocket == 0 {

@@ -198,9 +198,7 @@ func collectCloudContainerEnv(inv *runtimeAttribution, maxHits int) []Persistenc
 				endpoints = []string{endpoint}
 			}
 		} else {
-			endpoints = cloudCRIEndpoints(
-				"/run/containerd/containerd.sock", "/run/crio/crio.sock",
-				"/var/run/containerd/containerd.sock", "/var/run/crio/crio.sock")
+			endpoints = (runtimeSources{src: scope}).configuredCloudCRIEndpoints()
 		}
 		if len(endpoints) == 0 {
 			scope.NotFound(runtime, "未确认本机运行时 Unix socket")
@@ -217,14 +215,43 @@ func collectCloudContainerEnv(inv *runtimeAttribution, maxHits int) []Persistenc
 	return out
 }
 
-func cloudCRIEndpoints(paths ...string) []string {
+func (s runtimeSources) configuredCloudCRIEndpoints() []string {
+	var paths []string
+	add := func(endpoint string) {
+		if localUnixEndpoint(endpoint) {
+			paths = append(paths, strings.TrimPrefix(endpoint, "unix://"))
+		}
+	}
+	add(os.Getenv("CONTAINER_RUNTIME_ENDPOINT"))
+	s.file("/etc/crictl.yaml", 64<<10, func(data []byte) (int, error) {
+		for _, line := range strings.Split(string(data), "\n") {
+			key, value, ok := kubeYAMLPair(strings.TrimSpace(kubeYAMLComment(line)), false)
+			if ok && strings.Trim(key, `"'`) == "runtime-endpoint" {
+				add(strings.Trim(value, `"'`))
+				return 1, nil
+			}
+		}
+		return 0, nil
+	})
+	paths = append(paths, "/run/containerd/containerd.sock", "/run/crio/crio.sock",
+		"/var/run/containerd/containerd.sock", "/var/run/crio/crio.sock")
+	return s.cloudCRIEndpoints(paths...)
+}
+
+func (s runtimeSources) cloudCRIEndpoints(paths ...string) []string {
 	var endpoints []string
 	var sockets []os.FileInfo
 	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil || info.Mode()&os.ModeSocket == 0 {
+		info, err := os.Stat(s.path(path))
+		if err != nil {
+			s.fileError(path, err)
 			continue
 		}
+		if info.Mode()&os.ModeSocket == 0 {
+			s.src.NotFound(path, "路径不是 Unix socket")
+			continue
+		}
+		s.src.Read(path, 1, "本机 CRI Unix socket")
 		duplicate := false
 		for _, socket := range sockets {
 			if os.SameFile(info, socket) {

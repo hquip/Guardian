@@ -4,8 +4,10 @@ package collector
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -105,6 +107,35 @@ esac
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing statuses: %v", want)
+	}
+}
+
+func TestConfiguredCloudCRIEndpoints(t *testing.T) {
+	s, _ := runtimeTestScope(t)
+	for _, socket := range []string{"/env.sock", "/cfg.sock"} {
+		l, err := net.Listen("unix", s.path(socket))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+	}
+	if err := os.Symlink(s.path("/cfg.sock"), s.path("/alias.sock")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONTAINER_RUNTIME_ENDPOINT", "unix:///env.sock")
+	runtimeTestFile(t, s.root, "/etc/crictl.yaml", "runtime-endpoint: 'unix:///cfg.sock' # local runtime\n", 0o600)
+	if got := s.configuredCloudCRIEndpoints(); !slices.Equal(got, []string{"unix:///env.sock", "unix:///cfg.sock"}) {
+		t.Fatalf("configured endpoints = %v", got)
+	}
+	t.Setenv("CONTAINER_RUNTIME_ENDPOINT", "unix:///alias.sock")
+	if got := s.configuredCloudCRIEndpoints(); !slices.Equal(got, []string{"unix:///alias.sock"}) {
+		t.Fatalf("socket aliases not deduplicated: %v", got)
+	}
+	t.Setenv("CONTAINER_RUNTIME_ENDPOINT", "tcp://127.0.0.1:1234")
+	runtimeTestFile(t, s.root, "/etc/crictl.yaml", "runtime-endpoint: unix:///regular-file\n", 0o600)
+	runtimeTestFile(t, s.root, "/regular-file", "", 0o600)
+	if got := s.configuredCloudCRIEndpoints(); len(got) != 0 {
+		t.Fatalf("non-socket or remote endpoints discovered: %v", got)
 	}
 }
 

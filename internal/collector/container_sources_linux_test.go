@@ -201,7 +201,7 @@ esac
 func TestDockerLocalEndpointSelection(t *testing.T) {
 	s, _ := runtimeTestScope(t)
 	for _, endpoint := range []string{"ssh://remote", "tcp://127.0.0.1:2376", "unix://remote/socket", ""} {
-		if localDockerEndpoint(endpoint) {
+		if localUnixEndpoint(endpoint) {
 			t.Errorf("unsafe endpoint accepted: %q", endpoint)
 		}
 	}
