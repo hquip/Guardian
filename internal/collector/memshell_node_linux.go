@@ -122,8 +122,9 @@ func nodeConfiguredPort(flags []string, port uint32) uint32 {
 		}
 		key, val, inline := strings.Cut(arg, "=")
 		switch key {
-		case "-r", "--require":
-			if !inline && i+1 < len(flags) {
+		case "-r", "--require", "--import", "--loader", "--experimental-loader",
+			"-C", "--conditions", "--env-file", "--env-file-if-exists", "--experimental-config-file":
+			if !inline && i+1 < len(flags) && flags[i+1] != "--" {
 				i++
 			}
 		case "--inspect", "--inspect-brk", "--inspect-wait", "--inspect-port":
