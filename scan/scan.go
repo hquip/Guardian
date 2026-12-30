@@ -17,6 +17,7 @@ import (
 	"guardian/collector/mail"
 	"guardian/collector/memshell"
 	"guardian/collector/middleware"
+	"guardian/collector/oa"
 	"guardian/collector/perimeter"
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
@@ -216,6 +217,9 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, mail.Part, slowPartMult, mail.CollectMailCompromise)...)
 		persist = append(persist, runPart(tr, dim, supplychain.Part, slowPartMult, supplychain.CollectSupplyChain)...)
 		persist = append(persist, runPart(tr, dim, devops.Part, slowPartMult, devops.CollectDevOpsCompromise)...)
+		persist = append(persist, runPart(tr, dim, oa.Part, slowPartMult, func() []model.PersistenceItem {
+			return oa.CollectOACompromiseWithin(opt.TimelineDays)
+		})...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, host.CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, persistence.CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,

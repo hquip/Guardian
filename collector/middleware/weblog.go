@@ -316,6 +316,10 @@ type webLogAgg struct {
 	suspKinds       map[string]bool
 	sensitive       bool
 	metadata        string
+	oaRoute         oaRoute
+	oaScore         int
+	oaTime          string
+	oaSource        string
 }
 
 type webLogClients struct {
@@ -649,7 +653,8 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				recordAnonymous(a, fp, path, risk)
 				continue
 			}
-			a := clients.get(ip, fp, scanner || hit != "" || sensitive || metadata != "", bad4xx)
+			oaMatch, oaScore := matchOAAccess(path, status, "")
+			a := clients.get(ip, fp, scanner || hit != "" || sensitive || metadata != "" || oaScore > 0, bad4xx)
 			if a == nil {
 				continue
 			}
@@ -702,7 +707,11 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					}
 				}
 			}
-			if a.evictable != nil && (a.bad4xx >= 20 || a.distinct >= webLogMaxPaths || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "") {
+			if oaScore > a.oaScore {
+				a.oaRoute, a.oaScore = oaMatch, oaScore
+				a.oaTime, a.oaSource = a.lastTime, fp
+			}
+			if a.evictable != nil && (a.bad4xx >= 20 || a.distinct >= webLogMaxPaths || a.scanner || a.suspKinds != nil || a.sensitive || a.metadata != "" || a.oaScore > 0) {
 				clients.evictable.Remove(a.evictable)
 				a.evictable = nil
 			}
@@ -773,6 +782,13 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			addWebDiskRisk(&r, uri)
 		}
 		a.addRequestRisk(&r)
+		if a.oaScore > 0 {
+			r.Add(a.oaScore, "请求涉及 "+a.oaRoute.product+" 敏感端点（不代表入侵成功）: "+a.oaRoute.path)
+			if samples[ip].uri == "" && a.metadata == "" && (a.suspPath == "" || a.oaScore >= shared.RiskHighMin) {
+				a.suspPath, a.sampleTime, a.sampleSource = a.oaRoute.path, a.oaTime, a.oaSource
+				a.iisRequestTimes = nil
+			}
+		}
 		switch {
 		case a.bad4xx >= 50:
 			r.Add(40, "大量 4xx 响应("+shared.Itoa(a.bad4xx)+")，疑似目录爆破/探测")
