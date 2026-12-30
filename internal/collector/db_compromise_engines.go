@@ -217,11 +217,15 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 		}
 		unknownPreload := false
 		pkglibdir := pgConfiguredLibDir(configDir)
+		dynamicPath, configured := cfg["dynamic_library_path"]
+		if !configured {
+			dynamicPath = "$libdir"
+		}
 		for _, name := range pgPreloadNames(cfg["shared_preload_libraries"]) {
 			if name != "" && !containsDBValue(strings.Fields("auto_explain pg_stat_statements pg_cron pg_hint_plan pg_prewarm pgaudit timescaledb citus"), name) {
 				unknownPreload = true
 			}
-			d.pgLibrary(sourceFor("shared_preload_libraries"), name, pkglibdir, "预加载库")
+			d.pgPreloadLibrary(sourceFor("shared_preload_libraries"), name, pkglibdir, dynamicPath, dir)
 		}
 		if unknownPreload {
 			d.finding(sourceFor("shared_preload_libraries"), "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
@@ -412,11 +416,27 @@ func (d *dbCheck) pgRuntime() {
 		if raw, valid := dbHexText(strings.TrimSpace(value)); valid {
 			names := pgPreloadNames(raw)
 			d.src.Read(preloads, len(names), "")
+			var dynamicPath, dataDir string
+			dynamicChecked, dataDirChecked := false, false
 			for _, name := range names {
-				if !filepath.IsAbs(name) {
-					loadLibdir(maintenance)
+				loadLibdir(maintenance)
+				if !pgLibraryExplicit(name) && !dynamicChecked {
+					dynamicChecked = true
+					const source = "psql: dynamic_library_path"
+					if value, ok := d.psql(source, maintenance, "SHOW dynamic_library_path"); ok {
+						dynamicPath = strings.TrimRight(value, "\r\n")
+						d.src.Read(source, 1, "")
+					}
 				}
-				d.pgLibrary(preloads, name, pkglibdir, "预加载库")
+				if pgLibraryExplicit(name) && !filepath.IsAbs(name) && !strings.HasPrefix(name, "$libdir/") && !dataDirChecked {
+					dataDirChecked = true
+					const source = "psql: data_directory"
+					if value, ok := d.psql(source, maintenance, "SHOW data_directory"); ok {
+						dataDir = strings.TrimRight(value, "\r\n")
+						d.src.Read(source, 1, "")
+					}
+				}
+				d.pgPreloadLibrary(preloads, name, pkglibdir, dynamicPath, dataDir)
 			}
 		} else {
 			d.src.NoPermission(preloads, "客户端未返回可读取的 shared_preload_libraries")
@@ -608,17 +628,96 @@ func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
 		d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(library), "无法安全解析库文件路径或未取得 PKGLIBDIR")
 		return
 	}
+	d.pgInspectLibrary(source, path, name, "")
+}
+
+func pgLibraryExplicit(name string) bool {
+	return filepath.IsAbs(name) || strings.ContainsRune(name, '/') || (runtime.GOOS == "windows" && strings.ContainsRune(name, '\\'))
+}
+
+func (d *dbCheck) pgPreloadLibrary(source, library, pkglibdir, dynamicPath, dataDir string) {
+	var candidates []string
+	incomplete := false
+	if pgLibraryExplicit(library) {
+		switch {
+		case strings.HasPrefix(library, "$libdir/"):
+			if pkglibdir != "" {
+				candidates = append(candidates, filepath.Join(pkglibdir, strings.TrimPrefix(library, "$libdir/")))
+			}
+		case filepath.IsAbs(library):
+			candidates = append(candidates, library)
+		case filepath.IsAbs(dataDir):
+			candidates = append(candidates, filepath.Join(dataDir, library))
+		}
+	} else {
+		for _, dir := range filepath.SplitList(dynamicPath) {
+			if dir == "$libdir" || strings.HasPrefix(dir, "$libdir/") {
+				if pkglibdir == "" {
+					incomplete = true
+					break
+				}
+				dir = filepath.Join(pkglibdir, strings.TrimPrefix(strings.TrimPrefix(dir, "$libdir"), "/"))
+			}
+			if !filepath.IsAbs(dir) {
+				incomplete = true
+				break
+			}
+			candidates = append(candidates, filepath.Join(dir, library))
+		}
+	}
+	suffix := ".so"
+	if runtime.GOOS == "windows" {
+		suffix = ".dll"
+	}
+	if incomplete {
+		d.src.NoPermission("PostgreSQL 动态库搜索路径: "+dbDisplay(library), "部分路径无法安全解析")
+	}
+	for _, path := range candidates {
+		candidates = append(candidates, path+suffix)
+	}
+	for _, path := range candidates {
+		if dbNonlocalPath(path) {
+			d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(path), "不读取网络或设备路径")
+			d.finding(source, "预加载库完整性异常", dbDisplay(path)+"：不读取网络或设备路径", 65)
+			return
+		}
+		fi, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			recordIntegrityError(d.src, path, err)
+			return
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		outside := ""
+		resolved, err := filepath.EvalSymlinks(path)
+		if pkglibdir != "" && (!pgLibraryWithin(pkglibdir, path) || (err == nil && !pgLibraryWithin(pgResolvedDir(pkglibdir), resolved))) {
+			outside = "库路径位于 PKGLIBDIR 外"
+		}
+		d.pgInspectLibrary(source, path, "预加载库", outside)
+		return
+	}
+	d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(library), "未能从动态库搜索路径解析预加载库")
+}
+
+func (d *dbCheck) pgInspectLibrary(source, path, name, outside string) {
 	evidence := d.inspectLibrary(path, false)
 	score := 25
-	if evidence.suspicious || dbSuspiciousLibraryPath(path) {
+	if evidence.suspicious || dbSuspiciousLibraryPath(path) || outside != "" {
 		score = 65
-		if evidence.status.suspicious() && name == "预加载库" {
+		if (evidence.status.suspicious() || outside != "") && name == "预加载库" {
 			name = "预加载库完整性异常"
 		}
 	} else if evidence.detail == "" || evidence.status == pkgVerified {
 		return
 	}
 	reason := dbDisplay(path)
+	if outside != "" {
+		reason += "；" + outside
+	}
 	if evidence.detail != "" {
 		reason += "；" + evidence.detail
 	}
