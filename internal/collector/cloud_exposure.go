@@ -287,6 +287,18 @@ func cloudLivePolicy(data []byte) ([]cloudBucketStatement, error) {
 
 func (b cloudBucketExposure) evaluate() []EventLogItem {
 	effective := b.account.effective(b.bucket)
+	publicPolicy, effectivePolicy := false, false
+	for _, stmt := range b.policy {
+		if !strings.EqualFold(stmt.Effect, "Allow") || cloudAuditRestrictedPrincipal(stmt.Condition) ||
+			!cloudAuditPublic(stmt.Principal, "storage", true, 0) {
+			continue
+		}
+		publicPolicy = true
+		effectivePolicy = effectivePolicy || !cloudBucketDenyCovers(stmt, b.policy)
+	}
+	if effective.RestrictPublicBuckets && publicPolicy && b.awsPartition != "" {
+		return nil
+	}
 	var findings []EventLogItem
 	add := func(reason string, rulesKnown bool) {
 		score := 90
@@ -312,14 +324,8 @@ func (b cloudBucketExposure) evaluate() []EventLogItem {
 			add(fmt.Sprintf("样本对象 %q 的 ACL 授权给公开主体", object), effective.Known && b.ownershipKnown)
 		}
 	}
-	if !effective.RestrictPublicBuckets {
-		for _, stmt := range b.policy {
-			if strings.EqualFold(stmt.Effect, "Allow") && !cloudAuditRestrictedPrincipal(stmt.Condition) &&
-				cloudAuditPublic(stmt.Principal, "storage", true, 0) && !cloudBucketDenyCovers(stmt, b.policy) {
-				add("存储桶策略向公开主体授权，未找到覆盖该授权的外部拒绝规则", effective.Known)
-				break
-			}
-		}
+	if !effective.RestrictPublicBuckets && effectivePolicy {
+		add("存储桶策略向公开主体授权，未找到覆盖该授权的外部拒绝规则", effective.Known)
 	}
 	return findings
 }

@@ -147,3 +147,20 @@ func TestCloudObjectExposurePolicyDeny(t *testing.T) {
 		t.Fatalf("expected only the object not covered by the deny, got %+v", got)
 	}
 }
+
+func TestCloudS3RestrictedBucketACL(t *testing.T) {
+	policy, err := cloudLivePolicy([]byte(`{"Statement":[` + cloudFixtureAllow + `]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := cloudBucketExposure{name: "fixture-bucket", awsPartition: "aws", policy: policy, publicACL: true,
+		account: cloudPAB{Known: true, RestrictPublicBuckets: true}, bucket: cloudPAB{Known: true},
+		ownershipKnown: true, publicObjects: []string{"public.txt"}}
+	if got := bucket.evaluate(); len(got) != 0 {
+		t.Fatalf("expected public policy to activate the S3 bucket-wide restriction, got %+v", got)
+	}
+	bucket.policy = nil
+	if got := bucket.evaluate(); len(got) != 2 {
+		t.Fatalf("without a public policy, RestrictPublicBuckets alone must not suppress ACL findings: %+v", got)
+	}
+}
