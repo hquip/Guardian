@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"guardian/collector/database"
 	"guardian/collector/forensics"
 	"guardian/collector/shared"
 	"guardian/model"
@@ -59,7 +60,22 @@ const (
 
 // CollectWebshell 扫描 Web 目录中命中危险特征或近期修改的脚本文件，作为高危持久化项上报（可隔离）。
 func CollectWebshell() []model.PersistenceItem {
-	return collectWebshell(WebRoots, webshellMaxFiles, shared.SourceFor(model.DimPersistence, "Webshell 扫描"))
+	scope := shared.SourceFor(model.DimPersistence, "Webshell 扫描")
+	d := discoverMiddleware(defaultDomesticMiddlewareConfigs(), scope)
+	var roots []string
+	for _, root := range d.roots {
+		path, err := filepath.EvalSymlinks(root.directory)
+		if err != nil {
+			if !scope.RecordFileErr(root.directory, err, "无法解析中间件应用路径") {
+				scope.Unavailable(root.directory, "无法解析中间件应用路径")
+			}
+		} else if database.NonlocalPath(path) {
+			scope.NoPermission(root.directory, "不扫描网络或设备路径")
+		} else {
+			roots = append(roots, path)
+		}
+	}
+	return collectWebshell(shared.DedupPaths(WebRoots, roots), webshellMaxFiles, scope)
 }
 
 func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []model.PersistenceItem {
@@ -76,6 +92,16 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 			}
 			if !src.RecordFileErr(root, err, "") {
 				src.NoPermission(root, "无法读取目录: "+err.Error())
+			}
+			continue
+		}
+		if fi.Mode().IsRegular() && strings.EqualFold(filepath.Ext(root), ".war") {
+			allRootsMissing = false
+			if !seen[root] {
+				seen[root] = true
+				if item, ok := scanWebshellArchive(root, fi.ModTime(), cutoff, src); ok {
+					out = append(out, item)
+				}
 			}
 			continue
 		}

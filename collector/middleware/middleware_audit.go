@@ -83,11 +83,15 @@ func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
 	r.seen[key] = true
 	info, err := os.Stat(path)
 	if err != nil {
-		r.scope.RecordFileErr(web.path, err, "无法读取 Tomcat WAR")
+		r.recordMiddlewareFileErr(web.path, err, "无法读取中间件 WAR")
 		return
 	}
 	if !info.Mode().IsRegular() {
 		r.scope.HitLimit(web.path, 0, "WAR 不是常规文件")
+		return
+	}
+	if (c.kind == "tongweb" || c.kind == "bes") && info.Size() > webshellMaxArchive {
+		r.scope.HitLimit(web.path, 0, "WAR 超过归档读取上限")
 		return
 	}
 	war, err := zip.OpenReader(path)
@@ -95,7 +99,7 @@ func (r *middlewareReader) readTomcatWAR(c middlewareConfig, path string) {
 		if err == zip.ErrFormat {
 			r.scope.HitLimit(web.path, 0, "WAR 格式无效")
 		} else {
-			r.scope.RecordFileErr(web.path, err, "无法打开 Tomcat WAR")
+			r.recordMiddlewareFileErr(web.path, err, "无法打开中间件 WAR")
 		}
 		return
 	}
@@ -337,7 +341,7 @@ func auditMiddlewareWithPHPPaths(d middlewareDiscovery, src model.SourceScope, v
 		}
 		seen[key] = true
 		item := model.PersistenceItem{Category: PartAudit, Name: x.kind + " " + x.name, Command: value, Location: x.path}
-		if x.kind == "tomcat" && strings.HasSuffix(x.name, "管理账号") {
+		if (x.kind == "tomcat" || x.kind == "tongweb" || x.kind == "bes") && strings.HasSuffix(x.name, "管理账号") {
 			item.Command, item.User = "", value
 		}
 		var risk shared.RiskAccumulator
@@ -396,6 +400,8 @@ func auditMiddlewareWithPHPPaths(d middlewareDiscovery, src model.SourceScope, v
 					score, reason = 55, "全局 web.xml 注册非标准 Web 组件，需核实来源"
 				}
 			}
+		case "tongweb", "bes":
+			score, reason = scoreDomesticMiddleware(x)
 		}
 		add(x, x.value, value, score, reason)
 	}

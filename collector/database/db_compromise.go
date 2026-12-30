@@ -51,6 +51,7 @@ func CollectDatabaseCompromise() []model.PersistenceItem {
 	for _, check := range []func(model.SourceScope) []model.PersistenceItem{
 		collectMySQLCompromise, collectRedisCompromise, collectMSSQLCompromise,
 		collectPostgresCompromise, collectMongoCompromise, collectOracleCompromise,
+		collectDamengCompromise, collectKingbaseCompromise,
 	} {
 		items = append(items, check(src)...)
 	}
@@ -435,7 +436,11 @@ func (d *dbCheck) cliInput(source string, names, args, dropEnv []string, input, 
 		strings.Contains(failure, "can't connect to mysql server on '127.0.0.1"),
 		strings.Contains(failure, "is the server running locally"),
 		strings.Contains(failure, "server was not found or was not accessible"):
-		d.src.NotFound(source, "本地数据库服务未响应")
+		if names[0] == "ksql" || names[0] == "disql" {
+			d.src.Unavailable(source, "本地数据库默认实例未响应，未能读取运行时元数据")
+		} else {
+			d.src.NotFound(source, "本地数据库服务未响应")
+		}
 	case err != nil || strings.HasPrefix(failure, "error") || names[0] != "sqlplus" && dbClientError(firstLine):
 		d.src.NoPermission(source, "客户端未能读取元数据（认证、权限或查询失败）")
 	default:

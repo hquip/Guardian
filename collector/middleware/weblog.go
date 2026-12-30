@@ -240,7 +240,7 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host}, true
 }
 
-// parseWebLine 依次尝试 IIS W3C(需表头) / CLF·Combined / JSON 三种格式。
+// parseWebLine 支持 IIS W3C(需表头)、CLF·Combined、TongWeb 默认格式和 JSON。
 func parseWebLine(line string, w3cIdx map[string]int) (webHit, bool) {
 	if w3cIdx != nil {
 		if h, ok := parseW3C(line, w3cIdx); ok {
@@ -249,6 +249,11 @@ func parseWebLine(line string, w3cIdx map[string]int) (webHit, bool) {
 	}
 	if h, ok := parseCLF(line); ok {
 		return h, true
+	}
+	if len(line) >= 18 && line[0] >= '0' && line[0] <= '9' && line[17] == ' ' {
+		if h, ok := parseTongWebAccess(line); ok {
+			return h, true
+		}
 	}
 	return parseJSONLine(line)
 }
