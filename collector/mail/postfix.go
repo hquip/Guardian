@@ -246,12 +246,18 @@ func (c *mailCheck) postfixLogs(paths []string, w logWindow) {
 	var rows []logRow
 	seen := make(map[string]bool)
 	for _, base := range paths {
-		sources := append([]string{base}, c.children(filepath.Dir(base), filepath.Base(base)+".[0-9]*", false)...)
+		dir, name := filepath.Dir(base), filepath.Base(base)
+		sources := append([]string{base}, c.children(dir, name+".[0-9]*", false)...)
+		sources = append(sources, c.children(dir, name+"-[0-9]*", false)...)
 		for _, path := range sources {
 			if seen[path] {
 				continue
 			}
 			seen[path] = true
+			if ext := strings.ToLower(filepath.Ext(path)); ext == ".bz2" || ext == ".xz" {
+				c.src.Unavailable(path, "不支持此日志压缩格式")
+				continue
+			}
 			c.logRows(path, w, w.now.Location(), func(row logRow) {
 				if len(rows) >= walkLimit {
 					return

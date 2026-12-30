@@ -265,3 +265,26 @@ func TestPostfixDeliveryCorrelation(t *testing.T) {
 		t.Fatalf("delivery correlation: %+v", got)
 	}
 }
+
+func TestPostfixDateRotatedLogs(t *testing.T) {
+	for _, base := range []string{"mail.log", "maillog"} {
+		t.Run(base, func(t *testing.T) {
+			root := t.TempDir()
+			line := "Jan  2 11:21:00 mx postfix/smtpd[4942]: warning: host[192.0.2.5]: SASL PLAIN authentication failed: authentication failure\n"
+			rotated := putMailFile(t, root, base+"-20250102", strings.Repeat(line, authThreshold))
+			unsupported := putMailFile(t, root, base+"-20250101.xz", strings.Repeat(line, authThreshold))
+			tr := model.NewSourceTracker()
+			c := mailCheck{product: "Postfix", src: tr.Scope(model.DimLogAudit, PartLog)}
+			c.postfixLogs([]string{filepath.Join(root, base)}, logWindow{now: mailTestNow})
+			if len(c.events) != 1 || c.events[0].Channel != rotated || c.events[0].Category != "Postfix 认证失败突增" {
+				t.Fatalf("rotated log findings: %+v", c.events)
+			}
+			for _, source := range tr.List() {
+				if source.Source == unsupported && source.Status == model.SourceUnavailable {
+					return
+				}
+			}
+			t.Fatalf("unsupported rotation silently skipped: %+v", tr.List())
+		})
+	}
+}
