@@ -9,6 +9,7 @@ import (
 	"guardian/buildinfo"
 	"guardian/collector/ad"
 	"guardian/collector/cloud"
+	"guardian/collector/dataai"
 	"guardian/collector/database"
 	"guardian/collector/devops"
 	"guardian/collector/email"
@@ -220,6 +221,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, oa.Part, slowPartMult, func() []model.PersistenceItem {
 			return oa.CollectOACompromiseWithin(opt.TimelineDays)
 		})...)
+		persist = append(persist, runPart(tr, dim, dataai.Part, slowPartMult, dataai.CollectDataAICompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, host.CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, persistence.CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
