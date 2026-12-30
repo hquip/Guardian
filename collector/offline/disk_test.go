@@ -200,6 +200,37 @@ func TestAnalyzeDiskImageGPTCleanExt4(t *testing.T) {
 	}
 }
 
+func TestLinuxArtifactsRotatedAuthLogs(t *testing.T) {
+	now := time.Now()
+	a := linuxArtifacts{
+		readFile: func(name string) ([]byte, int64, error) {
+			switch name {
+			case "/var/log/auth.log.1":
+				return []byte(now.Format(time.RFC3339) + " host sshd[1]: Accepted password for auth-rotated from 192.0.2.5 port 42 ssh2\n"), 0, nil
+			case "/var/log/secure.1":
+				return []byte(now.Format(time.RFC3339) + " host sshd[1]: Accepted password for secure-rotated from 192.0.2.6 port 42 ssh2\n"), 0, nil
+			default:
+				return nil, 0, os.ErrNotExist
+			}
+		},
+		listChildren: func(string, bool) ([]string, error) { return nil, os.ErrNotExist },
+	}
+	var result DiskAnalysisResult
+	a.analyze(now.Add(-time.Hour), &result)
+	for _, filename := range []string{"/var/log/auth.log.1", "/var/log/secure.1"} {
+		if !slices.ContainsFunc(a.sources, func(s model.SourceStatus) bool {
+			return s.Source == ":"+filename && s.Status == model.SourceRead
+		}) {
+			t.Errorf("missing read status for %s", filename)
+		}
+	}
+	for _, user := range []string{"auth-rotated", "secure-rotated"} {
+		if !slices.ContainsFunc(result.EventLogs, func(e model.EventLogItem) bool { return strings.Contains(e.Detail, user) }) {
+			t.Errorf("missing rotated log event for %s: %+v", user, result.EventLogs)
+		}
+	}
+}
+
 func TestAnalyzeDiskImageMBRExtendedIntrusion(t *testing.T) {
 	img := filepath.Join(t.TempDir(), "intrusion.img")
 	writeFixture(t, img, mbrDiskImage(makeExtVolume(t, "ext4", true, false), true))
