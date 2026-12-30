@@ -30,7 +30,7 @@ func TestCollectCloudProcEnvironment(t *testing.T) {
 
 	st := NewSourceTracker()
 	WithSourceTracker(st, func() {
-		got := collectCloudProcEnv(root, 10)
+		got := collectCloudProcEnv(root, 10, newRuntimeAttribution())
 		if len(got) != 1 || got[0].Name != "PID 100 (worker)" || got[0].Command != "AWS_ACCESS_KEY_ID" || got[0].Category != partCloudEnv {
 			t.Fatalf("wrong process items: %+v", got)
 		}
@@ -48,7 +48,7 @@ func TestCollectCloudProcEnvironment(t *testing.T) {
 		}
 	}
 	st = NewSourceTracker()
-	WithSourceTracker(st, func() { collectCloudProcEnv(root, 1) })
+	WithSourceTracker(st, func() { collectCloudProcEnv(root, 1, newRuntimeAttribution()) })
 	for _, s := range st.List() {
 		if s.Source == root && s.Status == SourceHitLimit {
 			return
@@ -61,7 +61,7 @@ func TestCloudContainerMissingRuntime(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	st := NewSourceTracker()
 	WithSourceTracker(st, func() {
-		if got := collectCloudContainerEnv(cloudEnvMaxHits); len(got) != 0 {
+		if got := collectCloudContainerEnv(newRuntimeAttribution(), cloudEnvMaxHits); len(got) != 0 {
 			t.Fatal("unexpected container findings")
 		}
 	})
@@ -87,7 +87,7 @@ esac
 	}
 	st := NewSourceTracker()
 	WithSourceTracker(st, func() {
-		got := scanCloudContainerEndpoints(SourceFor(DimPersistence, partCloudEnv), "docker", bin, []string{""}, 10)
+		got := scanCloudContainerEndpoints(SourceFor(DimPersistence, partCloudEnv), "docker", bin, []string{""}, 10, newRuntimeAttribution())
 		if len(got) != 1 || got[0].Name != "worker" || got[0].Command != "AWS_SESSION_TOKEN" {
 			t.Fatalf("unexpected container findings: %+v", got)
 		}
@@ -131,7 +131,7 @@ esac
 	st := NewSourceTracker()
 	WithSourceTracker(st, func() {
 		got := scanCloudContainerEndpoints(SourceFor(DimPersistence, partCloudEnv), "crictl", bin,
-			[]string{"", "unix:///first.sock", "unix:///second.sock"}, 10)
+			[]string{"", "unix:///first.sock", "unix:///second.sock"}, 10, newRuntimeAttribution())
 		if len(got) != 3 {
 			t.Fatalf("got %d distinct CRI findings; want 3", len(got))
 		}
@@ -148,5 +148,65 @@ esac
 	}
 	if len(st.List()) != 6 {
 		t.Fatal("missing endpoint or container source status")
+	}
+}
+
+func TestCloudExecEnvironmentAttribution(t *testing.T) {
+	root := t.TempDir()
+	const id = "aabbccddeeff00112233445566778899"
+	const marker = "SyntheticProcessSecretForTest"
+	runtimeTestFile(t, root, "42/environ", "AWS_SESSION_TOKEN="+marker+"\x00", 0o600)
+	runtimeTestFile(t, root, "42/cgroup", "0::/system.slice/docker-"+id+".scope\n", 0o644)
+	runtimeTestFile(t, root, "43/environ", "HOME=/root\x00", 0o600)
+	runtimeTestFile(t, root, "43/cgroup", "0::/system.slice/docker-"+id+".scope\n", 0o644)
+	inv := newRuntimeAttribution()
+	inv.names[id] = "exec-worker"
+	got := collectCloudProcEnv(root, 10, inv)
+	if len(got) != 1 || !strings.Contains(got[0].Name, "exec-worker (aabbccddeeff)") || got[0].Command != "AWS_SESSION_TOKEN" {
+		t.Fatalf("process attribution: %+v", got)
+	}
+	if encoded, _ := json.Marshal(got); strings.Contains(string(encoded), marker) {
+		t.Fatal("process credential leaked")
+	}
+}
+
+func TestCloudWritableLayerCredentials(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const positive = "/custom/overlay2/writable"
+	const clean = "/custom/overlay2/clean"
+	const marker = "SyntheticFileSecretForTest"
+	for path, data := range map[string]string{
+		"root/.aws/credentials":             "[default]\naws_access_key_id = " + marker + "\n",
+		"opt/app/.env":                      "export AWS_SESSION_TOKEN = " + marker + "\n",
+		"opt/app/.env.local":                "# AWS_SESSION_TOKEN=" + marker + "\n",
+		"root/.kube/config":                 "users:\n- name: test\n  user:\n    token: " + marker + "\n",
+		"root/.docker/config.json":          `{"auths":{"test":{"auth":"` + marker + `"}}}`,
+		"run/secrets/aws_secret_access_key": marker + "\n",
+		"var/tmp/ignored.txt":               "AWS_SESSION_TOKEN=" + marker + "\n",
+	} {
+		runtimeTestFile(t, s.root, positive+"/diff/"+path, data, 0o600)
+	}
+	runtimeTestFile(t, s.root, clean+"/diff/opt/app/.env.local", "AWS_SECRET_ACCESS_KEY=${SECRET}\n", 0o600)
+	runtimeTestFile(t, s.root, clean+"/diff/root/.docker/config.json", `{"auths":{"test":{}},"credsStore":"foo"}`, 0o600)
+	runtimeTestFile(t, s.root, clean+"/diff/root/.aws/credentials", strings.Repeat("x", (256<<10)+1), 0o600)
+	if err := os.Symlink(s.path(positive+"/diff/opt/app/.env"), s.path(clean+"/diff/opt/app/.env")); err != nil {
+		t.Fatal(err)
+	}
+	got := s.collectCloudOverlay(map[string]string{positive: "worker (abcdef012345)", clean: "clean", "/custom/overlay2/absent": ""}, 10)
+	if len(got) != 5 {
+		t.Fatalf("overlay credential findings: %+v", got)
+	}
+	for _, item := range got {
+		if !strings.Contains(item.Name, "worker (abcdef012345)") || item.RiskScore != 65 {
+			t.Errorf("wrong overlay credential finding: %+v", item)
+		}
+	}
+	if encoded, _ := json.Marshal(got); strings.Contains(string(encoded), marker) {
+		t.Fatal("overlay credential leaked")
+	}
+	checkRuntimeStatus(t, tr, clean+"/diff/root/.aws/credentials", SourceHitLimit)
+	checkRuntimeStatus(t, tr, "/custom/overlay2/absent/diff", SourceNotFound)
+	if got := s.collectCloudOverlay(nil, 10); len(got) != 0 {
+		t.Fatalf("empty inventory yielded findings: %+v", got)
 	}
 }
