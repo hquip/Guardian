@@ -160,6 +160,7 @@ func ApplyTimelineRescan(res *model.ScanResult, r TimelineRescan, opt ScanOption
 	// 覆盖清单要重建：它记的是各维度的条目数与执行状态，而这两样刚刚都变了。不重建的话
 	// 条数停在上一次完整扫描上，超时状态也是——一次卡住的重采会显示成上一次那个「已执行」。
 	res.Coverage = buildCoverage(opt, res)
+	res.IntrusionPath = BuildIntrusionPath(res)
 	res.Summary = summarize(*res)
 	setProgress("")
 }

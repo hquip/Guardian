@@ -104,11 +104,11 @@ func HTML(res model.ScanResult) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-var tmpl = template.Must(template.New("report").Funcs(template.FuncMap{
+var tmpl = template.Must(AddIntrusionPathTemplate(template.Must(template.New("report").Funcs(template.FuncMap{
 	"join":  func(s []string) string { return strings.Join(s, "；") },
 	"label": riskLabel,
 	"hsize": humanSize,
-}).Parse(reportHTML))
+}).Parse(reportHTML))))
 
 // humanSize 把字节数格式化为人类可读单位（B/KB/MB/GB…）。
 func humanSize(n int64) string {
@@ -495,6 +495,7 @@ const reportHTML = `<!DOCTYPE html>
   </tbody></table>
   {{else}}<div class="empty">✓ 无高危/可疑 Web 访问来源</div>{{end}}
 
+  {{template "intrusionPath" .Res.IntrusionPath}}
   <h2>攻击时间线 · 事件复原（{{len .Res.Timeline}}）</h2>
   {{if .Res.Timeline}}
   <table><thead><tr><th>时间</th><th>类别</th><th>风险</th><th>对象</th><th>详情</th></tr></thead><tbody>

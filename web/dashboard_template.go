@@ -168,6 +168,7 @@ const dashboardHTML = `<!DOCTYPE html>
     <button class="tab" data-tab="filetimeline">文件时间线</button>
     <button class="tab" data-tab="weblog">Web 日志</button>
     <button class="tab" data-tab="timeline">攻击时间线</button>
+    <button class="tab" data-tab="path">入侵路径</button>
     <button class="tab" data-tab="cmdhist">命令历史</button>
     <button class="tab" data-tab="integrity">命令完整性</button>
     <button class="tab" data-tab="rules">规则命中</button>
@@ -427,6 +428,9 @@ const dashboardHTML = `<!DOCTYPE html>
     {{if not .Res.WebLogs}}<div class="empty">✓ 未发现可疑 Web 访问（解析 apache/nginx/IIS access.log；无日志或无可疑来源时为空）</div>{{end}}
   </section>
 
+  <section class="pane" id="path">
+    {{template "intrusionPath" .Res.IntrusionPath}}
+  </section>
   <section class="pane" id="timeline">
     <div class="tlbar">
       <span class="tlcur">采集回溯 <b id="tlCur">{{if .Days}}{{.Days}}{{else}}7{{end}}</b> 天</span>
@@ -669,8 +673,15 @@ const dashboardHTML = `<!DOCTYPE html>
 </main>
 <footer>本页由 Guardian 纯 Go Web 端实时渲染。处置动作均为高危操作，仅供授权的安全排查与取证留存使用。</footer>
 <script>
+  var intrusionPathStale=false;
   document.querySelectorAll('.tab').forEach(function(t){
     t.addEventListener('click',function(){
+      if(t.dataset.tab==='path' && intrusionPathStale){
+        var url=new URL(location.href);
+        url.searchParams.set('tab','path');
+        location.assign(url.href);
+        return;
+      }
       document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('active')});
       document.querySelectorAll('section.pane').forEach(function(x){x.classList.remove('active')});
       t.classList.add('active');
@@ -808,6 +819,8 @@ const dashboardHTML = `<!DOCTYPE html>
           fetch('/api/status',{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
             var sec=Math.round((Date.now()-t0)/1000);
             if(!((s.seq>seq0) && !s.scanning)){ if(st) st.textContent='⟳ 采集回溯 '+n+' 天中…已用 '+sec+'s'; setTimeout(poll,2000); return; }
+            intrusionPathStale=true;
+            if(document.querySelector('#path.active')){ goTab('path'); return; }
             var url = kind==='filetimeline'?'/api/filetimeline.json' : kind==='eventlog'?'/api/eventlog.json' : kind==='weblog'?'/api/weblog.json' : '/api/timeline.json';
             fetch(url,{cache:'no-store'}).then(function(r){return r.json();}).then(function(tj){
               var cnt=0;

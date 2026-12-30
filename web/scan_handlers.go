@@ -338,6 +338,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTimelineJSON 只返回当前攻击时间线事件（供前端就地重建表格，无需整页刷新）。
+func (s *Server) handlePathJSON(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	graph := s.last.IntrusionPath
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(graph)
+}
+
 func (s *Server) handleTimelineJSON(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	tl := s.last.Timeline

@@ -292,6 +292,8 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	res.Timeline = BuildTimeline(&res)
 	res.Summary = summarize(res)
 	res.Coverage = buildCoverage(opt, &res) // 必须在 Timeline/Summary 之后：它要统计各维度最终条目数
+	res.IntrusionPath = BuildIntrusionPath(&res)
+	res.Summary.IntrusionPathCount = len(res.IntrusionPath.Chains)
 	res.DurationMs = time.Since(start).Milliseconds()
 	setProgress("")
 	return &res
@@ -302,6 +304,7 @@ func Resummarize(r *model.ScanResult) {
 	if r == nil {
 		return
 	}
+	r.IntrusionPath = BuildIntrusionPath(r)
 	r.Summary = summarize(*r)
 }
 
@@ -321,6 +324,9 @@ func summarize(r model.ScanResult) model.Summary {
 		MemShellScanned:   len(r.MemShell),
 		ExecArtifactCount: len(r.ExecArtifacts),
 		NetReconCount:     len(r.NetRecon),
+	}
+	if r.IntrusionPath != nil {
+		s.IntrusionPathCount = len(r.IntrusionPath.Chains)
 	}
 	for _, m := range r.MemShell {
 		if len(m.Hits) > 0 {

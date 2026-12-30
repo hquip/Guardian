@@ -13,6 +13,7 @@ import (
 	"guardian/collector/memshell"
 	"guardian/ioc"
 	"guardian/model"
+	"guardian/report"
 	"guardian/scan"
 )
 
@@ -180,14 +181,14 @@ func firstReason(rs []string) string {
 	return ""
 }
 
-var dashboardTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
+var dashboardTmpl = template.Must(report.AddIntrusionPathTemplate(template.Must(template.New("dash").Funcs(template.FuncMap{
 	"join":  func(s []string) string { return strings.Join(s, "；") },
 	"label": riskLabel,
 	"hsize": humanSize,
 	"ts":    unixMilliTime,
 	"uts":   unixSecTime,
 	"isJVM": memshell.IsJVMProc,
-}).Parse(dashboardHTML))
+}).Parse(dashboardHTML))))
 
 func riskLabel(l model.RiskLevel) string {
 	switch l {
