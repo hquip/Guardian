@@ -206,6 +206,25 @@ func TestDevOpsSourceErrorsAndBounds(t *testing.T) {
 	}
 }
 
+func TestJenkinsStandaloneDefaultHome(t *testing.T) {
+	t.Setenv("JENKINS_HOME", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	path := putFile(t, home, ".jenkins/config.xml", "<jenkins><useSecurity>false</useSecurity></jenkins>", 0600)
+	workdir := t.TempDir()
+	war := filepath.Join(t.TempDir(), "jenkins.war")
+	items := collectJenkins(model.NewSourceTracker().Scope(model.DimPersistence, Part), []devopsProcess{
+		{args: []string{"java", "-jar", war}, cwd: workdir},
+	})
+	for _, item := range items {
+		if item.Location == path && item.RiskLevel == model.RiskHigh {
+			return
+		}
+	}
+	t.Fatalf("standalone Jenkins home config not reported: %+v", items)
+}
+
 func TestDevOpsUnreadableFile(t *testing.T) {
 	path := putFile(t, t.TempDir(), "grafana.ini", "[security]\nadmin_password = admin\n", 0000)
 	if file, err := os.Open(path); err == nil {

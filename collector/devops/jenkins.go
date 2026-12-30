@@ -30,6 +30,9 @@ func collectJenkins(src model.SourceScope, procs []devopsProcess) []model.Persis
 		}
 		if war := p.javaPackage("jenkins.war"); war != "" {
 			homes = append(homes, p.cwd)
+			if userHome, err := os.UserHomeDir(); err == nil {
+				homes = append(homes, filepath.Join(userHome, ".jenkins"))
+			}
 			if path := p.path(war); path != "" {
 				homes = append(homes, filepath.Dir(path))
 			}
