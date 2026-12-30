@@ -89,6 +89,7 @@ func TestDBMySQL(t *testing.T) {
 	dbFixture(t, filepath.Join(plugins, "lib_mysqludf_sys.so"), "")
 	dbFixture(t, filepath.Join(plugins, "other.dll"), "")
 	dbFixture(t, filepath.Join(plugins, "semisync_source.so"), "")
+	dbFixture(t, filepath.Join(plugins, "authentication_fido_client.so"), "")
 	dbFixture(t, filepath.Join(plugins, "rewriter.so"), "")
 	dbFixture(t, filepath.Join(plugins, "type_mysql_json.so"), "")
 	dbFixture(t, filepath.Join(plugins, "component_keyring_file.so"), "")
@@ -397,6 +398,32 @@ func TestDBOracle(t *testing.T) {
 	dbAssertState(t, statuses, log, SourceRead)
 }
 
+func TestDBOracleGrantDBA(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{`GRANT DBA TO sample`, true},
+		{`GRANT "DBA" TO sample`, true},
+		{`GRANT CONNECT, DBA TO sample`, true},
+		{`GRANT "OTHER ROLE", "DBA", RESOURCE TO sample`, true},
+		{`GRANT CONNECT TO DBA`, false},
+		{`GRANT DBA_HELPER, "DBA$" TO sample`, false},
+		{`GRANT CONNECT TO sample; SELECT other, DBA FROM test`, false},
+		{"", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			var d dbCheck
+			d.matchDBLog("audit", tc.sql, oracleLogSignals, nil)
+			if tc.want {
+				dbAssertFindings(t, d.items, "GRANT DBA")
+			} else if len(d.items) != 0 {
+				t.Fatalf("unexpected audit findings: %+v", d.items)
+			}
+		})
+	}
+}
+
 func TestDBSourceLimitsAndEmpty(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing")
@@ -463,6 +490,94 @@ func TestMySQLRuntimeRequiresClientOnlyWhenAvailableOrServerDetected(t *testing.
 	dbAssertState(t, states, "mysql CLI: mysql.func", SourceMissingDep)
 }
 
+func TestDBSQLServerODBCUnavailable(t *testing.T) {
+	dbCLIStub(t, "sqlcmd", `printf 'Sqlcmd: Error: Microsoft ODBC Driver for SQL Server\n'
+message='Sqlcmd: Error: A network-related error occurred. Server is not found or not accessible.'
+if [ "$GUARDIAN_ODBC_STDERR" = 1 ]; then printf '%s\n' "$message" >&2; else printf '%s\n' "$message"; fi
+exit 1`)
+	root := t.TempDir()
+	instance := filepath.Join(root, "MSSQL16.SQLEXPRESS")
+	if err := os.Mkdir(instance, 0700); err != nil {
+		t.Fatal(err)
+	}
+	installPaths := []string{filepath.Join(root, "MSSQL*")}
+	for _, stream := range []string{"stdout", "stderr"} {
+		t.Run(stream, func(t *testing.T) {
+			if stream == "stderr" {
+				t.Setenv("GUARDIAN_ODBC_STDERR", "1")
+			} else {
+				t.Setenv("GUARDIAN_ODBC_STDERR", "0")
+			}
+			items, states := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlRuntime)
+			if len(items) != 0 || len(states) != 5 {
+				t.Fatalf("unexpected unavailable-instance result: %+v / %+v", items, states)
+			}
+			for _, state := range states {
+				if state.Status != SourceNotFound {
+					t.Errorf("connection failure misclassified: %+v", state)
+				}
+			}
+			if got := (ScanResult{Sources: states}).IncompleteSources(); len(got) != 0 {
+				t.Fatalf("absent instance counted as incomplete: %+v", got)
+			}
+			items, states = dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+				d.mssqlInstalled = mssqlInstallationFound(installPaths)
+				d.mssqlRuntime()
+			})
+			if len(items) != 0 || len(states) != 5 {
+				t.Fatalf("unexpected installed-instance result: %+v / %+v", items, states)
+			}
+			for _, state := range states {
+				if state.Status != SourceUnavailable || !strings.Contains(state.Detail, "无法连接默认实例") {
+					t.Errorf("installed but unreachable SQL Server misclassified: %+v", state)
+				}
+			}
+			res := ScanResult{Sources: states}
+			if len(res.IncompleteSources()) != 5 || !strings.Contains(res.SourceHeadline(), "5 项不可用") {
+				t.Fatalf("unreachable instance missing from coverage summary: %s", res.SourceHeadline())
+			}
+		})
+	}
+}
+
+func TestDBSQLServerRegisteredOutsideProgramFiles(t *testing.T) {
+	dbCLIStub(t, "sqlcmd", `printf 'Sqlcmd: Error: Server is not found or not accessible.\n' >&2; exit 1`)
+	empty := t.TempDir()
+	t.Setenv("ProgramFiles", empty)
+	t.Setenv("ProgramW6432", empty)
+	paths := dbEnvPaths("ProgramFiles", "Microsoft SQL Server/MSSQL*/MSSQL")
+	original := mssqlRegistryInstalledFn
+	t.Cleanup(func() { mssqlRegistryInstalledFn = original })
+	for _, tc := range []struct {
+		name       string
+		registered bool
+		want       SourceState
+		incomplete int
+	}{
+		{"registered", true, SourceUnavailable, 5},
+		{"not registered", false, SourceNotFound, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mssqlRegistryInstalledFn = func() bool { return tc.registered }
+			items, states := dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+				d.mssqlInstalled = mssqlInstallationFound(paths)
+				d.mssqlRuntime()
+			})
+			if len(items) != 0 || len(states) != 5 {
+				t.Fatalf("unexpected SQL Server results: %+v / %+v", items, states)
+			}
+			for _, state := range states {
+				if state.Status != tc.want {
+					t.Errorf("status = %+v, want %q", state, tc.want)
+				}
+			}
+			if got := len((ScanResult{Sources: states}).IncompleteSources()); got != tc.incomplete {
+				t.Errorf("incomplete sources = %d, want %d", got, tc.incomplete)
+			}
+		})
+	}
+}
+
 func TestDBRuntimeCLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture clients use POSIX shell scripts")
@@ -494,6 +609,7 @@ esac`,
 esac`,
 		"sqlcmd": `case "$*" in
 *"sys.assemblies"*) printf 'A 6100 5800 UNSAFE\n' ;;
+*"msdb.dbo.sysjobsteps"*) printf '4a00 5300 43006d0064004500780065006300 -\n' ;;
 *) printf '1\n' ;;
 esac`,
 		"psql": `case "$*" in
@@ -715,11 +831,80 @@ func TestDBLibraryBoundaries(t *testing.T) {
 	dbAssertEvidence(t, items, windowsLib, "格式：PE", fmt.Sprintf("%x", sha256.Sum256(pe)))
 }
 
+func TestDBMSSQLAgentJobs(t *testing.T) {
+	jobRow := func(job, step, subsystem, command string) string {
+		encode := func(value string) string {
+			var hex strings.Builder
+			for _, unit := range utf16.Encode([]rune(value)) {
+				fmt.Fprintf(&hex, "%02x%02x", byte(unit), byte(unit>>8))
+			}
+			return hex.String()
+		}
+		if command == "" {
+			command = "-"
+		} else {
+			command = encode(command)
+		}
+		return strings.Join([]string{encode(job), encode(step), encode(subsystem), command}, " ") + "\n"
+	}
+	dbCLIStub(t, "sqlcmd", `case "$*" in
+*"SELECT TOP (33)"*"DATALENGTH(s.command) BETWEEN 2 AND 1024"*"msdb.dbo.sysjobs"*) printf '%s' "$GUARDIAN_JOB_ROWS" ;;
+*) exit 1 ;;
+esac`)
+	const source = "sqlcmd: SQL Agent Jobs"
+	for _, tc := range []struct {
+		name, rows, evidence string
+		want                 SourceState
+	}{
+		{"built-in", jobRow(mssqlPolicyJob, mssqlPolicyStep, "PowerShell",
+			"\r\n  "+strings.ReplaceAll(strings.ToUpper(mssqlPolicyCommand), "\n", "\r\n\t")+"\r\n"), "", SourceRead},
+		{"modified command", jobRow(mssqlPolicyJob, mssqlPolicyStep, "PowerShell", mssqlPolicyCommand+"; Write-Output "+dbFixtureSecret),
+			mssqlPolicyJob + " / " + mssqlPolicyStep + " (PowerShell)", SourceRead},
+		{"different step", jobRow(mssqlPolicyJob, "Custom step", "PowerShell", mssqlPolicyCommand),
+			mssqlPolicyJob + " / Custom step (PowerShell)", SourceRead},
+		{"different subsystem", jobRow(mssqlPolicyJob, mssqlPolicyStep, "CmdExec", mssqlPolicyCommand),
+			mssqlPolicyJob + " / " + mssqlPolicyStep + " (CmdExec)", SourceRead},
+		{"oversized command", jobRow(mssqlPolicyJob, mssqlPolicyStep, "PowerShell", ""),
+			mssqlPolicyJob + " / " + mssqlPolicyStep + " (PowerShell)", SourceRead},
+		{"custom job", jobRow("排查作业", "Test step", "CmdExec", ""), "排查作业 / Test step (CmdExec)", SourceRead},
+		{"empty", "", "", SourceRead},
+		{"malformed", "invalid\n", "", SourceNoPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GUARDIAN_JOB_ROWS", tc.rows)
+			items, states := dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlJobs)
+			dbAssertState(t, states, source, tc.want)
+			if tc.evidence == "" {
+				if len(items) != 0 {
+					t.Fatalf("unexpected SQL Agent findings: %+v", items)
+				}
+				return
+			}
+			dbAssertEvidence(t, items, source, tc.evidence)
+			if len(items) != 1 || items[0].RiskScore != 60 {
+				t.Fatalf("unexpected SQL Agent finding: %+v", items)
+			}
+		})
+	}
+}
+
 func TestDBMSSQLCrossDatabaseAssemblies(t *testing.T) {
 	dbCLIStub(t, "sqlcmd", `case "$*" in
-*"sys.databases WHERE state = 0"*"QUOTENAME(@db)"*"permission_set IN (2,3)"*)
+*"@limit int = 33"*"DECLARE @results TABLE"*"sys.databases WHERE state = 0"*"WHILE @@FETCH_STATUS = 0"*\
+"SELECT TOP (@limit) permission_set, @db, name, permission_set_desc"*"QUOTENAME(@db)"*\
+"permission_set IN (1,2,3) ORDER BY permission_set DESC, name"*"INSERT INTO @results"*\
+"FROM @results ORDER BY permission_set DESC, db, name"*)
   if [ "$GUARDIAN_DB_EMPTY" = 1 ]; then exit 0; fi
-  printf 'A 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nE 6200\nA 6300 5900 UNSAFE\n';;
+  if [ "$GUARDIAN_DB_OVER_BUDGET" = 1 ]; then
+    printf 'A 7a00 5800 UNSAFE_ACCESS\n'
+    i=0
+    while [ "$i" -lt 32 ]; do
+      printf 'A 6100 5700 SAFE_ACCESS\n'
+      i=$((i+1))
+    done
+    exit 0
+  fi
+  printf 'E 6200\nA 6300 5900 UNSAFE\nA 6400 5a00 UNSAFE_ACCESS\nA 6100 5800 EXTERNAL_ACCESS\nA 6400 5600 SAFE\nA 6400 5700 SAFE_ACCESS\n';;
 *) exit 1;;
 esac`)
 	const source = "sqlcmd: CLR Assemblies"
@@ -729,6 +914,24 @@ esac`)
 	dbAssertEvidence(t, items, source, "a.X (EXTERNAL_ACCESS)")
 	dbAssertEvidence(t, items, source, "c.Y (UNSAFE)")
 	dbAssertEvidence(t, items, source, "d.Z (UNSAFE_ACCESS)")
+	dbAssertEvidence(t, items, source, "d.W (SAFE_ACCESS)")
+	dbAssertEvidence(t, items, source, "d.V (SAFE)")
+	for _, item := range items {
+		score := 60
+		if strings.Contains(strings.Join(item.RiskReasons, " "), "(SAFE") {
+			score = 35
+		}
+		if item.RiskScore != score {
+			t.Errorf("unexpected CLR finding score: %+v", item)
+		}
+	}
+	t.Setenv("GUARDIAN_DB_OVER_BUDGET", "1")
+	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
+	dbAssertState(t, states, source, SourceHitLimit)
+	dbAssertEvidence(t, items, source, "z.X (UNSAFE_ACCESS)")
+	if len(items) != dbInventoryLimit {
+		t.Fatalf("expected %d bounded assembly findings, got %d", dbInventoryLimit, len(items))
+	}
 	t.Setenv("GUARDIAN_DB_EMPTY", "1")
 	items, states = dbCheckFixture(t, "MSSQL", (*dbCheck).mssqlAssemblies)
 	dbAssertState(t, states, source, SourceRead)
@@ -1037,4 +1240,154 @@ esac`)
 	t.Setenv("PATH", t.TempDir())
 	_, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
 	dbAssertState(t, states, source, SourceMissingDep)
+}
+
+func TestDBMySQLErrorLog(t *testing.T) {
+	dbCLIStub(t, "mysql", `case "$*" in
+*"LOWER(DATA) LIKE '%access denied for user%'"*"performance_schema.error_log ORDER BY LOGGED DESC LIMIT 200"*)
+  case "$GUARDIAN_ERROR_LOG" in
+  missing) printf 'ERROR 1146 (42S02): Table does not exist\n' >&2; exit 1 ;;
+  denied) printf 'ERROR 1142 (42000): SELECT denied %s\n' '`+dbFixtureSecret+`' >&2; exit 1 ;;
+  malformed) printf '1\t2\t0\t0\t0\t0\t0\t0\t0\t0\n' ;;
+  empty) printf '0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n' ;;
+  *) printf '200\t10\t1\t0\t0\t0\t0\t0\t0\t0\n' ;;
+  esac ;;
+*"@@secure_file_priv"*) printf 'NULL\tFILE\n' ;;
+*"information_schema.COLUMNS"*) printf 'column\n' ;;
+*"information_schema.TABLES"*) printf '0\t0\t0\n' ;;
+*"information_schema.EVENTS"*|*"information_schema.TRIGGERS"*) printf '0\n' ;;
+esac`)
+	for _, tc := range []struct {
+		mode string
+		want SourceState
+	}{
+		{"found", SourceRead}, {"empty", SourceRead}, {"missing", SourceNotFound},
+		{"denied", SourceNoPermission}, {"malformed", SourceNoPermission},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("GUARDIAN_ERROR_LOG", tc.mode)
+			items, statuses := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+			dbAssertState(t, statuses, mysqlErrorLogSource, tc.want)
+			if tc.mode == "found" {
+				dbAssertFindings(t, items, "集中认证失败", "INTO OUTFILE")
+			} else if len(items) != 0 {
+				t.Fatalf("unexpected findings: %+v", items)
+			}
+		})
+	}
+}
+
+func TestDBPostgresHBALoopbackTrust(t *testing.T) {
+	for _, tc := range []struct {
+		address string
+		remote  bool
+	}{
+		{"127.0.0.1/32", false}, {"127.0.0.0/8", false}, {"127.12.5.1 255.0.0.0", false},
+		{"::1/128", false}, {"::1 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"localhost", true}, {`"localhost"`, true},
+		{"127.0.0.1/7", true}, {"127.1.2.3 254.0.0.0", true}, {"::1/127", true},
+		{"all", true}, {"0.0.0.0/0", true}, {"::/0", true}, {"192.0.2.0/24", true}, {"10.0.0.0/8", true},
+	} {
+		t.Run(tc.address, func(t *testing.T) {
+			var d dbCheck
+			d.pgHBA("pg_hba.conf", "hostssl all all "+tc.address+" trust", nil)
+			if tc.remote {
+				dbAssertFindings(t, d.items, "pg_hba.conf 远程 trust")
+				if d.items[0].RiskScore != 70 {
+					t.Fatalf("unexpected remote trust risk: %+v", d.items)
+				}
+			} else if len(d.items) != 0 {
+				t.Fatalf("loopback trust flagged: %+v", d.items)
+			}
+		})
+	}
+}
+
+func TestDBSQLServerClientPaths(t *testing.T) {
+	if got := mssqlAddress("windows"); got != "lpc:." {
+		t.Errorf("unexpected Windows SQL Server address: %s", got)
+	}
+	if got := mssqlAddress("linux"); got != "tcp:127.0.0.1" {
+		t.Errorf("unexpected Linux SQL Server address: %s", got)
+	}
+	if got := strings.Join(mssqlClients("linux"), " "); got != "sqlcmd /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd" {
+		t.Errorf("unexpected Linux search order: %s", got)
+	}
+	if got := strings.Join(mssqlClients("windows"), " "); got != "sqlcmd" {
+		t.Errorf("unexpected Windows search order: %s", got)
+	}
+	dbCLIStub(t, "sqlcmd", "printf '1\\n'")
+	blank := filepath.Join(t.TempDir(), "missing-sqlcmd")
+	items, states := dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+		if output, ok := d.cli("sqlcmd: test", []string{blank, "sqlcmd"}, nil, nil); !ok || output != "1\n" {
+			t.Errorf("missing absolute client prevented fallback: %q / %v", output, ok)
+		}
+	})
+	if len(items) != 0 || len(states) != 0 {
+		t.Fatalf("successful lookup produced findings or coverage gaps: %+v / %+v", items, states)
+	}
+}
+
+func TestDBOracleUnifiedAudit(t *testing.T) {
+	for _, name := range []string{"ORACLE_HOME", "ORACLE_BASE", "TNS_ADMIN"} {
+		t.Setenv(name, "")
+	}
+	const source = "sqlplus CLI: UNIFIED_AUDIT_TRAIL"
+	home := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	check := func(d *dbCheck) { d.oracleRuntimeIfAvailable(nil) }
+	_, states := dbCheckFixture(t, "Oracle", check)
+	dbAssertState(t, states, "sqlplus CLI", SourceNotFound)
+	t.Setenv("ORACLE_HOME", home)
+	_, states = dbCheckFixture(t, "Oracle", check)
+	dbAssertState(t, states, source, SourceMissingDep)
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bin := filepath.Join(home, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := dbFixture(t, filepath.Join(bin, "sqlplus"), `#!/bin/sh
+[ "$*" = "-S -L -R 3 / as sysdba" ] || exit 1
+[ -z "$TWO_TASK$LOCAL$SQLPATH$ORACLE_PATH" ] || exit 1
+input=
+while IFS= read -r line; do input="$input $line"; done
+case "$input" in
+*"WHENEVER SQLERROR EXIT FAILURE"*"SYS_CONTEXT('USERENV','CON_ID')"*"CDB_UNIFIED_AUDIT_TRAIL"*"REGEXP_LIKE(OBJECT_NAME"*"REGEXP_LIKE(ACTION_NAME"*"REGEXP_LIKE(SQL_TEXT"*"ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST 200 ROWS ONLY"*"DBMS_OUTPUT.PUT_LINE('GUARDIAN_ORACLE_AUDIT|' || counts)"*) ;;
+*) exit 1 ;;
+esac
+case "$GUARDIAN_AUDIT_TEST" in
+denied) printf 'ORA-01031: insufficient privileges %s\n' '`+dbFixtureSecret+`'; exit 1 ;;
+malformed) printf 'GUARDIAN_ORACLE_AUDIT|1|2|0|0|0|0|0\n' ;;
+unmarked) printf '\n12|10|1|1|1|1|1\n\n' ;;
+empty) printf '\nGUARDIAN_ORACLE_AUDIT|0|0|0|0|0|0|0\n\n' ;;
+greeting) printf 'Error: maintenance notice from glogin.sql\r\nWelcome to SQL*Plus\r\nGUARDIAN_ORACLE_AUDIT|12|10|1|1|1|1|1\r\n' ;;
+*) printf '\nGUARDIAN_ORACLE_AUDIT|12|10|1|1|1|1|1\n\n' ;;
+esac
+`)
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"TWO_TASK", "LOCAL", "SQLPATH", "ORACLE_PATH"} {
+		t.Setenv(name, "ignored-test-value")
+	}
+	for _, tc := range []struct {
+		mode string
+		want SourceState
+	}{
+		{"found", SourceRead}, {"empty", SourceRead}, {"denied", SourceNoPermission}, {"malformed", SourceNoPermission},
+		{"greeting", SourceRead}, {"unmarked", SourceNoPermission},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("GUARDIAN_AUDIT_TEST", tc.mode)
+			items, states := dbCheckFixture(t, "Oracle", check)
+			dbAssertState(t, states, source, tc.want)
+			if tc.mode == "found" || tc.mode == "greeting" {
+				dbAssertFindings(t, items, "集中认证失败", "DBMS_SCHEDULER", "UTL_FILE", "UTL_HTTP", "Oracle JVM 操作", "GRANT DBA")
+			} else if len(items) != 0 {
+				t.Fatalf("unexpected findings: %+v", items)
+			}
+		})
+	}
 }

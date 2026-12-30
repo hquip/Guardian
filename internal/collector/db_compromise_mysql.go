@@ -149,7 +149,7 @@ var mysqlStandardPlugins = strings.Fields(`
 	adt_null audit_log auth_ed25519 auth_gssapi auth_gssapi_client auth_pam auth_pam_v1 auth_socket
 	authentication_fido authentication_kerberos authentication_ldap_sasl authentication_ldap_simple
 	authentication_oci authentication_openid_connect authentication_webauthn caching_sha2_password
-	authentication_kerberos_client authentication_ldap_sasl_client authentication_oci_client authentication_webauthn_client
+	authentication_fido_client authentication_kerberos_client authentication_ldap_sasl_client authentication_oci_client authentication_webauthn_client
 	auth_mysql_sha2 disks handlersocket locales mysql_clear_password password_reuse_check query_cache_info sha256_password type_mysql_json
 	ddl_rewriter locking_service rewrite_example rewriter
 	component_audit_api_message_emit component_keyring_file component_keyring_encrypted_file component_keyring_oci
@@ -224,6 +224,7 @@ func (d *dbCheck) mysqlRuntime() {
 	query := func(source, sql string) (string, bool) {
 		return d.cli(source, mysqlClients, append(args, "--execute="+sql), []string{"MYSQL_", "MARIADB_"})
 	}
+	d.mysqlErrorLog(query)
 	const udfSource = "mysql CLI: mysql.func"
 	limit := strconv.Itoa(dbInventoryLimit + 1)
 	if output, ok := query(udfSource, "SELECT HEX(name), HEX(dl) FROM mysql.func ORDER BY name LIMIT "+limit); ok {
@@ -422,6 +423,35 @@ func (d *dbCheck) mysqlAccountLockFilter(query func(string, string) (string, boo
 }
 
 const mysqlTableLogLimit = 200
+
+const mysqlErrorLogSource = "mysql CLI: performance_schema.error_log"
+
+func (d *dbCheck) mysqlErrorLog(query func(string, string) (string, bool)) {
+	var columns strings.Builder
+	columns.WriteString("SELECT COUNT(*), COALESCE(SUM(LOWER(DATA) LIKE '%access denied for user%'),0)")
+	for _, sig := range mysqlLogSignals {
+		fmt.Fprintf(&columns, ", COALESCE(SUM(REGEXP_LIKE(DATA, CONVERT(0x%x USING utf8mb4), 'i')),0)", strings.TrimPrefix(sig.pattern.String(), "(?i)"))
+	}
+	sql := fmt.Sprintf("%s FROM (SELECT DATA FROM performance_schema.error_log ORDER BY LOGGED DESC LIMIT %d) AS sample",
+		columns.String(), dbAuthWindow)
+	output, ok := query(mysqlErrorLogSource, sql)
+	if !ok {
+		return
+	}
+	counts, ok := d.aggregateCounts(mysqlErrorLogSource, strings.Fields(output), 1+len(mysqlLogSignals))
+	if !ok {
+		return
+	}
+	d.src.Read(mysqlErrorLogSource, counts[0], "最近最多 200 条错误日志记录")
+	if counts[1] >= dbAuthThreshold {
+		d.finding(mysqlErrorLogSource, "集中认证失败", fmt.Sprintf("最近 %d 条错误日志中有 %d 条认证失败记录", counts[0], counts[1]), 40)
+	}
+	for i, sig := range mysqlLogSignals {
+		if n := counts[i+2]; n > 0 {
+			d.finding(mysqlErrorLogSource, sig.name, fmt.Sprintf("错误日志存在相关操作记录（%d 条），需核验上下文", n), sig.score)
+		}
+	}
+}
 
 var mysqlTableLogSignals = []struct {
 	pattern, name string

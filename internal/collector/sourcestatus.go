@@ -40,6 +40,7 @@ const (
 //   - SourceMissingDep:   依赖缺失（缺少必需的外部命令、运行时或组件）
 //   - SourceHitLimit:     触发上限（已读取但触及文件数、行数、字节数或条数上限，结果可能不完整）
 //   - SourceUnsupported: 不支持（目标运行时或平台无法提供该来源）
+//   - SourceUnavailable: 不可用（已发现来源，但服务或接口无法访问）
 type SourceState string
 
 const (
@@ -49,6 +50,7 @@ const (
 	SourceMissingDep   SourceState = "依赖缺失"
 	SourceHitLimit     SourceState = "触发上限"
 	SourceUnsupported  SourceState = "不支持"
+	SourceUnavailable  SourceState = "不可用"
 )
 
 // SourceStatus 单个采集源在本次扫描中的实际读取状态。
@@ -61,10 +63,10 @@ const (
 //	Unsupported 答「这个维度里，本平台压根没有的检查项是哪些」
 //	这里         答「每个具体来源（文件/命令/进程/通道）到底读没读到、为什么没读完整」
 type SourceStatus struct {
-	Dimension string      `json:"dimension"`      // 归属维度，与 coverageDims 的 name 对齐
-	Part      string      `json:"part,omitempty"` // 采集片段名（可选，与 scan.go runPart 的 part 对齐）
-	Source    string      `json:"source"`         // 具体采集源名称、路径或目标标识
-	Status    SourceState `json:"status"`
+	Dimension string      `json:"dimension"`        // 归属维度，与 coverageDims 的 name 对齐
+	Part      string      `json:"part,omitempty"`   // 采集片段名（可选，与 scan.go runPart 的 part 对齐）
+	Source    string      `json:"source"`           // 具体采集源名称、路径或目标标识
+	Status    SourceState `json:"status"`           // 采集源读取状态
 	Count     int         `json:"count,omitempty"`  // 本源读取或产出的条目数（可选）
 	Detail    string      `json:"detail,omitempty"` // 补充说明：权限原因、缺失依赖、触发的上限或补齐建议
 }
@@ -72,7 +74,7 @@ type SourceStatus struct {
 // Valid 报告状态值是否属于规范状态。
 func (s SourceStatus) Valid() bool {
 	switch s.Status {
-	case SourceRead, SourceNotFound, SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported:
+	case SourceRead, SourceNotFound, SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported, SourceUnavailable:
 		return true
 	default:
 		return false
@@ -84,7 +86,7 @@ func (s SourceStatus) Valid() bool {
 // 「未发现」不算盲区：目标路径或中间件在这台机器上本来就不存在，与「读不动/没读完」性质不同。
 func (s SourceStatus) Incomplete() bool {
 	switch s.Status {
-	case SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported:
+	case SourceNoPermission, SourceMissingDep, SourceHitLimit, SourceUnsupported, SourceUnavailable:
 		return true
 	default:
 		return false
@@ -197,6 +199,10 @@ func (s SourceScope) HitLimit(source string, count int, detail string) {
 	s.Record(source, SourceHitLimit, count, detail)
 }
 
+func (s SourceScope) Unavailable(source, detail string) {
+	s.Record(source, SourceUnavailable, 0, detail)
+}
+
 // RecordFileErr 根据常见文件系统错误自动归类上报（无权限 / 未发现）。
 // 若 err 无法归类为二者之一（例如 nil 或其他 I/O 错误），返回 false 且不写入记录。
 func (s SourceScope) RecordFileErr(source string, err error, detail string) bool {
@@ -274,7 +280,7 @@ func (r ScanResult) SourceHeadline() string {
 }
 
 func sourceHeadline(sources []SourceStatus) string {
-	var nPerm, nDep, nLimit, nUnsupported int
+	var nPerm, nDep, nLimit, nUnsupported, nUnavailable int
 	dims := map[string]bool{}
 	for _, s := range sources {
 		if !s.Incomplete() {
@@ -292,9 +298,11 @@ func sourceHeadline(sources []SourceStatus) string {
 			nLimit++
 		case SourceUnsupported:
 			nUnsupported++
+		case SourceUnavailable:
+			nUnavailable++
 		}
 	}
-	total := nPerm + nDep + nLimit + nUnsupported
+	total := nPerm + nDep + nLimit + nUnsupported + nUnavailable
 	if total == 0 {
 		return ""
 	}
@@ -310,6 +318,9 @@ func sourceHeadline(sources []SourceStatus) string {
 	}
 	if nUnsupported > 0 {
 		parts = append(parts, fmt.Sprintf("%d 项不支持", nUnsupported))
+	}
+	if nUnavailable > 0 {
+		parts = append(parts, fmt.Sprintf("%d 项不可用", nUnavailable))
 	}
 	names := make([]string, 0, len(dims))
 	for d := range dims {
