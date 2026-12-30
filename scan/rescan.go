@@ -133,6 +133,7 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			el = append(el, runPart(tr, model.DimLogAudit, email.PartPhishing, 1,
 				func() []model.EventLogItem { return email.CollectPhishing(opt.EmailPhishPath, days) })...)
 		}
+		el = append(el, collectVMwareLogs(tr, opt)...)
 	}
 
 	var wl []model.WebLogItem
