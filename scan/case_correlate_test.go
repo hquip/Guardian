@@ -919,3 +919,53 @@ func TestCorrelateCase_WindowsLateralMovementSprayAndCleanHashes(t *testing.T) {
 		t.Errorf("WIN-APP-01 -> WIN-DB-01 evidence count = %d, want >= 5 (WinRM 6+91, RDP 21+1149+4624 Type 10)", len(appToDB.Evidence))
 	}
 }
+
+func TestCorrelateCase_WindowsMojibake4625SprayAndDesktopIniFilter(t *testing.T) {
+	desktopHash := strings.Repeat("d", 64)
+	makeHost := func(name, ip, detail string) LoadedScan {
+		return LoadedScan{
+			SourceFile: name + ".json",
+			Result: model.ScanResult{
+				Host:     model.HostInfo{Hostname: name, OS: "windows"},
+				ScanTime: "2026-12-30 15:00:00",
+				Connections: []model.Connection{
+					{LocalAddr: ip, LocalPort: 445, Status: "LISTEN"},
+				},
+				EventLogs: []model.EventLogItem{
+					{
+						Channel:   "Security",
+						EventID:   4625,
+						Category:  "çˆ†ç ´æ¥æº IP",
+						Time:      "2026-12-30 14:53:56",
+						Detail:    detail,
+						RiskLevel: model.RiskMedium,
+					},
+				},
+				FileTimeline: []model.FileTimelineItem{
+					{
+						Path:      `C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\desktop.ini`,
+						SHA256:    desktopHash,
+						RiskLevel: model.RiskMedium,
+					},
+				},
+				Summary: model.Summary{MediumCount: 2},
+			},
+		}
+	}
+
+	h1 := makeHost("WIN-WEB-01", "10.220.10.11", "ç™»å½•è´¦å·=ï¼›æ¥æºIP=10.220.10.1ï¼›æ¥æº 10.220.10.1 å…± 3 æ¬¡ç™»å½•å¤±è´¥")
+	h2 := makeHost("WIN-APP-01", "10.220.10.12", "Source Network Address: 10.220.10.1")
+
+	res := CorrelateCase([]LoadedScan{h1, h2}, nil, CaseOptions{Window: 24 * time.Hour})
+	if res.Summary.PasswordSprayCount != 1 {
+		t.Fatalf("PasswordSprayCount = %d, want 1; indicators=%+v", res.Summary.PasswordSprayCount, res.SharedIndicators)
+	}
+	if res.Summary.UnscannedPeerCount != 1 || res.UnscannedPeers[0].IP != "10.220.10.1" {
+		t.Fatalf("UnscannedPeers = %+v, want [10.220.10.1]", res.UnscannedPeers)
+	}
+	for _, ind := range res.SharedIndicators {
+		if ind.Kind == model.IndicatorFileHash && ind.Value == desktopHash {
+			t.Fatalf("built-in Startup desktop.ini hash must not be emitted as shared indicator: %+v", ind)
+		}
+	}
+}

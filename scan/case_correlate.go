@@ -1180,7 +1180,7 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 	if f.RiskLevel != model.RiskMedium || f.Timestomp {
 		return false
 	}
-	if strings.HasPrefix(p, "/usr/local/") {
+	if strings.HasPrefix(p, "/usr/local/") || strings.HasSuffix(p, "/desktop.ini") {
 		return hasSuspiciousFileReason(f.RiskReasons)
 	}
 	for _, prefix := range []string{
@@ -1254,7 +1254,7 @@ func lateralPortTech(port uint32) (string, bool) {
 }
 
 var (
-	reEventIPField      = regexp.MustCompile(`(?i)(?:来源IP|IpAddress|SourceAddress|ClientAddress|WorkstationIP|Address|Param3|src|rhost|addr|from)\s*[:=]\s*([0-9a-fA-F:.]+)`)
+	reEventIPField      = regexp.MustCompile(`(?i)(?:来源IP|Source Network Address|IpAddress|SourceAddress|ClientAddress|WorkstationIP|Address|Param3|src|rhost|addr|from|(?:^|[^a-zA-Z0-9_])IP)\s*[:=]\s*([0-9a-fA-F:.]+)`)
 	reEventAccountField = regexp.MustCompile(`(?i)(?:TargetUserName|AccountName|User|Param1|登录账号|账号)\s*[:=]\s*([^\s;,；，]+)`)
 	reIPv4Token         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	reSHA256            = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
