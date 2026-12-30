@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"guardian/internal/collector"
+	"guardian/collector"
 )
 
 // runMFTExport 处理 -mft-export / -mft-csv。两者同时给出时，清单取自刚导出的原始表，

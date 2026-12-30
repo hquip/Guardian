@@ -30,15 +30,15 @@ import (
 	"syscall"
 	"time"
 
+	"guardian/ai"
 	"guardian/assets"
-	"guardian/internal/ai"
-	"guardian/internal/buildinfo"
-	"guardian/internal/collector"
-	"guardian/internal/feed"
-	"guardian/internal/ioc"
-	"guardian/internal/recovery"
-	"guardian/internal/report"
-	"guardian/internal/web"
+	"guardian/buildinfo"
+	"guardian/collector"
+	"guardian/feed"
+	"guardian/ioc"
+	"guardian/recovery"
+	"guardian/report"
+	"guardian/web"
 )
 
 func main() {

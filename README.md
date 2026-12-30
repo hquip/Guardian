@@ -99,8 +99,8 @@ docker run --rm guardian -version
   rm -rf "$classes"
   ```
 
-- `internal/collector/testdata/` 的两个 SQLite 数据库是浏览器历史解析测试夹具，不嵌入发布二进制。
-  可用 `python3 internal/collector/testdata/gen_browser_fixtures.py` 重建。
+- `collector/testdata/` 的两个 SQLite 数据库是浏览器历史解析测试夹具，不嵌入发布二进制。
+  可用 `python3 collector/testdata/gen_browser_fixtures.py` 重建。
 
 ### 打版本号
 
@@ -110,9 +110,9 @@ docker run --rm guardian -version
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w \
-  -X guardian/internal/buildinfo.Version=$(git describe --tags --always) \
-  -X guardian/internal/buildinfo.Commit=$(git rev-parse --short HEAD) \
-  -X guardian/internal/buildinfo.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  -X guardian/buildinfo.Version=$(git describe --tags --always) \
+  -X guardian/buildinfo.Commit=$(git rev-parse --short HEAD) \
+  -X guardian/buildinfo.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   -o bin/guardian ./cmd/guardian
 
 ./bin/guardian -version
@@ -122,7 +122,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w \
 工作区有未提交改动时提交号带 `-dirty` 后缀——**该后缀意味着这份二进制对应的代码不在任何提交里，
 它产出的报告无法被第三方复现**，正式取证不要用 dirty 构建。
 
-> `-X` 的目标路径写错时链接器不报错，注入只会静默失效。改动 `internal/buildinfo` 的包路径或
+> `-X` 的目标路径写错时链接器不报错，注入只会静默失效。改动 `buildinfo` 的包路径或
 > 变量名后，务必跑一次 `guardian -version` 确认版本号仍然出得来。
 
 ## 用法
