@@ -12,7 +12,7 @@ import (
 )
 
 func collectTest(opt Options, procs []model.ProcessInfo, conns []model.Connection) *model.IndustrialInfo {
-	return collect(context.Background(), opt, procs, conns, nil)
+	return collect(context.Background(), opt, procs, conns, nil, false)
 }
 
 func TestEtherNetIPTransport(t *testing.T) {
@@ -139,6 +139,31 @@ func TestCompromisedOT(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing project results: %+v", want)
+	}
+}
+
+func TestBaselineMatchesCaseInsensitivePaths(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "project.st")
+	oldSpelling := filepath.Join(dir, "PROJECT.ST")
+	missing := filepath.Join(dir, "MISSING.ST")
+	writeOTFile(t, realPath, "PROGRAM Sample\nEND_PROGRAM\n")
+	opt := Options{ExtraDirs: []string{dir}}
+	files := collectTest(opt, nil, nil).ProjectFiles
+	files[0].Path = oldSpelling
+	files = append(files, model.OTProjectFile{Path: missing, SHA256: files[0].SHA256})
+	opt.BaselinePath = filepath.Join(t.TempDir(), "baseline.json")
+	if err := SaveBaseline(opt.BaselinePath, files); err != nil {
+		t.Fatal(err)
+	}
+	out := collect(context.Background(), opt, nil, nil, nil, true)
+	if len(out.Findings) != 1 || out.Findings[0].Category != "project-missing" || out.Findings[0].Target != missing {
+		t.Fatalf("unexpected findings: %+v", out.Findings)
+	}
+	if len(out.ProjectFiles) != 2 || !slices.ContainsFunc(out.ProjectFiles, func(file model.OTProjectFile) bool {
+		return file.Path == realPath && file.BaselineStatus == "matched"
+	}) {
+		t.Fatalf("unexpected projects: %+v", out.ProjectFiles)
 	}
 }
 

@@ -53,7 +53,23 @@ func projectProduct(name string, r root) (product, bool) {
 	return product{}, false
 }
 
-func inspectProject(info *model.IndustrialInfo, src model.SourceScope, entry fs.DirEntry, path, product string, cutoff time.Time, baseline map[string]string) {
+type baselineProject struct {
+	path, hash string
+}
+
+type projectBaseline struct {
+	entries         map[string]baselineProject
+	caseInsensitive bool
+}
+
+func (b projectBaseline) key(path string) string {
+	if b.caseInsensitive {
+		return strings.ToLower(path)
+	}
+	return path
+}
+
+func inspectProject(info *model.IndustrialInfo, src model.SourceScope, entry fs.DirEntry, path, product string, cutoff time.Time, baseline projectBaseline) {
 	st, err := entry.Info()
 	if err != nil {
 		recordErr(src, path, err)
@@ -92,13 +108,13 @@ func inspectProject(info *model.IndustrialInfo, src model.SourceScope, entry fs.
 		return
 	}
 	p.SHA256, p.Size = hex.EncodeToString(hash.Sum(nil)), n
-	if baseline != nil {
-		old, exists := baseline[path]
+	if baseline.entries != nil {
+		old, exists := baseline.entries[baseline.key(path)]
 		switch {
 		case !exists:
 			p.BaselineStatus = "added"
 			addFinding(info, "project-added", path, "项目不在已提供的基线中", model.RiskMedium)
-		case old != p.SHA256:
+		case old.hash != p.SHA256:
 			p.BaselineStatus = "modified"
 			addFinding(info, "project-modified", path, "项目 SHA-256 与基线不一致", model.RiskHigh)
 		default:
@@ -126,19 +142,20 @@ func openRegular(path string) (*os.File, error) {
 	return os.Open(path)
 }
 
-func checkMissing(ctx context.Context, info *model.IndustrialInfo, src model.SourceScope, baseline map[string]string, seen map[string]bool) {
-	paths := make([]string, 0, len(baseline))
-	for path := range baseline {
-		paths = append(paths, path)
+func checkMissing(ctx context.Context, info *model.IndustrialInfo, src model.SourceScope, baseline projectBaseline, seen map[string]bool) {
+	keys := make([]string, 0, len(baseline.entries))
+	for key := range baseline.entries {
+		keys = append(keys, key)
 	}
-	sort.Strings(paths)
-	for _, path := range paths {
+	sort.Strings(keys)
+	for _, key := range keys {
 		if ctx.Err() != nil {
 			return
 		}
-		if seen[path] {
+		if seen[key] {
 			continue
 		}
+		path := baseline.entries[key].path
 		if _, err := os.Lstat(path); os.IsNotExist(err) {
 			info.Detected = true
 			p, _ := projectProduct(strings.ToLower(filepath.Base(path)), root{})
@@ -152,16 +169,32 @@ func checkMissing(ctx context.Context, info *model.IndustrialInfo, src model.Sou
 	}
 }
 
-func readScanBaseline(src model.SourceScope, path string) map[string]string {
+func readScanBaseline(src model.SourceScope, path string, caseInsensitive bool) projectBaseline {
+	baseline := projectBaseline{caseInsensitive: caseInsensitive}
 	if path == "" {
-		return nil
+		return baseline
 	}
-	baseline, err := LoadBaseline(path)
+	files, err := LoadBaseline(path)
 	if err != nil {
 		src.Unavailable(path, fmt.Sprintf("无法比较 OT 基线：%v", err))
-		return nil
+		return baseline
 	}
-	src.Read(path, len(baseline), "已读取 OT 基线")
+	entries := make(map[string]baselineProject, len(files))
+	for path, hash := range files {
+		key := baseline.key(path)
+		if old, ok := entries[key]; ok {
+			if old.hash != hash {
+				src.Unavailable(path, "同一 OT 项目在基线中存在不同的 SHA-256")
+				return baseline
+			}
+			if old.path < path {
+				continue
+			}
+		}
+		entries[key] = baselineProject{path: path, hash: hash}
+	}
+	baseline.entries = entries
+	src.Read(path, len(entries), "已读取 OT 基线")
 	return baseline
 }
 

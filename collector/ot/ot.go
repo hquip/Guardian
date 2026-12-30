@@ -103,10 +103,10 @@ func Collect(opt Options, procs []model.ProcessInfo, conns []model.Connection) *
 }
 
 func CollectWithContext(ctx context.Context, opt Options, procs []model.ProcessInfo, conns []model.Connection) *model.IndustrialInfo {
-	return collect(ctx, opt, procs, conns, defaultRoots())
+	return collect(ctx, opt, procs, conns, defaultRoots(), runtime.GOOS == "windows")
 }
 
-func collect(ctx context.Context, opt Options, procs []model.ProcessInfo, conns []model.Connection, roots []root) *model.IndustrialInfo {
+func collect(ctx context.Context, opt Options, procs []model.ProcessInfo, conns []model.Connection, roots []root, caseInsensitive bool) *model.IndustrialInfo {
 	info := &model.IndustrialInfo{Forced: opt.ForceGuard, Detected: opt.ForceGuard}
 	roles, productNames := map[string]bool{}, map[string]bool{}
 	detect := func(p product) {
@@ -118,7 +118,7 @@ func collect(ctx context.Context, opt Options, procs []model.ProcessInfo, conns 
 	}
 	sessions(info, procs, conns, detect)
 	src := shared.SourceFor(Part, Part)
-	baseline := readScanBaseline(src, opt.BaselinePath)
+	baseline := readScanBaseline(src, opt.BaselinePath, caseInsensitive)
 	for _, path := range opt.ExtraDirs {
 		if path = strings.TrimSpace(path); path != "" {
 			roots = append(roots, root{path: path})
@@ -170,7 +170,8 @@ func collect(ctx context.Context, opt Options, procs []model.ProcessInfo, conns 
 				return fs.SkipAll
 			}
 			remaining--
-			if entry.IsDir() || seenFiles[path] {
+			key := baseline.key(path)
+			if entry.IsDir() || seenFiles[key] {
 				return nil
 			}
 			name := strings.ToLower(entry.Name())
@@ -183,7 +184,7 @@ func collect(ctx context.Context, opt Options, procs []model.ProcessInfo, conns 
 				src.Unavailable(path, "OT 采集不跟随符号链接或读取特殊文件")
 				return nil
 			}
-			seenFiles[path] = true
+			seenFiles[key] = true
 			count++
 			if project {
 				detect(p)
