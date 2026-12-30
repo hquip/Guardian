@@ -45,7 +45,7 @@ var (
 	reAuthDMARC      = regexp.MustCompile(`(?i)\bdmarc\s*=\s*(pass|fail|bestguesspass|none|temperror|permerror)\b`)
 	reRecSPF         = regexp.MustCompile(`(?i)^\s*(pass|fail|softfail|neutral|none|temperror|permerror)\b`)
 	reEmailAddr      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@([A-Za-z0-9\-]+\.)+[A-Za-z]{2,}`)
-	reEmptyAngleAddr = regexp.MustCompile(`<\s*>`)
+	reEmptyAngleAddr = regexp.MustCompile(`<\s*>\s*$`)
 	reIPv4Token      = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 
 	freeWebmailDomains = map[string]bool{
@@ -217,7 +217,7 @@ func ScoreHeaders(hs HeaderSummary, acc *shared.RiskAccumulator) {
 
 	// 1b. Explicitly empty angle-bracket From address (e.g. From: "Facebook" <> or < >)
 	// Avoids false positives on internal Exchange X.500 DN strings in .msg files.
-	if hs.FromAddr == "" && reEmptyAngleAddr.MatchString(hs.From) {
+	if hs.FromAddr == "" && !strings.Contains(hs.From, "@") && reEmptyAngleAddr.MatchString(hs.From) {
 		acc.Add(50, "From 头包含空发件人地址 <>("+hs.From+")，疑似发件人伪造")
 		if hs.ReplyToDom != "" {
 			acc.Add(20, "空发件人地址但指定 Reply-To 域("+hs.ReplyToDom+")")
