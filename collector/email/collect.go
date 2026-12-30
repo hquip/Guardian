@@ -45,11 +45,8 @@ func CollectPhishing(path string, days int) []model.EventLogItem {
 	}
 	scope := shared.SourceFor(model.DimLogAudit, PartPhishing)
 	analyses := collectAnalyses(scope, path, days)
-	var out []model.EventLogItem
+	out := make([]model.EventLogItem, 0, len(analyses))
 	for _, a := range analyses {
-		if len(out) >= phishMaxFindings {
-			break
-		}
 		out = append(out, analysisToEventLog(a))
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -58,6 +55,9 @@ func CollectPhishing(path string, days int) []model.EventLogItem {
 		}
 		return out[i].Time > out[j].Time
 	})
+	if len(out) > phishMaxFindings {
+		out = out[:phishMaxFindings]
+	}
 	return out
 }
 
