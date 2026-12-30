@@ -291,6 +291,10 @@ type webLogAgg struct {
 	suspKinds    map[string]bool
 	sensitive    bool
 	metadata     string
+	oaRoute      oaRoute
+	oaScore      int
+	oaTime       string
+	oaSource     string
 }
 
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
@@ -434,6 +438,10 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					a.sampleTime, a.sampleSource = tm, fp
 				}
 			}
+			if route, score := matchOAAccess(path, status, ""); score > a.oaScore {
+				a.oaRoute, a.oaScore = route, score
+				a.oaTime, a.oaSource = tm, fp
+			}
 		}
 		switch {
 		case hitLineLimit:
@@ -492,6 +500,12 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		}
 		if a.metadata != "" {
 			r.Add(70, "请求涉及云元数据端点（T1552.005）: "+a.metadata)
+		}
+		if a.oaScore > 0 {
+			r.Add(a.oaScore, "请求涉及 "+a.oaRoute.product+" 敏感端点（不代表入侵成功）: "+a.oaRoute.path)
+			if a.metadata == "" && (a.suspPath == "" || a.oaScore >= shared.RiskHighMin) {
+				a.suspPath, a.sampleTime, a.sampleSource = a.oaRoute.path, a.oaTime, a.oaSource
+			}
 		}
 		switch {
 		case a.bad4xx >= 50:
