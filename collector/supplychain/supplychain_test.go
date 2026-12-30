@@ -226,6 +226,42 @@ func TestSupplyChainPipIncludes(t *testing.T) {
 	}
 }
 
+func TestSupplyChainPipIncludeBudget(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		"requirements.txt":     "-r allowed.in\n-c ./allowed.in\n-r limited.in\n-r another.in\n",
+		"allowed.in":           "--index-url http://registry.example/simple\n",
+		"limited.in":           "--index-url http://registry.example/simple\n",
+		"another.in":           "--index-url http://registry.example/simple\n",
+		"requirements-dev.txt": "--index-url http://registry.example/simple\n",
+	})
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		a := newAudit()
+		a.requirementIncludes = maxRequirementIncludes - 1
+		a.inspect(filepath.Join(root, "requirements.txt"), requirements)
+		a.inspect(filepath.Join(root, "requirements-dev.txt"), requirements)
+		items = a.items
+	})
+	if len(items) != 2 || items[0].Location != filepath.Join(root, "allowed.in") ||
+		items[1].Location != filepath.Join(root, "requirements-dev.txt") {
+		t.Fatalf("unexpected include budget findings: %+v", items)
+	}
+	limits := 0
+	for _, source := range tracker.List() {
+		if source.Status == model.SourceHitLimit {
+			limits++
+			if source.Source != filepath.Join(root, "limited.in") {
+				t.Errorf("reported the wrong capped include: %+v", source)
+			}
+		}
+	}
+	if limits != 1 {
+		t.Fatalf("expected one incomplete source for the scan-wide limit, got %d", limits)
+	}
+}
+
 func TestSupplyChainTemplatedEndpoints(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{

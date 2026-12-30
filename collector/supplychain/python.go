@@ -10,7 +10,10 @@ import (
 	"guardian/collector/shared"
 )
 
-const maxRequirementDepth = 8
+const (
+	maxRequirementDepth    = 8
+	maxRequirementIncludes = 4096
+)
 
 var (
 	pythonStartupSignal = regexp.MustCompile(`(?i)\b(?:os\s*\.\s*system|subprocess|urllib|requests|http\s*\.\s*client|socket|base64|curl|wget|powershell)\b|\b(?:exec|eval|compile)\s*\(|/dev/tcp/`)

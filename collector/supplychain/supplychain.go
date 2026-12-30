@@ -22,9 +22,11 @@ const (
 )
 
 type audit struct {
-	src   model.SourceScope
-	items []model.PersistenceItem
-	seen  map[artifactSource]bool
+	src                  model.SourceScope
+	items                []model.PersistenceItem
+	seen                 map[artifactSource]bool
+	requirementIncludes  int
+	reportedIncludeLimit bool
 }
 
 // CollectSupplyChain performs local, read-only inspection; it never runs package managers or scripts.
@@ -437,6 +439,16 @@ func (a *audit) inspectAtDepth(path string, kind artifactKind, depth int) {
 	source := artifactSource{path, kind}
 	if a.seen[source] {
 		return
+	}
+	if depth > 0 {
+		if a.requirementIncludes >= maxRequirementIncludes {
+			if !a.reportedIncludeLimit {
+				a.src.HitLimit(path, 0, "达到 pip 依赖文件引用数量上限")
+				a.reportedIncludeLimit = true
+			}
+			return
+		}
+		a.requirementIncludes++
 	}
 	if depth > maxRequirementDepth {
 		a.src.HitLimit(path, 0, "达到 pip 依赖文件引用深度上限")
