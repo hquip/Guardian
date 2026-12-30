@@ -9,6 +9,30 @@ import (
 	"guardian/model"
 )
 
+func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
+	r := model.ScanResult{
+		Host: model.HostInfo{OS: "windows"},
+		EventLogs: []model.EventLogItem{{
+			Channel: "Security", EventID: 4624, Category: "RDP 远程登录",
+			Time: "2026-01-02T10:00:00Z", Detail: "登录账号=operator；来源IP=192.0.2.7",
+			RiskLevel: model.RiskMedium, WindowsEvidence: &model.WindowsEventEvidence{User: "operator"},
+		}},
+		Processes:   []model.ProcessInfo{{PID: 42, Name: "runner.exe", RiskLevel: model.RiskHigh}},
+		Connections: []model.Connection{{PID: 42, RemoteAddr: "192.0.2.7", RemotePort: 443}},
+	}
+	g := BuildIntrusionPath(&r)
+	if len(g.Nodes) != 2 || len(g.Chains) != 1 || len(g.Edges) != 1 ||
+		g.Edges[0].Relation != "event-ip" || g.Edges[0].Context || g.Edges[0].Confidence != model.PathEvidenced {
+		t.Fatalf("scored RDP logon did not link to live process: %+v", g)
+	}
+	for _, risk := range []model.RiskLevel{model.RiskInfo, model.RiskLow} {
+		r.EventLogs[0].RiskLevel = risk
+		if g := BuildIntrusionPath(&r); len(g.Edges) != 0 || len(g.Chains) != 0 {
+			t.Fatalf("unscored logon produced a live link: %+v", g)
+		}
+	}
+}
+
 func TestIntrusionPathWindowsPrunesHistoricalNoise(t *testing.T) {
 	const sysmon = "Microsoft-Windows-Sysmon/Operational"
 	const marker = `C:\inetpub\wwwroot\test_shell.aspx`
