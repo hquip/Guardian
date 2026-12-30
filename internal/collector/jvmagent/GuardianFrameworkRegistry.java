@@ -1,6 +1,7 @@
 import java.io.File;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
@@ -29,6 +30,7 @@ final class GuardianFrameworkRegistry {
     private static final String MVC = "org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping";
     private static final String FLUX = "org.springframework.web.reactive.result.method.annotation.RequestMappingHandlerMapping";
     private static final String FACTORY_BEAN = "org.springframework.beans.factory.FactoryBean";
+    private static final String HANDLER_METHOD = "org.springframework.web.method.HandlerMethod";
     private static final String[] THREAD_LINKS = {"this$0", "val$runnable", "runnable", "task", "_job", "_server",
             "_handler", "_context", "_managed", "context", "servletContext", "request", "connection",
             "endpoint", "handler", "proto", "adapter", "connector", "service", "engine"};
@@ -260,7 +262,7 @@ final class GuardianFrameworkRegistry {
             Object controller = springController(method, singletons, factoryProducts);
             Object info = entry.getKey();
             Object patterns = first(call(info, "getPatternValues"), call(call(info, "getPatternsCondition"), "getPatterns"));
-            finding(controller, label, "", "", strings(patterns));
+            finding(controller, label, "", "", strings(patterns), handlerMethod(field(method, "method")));
         }
         if (!flux) {
             for (Object interceptor : elements(field(mapping, "adaptedInterceptors"))) {
@@ -278,32 +280,7 @@ final class GuardianFrameworkRegistry {
             bean = mapGet(singletons, name);
             if (is(bean, FACTORY_BEAN)) bean = mapGet(factoryProducts, name);
         }
-        Object beanType = call(method, "getBeanType");
-        if (bean == null) return beanType;
-        if (!Proxy.isProxyClass(bean.getClass())) return bean;
-        try {
-            Object handler = Proxy.getInvocationHandler(bean);
-            if (diskBacked(handler.getClass())) {
-                Object source = field(field(handler, "advised"), "targetSource");
-                Object target = field(source, "target");
-                Object type = target == null ? first(field(source, "targetClass"), beanType) : target.getClass();
-                if (type instanceof Class<?> && !((Class<?>) type).isInterface() && diskBacked((Class<?>) type)) {
-                    return type;
-                }
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-        }
-        return bean;
-    }
-
-    private static boolean diskBacked(Class<?> type) {
-        try {
-            URL loc = codeSource(type);
-            return loc != null && ("file".equals(loc.getProtocol()) || "jar".equals(loc.getProtocol()))
-                    && origin(loc) == null;
-        } catch (Exception | LinkageError ignored) {
-            return false;
-        }
+        return first(bean, call(method, "getBeanType"), field(method, "method"));
     }
 
     private void router(Object route, String scope, int depth) {
@@ -503,13 +480,120 @@ final class GuardianFrameworkRegistry {
     }
 
     private void finding(Object value, String label, String scope, String name, List<String> paths) {
+        finding(value, label, scope, name, paths, "");
+    }
+
+    private void finding(Object value, String label, String scope, String name, List<String> paths, String method) {
         if (value == null || !active()) return;
-        Class<?> type = value instanceof Class ? (Class<?>) value : value.getClass();
+        String registration = (scope.isEmpty() ? "" : "；上下文 " + scope)
+                + (name.isEmpty() ? "" : "；注册名 " + name) + (paths.isEmpty() ? "" : "；映射 " + paths);
+        new Dispatch(label, registration).resolve(value, method, 0);
+    }
+
+    private static String handlerMethod(Object value) {
+        if (!(value instanceof Method)) return "";
+        Method method = (Method) value;
+        return "；实际执行方法: " + method.getDeclaringClass().getName() + "#" + method.getName();
+    }
+
+    private final class Dispatch {
+        private final String label, registration;
+        private final Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+
+        Dispatch(String label, String registration) {
+            this.label = label;
+            this.registration = registration;
+        }
+
+        private void resolve(Object value, String method, int depth) {
+            if (value == null || depth >= 8 || visited.size() >= 64 || !active() || !visited.add(value)) return;
+            if (value instanceof Method) {
+                Method target = (Method) value;
+                record(target.getDeclaringClass(), label, handlerMethod(target) + registration);
+                return;
+            }
+            Class<?> type = value instanceof Class ? (Class<?>) value : value.getClass();
+            String name = type.getName();
+            if (type.isArray() || type.isPrimitive()) return;
+            if (is(value, HANDLER_METHOD)) {
+                Object target = field(value, "method");
+                resolve(springController(value, null, null), handlerMethod(target), depth + 1);
+                return;
+            }
+            if (Proxy.isProxyClass(type) && !(value instanceof Class)) {
+                try {
+                    resolve(Proxy.getInvocationHandler(value), method, depth + 1);
+                    return;
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+            }
+            if (type.getClassLoader() == null) return;
+            if (name.contains("$$EnhancerBy") || name.contains("$$SpringCGLIB$$")
+                    || name.contains("$ByteBuddy$") || name.contains("_$$_jvst")) {
+                for (int i = 0; i <= 5; i++) callback(field(value, "CGLIB$CALLBACK_" + i), method, depth + 1);
+                for (String member : new String[]{"handler", "delegate", "interceptor", "$handler", "methodHandler"}) {
+                    callback(field(value, member), method, depth + 1);
+                }
+                Class<?> parent = type.getSuperclass();
+                if (parent != null && parent != Object.class) {
+                    resolve(parent, method, depth + 1);
+                    return;
+                }
+            }
+            if ((name.contains("$$Lambda$") || name.contains("$$Lambda/")) && !(value instanceof Class)) {
+                for (Field member : type.getDeclaredFields()) {
+                    if (!Modifier.isStatic(member.getModifiers()) && member.getName().startsWith("arg$")) {
+                        resolve(field(value, member.getName()), method, depth + 1);
+                    }
+                }
+            }
+            if (value instanceof InvocationHandler) {
+                Object advised = field(value, "advised");
+                if (advised != null) {
+                    advised(advised, method, depth + 1);
+                } else {
+                    for (String member : new String[]{"target", "delegate", "handler", "method", "arg$1"}) {
+                        resolve(field(value, member), method, depth + 1);
+                    }
+                }
+            }
+            record(type, label, method + registration);
+        }
+
+        private void callback(Object callback, String method, int depth) {
+            resolve(callback, method, depth);
+            advised(field(callback, "advised"), method, depth);
+        }
+
+        private void advised(Object value, String method, int depth) {
+            if (value == null || !active()) return;
+            Object source = field(value, "targetSource");
+            resolve(first(field(source, "target"), field(source, "targetClass")), method, depth);
+            advice(field(value, "advisors"), method, depth);
+            advice(field(value, "methodInterceptors"), method, depth);
+            advice(field(value, "methodCache"), method, depth);
+        }
+
+        private void advice(Object value, String method, int depth) {
+            if (value == null || depth >= 8 || !active()) return;
+            if (value.getClass().isArray() || (value.getClass().getClassLoader() == null
+                    && (value instanceof Iterable || value instanceof Map))) {
+                for (Object item : elements(value)) advice(item, method, depth + 1);
+            } else {
+                resolve(value, method, depth);
+                resolve(field(value, "advice"), method, depth + 1);
+                resolve(field(value, "interceptor"), method, depth + 1);
+                resolve(field(value, "aspectJAdviceMethod"), method, depth + 1);
+            }
+        }
+    }
+
+    private void record(Class<?> type, String label, String registration) {
+        if (type.getClassLoader() == null) return;
         if (!origins.containsKey(type)) origins.put(type, origin(type));
         String origin = origins.get(type);
         if ((origin == null && !inspectBytecode) || (!findings.containsKey(type) && findings.size() >= MAX_FINDINGS)) return;
-        String detail = (origin == null ? "" : origin) + (scope.isEmpty() ? "" : "；上下文 " + scope)
-                + (name.isEmpty() ? "" : "；注册名 " + name) + (paths.isEmpty() ? "" : "；映射 " + paths);
+        String detail = (origin == null ? "" : origin) + registration;
         Map<String, Set<String>> byKind = findings.computeIfAbsent(type, key -> new LinkedHashMap<String, Set<String>>());
         Set<String> registered = byKind.computeIfAbsent(label, key -> new LinkedHashSet<String>());
         if (registered.size() < 16) registered.add(detail.length() > 512 ? detail.substring(0, 512) : detail);
@@ -556,7 +640,7 @@ final class GuardianFrameworkRegistry {
         }
     }
 
-    private static Object field(Object value, String name) {
+    static Object field(Object value, String name) {
         if (value == null) return null;
         Class<?> type = value instanceof Class ? (Class<?>) value : value.getClass();
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {

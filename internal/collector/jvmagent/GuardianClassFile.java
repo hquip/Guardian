@@ -23,6 +23,7 @@ final class GuardianClassFile {
 
     final Set<String> calls = new LinkedHashSet<String>();
     private final Map<String, List<String>> bodies = new LinkedHashMap<String, List<String>>();
+    private final Map<String, Set<String>> methodCalls = new LinkedHashMap<String, Set<String>>();
     private final Entry[] pool;
     private final String[] constantKeys;
     private MessageDigest constantDigest;
@@ -123,6 +124,22 @@ final class GuardianClassFile {
         return methods;
     }
 
+    Set<String> addedCalls(GuardianClassFile disk, Set<String> methods) {
+        Set<String> added = new LinkedHashSet<String>();
+        for (String method : methods) {
+            Set<String> targets = methodCalls.getOrDefault(method, Collections.<String>emptySet());
+            Set<String> baseline = disk == null ? Collections.<String>emptySet()
+                    : disk.methodCalls.getOrDefault(method, Collections.<String>emptySet());
+            for (String target : targets) {
+                if (!baseline.contains(target)) {
+                    added.add(target);
+                    if (added.size() == 16) return added;
+                }
+            }
+        }
+        return added;
+    }
+
     private void readCode(DataInputStream in, int size, String method, boolean compare) throws IOException {
         if (size < 12 || size > in.available()) {
             throw new IOException("invalid Code attribute length");
@@ -207,10 +224,7 @@ final class GuardianClassFile {
                 if (constantOperand(op)) {
                     int index = op == 0x12 ? u1(code, pc) : u2(code, pc);
                     if (op >= 0xb6 && op <= 0xb9) {
-                        String call = dangerousCall(index);
-                        if (call != null) {
-                            calls.add(method + " → " + call);
-                        }
+                        recordCall(index, method);
                     }
                     if (compare) {
                         // JVM retransformation can renumber the constant pool and widen ldc.
@@ -257,11 +271,13 @@ final class GuardianClassFile {
         return body;
     }
 
-    private String dangerousCall(int index) throws IOException {
+    private void recordCall(int index, String method) throws IOException {
         Entry ref = entry(index, 10, 11);
         String owner = utf(entry(ref.a, 7).a);
         Entry nameAndType = entry(ref.b, 12);
         String name = utf(nameAndType.a), type = utf(nameAndType.b);
+        String target = owner + "." + name;
+        methodCalls.computeIfAbsent(method, key -> new LinkedHashSet<String>()).add(target);
         boolean dangerous = ("java/lang/Runtime".equals(owner) && "exec".equals(name))
                 || ("java/lang/ProcessBuilder".equals(owner) && ("<init>".equals(name) || "start".equals(name)))
                 || ("javax/script/ScriptEngine".equals(owner) && "eval".equals(name))
@@ -269,7 +285,7 @@ final class GuardianClassFile {
                 || ("java/net/URLClassLoader".equals(owner) && "<init>".equals(name))
                 || ("defineClass".equals(name) && type.endsWith(")Ljava/lang/Class;")
                         && (type.contains("[B") || type.contains("Ljava/nio/ByteBuffer;")));
-        return dangerous ? owner + "." + name : null;
+        if (dangerous) calls.add(method + " → " + target);
     }
 
     private String constant(int index, int depth) throws IOException {

@@ -12,8 +12,14 @@ import java.util.Map;
 import org.apache.struts2.action.Action;
 
 final class GuardianProxyTest {
-    public static final class DiskAction implements Action {
+    public static class DiskAction implements Action {
         public String execute() { return "ok"; }
+    }
+
+    public static final class DiskAction$$SpringCGLIB$$0 extends DiskAction {
+        private final Object CGLIB$CALLBACK_0;
+
+        DiskAction$$SpringCGLIB$$0(Object callback) { this.CGLIB$CALLBACK_0 = callback; }
     }
 
     public static void main(String[] args) throws Exception {
@@ -44,6 +50,18 @@ final class GuardianProxyTest {
         finding.invoke(registry, disk, "Struts2 Action 注册表", "/", "action", Collections.singletonList("/action"));
         if (!((Map<?, ?>) results.get(registry)).isEmpty()) throw new AssertionError("disk action flagged");
         finding.invoke(registry, proxied, "Struts2 Action 注册表", "/", "action", Collections.singletonList("/action"));
-        if (!((Map<?, ?>) results.get(registry)).containsKey(proxied.getClass())) throw new AssertionError("registered proxy missed");
+        Map<?, ?> findings = (Map<?, ?>) results.get(registry);
+        if (!findings.isEmpty()) throw new AssertionError("clean registered proxy flagged: " + findings);
+        Action memoryAction = (Action) memory.getConstructor().newInstance();
+        InvocationHandler memoryDelegate = (proxy, method, parameters) -> method.invoke(memoryAction, parameters);
+        Action memoryProxy = (Action) Proxy.newProxyInstance(Action.class.getClassLoader(),
+                new Class<?>[]{Action.class}, memoryDelegate);
+        finding.invoke(registry, memoryProxy, "Struts2 Action 注册表", "", "", Collections.emptyList());
+        if (!findings.containsKey(memory)) throw new AssertionError("diskless captured proxy delegate missed: " + findings);
+        findings.clear();
+        finding.invoke(registry, new DiskAction$$SpringCGLIB$$0(disk), "Struts2 Action 注册表", "", "", Collections.emptyList());
+        if (!findings.isEmpty()) throw new AssertionError("clean CGLIB callback flagged: " + findings);
+        finding.invoke(registry, new DiskAction$$SpringCGLIB$$0(memoryAction), "Struts2 Action 注册表", "", "", Collections.emptyList());
+        if (!findings.containsKey(memory)) throw new AssertionError("diskless CGLIB callback missed: " + findings);
     }
 }
