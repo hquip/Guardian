@@ -32,7 +32,11 @@ func BaselineFingerprints(r *ScanResult) []string {
 		if skip[p.Category] {
 			continue
 		}
-		set[stableBaselineFingerprint("PERSIST|"+p.Category+"|"+p.Name+"|"+p.Command)] = true
+		prefix := "PERSIST|" + p.Category + "|"
+		if p.Category == partCloudIMDS && p.Location != "" {
+			prefix += "endpoint=" + baselineField.Replace(p.Location) + "|"
+		}
+		set[stableBaselineFingerprint(prefix+p.Name+"|"+p.Command)] = true
 	}
 	for _, c := range r.Connections {
 		if strings.Contains(strings.ToUpper(c.Status), "LISTEN") {
@@ -81,6 +85,23 @@ func stableFirewallBaseline(fingerprint string) string {
 var baselineField = strings.NewReplacer("%", "%25", "|", "%7C", "\r", "%0D", "\n", "%0A")
 
 const ebpfPersistencePrefix = "PERSIST|eBPF|"
+const imdsPersistencePrefix = "PERSIST|" + partCloudIMDS + "|"
+
+func imdsFingerprintEndpoint(fp string) (string, bool) {
+	rest, imds := strings.CutPrefix(fp, imdsPersistencePrefix)
+	if !imds {
+		return "", false
+	}
+	field, _, found := strings.Cut(rest, "|")
+	if !found {
+		return "", true
+	}
+	endpoint, found := strings.CutPrefix(field, "endpoint=")
+	if !found {
+		return "", true
+	}
+	return endpoint, true
+}
 
 var ebpfProgramFingerprint = regexp.MustCompile(`^PERSIST\|eBPF\|程序 [0-9]+\|id=[0-9]+ (type=\S+ name="(?:[^"\\]|\\.)*" tag="(?:[^"\\]|\\.)*"(?: uid=-?[0-9]+)?(?: gpl=(?:true|false))?)(?: pids=(?s:.*))?$`)
 
