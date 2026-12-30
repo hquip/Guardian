@@ -115,6 +115,7 @@ func makeExtVolume(t *testing.T, fsType string, planted, htree bool) []byte {
 		put("home/alice/.zsh_history", fmt.Sprintf(": %d:0;printf 'fixture marker: bash -i'\n", time.Now().Unix()))
 		put("root/.ssh/authorized_keys", "environment=\"FIXTURE=yes\" ssh-ed25519 TESTFIXTURE root\n")
 		put("etc/ssh/sshd_config", "PermitEmptyPasswords yes\n")
+		put("etc/ssh/sshd_config.d/10-fixture.conf", "PermitEmptyPasswords yes\n")
 		auth += strings.Repeat(time.Now().Format(time.RFC3339)+" host sshd[2]: Failed password for fixture from 192.0.2.5 port 42 ssh2\n", 20)
 	}
 	put("etc/passwd", passwd)
@@ -247,7 +248,7 @@ func TestAnalyzeDiskImageMBRExtendedIntrusion(t *testing.T) {
 	}) {
 		t.Errorf("missing suspicious accounts: %+v", result.Accounts)
 	}
-	for _, suffix := range []string{"/etc/ld.so.preload", "/etc/cron.d/fixture", "/etc/ssh/sshd_config", "/root/.ssh/authorized_keys"} {
+	for _, suffix := range []string{"/etc/ld.so.preload", "/etc/cron.d/fixture", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d/10-fixture.conf", "/root/.ssh/authorized_keys"} {
 		if !slices.ContainsFunc(result.Persistence, func(p model.PersistenceItem) bool {
 			return strings.HasSuffix(p.Location, suffix) && p.RiskLevel == model.RiskHigh
 		}) {

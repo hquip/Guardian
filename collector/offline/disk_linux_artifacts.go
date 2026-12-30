@@ -192,13 +192,21 @@ func (a *linuxArtifacts) analyze(cutoff time.Time, out *DiskAnalysisResult) {
 		}
 	}
 	const sshd = "/etc/ssh/sshd_config"
-	lines, mtime, err := a.lines(dim, sshd)
-	out.Persistence = append(out.Persistence, persistence.AnalyzeSSHConfig(a.source+":"+sshd, lines)...)
-	if err == nil || len(lines) > 0 {
-		var r shared.RiskAccumulator
-		it := shared.ScoredPersistence("SSH配置文件", path.Base(sshd), "", a.source+":"+sshd, r)
-		it.ModUnix = mtime
-		out.Persistence = append(out.Persistence, it)
+	const dropIns = sshd + ".d"
+	sshFiles := []string{sshd}
+	for _, name := range a.children(dim, dropIns, false) {
+		sshFiles = append(sshFiles, path.Join(dropIns, name))
+	}
+	for _, filename := range sshFiles {
+		lines, mtime, err := a.lines(dim, filename)
+		location := a.source + ":" + filename
+		out.Persistence = append(out.Persistence, persistence.AnalyzeSSHConfig(location, lines)...)
+		if err == nil || len(lines) > 0 {
+			var r shared.RiskAccumulator
+			it := shared.ScoredPersistence("SSH配置文件", path.Base(filename), "", location, r)
+			it.ModUnix = mtime
+			out.Persistence = append(out.Persistence, it)
+		}
 	}
 
 	homes := []string{"/root"}
