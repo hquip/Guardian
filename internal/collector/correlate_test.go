@@ -13,7 +13,7 @@ func TestCollectCorrelationsLinux(t *testing.T) {
 		EventLogs: []EventLogItem{
 			{Channel: "btmp", Time: "2026-01-01 09:00:00", Detail: "203.0.113.1 user"},
 			{Channel: "wtmp", Time: "2026-01-01 09:05:00", Category: "登录成功会话", Detail: "203.0.113.1 user", RiskReasons: []string{"公网地址"}},
-			{Channel: "auditd", Time: "2026-01-01 09:06:00", Category: "新建用户"},
+			{Channel: "auditd", Time: "2026-01-01 09:06:00", Category: "新建用户", Detail: "addr=203.0.113.1"},
 		},
 		Persistence: []PersistenceItem{{Category: "反弹shell"}, {Category: "无文件进程(deleted)"}},
 	}
@@ -189,12 +189,14 @@ func TestLoginCorrelations(t *testing.T) {
 		{"matching", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root, addr=203.0.113.9", "2026-08-21 03:11:00", true, true},
 		{"different IP", "203.0.113.9 root 1200 次", "root @ 203.0.113.10 (pts/2)", "new user: name=root, addr=203.0.113.10", "2026-08-21 03:11:00", false, false},
 		{"different account", "203.0.113.9 root 1200 次", "operator @ 203.0.113.9 (pts/2)", "new user: name=operator, addr=203.0.113.9", "2026-08-21 03:11:00", false, true},
-		{"no IP", "acct=root", "root @ (本地/控制台)", "new user: name=root", "2026-08-21 03:11:00", true, true},
-		{"different new account without IP", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=operator", "2026-08-21 03:11:00", true, true},
-		{"out of window", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "2026-08-22 03:11:01", false, false},
-		{"before brute force", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "2026-08-20 03:10:59", false, false},
-		{"missing time", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "", false, false},
-		{"unknown creation actor", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user", "2026-08-21 03:11:00", true, true},
+		{"no IP", "acct=root", "root @ (本地/控制台)", "new user: name=root", "2026-08-21 03:11:00", false, false},
+		{"failure IP missing", "acct=root", "root @ 203.0.113.9 (pts/2)", "new user: name=root", "2026-08-21 03:11:00", false, false},
+		{"login IP missing", "203.0.113.9 root 1200 次", "root @ (本地/控制台)", "new user: name=root", "2026-08-21 03:11:00", false, false},
+		{"different new account without IP", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=operator", "2026-08-21 03:11:00", true, false},
+		{"out of window", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root, actor=root", "2026-08-22 03:11:01", false, false},
+		{"before brute force", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root, actor=root", "2026-08-20 03:10:59", false, false},
+		{"missing time", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user: name=root, actor=root", "", false, false},
+		{"unknown creation actor", "203.0.113.9 root 1200 次", "root @ 203.0.113.9 (pts/2)", "new user", "2026-08-21 03:11:00", true, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &ScanResult{EventLogs: []EventLogItem{
@@ -262,7 +264,7 @@ func TestCorrelationsRequireQualifiedFailureBurst(t *testing.T) {
 			r := &ScanResult{EventLogs: []EventLogItem{
 				{Channel: "auth.log", Category: "登录失败 / 爆破", loginFailures: f.bursts()},
 				{Time: at, Channel: "wtmp", Category: "登录成功会话", Detail: "root @ 203.0.113.9 (pts/2)"},
-				{Time: at, Channel: "auth.log", Category: "新建用户", Detail: "new user: name=operator"},
+				{Time: at, Channel: "auth.log", Category: "新建用户", Detail: "new user: name=operator, actor=root"},
 			}}
 			if got := CollectCorrelations(r); len(got) != tt.want {
 				t.Fatalf("got %v, want %d correlations", got, tt.want)
@@ -290,7 +292,7 @@ func TestBruteForceLoginCreationChain(t *testing.T) {
 		{"sudo invoker", "root @ 203.0.113.9", "sudo[42]: root : USER=operator ; new user: name=operator, addr=203.0.113.9", 6 * time.Minute, 90, "均匹配"},
 		{"creation IP unavailable", "root @ 203.0.113.9", "new user: name=operator, creator=root", 6 * time.Minute, 75, "来源 IP 未确认"},
 		{"creator unavailable", "root @ 203.0.113.9", "new user: name=operator, addr=203.0.113.9", 6 * time.Minute, 75, "操作账号未确认"},
-		{"attribution unavailable", "root @ 203.0.113.9", "new user: name=root, auid=4294967295", 6 * time.Minute, 75, "仅时间窗关联"},
+		{"attribution unavailable", "root @ 203.0.113.9", "new user: name=root, auid=4294967295", 6 * time.Minute, 0, ""},
 		{"wrong creator", "root @ 203.0.113.9", "new user: name=root, addr=203.0.113.9, actor=guest", 6 * time.Minute, 0, ""},
 		{"wrong creator UID", "root @ 203.0.113.9", "new user: name=root, addr=203.0.113.9, auid=1000", 6 * time.Minute, 0, ""},
 		{"wrong login IP", "root @ 203.0.113.10", "new user: name=operator", 6 * time.Minute, 0, ""},
@@ -340,10 +342,10 @@ func TestCorrelationsDeduplicateAuditAndTextCreations(t *testing.T) {
 		{"audit actor conflict", "journald", "2026-08-21T03:12:05Z", "name=operator", `acct="operator" addr=203.0.113.9 auid=1000`, 0, 0},
 		{"audit IP conflict", "syslog", auditAt, "name=operator, addr=203.0.113.9, actor=root", `acct="operator" addr=203.0.113.10 auid=0`, 0, 0},
 		{"missing audit IP supplied by text", "auth.log", auditAt, "name=operator, addr=203.0.113.9", `acct="operator" auid=0`, 1, 90},
-		{"same account outside window", "auth.log", "2026-08-21T03:12:06Z", "name=operator", `acct="operator" addr=203.0.113.10 auid=0`, 1, 75},
-		{"different accounts", "auth.log", auditAt, "name=another", `acct="operator" addr=203.0.113.10 auid=0`, 1, 75},
-		{"no audit account", "auth.log", auditAt, "name=operator", "addr=203.0.113.10 auid=0", 1, 75},
-		{"no audit event", "auth.log", auditAt, "name=operator", "", 1, 75},
+		{"same account outside window", "auth.log", "2026-08-21T03:12:06Z", "name=operator, actor=root", `acct="operator" addr=203.0.113.10 auid=0`, 1, 75},
+		{"different accounts", "auth.log", auditAt, "name=another, actor=root", `acct="operator" addr=203.0.113.10 auid=0`, 1, 75},
+		{"no audit account", "auth.log", auditAt, "name=operator, actor=root", "addr=203.0.113.10 auid=0", 1, 75},
+		{"no audit event", "auth.log", auditAt, "name=operator", "", 0, 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &ScanResult{

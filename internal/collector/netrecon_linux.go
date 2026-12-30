@@ -15,8 +15,7 @@ import (
 //
 // 防火墙以外的现场优先直读 /proc 与 /etc，不调用 ss、netstat、arp、ip 或 lsof。
 func CollectNetRecon() []NetReconItem {
-	const dnsLimit, arpLimit, listenLimit, routeLimit, fileLimit = 25, 50, 150, 75, 100
-	const firewallLimit = netReconMaxItems - dnsLimit - arpLimit - listenLimit - routeLimit - fileLimit
+	const dnsLimit, arpLimit, listenLimit, routeLimit, firewallLimit = 25, 50, 150, 75, 100
 	src := SourceFor(DimNetRecon, "网络现场快照")
 	var out []NetReconItem
 	addSection := func(section string, items []NetReconItem, limit int) {
@@ -66,7 +65,7 @@ func CollectNetRecon() []NetReconItem {
 		src.Record(s.path, state, len(parsed), detail)
 		socks = append(socks, parsed...)
 	}
-	owners, files, fdState := collectProcFDs("/proc", fileLimit)
+	owners, files, fdState := collectProcFDs("/proc", 0)
 	fdPath := "/proc/<pid>/fd"
 	if fdState.rootErr != nil {
 		src.RecordFileErr(fdPath, fdState.rootErr, "")
@@ -156,9 +155,11 @@ func collectProcFDs(proc string, fileLimit int) (owners map[uint64]socketOwner, 
 	owners = make(map[uint64]socketOwner)
 	var ordinary []NetReconItem
 	defer func() {
-		available := fileLimit - len(files)
-		status.filesLimited = status.filesLimited || len(ordinary) > available
-		files = append(files, ordinary[:min(len(ordinary), available)]...)
+		if fileLimit > 0 && len(ordinary) > fileLimit-len(files) {
+			status.filesLimited = true
+			ordinary = ordinary[:fileLimit-len(files)]
+		}
+		files = append(files, ordinary...)
 	}()
 	root, err := os.Open(proc)
 	if err != nil {
@@ -222,25 +223,13 @@ func collectProcFDs(proc string, fileLimit int) (owners map[uint64]socketOwner, 
 				if err == nil {
 					owners[ino] = socketOwner{pid: pid, name: processName()}
 				}
-				continue
-			}
-			if skipOpenFile(link) {
-				continue
 			}
 			reason, level := openFileRisk(link)
 			bucket := &files
 			if reason == "" {
-				info, err := os.Stat(path)
-				if err != nil {
-					status.denied = status.denied || !os.IsNotExist(err)
-					continue
-				}
-				if !info.Mode().IsRegular() {
-					continue
-				}
 				bucket = &ordinary
 			}
-			if len(*bucket) >= fileLimit {
+			if fileLimit > 0 && len(*bucket) >= fileLimit {
 				status.filesLimited = true
 				continue
 			}

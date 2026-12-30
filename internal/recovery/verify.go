@@ -79,14 +79,21 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 		IncompleteSources: scan.IncompleteSources(),
 		Uncompared:        diff.Uncompared,
 	}
-	nonBlockingLimits := 0
+	nonBlockingSources := 0
 	for _, source := range r.IncompleteSources {
-		if source.Dimension == collector.DimExecArtifacts && source.Status == collector.SourceHitLimit {
-			nonBlockingLimits++
+		if (source.Status == collector.SourceMissingDep && clean.WasMissingDependency(source)) || (source.Status == collector.SourceHitLimit &&
+			(source.Dimension == collector.DimExecArtifacts || source.Dimension == collector.DimFileTimeline)) {
+			nonBlockingSources++
+		}
+	}
+	nonBlockingGaps := 0
+	for _, gap := range r.Uncompared {
+		if gap.Baseline.State == string(collector.SourceMissingDep) && gap.Current.State == string(collector.SourceMissingDep) {
+			nonBlockingGaps++
 		}
 	}
 	r.Passed = r.AddedCount == 0 && r.RemovedCount == 0 && len(r.RemainingHighRisk) == 0 &&
-		len(r.Uncompared) == 0 && len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingLimits
+		len(r.Uncompared) == nonBlockingGaps && len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingSources
 	status := "未通过"
 	if r.Passed {
 		status = "通过"
@@ -94,14 +101,17 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 	r.Summary = fmt.Sprintf("恢复基线复核%s：新增 %d，消失 %d，剩余高危 %d", status, r.AddedCount, r.RemovedCount, len(r.RemainingHighRisk))
 	if len(r.Uncompared) > 0 {
 		r.Summary += fmt.Sprintf("，%d 类清单未比对", len(r.Uncompared))
+		if nonBlockingGaps > 0 {
+			r.Summary += fmt.Sprintf("（其中 %d 类在基线和复扫时均缺少依赖，不影响复核）", nonBlockingGaps)
+		}
 	}
 	if len(r.Timeouts) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集片段超时或中止", len(r.Timeouts))
 	}
 	if len(r.IncompleteSources) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集源未完整读取", len(r.IncompleteSources))
-		if nonBlockingLimits > 0 {
-			r.Summary += fmt.Sprintf("（其中 %d 个执行痕迹采集源触发上限，不影响复核）", nonBlockingLimits)
+		if nonBlockingSources > 0 {
+			r.Summary += fmt.Sprintf("（其中 %d 个因基线已缺相同依赖或执行痕迹/文件时间线触发上限，不影响复核）", nonBlockingSources)
 		}
 	}
 	return r

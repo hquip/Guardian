@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -46,28 +47,43 @@ func TestCollectProcFDs(t *testing.T) {
 	}
 }
 
-func TestCollectProcFDsIncludesRegularFilesAfterRisk(t *testing.T) {
+func TestCollectProcFDsIncludesAllReadableDescriptorsAfterRisk(t *testing.T) {
 	root := t.TempDir()
 	writeLinuxGapFixture(t, root, "proc/42/comm", "demo\n")
 	writeLinuxGapFixture(t, root, "normal", "example")
+	if err := syscall.Mkfifo(filepath.Join(root, "fifo"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	proc := filepath.Join(root, "proc")
 	dir := filepath.Join(proc, "42", "fd")
 	if err := os.Mkdir(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	// Relative links in this fixture let stat exercise regular files without using real host paths.
-	for i, target := range []string{"../../../normal", "../../../normal", "../../..", "/etc/shadow", "/dev/null", "anon_inode:[eventfd]", "pipe:[1]", "socket:[2]", "/dev/pts/0", "/dev/tty1", "vanished"} {
+	targets := []string{"../../../normal", "../../../normal", "../../../fifo", "../../..", "/etc/shadow", "/dev/null", "anon_inode:[eventfd]", "pipe:[1]", "socket:[2]", "/dev/pts/0", "/dev/tty1", "vanished"}
+	for i, target := range targets {
 		if err := os.Symlink(target, filepath.Join(dir, strconv.Itoa(i))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	_, files, status := collectProcFDs(proc, 2)
-	if len(files) != 2 || files[0].Value != "/etc/shadow" || files[1].Value != "../../../normal" || files[1].RiskLevel != RiskInfo || !status.filesLimited {
+	if len(files) != 2 || files[0].Value != "/etc/shadow" || files[1].RiskLevel != RiskInfo || !status.filesLimited {
 		t.Fatalf("files=%+v status=%+v", files, status)
 	}
-	_, files, status = collectProcFDs(proc, 20)
-	if len(files) != 3 || status.filesLimited || status.denied {
-		t.Fatalf("files=%+v status=%+v", files, status)
+	for _, limit := range []int{20, len(targets), 0, -1} {
+		owners, files, status := collectProcFDs(proc, limit)
+		if len(files) != len(targets) || files[0].Value != "/etc/shadow" || status.filesLimited || status.limited || status.denied || owners[2] != (socketOwner{42, "demo"}) {
+			t.Fatalf("limit=%d owners=%+v files=%+v status=%+v", limit, owners, files, status)
+		}
+		counts := map[string]int{}
+		for _, file := range files {
+			counts[file.Value]++
+		}
+		for _, target := range targets {
+			if counts[target] == 0 {
+				t.Fatalf("limit=%d missing descriptor %q in %+v", limit, target, files)
+			}
+			counts[target]--
+		}
 	}
 }
 
