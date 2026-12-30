@@ -96,3 +96,28 @@ func TestSigmaDeduplicatesMatchingRecordsBeforeLimit(t *testing.T) {
 		t.Fatalf("hits=%d limited=%v; want two unique findings", len(ev.hits), ev.limited)
 	}
 }
+
+func TestSigmaWindowsRejectsUncollectedChannelsAndEventIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name, detection string
+		supported       bool
+	}{
+		{"task process", "selection: {EventID: 129, Path|endswith: 'cscript.exe'}, condition: selection", true},
+		{"task process with filter", "selection: {EventID: 129}, filter: {Path|contains: 'trusted'}, condition: selection and not filter", true},
+		{"EventID with alternative selection", "selection_a: {EventID: 42}, selection_b: {EventID: 129}, condition: 1 of selection*", true},
+		{"unsupported EventID", "selection: {EventID: 42, Path|contains: 'fixture'}, condition: selection", false},
+		{"wrong channel", "selection: {Channel: 'Security', EventID: 129}, condition: selection", false},
+		{"impossible conjunction", "selection_a: {EventID: 106}, selection_b: {EventID: 129}, condition: all of them", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules, issues := ParseSigma("task.yml", []byte("title: task\nlogsource: {product: windows, service: taskscheduler}\ndetection: {"+tc.detection+"}"))
+			if tc.supported {
+				if len(rules) != 1 || len(issues) != 0 {
+					t.Fatalf("rules=%v issues=%v", rules, issues)
+				}
+			} else if len(rules) != 0 || len(issues) != 1 || issues[0].Reason != "Windows channel or EventID not collected for windows/taskscheduler" {
+				t.Fatalf("rules=%v issues=%v", rules, issues)
+			}
+		})
+	}
+}

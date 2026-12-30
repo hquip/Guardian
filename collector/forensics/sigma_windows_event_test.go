@@ -32,6 +32,23 @@ detection:
 	}
 }
 
+func TestSigmaWindowsTaskSchedulerProcessStart(t *testing.T) {
+	const input = `title: Task process fixture
+logsource: {product: windows, service: taskscheduler}
+detection:
+  selection: {EventID: 129, Path|endswith: '\cscript.exe'}
+  condition: selection
+`
+	list, skipped := rules.ParseSigma("task.yml", []byte(input))
+	e := sigmaWindowsEvent(winExtTasks, "", "", "", 129, 4, map[string]string{
+		"TaskName": "\\GuardianSigma53",
+		"Path":     "C:\\Windows\\System32\\cscript.exe",
+	})
+	if len(list) != 1 || len(skipped) != 0 || !list[0].Matches(e) {
+		t.Fatalf("rules=%v skipped=%v event=%+v", list, skipped, e)
+	}
+}
+
 func TestSigmaWindowsProcessAliases(t *testing.T) {
 	doc := `title: Windows process from Security
 logsource: {product: windows, category: process_creation}

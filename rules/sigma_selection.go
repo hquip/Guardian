@@ -10,16 +10,40 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type sigmaPredicate func(SigmaEvent) bool
+type sigmaTruth uint8
+
+const (
+	sigmaFalse sigmaTruth = 1 << iota
+	sigmaTrue
+	sigmaUnknown = sigmaFalse | sigmaTrue
+)
+
+type sigmaPredicate func(SigmaEvent) sigmaTruth
+
+func sigmaKnown(b bool) sigmaTruth {
+	if b {
+		return sigmaTrue
+	}
+	return sigmaFalse
+}
+
+func (v sigmaTruth) not() sigmaTruth {
+	return (v&sigmaTrue)>>1 | (v&sigmaFalse)<<1
+}
 
 func sigmaGroup(predicates []sigmaPredicate, all bool) sigmaPredicate {
-	return func(e SigmaEvent) bool {
+	return func(e SigmaEvent) sigmaTruth {
+		want := sigmaKnown(!all)
+		result := want.not()
 		for _, p := range predicates {
-			if p(e) != all {
-				return !all
+			switch p(e) {
+			case want:
+				return want
+			case sigmaUnknown:
+				result = sigmaUnknown
 			}
 		}
-		return all
+		return result
 	}
 }
 
@@ -59,7 +83,12 @@ func compileSigmaSelection(n *yaml.Node, stream string, depth int) (sigmaPredica
 			return nil, fmt.Errorf("expected Sigma keyword")
 		}
 		p, err := sigmaText(n.Value, "contains", false)
-		return func(e SigmaEvent) bool { return p(e.Message) }, err
+		return func(e SigmaEvent) sigmaTruth {
+			if e.schemaOnly {
+				return sigmaUnknown
+			}
+			return sigmaKnown(p(e.Message))
+		}, err
 	default:
 		return nil, fmt.Errorf("unsupported selection type")
 	}
@@ -123,7 +152,7 @@ func compileSigmaField(key string, n *yaml.Node, stream string) (sigmaPredicate,
 		if err := n.Decode(&want); err != nil {
 			return nil, err
 		}
-		return func(e SigmaEvent) bool { _, ok := sigmaValue(e, field); return ok == want }, nil
+		return sigmaFieldPredicate(field, func(_ string, ok bool) bool { return ok == want }), nil
 	}
 	values := []*yaml.Node{n}
 	if n.Kind == yaml.SequenceNode {
@@ -142,7 +171,7 @@ func compileSigmaField(key string, n *yaml.Node, stream string) (sigmaPredicate,
 			if len(parts) != 1 {
 				return nil, fmt.Errorf("null cannot use modifiers")
 			}
-			predicates = append(predicates, func(e SigmaEvent) bool { _, ok := sigmaValue(e, field); return !ok })
+			predicates = append(predicates, sigmaFieldPredicate(field, func(_ string, ok bool) bool { return !ok }))
 		case "!!str", "!!int", "!!bool":
 			var match func(string) bool
 			var err error
@@ -181,12 +210,21 @@ func compileSigmaField(key string, n *yaml.Node, stream string) (sigmaPredicate,
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", key, err)
 			}
-			predicates = append(predicates, func(e SigmaEvent) bool { s, ok := sigmaValue(e, field); return ok && match(s) })
+			predicates = append(predicates, sigmaFieldPredicate(field, func(s string, ok bool) bool { return ok && match(s) }))
 		default:
 			return nil, fmt.Errorf("unsupported value tag %s for %q", value.Tag, key)
 		}
 	}
 	return sigmaGroup(predicates, all), nil
+}
+
+func sigmaFieldPredicate(field string, match func(string, bool) bool) sigmaPredicate {
+	return func(e SigmaEvent) sigmaTruth {
+		if e.schemaOnly && field != "channel" && field != "eventid" {
+			return sigmaUnknown
+		}
+		return sigmaKnown(match(sigmaValue(e, field)))
+	}
 }
 
 func sigmaValue(e SigmaEvent, field string) (string, bool) {

@@ -16,7 +16,7 @@ type Sigma struct {
 	Tags                     []string
 	stream                   string
 	service                  string
-	match                    sigmaPredicate
+	match                    func(SigmaEvent) bool
 }
 
 type SigmaEvent struct {
@@ -24,6 +24,7 @@ type SigmaEvent struct {
 	RecordKey                      string
 	EventID                        int
 	Fields                         map[string]string
+	schemaOnly                     bool
 }
 
 type SigmaObserver func(SigmaEvent)
@@ -155,10 +156,12 @@ func (d sigmaDocument) compile(source string) (*Sigma, error) {
 		}
 		predicates = append(predicates, p)
 	}
+	predicate := sigmaGroup(predicates, false)
+	if strings.HasPrefix(stream, "windows/") && !sigmaWindowsCollects(stream, predicate) {
+		return nil, fmt.Errorf("Windows channel or EventID not collected for %s", stream)
+	}
 	return &Sigma{Title: d.Title, ID: d.ID, Level: strings.ToLower(d.Level), Source: source, Tags: d.Tags,
-		stream: stream, service: d.Logsource.Service, match: func(e SigmaEvent) bool {
-			return slices.ContainsFunc(predicates, func(p sigmaPredicate) bool { return p(e) })
-		}}, nil
+		stream: stream, service: d.Logsource.Service, match: func(e SigmaEvent) bool { return predicate(e) == sigmaTrue }}, nil
 }
 
 func sigmaStream(product, service, category string) string {

@@ -32,8 +32,7 @@ func (c *sigmaCondition) expr(depth int) (sigmaPredicate, error) {
 	for err == nil && c.take("or") {
 		var rhs sigmaPredicate
 		rhs, err = c.conj(depth)
-		left := lhs
-		lhs = func(e SigmaEvent) bool { return left(e) || rhs(e) }
+		lhs = sigmaGroup([]sigmaPredicate{lhs, rhs}, false)
 	}
 	return lhs, err
 }
@@ -43,8 +42,7 @@ func (c *sigmaCondition) conj(depth int) (sigmaPredicate, error) {
 	for err == nil && c.take("and") {
 		var rhs sigmaPredicate
 		rhs, err = c.atom(depth)
-		left := lhs
-		lhs = func(e SigmaEvent) bool { return left(e) && rhs(e) }
+		lhs = sigmaGroup([]sigmaPredicate{lhs, rhs}, true)
 	}
 	return lhs, err
 }
@@ -63,7 +61,7 @@ func (c *sigmaCondition) atom(depth int) (sigmaPredicate, error) {
 		return p, err
 	case t == "not":
 		p, err := c.atom(depth + 1)
-		return func(e SigmaEvent) bool { return !p(e) }, err
+		return func(e SigmaEvent) sigmaTruth { return p(e).not() }, err
 	case c.take("of"):
 		target := c.next()
 		if target != "them" && (!strings.HasSuffix(target, "*") || strings.Count(target, "*") != 1) {
@@ -87,17 +85,24 @@ func (c *sigmaCondition) atom(depth int) (sigmaPredicate, error) {
 			}
 			need = n
 		}
-		return func(e SigmaEvent) bool {
-			n := 0
+		return func(e SigmaEvent) sigmaTruth {
+			known, possible := 0, 0
 			for _, name := range names {
-				if c.selections[name](e) {
-					n++
-					if n == need {
-						return true
+				switch c.selections[name](e) {
+				case sigmaTrue:
+					known++
+					possible++
+					if known == need {
+						return sigmaTrue
 					}
+				case sigmaUnknown:
+					possible++
 				}
 			}
-			return false
+			if possible >= need {
+				return sigmaUnknown
+			}
+			return sigmaFalse
 		}, nil
 	default:
 		p := c.selections[t]
