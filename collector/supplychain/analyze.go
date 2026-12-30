@@ -75,6 +75,7 @@ func scriptRisk(script string, javascript bool) (int, string) {
 }
 
 var remoteToken = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s'"<>\x60]*`)
+var endpointPlaceholder = regexp.MustCompile(`\$(?:\{|\(|[a-zA-Z_])`)
 
 func rawIP(host string) bool {
 	return net.ParseIP(strings.TrimSuffix(strings.SplitN(host, "%", 2)[0], ".")) != nil
@@ -100,6 +101,16 @@ func configValue(value string) string {
 func analyzeEndpoint(value string) (*url.URL, error) {
 	raw := remoteToken.FindString(value)
 	if raw == "" {
+		return nil, nil
+	}
+	_, host, _ := strings.Cut(raw, "://")
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = host[i+1:]
+	}
+	if endpointPlaceholder.MatchString(host) {
 		return nil, nil
 	}
 	u, err := url.Parse(raw)

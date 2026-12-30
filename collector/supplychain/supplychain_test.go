@@ -226,6 +226,42 @@ func TestSupplyChainPipIncludes(t *testing.T) {
 	}
 }
 
+func TestSupplyChainTemplatedEndpoints(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		".npmrc":           "registry=https://${REGISTRY}/\nstrict-ssl=false\n@tools:registry=https://203.0.113.42/\n",
+		"requirements.txt": "--extra-index-url=https://$(hostname)/simple\n--index-url=https://203.0.113.42/simple\n",
+		"pom.xml":          `<project><repositories><repository><url>https://$HOST/releases</url></repository><repository><url>http://repo.example/releases</url></repository></repositories></project>`,
+		"clean/.npmrc":     "registry=https://${REGISTRY}/\nstrict-ssl=false\n",
+	})
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		items = CollectSupplyChainInRoots([]string{root})
+	})
+	got := make(map[string]bool)
+	for _, item := range items {
+		got[item.Name] = item.RiskLevel == model.RiskHigh
+		if item.Location == filepath.Join(root, "clean", ".npmrc") {
+			t.Errorf("templated registry treated as a known custom registry: %+v", item)
+		}
+	}
+	for _, name := range []string{"npm registry", "pip 依赖来源", "Maven 仓库"} {
+		if !got[name] {
+			t.Errorf("missing %q after a templated endpoint: %+v", name, items)
+		}
+	}
+	if sources := tracker.List(); len(sources) != 4 {
+		t.Errorf("expected four sources: %+v", sources)
+	} else {
+		for _, source := range sources {
+			if source.Status != model.SourceRead {
+				t.Errorf("templated endpoint marked source unreadable: %+v", source)
+			}
+		}
+	}
+}
+
 func TestSupplyChainSystemPythonLayout(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{

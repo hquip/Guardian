@@ -88,7 +88,7 @@ func (a *audit) npmConfig(path, text string) error {
 			if u != nil && unsafeEndpoint(u) {
 				a.finding(path, "npm registry", shared.RiskHighMin, "注册表使用明文 HTTP 或 IP 地址")
 			}
-			customRegistry = customRegistry || value != "" && (u == nil || !officialNPM(u.Hostname()))
+			customRegistry = customRegistry || u != nil && !officialNPM(u.Hostname())
 		case key == "strict-ssl":
 			withoutTLS = strings.EqualFold(value, "false")
 		case key == "onload-script" && value != "":
