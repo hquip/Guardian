@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/internal/collector"
+	"guardian/collector"
 )
 
 func TestPrintSourceStatusShowsIncompleteAndSanitizes(t *testing.T) {

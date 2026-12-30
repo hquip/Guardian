@@ -6,7 +6,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"guardian/internal/collector"
+	"guardian/collector"
 )
 
 // evilField 把已知的几种手法塞在一个值里：制表符拆列、换行注入行、ESC 与退格改屏幕、

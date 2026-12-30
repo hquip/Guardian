@@ -12,7 +12,16 @@ RUN go mod download
 COPY agents ./agents
 COPY assets ./assets
 COPY cmd ./cmd
-COPY internal ./internal
+COPY action ./action
+COPY ai ./ai
+COPY buildinfo ./buildinfo
+COPY collector ./collector
+COPY feed ./feed
+COPY ioc ./ioc
+COPY oscodec ./oscodec
+COPY recovery ./recovery
+COPY report ./report
+COPY web ./web
 COPY --from=clragent /out/ ./agents/clr/publish/
 ARG TARGETOS
 ARG TARGETARCH
