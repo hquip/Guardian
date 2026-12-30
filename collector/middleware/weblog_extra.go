@@ -46,6 +46,7 @@ var middlewareLogPatterns = []string{
 // 与已有 access.log 的来源 IP 聚合互补：error 日志更易暴露 Webshell 报错、RCE/LFI、上传与注入痕迹。
 func CollectWebServerLogs(days int) []model.EventLogItem {
 	scope := shared.SourceFor(model.DimLogAudit, PartServerLog)
-	return collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), model.SourceScope{}),
+	out := collectWebServerLogs(days, discoverMiddleware(defaultMiddlewareConfigs(), model.SourceScope{}),
 		expandLogGlobs(webErrorLogPatterns), expandLogGlobs(middlewareLogPatterns), scope)
+	return append(out, scanJavaMiddlewareLogs(days, scope)...)
 }

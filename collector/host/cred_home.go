@@ -23,7 +23,6 @@ func ScanHomeCredentialFiles(homes []string) []model.PersistenceItem {
 		{".aws/credentials", 45, "AWS 长期访问密钥（可直接调用云 API，接管云上资源）"},
 		{".aws/config", 20, "AWS 配置（可能含 role_arn / sso 会话信息）"},
 		{".aliyun/config.json", 45, "阿里云 CLI 凭据（AccessKey 明文存储）"},
-		{".config/gcloud/credentials.db", 45, "GCP 凭据数据库（含刷新令牌）"},
 		{".azure/accessTokens.json", 45, "Azure 访问令牌"},
 		{".oci/config", 40, "Oracle Cloud 凭据配置"},
 		{".git-credentials", 60, "Git 凭据以 https://user:password@host 形式明文存储，可直接读出仓库口令"},

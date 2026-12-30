@@ -26,6 +26,7 @@ const (
 	baselineWebshell      = "PERSIST " + middleware.WebshellCategory
 	webFileBaselinePrefix = "WEBFILE"
 	webFileScopePrefix    = webFileBaselinePrefix + " "
+	baselineWindows       = "# GUARDIAN_WINDOWS"
 )
 
 var baselineInventories = [...]struct {
@@ -56,18 +57,23 @@ type BaselineSnapshot struct {
 	missingDeps   map[[3]string]bool
 	nonLinux      bool
 	webFiles      bool
+	windows       bool
 }
 
 func (b BaselineSnapshot) WasMissingDependency(source model.SourceStatus) bool {
 	return b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}]
 }
 
-func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
-	hostOS := r.Host.OS
-	if hostOS == "" {
-		hostOS = runtime.GOOS
+func baselineHostOS(r *model.ScanResult) string {
+	if hostOS := strings.ToLower(strings.TrimSpace(r.Host.OS)); hostOS != "" {
+		return hostOS
 	}
-	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux", enabledProbes: slices.Clone(r.EnabledProbes)}
+	return runtime.GOOS
+}
+
+func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
+	hostOS := baselineHostOS(r)
+	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux", windows: hostOS == "windows", enabledProbes: slices.Clone(r.EnabledProbes)}
 	b.missingDeps = make(map[[3]string]bool)
 	b.webFiles = len(r.WebFileInventory) != 0
 	webRead := b.webFiles
@@ -159,7 +165,8 @@ func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
 		}
 	}
 	blocked := b.unread
-	if b.unread["PERSIST"].State == string(model.SourceMissingDep) {
+	persistState := b.unread["PERSIST"].State
+	if persistState == string(model.SourceMissingDep) || b.windows && persistState == string(model.SourceNoPermission) {
 		blocked = make(map[string]BaselineInventoryIssue, len(b.unread))
 		for prefix, issue := range b.unread {
 			if prefix != "PERSIST" {
@@ -237,6 +244,9 @@ func (b BaselineSnapshot) Lines() []string {
 	if b.nonLinux {
 		lines = append(lines, baselineNonLinux)
 	}
+	if b.windows {
+		lines = append(lines, baselineWindows)
+	}
 	for _, inv := range baselineDimensions {
 		lines = b.appendInventoryLine(lines, inv.prefix)
 	}
@@ -283,6 +293,9 @@ func ParseBaseline(data string) BaselineSnapshot {
 		line = strings.TrimSuffix(line, "\r")
 		switch {
 		case line == baselineNonLinux:
+			b.nonLinux = true
+		case line == baselineWindows:
+			b.windows = true
 			b.nonLinux = true
 		case strings.HasPrefix(line, baselineReadHeader):
 			read[strings.TrimPrefix(line, baselineReadHeader)] = true
@@ -449,9 +462,16 @@ func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	var result BaselineComparison
 	blocked := make(map[string]BaselineInventoryIssue)
+	partialWindows := false
 	addGap := func(prefix string, old, now BaselineInventoryIssue) {
 		if old.State != "" || now.State != "" {
 			result.Uncompared = append(result.Uncompared, BaselineInventoryGap{prefix, old, now})
+			if prefix == "PERSIST" && current.windows && (saved.windows || saved.nonLinux && old.State == "") &&
+				(old.State == "" || old.State == string(model.SourceNoPermission)) &&
+				(now.State == "" || now.State == string(model.SourceNoPermission)) {
+				partialWindows = now.State != ""
+				return
+			}
 			if prefix != "PERSIST" || old.State != string(model.SourceMissingDep) || now.State != string(model.SourceMissingDep) {
 				blocked[prefix] = BaselineInventoryIssue{}
 			}
@@ -508,6 +528,9 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	result.Added, result.Removed = DiffBaseline(baselineComparable(saved.Fingerprints, blocked), baselineComparable(current.Fingerprints, blocked))
 	result.Added = excludeUnobservedWebDrift(result.Added, saved)
 	result.Removed = excludeUnobservedWebDrift(result.Removed, current)
+	if partialWindows {
+		result.Removed = slices.DeleteFunc(result.Removed, func(fp string) bool { return strings.HasPrefix(fp, "PERSIST|") })
+	}
 	return result
 }
 

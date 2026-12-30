@@ -13,6 +13,11 @@ import (
 
 const PartIMDS = "云元数据 IMDSv1"
 
+const (
+	azureIMDS = "http://169.254.169.254/metadata/instance?api-version=2021-02-01"
+	gcpIMDS   = "http://169.254.169.254/computeMetadata/v1/"
+)
+
 func CollectIMDS() []model.PersistenceItem {
 	if !cloudIMDSOn.Load() {
 		return nil
@@ -23,16 +28,24 @@ func CollectIMDS() []model.PersistenceItem {
 		Timeout:       time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return probeCloudIMDS(client, []string{
-		"http://169.254.169.254/latest/meta-data/",
-		"http://100.100.100.200/latest/meta-data/",
+	return probeCloudIMDS(client, []cloudIMDSProbe{
+		{endpoint: "http://169.254.169.254/latest/meta-data/"},
+		{endpoint: "http://100.100.100.200/latest/meta-data/"},
+		{endpoint: azureIMDS, requiredHeader: "Metadata: true", rejected: http.StatusBadRequest},
+		{endpoint: gcpIMDS, requiredHeader: "Metadata-Flavor: Google", rejected: http.StatusForbidden},
 	})
 }
 
-func probeCloudIMDS(client *http.Client, endpoints []string) []model.PersistenceItem {
+type cloudIMDSProbe struct {
+	endpoint, requiredHeader string
+	rejected                 int
+}
+
+func probeCloudIMDS(client *http.Client, probes []cloudIMDSProbe) []model.PersistenceItem {
 	scope := shared.SourceFor(model.DimPersistence, PartIMDS)
 	var out []model.PersistenceItem
-	for _, endpoint := range endpoints {
+	for _, probe := range probes {
+		endpoint := probe.endpoint
 		if shared.ScanAborted() {
 			break
 		}
@@ -47,15 +60,21 @@ func probeCloudIMDS(client *http.Client, endpoints []string) []model.Persistence
 			continue
 		}
 		resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusOK:
+		status := resp.StatusCode
+		switch {
+		case status == http.StatusOK:
+			name := "IMDSv1 仍开放"
 			reason := "云元数据目录接受无令牌请求，IMDSv1 仍开放（T1552.005）"
-			out = append(out, shared.BumpPersistence(shared.NewPersistItem(PartIMDS, "IMDSv1 仍开放", reason, endpoint, ""), 70, reason))
-			scope.Read(endpoint, 1, "无令牌请求返回 HTTP 200，未读取响应内容")
-		case http.StatusUnauthorized, http.StatusForbidden:
-			scope.Read(endpoint, 0, "HTTP "+strconv.Itoa(resp.StatusCode)+"；无令牌请求被拒绝")
+			if probe.requiredHeader != "" {
+				name = "云元数据端点未拒绝缺少必需请求头的请求"
+				reason = "云元数据端点接受未提供 " + probe.requiredHeader + " 的请求（T1552.005）"
+			}
+			out = append(out, shared.BumpPersistence(shared.NewPersistItem(PartIMDS, name, reason, endpoint, ""), 70, reason))
+			scope.Read(endpoint, 1, "未提供令牌或特定请求头，返回 HTTP 200；未读取响应内容")
+		case status == probe.rejected || probe.rejected == 0 && (status == http.StatusUnauthorized || status == http.StatusForbidden):
+			scope.Read(endpoint, 0, "HTTP "+strconv.Itoa(status)+"；未提供令牌或特定请求头的请求被拒绝")
 		default:
-			scope.Read(endpoint, 0, "HTTP "+strconv.Itoa(resp.StatusCode)+"；无法判断是否开放 IMDSv1")
+			scope.MissingDep(endpoint, "HTTP "+strconv.Itoa(status)+"；未获得该元数据端点的可判定响应")
 		}
 	}
 	return out

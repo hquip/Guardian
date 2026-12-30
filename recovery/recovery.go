@@ -128,7 +128,7 @@ func BuildPlan(res model.ScanResult, opt Options) Plan {
 		Capabilities:  DetectCapabilities(strings.ToLower(opt.OS)),
 		IOC:           firstIOCs(res, 30),
 	}
-	if plan.OS == "linux" {
+	if plan.OS == "linux" || plan.OS == "windows" {
 		plan.BaselinePath = opt.BaselinePath
 	}
 	plan.Actions = plannedActions(res, plan)
@@ -216,6 +216,9 @@ func GenerateScript(plan Plan) ([]byte, string, error) {
 		return nil, "", err
 	}
 	var buf bytes.Buffer
+	if name == "guardian-recovery.ps1" {
+		buf.WriteString("\xEF\xBB\xBF")
+	}
 	if err := t.Execute(&buf, plan); err != nil {
 		return nil, "", err
 	}
@@ -321,8 +324,12 @@ func plannedActions(scan model.ScanResult, plan Plan) []PlannedAction {
 		add("restore", "从 restic/borg/rsync/timeshift/snapper 恢复", "confirmed-external", "see generated script", "high", "需要确认仓库、快照 ID 和恢复目录", true)
 		add("reinstall", "生成 Linux 重装后恢复脚本", "manual-console", "PXE/镜像重装后运行恢复脚本", "critical", "系统级篡改或勒索后建议重装再恢复数据", true)
 	}
-	if plan.OS == "linux" && plan.BaselinePath != "" {
-		add("verify", "使用干净基线复核恢复结果", "post-restore", shellQuote(plan.GuardianPath)+" -recover-baseline "+shellQuote(plan.BaselinePath), "low", "恢复并启动目标主机后复扫，检查指纹漂移和剩余高危项", true)
+	if plan.BaselinePath != "" {
+		command := shellQuote(plan.GuardianPath) + " -recover-baseline " + shellQuote(plan.BaselinePath)
+		if plan.OS == "windows" {
+			command = "& " + psQuote(plan.GuardianPath) + " -recover-baseline " + psQuote(plan.BaselinePath)
+		}
+		add("verify", "使用干净基线复核恢复结果", "post-restore", command, "low", "恢复并启动目标主机后复扫，检查指纹漂移和剩余高危项", true)
 	}
 	if plan.Provider != "auto" {
 		add("provider", "备份平台适配: "+plan.Provider, "confirmed-external", "see providerSteps", "high", "平台凭据、恢复点和目标需要在备份/虚拟化平台确认", true)
@@ -598,10 +605,18 @@ const windowsScript = `# Guardian Windows Recovery Script
 # Generated: {{comment .Generated}}
 # Incident: {{comment .IncidentLevel}} / Confidence: {{comment .Confidence}}
 # Confirm destructive steps manually before running.
+{{if .BaselinePath}}param([switch]$Verify)
+{{end}}
 
 $ErrorActionPreference = "Stop"
 $WorkDir = {{psq .WorkDir}}
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+{{if .BaselinePath}}
+if ($Verify) {
+  & {{psq .GuardianPath}} -recover-baseline {{psq .BaselinePath}} | Out-File -Encoding utf8 (Join-Path $WorkDir "guardian-baseline-verify.json")
+  exit $LASTEXITCODE
+}
+{{end}}
 
 Write-Host "[0/6] Preserve evidence"
 & {{psq .GuardianPath}} -evidence auto
@@ -629,6 +644,8 @@ Write-Host "If ransomware/rootkit/system tamper is suspected, rebuild from trust
 Write-Host "[5/6] Post-restore verification"
 & {{psq .GuardianPath}} -json | Out-File -Encoding utf8 (Join-Path $WorkDir "guardian-post-restore.json")
 Write-Host "Import guardian-ioc.txt to other hosts and verify no high-risk items remain."
+{{if .BaselinePath}}Write-Host "After restore, run this script with -Verify and review guardian-baseline-verify.json."
+{{end}}
 `
 
 const linuxScript = `#!/bin/sh

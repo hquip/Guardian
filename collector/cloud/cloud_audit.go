@@ -295,6 +295,10 @@ func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth 
 		switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
 		case "records", "cloudtrailevent":
 			nestedProvider = "AWS CloudTrail"
+		case "entries":
+			nestedProvider = cloudAuditGCP
+		case "value":
+			nestedProvider = cloudAuditAzure
 		case "eventset":
 			nestedProvider = "Tencent CloudAudit"
 		case "traces":
@@ -337,6 +341,27 @@ func (r *cloudAuditResult) readObject(dec *json.Decoder, provider string, depth 
 
 func (r *cloudAuditResult) parseRecord(record cloudAuditObject, provider string) error {
 	name := record.text("eventName", "traceName", "action")
+	var rule cloudAuditRule
+	var ok bool
+	switch {
+	case record.field("protoPayload") != nil:
+		provider = cloudAuditGCP
+		payload := record.object("protoPayload")
+		name = payload.text("methodName")
+		rule, ok = cloudAuditGCPRule(name, payload)
+	case record.field("operationName") != nil:
+		provider = cloudAuditAzure
+		name = record.object("operationName").text("value")
+		if name == "" {
+			name = record.text("operationName")
+		}
+		rule, ok = cloudAuditAzureRules[strings.ToLower(name)]
+	default:
+		if provider == cloudAuditGCP || provider == cloudAuditAzure {
+			name = ""
+		}
+		rule, ok = cloudAuditRules[strings.ToLower(name)]
+	}
 	if name == "" {
 		if r.readPosture(record) {
 			return nil
@@ -346,13 +371,13 @@ func (r *cloudAuditResult) parseRecord(record cloudAuditObject, provider string)
 	if !r.countRecord() {
 		return nil
 	}
-	timestamp := cloudAuditTime(record.text("eventTime", "traceTime", "recordTime", "time", "timestamp"))
+	timestamp := cloudAuditTime(record.text("eventTimestamp", "eventTime", "traceTime", "recordTime", "time", "timestamp"))
 	if !r.cutoff.IsZero() && !timestamp.IsZero() && timestamp.Before(r.cutoff) {
 		return nil
 	}
 	if strings.EqualFold(name, "GetObject") {
 		r.countObjectRead(record, provider, timestamp)
-	} else if rule, ok := cloudAuditRules[strings.ToLower(name)]; ok {
+	} else if ok {
 		r.addFinding(record.finding(rule, provider, timestamp))
 	}
 	return nil

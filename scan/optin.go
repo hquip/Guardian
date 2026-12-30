@@ -25,7 +25,7 @@ func enabledOptInProbes(goos string) []string {
 func OptInNotes(goos string) []string {
 	var notes []string
 	if !cloud.IMDSEnabled() {
-		notes = append(notes, "云元数据 IMDSv1 检查默认关闭，本次未执行（-cloud-imds 开启）")
+		notes = append(notes, "云元数据端点保护检查默认关闭，本次未执行（-cloud-imds 开启）")
 	}
 	if goos == "linux" && !container.K8sAPIEnabled() {
 		notes = append(notes, "Kubernetes API 检查（kubectl：DaemonSet/CronJob/RBAC/Webhook）默认关闭，本次未执行（-k8s-api 开启）")

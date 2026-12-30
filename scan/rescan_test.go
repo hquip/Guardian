@@ -334,6 +334,10 @@ func rescanStubs(t *testing.T, delay time.Duration) (called *[]string, days *[]i
 			mark(mail.PartLog, d)
 			return []model.EventLogItem{{Channel: "mail.log", Detail: "mail"}}
 		},
+		dnsTunnel: func(d int) []model.EventLogItem {
+			mark(host.PartDNSTunnel, d)
+			return []model.EventLogItem{{Channel: host.PartDNSTunnel, Detail: "dns"}}
+		},
 		browserHist: func() []model.EventLogItem {
 			mark(partBrowserHist, -1) // 这一项与天数无关，用 -1 把它和其余几项区分开
 			return []model.EventLogItem{{Channel: "browser", Detail: "hist"}}
@@ -357,7 +361,7 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 14})
 
-	want := []string{shared.PartFileWalk, shared.PartSysLog, middleware.PartServerLog, mail.PartLog, partBrowserHist, middleware.PartAccessLog}
+	want := []string{shared.PartFileWalk, shared.PartSysLog, middleware.PartServerLog, mail.PartLog, host.PartDNSTunnel, partBrowserHist, middleware.PartAccessLog}
 	for _, w := range want {
 		found := false
 		for _, c := range *called {
@@ -369,8 +373,8 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 			t.Errorf("片段 %q 没被采集：这一维度会比完整扫描少一整块，且界面上只表现为条数变少", w)
 		}
 	}
-	if len(got.EventLogs) != 4 {
-		t.Errorf("日志事件 = %d 条，应为 4 条（系统日志 + Web/中间件 + 邮件服务器 + 浏览器历史）：%+v",
+	if len(got.EventLogs) != 5 {
+		t.Errorf("日志事件 = %d 条，应为 5 条（系统日志 + Web/中间件 + 邮件服务器 + DNS 隧道 + 浏览器历史）：%+v",
 			len(got.EventLogs), got.EventLogs)
 	}
 	if len(got.FileTimeline) != 1 || len(got.WebLogs) != 1 {
@@ -425,16 +429,17 @@ func TestRescanTimelineDimsPartsAreTimeboxed(t *testing.T) {
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 7, PartTimeout: 10 * time.Millisecond})
 
-	if len(got.Timeouts) != 6 {
-		t.Fatalf("超时记录 = %d 条，应为 6 条（六个片段全部卡住）：%+v", len(got.Timeouts), got.Timeouts)
-	}
 	want := map[string]string{
 		shared.PartFileWalk:      model.DimFileTimeline,
 		shared.PartSysLog:        model.DimLogAudit,
 		middleware.PartServerLog: model.DimLogAudit,
 		mail.PartLog:             model.DimLogAudit,
+		host.PartDNSTunnel:       model.DimLogAudit,
 		partBrowserHist:          model.DimLogAudit,
 		middleware.PartAccessLog: model.DimWebLog,
+	}
+	if len(got.Timeouts) != len(want) {
+		t.Fatalf("超时记录 = %d 条，应为 %d 条：%+v", len(got.Timeouts), len(want), got.Timeouts)
 	}
 	for _, p := range got.Timeouts {
 		if want[p.Part] != p.Dimension {
@@ -478,6 +483,7 @@ func TestRescanTimelineDimsAnnotatesFreshData(t *testing.T) {
 		},
 		webSrvLogs:   func(int) []model.EventLogItem { return nil },
 		mailLogs:     func(int) []model.EventLogItem { return nil },
+		dnsTunnel:    func(int) []model.EventLogItem { return nil },
 		browserHist:  func() []model.EventLogItem { return nil },
 		webAccessLog: func(int) []model.WebLogItem { return nil },
 	}

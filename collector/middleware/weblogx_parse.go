@@ -96,6 +96,7 @@ type logScanSpec struct {
 	// Extra 可选的加权判据（nil 表示没有）。命中特征之后再看一眼整行，
 	// 用于把「报错里提到了 /tmp/」和「报错里在 eval」区分开。
 	Extra func(lowerLine string) (int, string)
+	Match func(line string) (string, bool)
 }
 
 const serverLogMaxBytes = 64 << 20
@@ -203,7 +204,7 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 			continue
 		}
 		for sc.Scan() {
-			if perFile >= spec.PerFile || total >= spec.Total {
+			if spec.Match != nil && (shared.ScanAborted() || lines >= weblogMaxLinesPerFile) || perFile >= spec.PerFile || total >= spec.Total {
 				limited = true
 				break
 			}
@@ -215,7 +216,14 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 			if canBeTrace && !isTrace {
 				isTrace = iisFailedRequestRoot.MatchString(strings.TrimPrefix(line, "\ufeff"))
 			}
-			if !spec.Cutoff.IsZero() {
+			if spec.Match != nil {
+				if t := javaMiddlewareLogTime(line); !t.IsZero() {
+					logTime = t
+				}
+				if !spec.Cutoff.IsZero() && !logTime.IsZero() && logTime.Before(spec.Cutoff) {
+					continue
+				}
+			} else if !spec.Cutoff.IsZero() {
 				if t := webServerLogTime(line); !t.IsZero() {
 					logTime = t
 				}
@@ -224,7 +232,13 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 				}
 			}
 			low := strings.ToLower(line)
-			hit, ok := shared.MatchAny(low, spec.Signatures)
+			var hit string
+			var ok bool
+			if spec.Match != nil {
+				hit, ok = spec.Match(line)
+			} else {
+				hit, ok = shared.MatchAny(low, spec.Signatures)
+			}
 			if !ok {
 				continue
 			}
@@ -239,6 +253,9 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 				Channel:  spec.Channel,
 				Category: spec.Category,
 				Detail:   "[" + filepath.Base(path) + "] " + shared.Truncate(line, 240),
+			}
+			if spec.Match != nil {
+				it.Detail = "[" + path + "] " + hit
 			}
 			if !logTime.IsZero() {
 				it.Time = logTime.Format(time.RFC3339)
@@ -260,6 +277,8 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 			out = append(out, *traceMatch)
 		}
 		switch {
+		case limited && spec.Match != nil:
+			spec.Scope.HitLimit(path, lines, "日志扫描中止或达到行数/命中上限")
 		case limited:
 			spec.Scope.HitLimit(path, perFile, "日志风险条目达到上报上限")
 		case sc.Err() != nil:

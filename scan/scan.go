@@ -172,6 +172,11 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	if !opt.SkipProcess {
 		setProgress("采集进程…")
 		procs = runPart(tr, "进程", "进程列表", 1, host.CollectProcesses)
+		gpuProcesses := append([]model.ProcessInfo(nil), procs...)
+		if scored := runPart(tr, model.DimProcess, host.PartGPUMiner, 1,
+			func() []model.ProcessInfo { return host.CollectGPUMiners(gpuProcesses) }); scored != nil {
+			procs = scored
+		}
 		setProgress("扫描中间件内存马…")
 		// 内存马扫描可能触发 JVM attach / CLR 读取，天生比其他片段慢。
 		memShell = runPart(tr, "中间件内存马", "中间件内存马扫描", slowPartMult,
@@ -274,6 +279,8 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 			func() []model.EventLogItem { return middleware.CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
 		eventLogs = append(eventLogs, runPart(tr, dim, mail.PartLog, slowPartMult,
 			func() []model.EventLogItem { return mail.CollectMailLogs(opt.TimelineDays) })...)
+		eventLogs = append(eventLogs, runPart(tr, dim, host.PartDNSTunnel, 1,
+			func() []model.EventLogItem { return host.CollectDNSTunnelLogs(opt.TimelineDays) })...)
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, forensics.CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
 		if opt.CloudAuditPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartAudit, 1,

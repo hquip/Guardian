@@ -55,6 +55,7 @@ type rescanFuncs struct {
 	browserHist    func() []model.EventLogItem
 	webAccessLog   func(days int) []model.WebLogItem
 	mailLogs       func(days int) []model.EventLogItem
+	dnsTunnel      func(days int) []model.EventLogItem
 }
 
 // rescanSrc 采集函数表，测试可替换。
@@ -74,6 +75,7 @@ var rescanSrc = rescanFuncs{
 	browserHist:    forensics.CollectBrowserHistory,
 	webAccessLog:   middleware.CollectWebAccessLog,
 	mailLogs:       mail.CollectMailLogs,
+	dnsTunnel:      host.CollectDNSTunnelLogs,
 }
 
 // RescanTimelineDims 重采「文件时间线」「日志审计」「Web 访问日志」三个按天数过滤的维度。
@@ -112,6 +114,8 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			func() []model.EventLogItem { return src.webSrvLogs(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, mail.PartLog, slowPartMult,
 			func() []model.EventLogItem { return src.mailLogs(days) })...)
+		el = append(el, runPart(tr, model.DimLogAudit, host.PartDNSTunnel, 1,
+			func() []model.EventLogItem { return src.dnsTunnel(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, partBrowserHist, 1, src.browserHist)...)
 		if opt.CloudAuditPath != "" {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,
