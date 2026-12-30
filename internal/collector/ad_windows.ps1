@@ -660,7 +660,7 @@ if ($snapshot.DC) {
                                 $entry.Token = @($m['tokengroups'] | ForEach-Object { [Security.Principal.SecurityIdentifier]::new([byte[]]$_, 0).Value })
                                 $entry.Resolved = $true
                             }
-                        } catch {}
+                        } catch { Catch-Source $source $_ }
                         $entry
                     })
                     $principal.MoreMembers = $members.Count -gt 25
