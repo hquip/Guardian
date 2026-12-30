@@ -47,10 +47,10 @@ func trafficFile(arg string) string {
 	return path.Base(strings.ToLower(strings.ReplaceAll(arg, "\\", "/")))
 }
 
-func (e *trafficEvidence) inspectCommand(text, source string, at time.Time) (staged, uploaded, flooded bool) {
+func (e *trafficEvidence) inspectCommand(text, source string, at time.Time, current bool) (staged, uploaded, flooded bool) {
 	for _, hit := range shared.InspectTrafficCommands(text) {
 		if hit.Flood != "" {
-			e.tools[hit.Flood] = true
+			e.tools[hit.Flood] = e.tools[hit.Flood] || current
 			flooded = true
 		}
 		if hit.Stage == "" && hit.Upload == "" {
@@ -83,6 +83,7 @@ func (e *trafficEvidence) inspectCommand(text, source string, at time.Time) (sta
 }
 
 func (e *trafficEvidence) collect(r *model.ScanResult) {
+	scanAt := trafficTime(r.ScanTime)
 	for _, f := range r.FileTimeline {
 		if ok, sensitive := shared.StagedDataFile(f.Path); ok {
 			at := trafficTime(f.ModTime)
@@ -96,7 +97,8 @@ func (e *trafficEvidence) collect(r *model.ScanResult) {
 		}
 	}
 	for _, cmd := range r.CmdHistory {
-		e.inspectCommand(cmd.Command, "命令历史", trafficTime(cmd.Time))
+		at := trafficTime(cmd.Time)
+		e.inspectCommand(cmd.Command, "命令历史", at, nearDDoSSnapshot(at, scanAt))
 	}
 	for _, p := range r.Processes {
 		at := time.Time{}
@@ -107,7 +109,7 @@ func (e *trafficEvidence) collect(r *model.ScanResult) {
 		if name == "" {
 			name = shared.TrafficToolName(p.Exe)
 		}
-		_, uploaded, _ := e.inspectCommand(p.Cmdline, fmt.Sprintf("进程 PID %d", p.PID), at)
+		_, uploaded, _ := e.inspectCommand(p.Cmdline, fmt.Sprintf("进程 PID %d", p.PID), at, true)
 		if uploaded && p.PID > 0 {
 			e.uploads[p.PID] = name
 		}
@@ -125,7 +127,8 @@ func (e *trafficEvidence) collect(r *model.ScanResult) {
 			_, command, _ = strings.Cut(command, " cmd=")
 			command, _, _ = strings.Cut(command, " uid=")
 		}
-		staged, uploaded, flooded := e.inspectCommand(command, "审计："+event.Channel, at)
+		current := nearDDoSSnapshot(at, scanAt)
+		staged, uploaded, flooded := e.inspectCommand(command, "审计："+event.Channel, at, current)
 		for _, reason := range event.RiskReasons {
 			switch {
 			case !staged && strings.HasPrefix(reason, shared.StageCommandPrefix):
@@ -135,7 +138,8 @@ func (e *trafficEvidence) collect(r *model.ScanResult) {
 				e.outbound = append(e.outbound, transferEvidence{event.Channel + "：" + reason, "", at, true})
 				uploaded = true
 			case !flooded && strings.HasPrefix(reason, shared.FloodCommandPrefix):
-				e.tools[strings.TrimPrefix(reason, shared.FloodCommandPrefix)] = true
+				name := strings.TrimPrefix(reason, shared.FloodCommandPrefix)
+				e.tools[name] = e.tools[name] || current
 			}
 		}
 		switch event.Category {
@@ -274,61 +278,102 @@ func (e trafficEvidence) exfilConclusion(active string, add func(int, string, st
 	}
 }
 
+func nearDDoSSnapshot(at, scanAt time.Time) bool {
+	return !at.IsZero() && !scanAt.IsZero() && at.Sub(scanAt).Abs() <= 5*time.Minute
+}
+
 func (e trafficEvidence) ddosConclusions(r *model.ScanResult, fanout string, add func(int, string, string, string)) {
-	victim, source := make(map[string]string), make(map[string]string)
-	var severeVictim, severeSource, severeWeb bool
+	type signal struct {
+		sample          string
+		severe, current bool
+	}
+	victim, source := make(map[string]signal), make(map[string]signal)
+	better := func(a, b signal) bool {
+		if b.sample == "" || a.severe != b.severe {
+			return b.sample == "" || a.severe
+		}
+		if a.current != b.current {
+			return a.current
+		}
+		return a.sample < b.sample
+	}
+	store := func(dst map[string]signal, key string, s signal) {
+		if better(s, dst[key]) {
+			dst[key] = s
+		}
+	}
 	for _, item := range r.NetRecon {
 		if item.Kind != "DDoS" || item.RiskLevel != model.RiskHigh && item.RiskLevel != model.RiskMedium {
 			continue
 		}
-		sample := item.Value + "：" + item.Detail
+		s := signal{item.Value + "：" + item.Detail, item.RiskLevel == model.RiskHigh, true}
 		switch item.Value {
 		case "SYN_RECV", "RX pressure":
-			victim[item.Value] = sample
-			severeVictim = severeVictim || item.RiskLevel == model.RiskHigh
+			store(victim, item.Value, s)
 		case "SYN_SENT", "raw socket":
-			source[item.Value] = sample
-			severeSource = severeSource || item.RiskLevel == model.RiskHigh
+			store(source, item.Value, s)
 		}
 	}
+	scanAt := trafficTime(r.ScanTime)
+	var recentWeb signal
 	for _, item := range r.WebLogs {
 		if item.RiskLevel != model.RiskHigh && item.RiskLevel != model.RiskMedium {
 			continue
 		}
 		if reason := shared.WebFloodReason(item.RiskReasons); reason != "" {
-			if victim["L7"] == "" || item.RiskLevel == model.RiskHigh && !severeWeb {
-				victim["L7"] = corrSample(reason)
+			s := signal{corrSample(reason), item.RiskLevel == model.RiskHigh, nearDDoSSnapshot(trafficTime(item.SampleTime), scanAt)}
+			store(victim, "L7", s)
+			if s.current && better(s, recentWeb) {
+				recentWeb = s
 			}
-			severeWeb = severeWeb || item.RiskLevel == model.RiskHigh
-			severeVictim = severeVictim || item.RiskLevel == model.RiskHigh
 		}
 	}
-	if fanout != "" && source["SYN_SENT"] == "" {
-		source["连接集中"] = fanout
+	if fanout != "" && source["SYN_SENT"].sample == "" {
+		source["连接集中"] = signal{sample: fanout, current: true}
 	}
 	if len(e.tools) != 0 {
 		names := make([]string, 0, len(e.tools))
-		for name := range e.tools {
-			names = append(names, name)
+		for name, current := range e.tools {
+			if current {
+				names = append(names, name)
+			}
+		}
+		current := len(names) > 0
+		if !current {
+			for name := range e.tools {
+				names = append(names, name)
+			}
 		}
 		sort.Strings(names)
-		source["洪泛工具"] = "洪泛或负载测试工具：" + strings.Join(names, ", ")
+		source["洪泛工具"] = signal{sample: "洪泛或负载测试工具：" + strings.Join(names, ", "), current: current}
 	}
-	emit := func(cat, reason string, signals map[string]string, severe bool) {
+	emit := func(cat, reason string, signals map[string]signal) {
 		if len(signals) == 0 {
 			return
 		}
-		details := make([]string, 0, len(signals))
-		for _, sample := range signals {
-			details = append(details, sample)
+		var best signal
+		var details []string
+		for kind, s := range signals {
+			if better(s, best) {
+				best = s
+			}
+			if kind == "L7" && recentWeb.sample != "" {
+				s = recentWeb
+			}
+			if s.current {
+				details = append(details, s.sample)
+			}
 		}
-		sort.Strings(details)
-		score := 50
-		if severe || len(signals) >= 2 {
-			score = 85
+		switch {
+		case len(details) >= 2 && (!best.severe || best.current):
+			sort.Strings(details)
+			add(85, cat, strings.Join(details, "；"), reason)
+		case best.severe:
+			add(85, cat, best.sample, reason)
+		default:
+			add(50, cat, best.sample, reason)
 		}
-		add(score, cat, strings.Join(details, "；"), reason)
 	}
-	emit(ddosVictimCategory, "入站拥塞/连接或应用层请求洪泛迹象；也需排除正常突发和服务故障", victim, severeVictim)
-	emit(ddosSourceCategory, "出站连接、原始套接字或洪泛工具迹象；需排除授权压测与网络故障", source, severeSource)
+	emit(ddosVictimCategory, "入站拥塞/连接或应用层请求洪泛迹象；也需排除正常突发和服务故障", victim)
+	emit(ddosSourceCategory, "出站连接、原始套接字或洪泛工具迹象；需排除授权压测与网络故障", source)
 }

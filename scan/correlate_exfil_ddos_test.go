@@ -61,8 +61,8 @@ func TestTrafficCorrelations(t *testing.T) {
 		}, category: exfilCategory, level: model.RiskMedium},
 		{name: "single victim signal", r: model.ScanResult{NetRecon: []model.NetReconItem{netItem("SYN_RECV", model.RiskMedium)}},
 			category: ddosVictimCategory, level: model.RiskMedium},
-		{name: "L4 and L7 victim", r: model.ScanResult{NetRecon: []model.NetReconItem{netItem("SYN_RECV", model.RiskMedium)},
-			WebLogs: []model.WebLogItem{webItem(model.RiskMedium)}}, category: ddosVictimCategory, level: model.RiskHigh},
+		{name: "undated L7 and current L4", r: model.ScanResult{NetRecon: []model.NetReconItem{netItem("SYN_RECV", model.RiskMedium)},
+			WebLogs: []model.WebLogItem{webItem(model.RiskMedium)}}, category: ddosVictimCategory, level: model.RiskMedium},
 		{name: "severe L7 victim", r: model.ScanResult{WebLogs: []model.WebLogItem{webItem(model.RiskHigh)}},
 			category: ddosVictimCategory, level: model.RiskHigh},
 		{name: "source tool and raw socket", r: model.ScanResult{
@@ -82,6 +82,34 @@ func TestTrafficCorrelations(t *testing.T) {
 			}
 			if tc.level == model.RiskHigh && got[0].RiskScore < 80 {
 				t.Fatalf("high confidence needs score >= 80, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestDDoSCorroborationRequiresCurrentEvidence(t *testing.T) {
+	const scanAt = "2026-01-02 10:00:00"
+	for _, tc := range []struct {
+		name, at string
+		want     int
+	}{
+		{"recent", "2026-01-02 09:58:00", 85},
+		{"historical", "2026-01-01 09:58:00", 50},
+		{"untimed", "", 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := model.ScanResult{ScanTime: scanAt,
+				NetRecon: []model.NetReconItem{
+					{Kind: "DDoS", Value: "SYN_RECV", RiskLevel: model.RiskMedium},
+					{Kind: "DDoS", Value: "SYN_SENT", RiskLevel: model.RiskMedium},
+				},
+				WebLogs:    []model.WebLogItem{{SampleTime: tc.at, RiskLevel: model.RiskMedium, RiskReasons: []string{shared.WebFloodReasonPrefix + " fixture"}}},
+				CmdHistory: []model.CmdHistoryItem{{Command: "hping3", Time: tc.at}},
+			}
+			got := CollectCorrelations(&r)
+			if len(got) != 2 || got[0].Category != ddosVictimCategory || got[1].Category != ddosSourceCategory ||
+				got[0].RiskScore != tc.want || got[1].RiskScore != tc.want {
+				t.Fatalf("want victim and source score %d, got %+v", tc.want, got)
 			}
 		})
 	}
