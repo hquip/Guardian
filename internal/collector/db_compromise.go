@@ -347,12 +347,16 @@ func (d *dbCheck) cli(source string, names, args, dropEnv []string) (string, boo
 }
 
 func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, optionalFlag string, fallback []string) (string, bool) {
+	return d.cliInput(source, names, args, dropEnv, "", optionalFlag, fallback)
+}
+
+func (d *dbCheck) cliInput(source string, names, args, dropEnv []string, input, optionalFlag string, fallback []string) (string, bool) {
 	var path string
 	for _, name := range names {
 		if resolved, err := exec.LookPath(name); err == nil {
 			path = resolved
 			break
-		} else if !errors.Is(err, exec.ErrNotFound) {
+		} else if !errors.Is(err, exec.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
 			d.src.NoPermission(source, "不能安全执行数据库客户端")
 			return "", false
 		}
@@ -365,6 +369,9 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.WaitDelay = time.Second
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
 	for _, env := range os.Environ() {
 		key, _, _ := strings.Cut(env, "=")
 		keep := true
@@ -400,7 +407,7 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 		}
 		return "", false
 	case optionalFlag != "" && strings.Contains(failure, "unrecognized option") && strings.Contains(failure, optionalFlag):
-		return d.cli(source, names, fallback, dropEnv)
+		return d.cliInput(source, names, fallback, dropEnv, input, "", nil)
 	case names[0] == "journalctl":
 		if err == nil && !strings.Contains(failure, "permission") && !strings.Contains(failure, "not seeing messages") {
 			return output, true
@@ -408,6 +415,8 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 		d.src.NoPermission(source, "无法读取 MySQL/MariaDB 系统服务日志")
 	case names[0] == "sqlcmd" && (sqlcmdCertError(failure) || sqlcmdCertError(firstLine)):
 		d.src.NoPermission(source, "SQL Server TLS 证书验证失败；请配置客户端信任的服务器证书")
+	case source == mysqlErrorLogSource && strings.HasPrefix(failure, "error 1146 (42s02)"):
+		d.src.NotFound(source, "当前实例未提供 performance_schema.error_log")
 	case strings.Contains(failure, "connection refused"),
 		strings.Contains(failure, "actively refused"),
 		strings.Contains(failure, "can't connect to local"),
@@ -421,6 +430,21 @@ func (d *dbCheck) cliWithFallback(source string, names, args, dropEnv []string, 
 		return output, true
 	}
 	return "", false
+}
+
+func (d *dbCheck) aggregateCounts(source string, fields []string, signals int) ([]int, bool) {
+	counts := make([]int, len(fields))
+	valid := len(fields) == signals+1
+	for i, field := range fields {
+		count, err := strconv.Atoi(field)
+		counts[i] = count
+		valid = valid && err == nil && count >= 0 && count <= counts[0] && count <= dbAuthWindow
+	}
+	if !valid {
+		d.src.NoPermission(source, "数据库客户端返回了无法识别的日志统计")
+		return nil, false
+	}
+	return counts, true
 }
 
 func sqlcmdCertError(message string) bool {

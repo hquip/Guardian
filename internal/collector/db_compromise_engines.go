@@ -1,9 +1,13 @@
 package collector
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -89,7 +93,14 @@ func (d *dbCheck) mssqlRuntime() {
 func (d *dbCheck) sqlcmd(source, sql string) (string, bool) {
 	args := []string{"-S", "tcp:127.0.0.1", "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-w", "2048",
 		"-Q", "SET NOCOUNT ON; " + sql}
-	return d.cli(source, []string{"sqlcmd"}, args, []string{"SQLCMD"})
+	return d.cli(source, mssqlClients(runtime.GOOS), args, []string{"SQLCMD"})
+}
+
+func mssqlClients(goos string) []string {
+	if goos == "windows" {
+		return []string{"sqlcmd"}
+	}
+	return []string{"sqlcmd", "/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd"}
 }
 
 func (d *dbCheck) mssqlAssemblies() {
@@ -347,14 +358,17 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 		address, method := fields[3], fields[4]
 		network, err := netip.ParsePrefix(address)
 		open := address == "all" || err == nil && network.Bits() == 0
+		loopback := strings.EqualFold(strings.Trim(address, `"`), "localhost") || err == nil && pgLoopbackPrefix(network)
 		if len(fields) >= 6 {
-			_, ipErr := netip.ParseAddr(address)
+			ip, ipErr := netip.ParseAddr(address)
 			if mask, maskErr := netip.ParseAddr(fields[4]); ipErr == nil && maskErr == nil {
 				open = mask.IsUnspecified()
 				method = fields[5]
+				ones, bits := net.IPMask(mask.AsSlice()).Size()
+				loopback = bits == ip.BitLen() && pgLoopbackPrefix(netip.PrefixFrom(ip, ones))
 			}
 		}
-		trust = trust || method == "trust"
+		trust = trust || method == "trust" && !loopback
 		broad = broad || open && method != "reject"
 	}
 	if trust {
@@ -363,6 +377,11 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 	if broad {
 		d.finding(path, "pg_hba.conf 允许全部地址", "存在匹配全部客户端地址的允许规则，需核验规则顺序及访问边界", 40)
 	}
+}
+
+func pgLoopbackPrefix(prefix netip.Prefix) bool {
+	addr := prefix.Addr()
+	return addr.IsLoopback() && (addr.Is4() && prefix.Bits() >= 8 || addr.Is6() && prefix.Bits() == 128)
 }
 
 func (d *dbCheck) pgRuntime() {
@@ -667,11 +686,15 @@ func mongoLegacySetting(line string) string {
 }
 
 var oracleLogSignals = []dbSignal{
-	dbSig(`\bdbms_scheduler\b`, "DBMS_SCHEDULER", 40),
-	dbSig(`\butl_file\b`, "UTL_FILE", 40),
-	dbSig(`\butl_http\b`, "UTL_HTTP", 35),
-	dbSig(`\bdbms_java\b|\bjava\s+source\b`, "Oracle JVM 操作", 45),
-	dbSig(`\bgrant\s+dba\b`, "GRANT DBA", 55),
+	oracleSignal(`[d]bms_scheduler`, "DBMS_SCHEDULER", 40),
+	oracleSignal(`[u]tl_file`, "UTL_FILE", 40),
+	oracleSignal(`[u]tl_http`, "UTL_HTTP", 35),
+	oracleSignal(`[d]bms_java|java[[:space:]]+source`, "Oracle JVM 操作", 45),
+	oracleSignal(`grant[[:space:]]+dba`, "GRANT DBA", 55),
+}
+
+func oracleSignal(pattern, name string, score int) dbSignal {
+	return dbSig(`(^|[^[:alnum:]_])(`+pattern+`)([^[:alnum:]_]|$)`, name, score)
 }
 
 var oracleAuthFailure = regexp.MustCompile(`(?im)^.*\bora-01017\b`)
@@ -699,7 +722,81 @@ func collectOracleCompromise(src SourceScope) []PersistenceItem {
 		logs = append(logs, dbEnvPaths(hints.env, hints.logs...)...)
 	}
 	d.oracleFiles(configs, logs)
+	d.oracleRuntimeIfAvailable(dbPaths([]string{"/opt/oracle", "/u01/app/oracle"},
+		[]string{"SystemDrive/app/*/product", "ProgramFiles/Oracle"}))
 	return d.items
+}
+
+func (d *dbCheck) oracleRuntimeIfAvailable(serverPaths []string) {
+	names := []string{"sqlplus"}
+	if home := os.Getenv("ORACLE_HOME"); filepath.IsAbs(home) && !dbNonlocalPath(home) {
+		names = append(names, filepath.Join(home, "bin", "sqlplus"))
+	}
+	for _, name := range names {
+		if _, err := exec.LookPath(name); !errors.Is(err, exec.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+			d.oracleRuntime(names)
+			return
+		}
+	}
+	for _, key := range []string{"ORACLE_HOME", "ORACLE_BASE", "TNS_ADMIN"} {
+		if os.Getenv(key) != "" {
+			d.oracleRuntime(names)
+			return
+		}
+	}
+	for _, path := range serverPaths {
+		if matches, _ := filepath.Glob(path); len(matches) != 0 {
+			d.oracleRuntime(names)
+			return
+		}
+	}
+	d.src.NotFound("sqlplus CLI", "未发现本地 Oracle 服务")
+}
+
+func (d *dbCheck) oracleRuntime(names []string) {
+	const source = "sqlplus CLI: UNIFIED_AUDIT_TRAIL"
+	var columns strings.Builder
+	columns.WriteString("SELECT COUNT(*) || '|' || NVL(SUM(CASE WHEN RETURN_CODE = 1017 THEN 1 ELSE 0 END),0)")
+	for _, sig := range oracleLogSignals {
+		pattern := strings.TrimPrefix(sig.pattern.String(), "(?i)")
+		fmt.Fprintf(&columns, " || '|' || NVL(SUM(CASE WHEN REGEXP_LIKE(OBJECT_NAME,'%[1]s','i') OR REGEXP_LIKE(ACTION_NAME,'%[1]s','i') OR REGEXP_LIKE(SQL_TEXT,'%[1]s','i') THEN 1 ELSE 0 END),0)", pattern)
+	}
+	script := fmt.Sprintf(`WHENEVER OSERROR EXIT FAILURE
+WHENEVER SQLERROR EXIT FAILURE
+SET HEADING OFF FEEDBACK OFF PAGESIZE 0 TRIMSPOOL ON DEFINE OFF
+SET SERVEROUTPUT ON
+DECLARE
+    audit_view VARCHAR2(32) := 'UNIFIED_AUDIT_TRAIL';
+    counts VARCHAR2(256);
+BEGIN
+    IF SYS_CONTEXT('USERENV','CON_ID') = '1' THEN
+        audit_view := 'CDB_UNIFIED_AUDIT_TRAIL';
+    END IF;
+    EXECUTE IMMEDIATE q'~%s FROM (SELECT RETURN_CODE, OBJECT_NAME, ACTION_NAME, SQL_TEXT FROM ~' ||
+        audit_view || ' ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST %d ROWS ONLY)' INTO counts;
+    DBMS_OUTPUT.PUT_LINE(counts);
+END;
+/
+EXIT
+`, columns.String(), dbAuthWindow)
+	output, ok := d.cliInput(source, names, []string{"-S", "-L", "-R", "3", "/", "as", "sysdba"},
+		[]string{"TWO_TASK", "LOCAL", "SQLPATH", "ORACLE_PATH"}, script, "", nil)
+	if !ok {
+		return
+	}
+	counts, ok := d.aggregateCounts(source, strings.Split(strings.TrimSpace(output), "|"), 1+len(oracleLogSignals))
+	if !ok {
+		return
+	}
+	d.src.Read(source, counts[0], "最近最多 200 条统一审计记录；CDB 根包含可见 PDB")
+	if counts[1] >= dbAuthThreshold {
+		d.finding(source, "集中认证失败", fmt.Sprintf("最近 %d 条审计记录中有 %d 条 ORA-01017", counts[0], counts[1]), 40)
+	}
+	for i, sig := range oracleLogSignals {
+		if n := counts[i+2]; n > 0 {
+			d.finding(source, sig.name, fmt.Sprintf("统一审计存在相关操作记录（%d 条），需核验上下文", n), sig.score)
+		}
+	}
 }
 
 func (d *dbCheck) oracleFiles(configs, logs []string) {

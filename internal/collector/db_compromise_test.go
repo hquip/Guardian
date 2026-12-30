@@ -89,6 +89,7 @@ func TestDBMySQL(t *testing.T) {
 	dbFixture(t, filepath.Join(plugins, "lib_mysqludf_sys.so"), "")
 	dbFixture(t, filepath.Join(plugins, "other.dll"), "")
 	dbFixture(t, filepath.Join(plugins, "semisync_source.so"), "")
+	dbFixture(t, filepath.Join(plugins, "authentication_fido_client.so"), "")
 	dbFixture(t, filepath.Join(plugins, "rewriter.so"), "")
 	dbFixture(t, filepath.Join(plugins, "type_mysql_json.so"), "")
 	dbFixture(t, filepath.Join(plugins, "component_keyring_file.so"), "")
@@ -892,4 +893,145 @@ esac`)
 	t.Setenv("PATH", t.TempDir())
 	_, states = dbCheckFixture(t, "MySQL", (*dbCheck).mysqlJournal)
 	dbAssertState(t, states, source, SourceMissingDep)
+}
+
+func TestDBMySQLErrorLog(t *testing.T) {
+	dbCLIStub(t, "mysql", `case "$*" in
+*"LOWER(DATA) LIKE '%access denied for user%'"*"performance_schema.error_log ORDER BY LOGGED DESC LIMIT 200"*)
+  case "$GUARDIAN_ERROR_LOG" in
+  missing) printf 'ERROR 1146 (42S02): Table does not exist\n' >&2; exit 1 ;;
+  denied) printf 'ERROR 1142 (42000): SELECT denied %s\n' '`+dbFixtureSecret+`' >&2; exit 1 ;;
+  malformed) printf '1\t2\t0\t0\t0\t0\t0\t0\t0\t0\n' ;;
+  empty) printf '0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n' ;;
+  *) printf '200\t10\t1\t0\t0\t0\t0\t0\t0\t0\n' ;;
+  esac ;;
+*"@@secure_file_priv"*) printf 'NULL\tFILE\n' ;;
+*"information_schema.COLUMNS"*) printf 'column\n' ;;
+*"information_schema.TABLES"*) printf '0\t0\t0\n' ;;
+*"information_schema.EVENTS"*|*"information_schema.TRIGGERS"*) printf '0\n' ;;
+esac`)
+	for _, tc := range []struct {
+		mode string
+		want SourceState
+	}{
+		{"found", SourceRead}, {"empty", SourceRead}, {"missing", SourceNotFound},
+		{"denied", SourceNoPermission}, {"malformed", SourceNoPermission},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("GUARDIAN_ERROR_LOG", tc.mode)
+			items, statuses := dbCheckFixture(t, "MySQL", (*dbCheck).mysqlRuntime)
+			dbAssertState(t, statuses, mysqlErrorLogSource, tc.want)
+			if tc.mode == "found" {
+				dbAssertFindings(t, items, "集中认证失败", "INTO OUTFILE")
+			} else if len(items) != 0 {
+				t.Fatalf("unexpected findings: %+v", items)
+			}
+		})
+	}
+}
+
+func TestDBPostgresHBALoopbackTrust(t *testing.T) {
+	for _, tc := range []struct {
+		address string
+		remote  bool
+	}{
+		{"127.0.0.1/32", false}, {"127.0.0.0/8", false}, {"127.12.5.1 255.0.0.0", false},
+		{"::1/128", false}, {"::1 ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false},
+		{"localhost", false}, {`"localhost"`, false},
+		{"127.0.0.1/7", true}, {"127.1.2.3 254.0.0.0", true}, {"::1/127", true},
+		{"all", true}, {"0.0.0.0/0", true}, {"::/0", true}, {"192.0.2.0/24", true}, {"10.0.0.0/8", true},
+	} {
+		t.Run(tc.address, func(t *testing.T) {
+			var d dbCheck
+			d.pgHBA("pg_hba.conf", "hostssl all all "+tc.address+" trust", nil)
+			if tc.remote {
+				dbAssertFindings(t, d.items, "pg_hba.conf 远程 trust")
+				if d.items[0].RiskScore != 70 {
+					t.Fatalf("unexpected remote trust risk: %+v", d.items)
+				}
+			} else if len(d.items) != 0 {
+				t.Fatalf("loopback trust flagged: %+v", d.items)
+			}
+		})
+	}
+}
+
+func TestDBSQLServerClientPaths(t *testing.T) {
+	if got := strings.Join(mssqlClients("linux"), " "); got != "sqlcmd /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd" {
+		t.Errorf("unexpected Linux search order: %s", got)
+	}
+	if got := strings.Join(mssqlClients("windows"), " "); got != "sqlcmd" {
+		t.Errorf("unexpected Windows search order: %s", got)
+	}
+	dbCLIStub(t, "sqlcmd", "printf '1\\n'")
+	blank := filepath.Join(t.TempDir(), "missing-sqlcmd")
+	items, states := dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+		if output, ok := d.cli("sqlcmd: test", []string{blank, "sqlcmd"}, nil, nil); !ok || output != "1\n" {
+			t.Errorf("missing absolute client prevented fallback: %q / %v", output, ok)
+		}
+	})
+	if len(items) != 0 || len(states) != 0 {
+		t.Fatalf("successful lookup produced findings or coverage gaps: %+v / %+v", items, states)
+	}
+}
+
+func TestDBOracleUnifiedAudit(t *testing.T) {
+	for _, name := range []string{"ORACLE_HOME", "ORACLE_BASE", "TNS_ADMIN"} {
+		t.Setenv(name, "")
+	}
+	const source = "sqlplus CLI: UNIFIED_AUDIT_TRAIL"
+	home := t.TempDir()
+	t.Setenv("PATH", t.TempDir())
+	check := func(d *dbCheck) { d.oracleRuntimeIfAvailable(nil) }
+	_, states := dbCheckFixture(t, "Oracle", check)
+	dbAssertState(t, states, "sqlplus CLI", SourceNotFound)
+	t.Setenv("ORACLE_HOME", home)
+	_, states = dbCheckFixture(t, "Oracle", check)
+	dbAssertState(t, states, source, SourceMissingDep)
+	if runtime.GOOS == "windows" {
+		return
+	}
+	bin := filepath.Join(home, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := dbFixture(t, filepath.Join(bin, "sqlplus"), `#!/bin/sh
+[ "$*" = "-S -L -R 3 / as sysdba" ] || exit 1
+[ -z "$TWO_TASK$LOCAL$SQLPATH$ORACLE_PATH" ] || exit 1
+input=
+while IFS= read -r line; do input="$input $line"; done
+case "$input" in
+*"WHENEVER SQLERROR EXIT FAILURE"*"SYS_CONTEXT('USERENV','CON_ID')"*"CDB_UNIFIED_AUDIT_TRAIL"*"REGEXP_LIKE(OBJECT_NAME"*"REGEXP_LIKE(ACTION_NAME"*"REGEXP_LIKE(SQL_TEXT"*"ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST 200 ROWS ONLY"*) ;;
+*) exit 1 ;;
+esac
+case "$GUARDIAN_AUDIT_TEST" in
+denied) printf 'ORA-01031: insufficient privileges %s\n' '`+dbFixtureSecret+`'; exit 1 ;;
+malformed) printf '1|2|0|0|0|0|0\n' ;;
+empty) printf '\n0|0|0|0|0|0|0\n\n' ;;
+*) printf '\n12|10|1|1|1|1|1\n\n' ;;
+esac
+`)
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"TWO_TASK", "LOCAL", "SQLPATH", "ORACLE_PATH"} {
+		t.Setenv(name, "ignored-test-value")
+	}
+	for _, tc := range []struct {
+		mode string
+		want SourceState
+	}{
+		{"found", SourceRead}, {"empty", SourceRead}, {"denied", SourceNoPermission}, {"malformed", SourceNoPermission},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("GUARDIAN_AUDIT_TEST", tc.mode)
+			items, states := dbCheckFixture(t, "Oracle", check)
+			dbAssertState(t, states, source, tc.want)
+			if tc.mode == "found" {
+				dbAssertFindings(t, items, "集中认证失败", "DBMS_SCHEDULER", "UTL_FILE", "UTL_HTTP", "Oracle JVM 操作", "GRANT DBA")
+			} else if len(items) != 0 {
+				t.Fatalf("unexpected findings: %+v", items)
+			}
+		})
+	}
 }
