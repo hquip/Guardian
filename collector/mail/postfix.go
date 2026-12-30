@@ -241,7 +241,7 @@ var (
 	postfixPeer = regexp.MustCompile(`(?:client=|\bfrom\s+|\bwarning:\s+)[^\s\[]*\[([\da-fA-F:.]+)\]`)
 )
 
-func (c *mailCheck) postfixLogs(paths []string, w logWindow) {
+func (c *mailCheck) postfixLogs(paths []string, w logWindow, other func(logRow)) {
 	signals := mailSignals{check: c}
 	var rows []logRow
 	seen := make(map[string]bool)
@@ -259,11 +259,12 @@ func (c *mailCheck) postfixLogs(paths []string, w logWindow) {
 				continue
 			}
 			c.logRows(path, w, w.now.Location(), func(row logRow) {
-				if len(rows) >= walkLimit {
-					return
-				}
 				if postfixLine.MatchString(row.text) {
-					rows = append(rows, row)
+					if len(rows) < walkLimit {
+						rows = append(rows, row)
+					}
+				} else if other != nil {
+					other(row)
 				}
 			}, nil)
 		}

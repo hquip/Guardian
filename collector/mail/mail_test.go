@@ -275,7 +275,7 @@ func TestPostfixDateRotatedLogs(t *testing.T) {
 			unsupported := putMailFile(t, root, base+"-20250101.xz", strings.Repeat(line, authThreshold))
 			tr := model.NewSourceTracker()
 			c := mailCheck{product: "Postfix", src: tr.Scope(model.DimLogAudit, PartLog)}
-			c.postfixLogs([]string{filepath.Join(root, base)}, logWindow{now: mailTestNow})
+			c.postfixLogs([]string{filepath.Join(root, base)}, logWindow{now: mailTestNow}, nil)
 			if len(c.events) != 1 || c.events[0].Channel != rotated || c.events[0].Category != "Postfix 认证失败突增" {
 				t.Fatalf("rotated log findings: %+v", c.events)
 			}
@@ -286,5 +286,19 @@ func TestPostfixDateRotatedLogs(t *testing.T) {
 			}
 			t.Fatalf("unsupported rotation silently skipped: %+v", tr.List())
 		})
+	}
+}
+
+func TestZimbraArchiveWarningsInMTALog(t *testing.T) {
+	r := mailFixtures(t)
+	path := putMailFile(t, r.zimbra, "log/zimbra.log", "Jan  2 11:22:00 mx amavis[123]: cpio: refusing symbolic link from attachment.cpio\n"+
+		"Jan  2 11:23:00 mx amavis[123]: inspected attachment.cpio\n"+
+		"Dec 29 11:22:00 mx amavis[123]: cpio: refusing symbolic link from attachment.cpio\n")
+	tr := model.NewSourceTracker()
+	w := logWindow{now: mailTestNow, cutoff: mailTestNow.Add(-24 * time.Hour)}
+	c := mailCheck{product: "Zimbra", src: tr.Scope(model.DimLogAudit, PartLog)}
+	c.zimbraLogs(r.zimbra, w)
+	if len(c.events) != 1 || c.events[0].Channel != path || c.events[0].Category != "Zimbra 可疑归档解包日志" {
+		t.Fatalf("archive findings: %+v", c.events)
 	}
 }

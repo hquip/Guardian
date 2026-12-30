@@ -73,7 +73,13 @@ func (c *mailCheck) zimbraHTTP(row logRow, autodiscover map[string]logRow) {
 	case strings.Contains(s, "fileuploadservlet") && strings.Contains(s, "received upload") &&
 		hasAny(s, ".cpio,", ".cpio ", ".tar,", ".tar ", ".tar.gz,", ".tgz,"):
 		c.event(row, "可疑归档上传", "发现 CPIO/TAR 上传；请结合 Amavis 和 WebShell 证据核实（CVE-2022-41352）", 45)
-	case hasAny(s, "amavis", "cpio") && hasAny(s, "symlink", "symbolic link", "path traversal") && hasAny(s, ".cpio", ".tar", "cpio:"):
+	default:
+		c.zimbraArchive(row, s)
+	}
+}
+
+func (c *mailCheck) zimbraArchive(row logRow, s string) {
+	if hasAny(s, "amavis", "cpio") && hasAny(s, "symlink", "symbolic link", "path traversal") && hasAny(s, ".cpio", ".tar", "cpio:") {
 		c.event(row, "可疑归档解包日志", "归档解包报告异常路径或符号链接（CVE-2022-41352）", 75)
 	}
 }
@@ -112,5 +118,7 @@ func (c *mailCheck) zimbraLogs(root string, w logWindow) {
 	if root == "/opt/zimbra" {
 		mta = append(mta, "/var/log/zimbra.log")
 	}
-	c.postfixLogs(mta, w)
+	c.postfixLogs(mta, w, func(row logRow) {
+		c.zimbraArchive(row, decodedLog(row.text))
+	})
 }

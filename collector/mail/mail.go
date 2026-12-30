@@ -103,7 +103,7 @@ func collectLogs(r mailRoots, days int, now time.Time, src model.SourceScope) []
 			c.exchangeLogs(r, w)
 		case "Postfix":
 			if c.installed(r.postfix) {
-				c.postfixLogs(r.postfixLogs, w)
+				c.postfixLogs(r.postfixLogs, w, nil)
 			}
 		case "Zimbra":
 			c.zimbraLogs(r.zimbra, w)
