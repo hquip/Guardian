@@ -254,7 +254,23 @@ func staleUserHiveMounts(mounts []string, processes map[uint32]windows.ProcessEn
 	return stale
 }
 
-const winPersistScript = `
+const winPersistUserHiveRoots = `
+function ReadUserHiveRoots($root,$sid){
+    if($sid -eq $currentSID -and $currentUserRoots.State -eq 'read'){ return }
+    $key='Software\Microsoft\SystemCertificates\Root\Certificates'
+    $loc='HKU\'+$sid+'\'+$key
+    ReadSource $loc {
+        $k=OpenUserKey $root $key
+        try {
+            foreach($thumb in $k.GetSubKeyNames()){
+                RegistryRootRow (OpenUserKey $k $thumb) $thumb $loc $sid 'root'
+            }
+        } finally { $k.Dispose() }
+    }
+}
+`
+
+const winPersistScript = winPersistUserHiveRoots + `
 $sy=$env:SystemRoot
 $sam='HKLM:\SAM\SAM\Domains\Account\Users'
 $currentSID=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -333,16 +349,7 @@ function ReadUserHive($root,$sid,$profilePath){
             try { RegistryValues $k $entry.Kind $sid $entry.Name $label } finally { $k.Dispose() }
         }
     }
-    $key='Software\Microsoft\SystemCertificates\Root\Certificates'
-    $loc='HKU\'+$sid+'\'+$key
-    ReadSource $loc {
-        $k=OpenUserKey $root $key
-        try {
-            foreach($thumb in $k.GetSubKeyNames()){
-                RegistryRootRow (OpenUserKey $k $thumb) $thumb $loc $sid 'root'
-            }
-        } finally { $k.Dispose() }
-    }
+    ReadUserHiveRoots $root $sid
     $key='Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
     $loc='HKU\'+$sid+'\'+$key
     $redirect=ReadSource ($loc+' [Startup]') {
@@ -488,12 +495,13 @@ $results=@(
     $machineRoots
     $machineThumbprints=@{}
     foreach($row in $machineRoots.Rows){ $machineThumbprints[$row.ThumbprintSHA256]=$true }
-    ReadSource 'Cert:\CurrentUser\Root' {
+    $currentUserRoots=ReadSource 'Cert:\CurrentUser\Root' {
         foreach($cert in Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root'){
             $row=RootRow $cert 'Cert:\CurrentUser\Root' '' 'root' ''
             if(!$machineThumbprints.ContainsKey($row.ThumbprintSHA256)){ $row }
         }
     }
+    $currentUserRoots
     foreach($k in @('SOFTWARE\Microsoft\Command Processor','SOFTWARE\Wow6432Node\Microsoft\Command Processor')){
         ReadSource ('HKLM\'+$k) { Values ('HKLM:\'+$k) 'autorun' '' 'AutoRun' }
     }
