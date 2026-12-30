@@ -31,7 +31,8 @@ type ScanOptions struct {
 	SkipCmdHistory    bool
 	SkipIntegrity     bool
 	SkipRules         bool
-	CloudAuditPath    string // 离线云控制面审计日志文件或目录；留空不导入。
+	LogDirs           []string // 额外扫描的日志目录。
+	CloudAuditPath    string   // 离线云控制面审计日志文件或目录；留空不导入。
 	CloudLive         bool
 	CloudProvider     string
 	CloudRegion       string
@@ -204,6 +205,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		const dim = model.DimLogAudit
 		eventLogs = runPart(tr, dim, shared.PartSysLog, slowPartMult,
 			func() []model.EventLogItem { return forensics.CollectEventLogs(opt.TimelineDays) })
+		eventLogs = append(eventLogs, runLogDiscovery(tr, opt, opt.TimelineDays, forensics.CollectDiscoveredLogs)...)
 		eventLogs = append(eventLogs, runPart(tr, dim, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return middleware.CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, forensics.CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
@@ -297,6 +299,14 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	res.DurationMs = time.Since(start).Milliseconds()
 	setProgress("")
 	return &res
+}
+
+func runLogDiscovery(tr *timeoutTracker, opt ScanOptions, days int, collect func(int, []string) []model.EventLogItem) []model.EventLogItem {
+	if collect == nil {
+		return nil
+	}
+	return runPart(tr, model.DimLogAudit, forensics.PartLogDiscovery, slowPartMult,
+		func() []model.EventLogItem { return collect(days, opt.LogDirs) })
 }
 
 // Resummarize 在扫描结果的风险等级被外部（如 IOC 命中）修改后，重算统计概览。

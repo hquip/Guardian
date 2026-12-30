@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -22,7 +23,7 @@ func TestWebScansApplyConfiguredOptions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewServer()
-			options := scan.ScanOptions{SkipProcess: true, SkipWebLog: true, CloudAuditPath: "audit.json"}
+			options := scan.ScanOptions{SkipProcess: true, SkipWebLog: true, CloudAuditPath: "audit.json", LogDirs: []string{"/data/logs"}}
 			s.SetScanOptions(options)
 			s.hasLast = tc.cached
 			calls := make(chan scan.ScanOptions, 1)
@@ -38,7 +39,7 @@ func TestWebScansApplyConfiguredOptions(t *testing.T) {
 			options.TimelineDays = tc.days
 			select {
 			case got := <-calls:
-				if got != options {
+				if !reflect.DeepEqual(got, options) {
 					t.Errorf("scan options = %+v, want %+v", got, options)
 				}
 			case <-time.After(5 * time.Second):

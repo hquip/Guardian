@@ -45,11 +45,12 @@ var rescanDims = []string{model.DimFileTimeline, model.DimLogAudit, model.DimWeb
 
 // rescanFuncs 快速路径实际调用的那几个采集函数。
 type rescanFuncs struct {
-	fileTimeline func(days int) []model.FileTimelineItem
-	eventLogs    func(days int) []model.EventLogItem
-	webSrvLogs   func(days int) []model.EventLogItem
-	browserHist  func() []model.EventLogItem
-	webAccessLog func(days int) []model.WebLogItem
+	fileTimeline   func(days int) []model.FileTimelineItem
+	eventLogs      func(days int) []model.EventLogItem
+	discoveredLogs func(days int, dirs []string) []model.EventLogItem
+	webSrvLogs     func(days int) []model.EventLogItem
+	browserHist    func() []model.EventLogItem
+	webAccessLog   func(days int) []model.WebLogItem
 }
 
 // rescanSrc 采集函数表，测试可替换。
@@ -63,10 +64,11 @@ var rescanSrc = rescanFuncs{
 	fileTimeline: func(days int) []model.FileTimelineItem {
 		return forensics.CollectFileTimeline(days, forensics.CollectConfigTimeline)
 	},
-	eventLogs:    forensics.CollectEventLogs,
-	webSrvLogs:   middleware.CollectWebServerLogs,
-	browserHist:  forensics.CollectBrowserHistory,
-	webAccessLog: middleware.CollectWebAccessLog,
+	eventLogs:      forensics.CollectEventLogs,
+	discoveredLogs: forensics.CollectDiscoveredLogs,
+	webSrvLogs:     middleware.CollectWebServerLogs,
+	browserHist:    forensics.CollectBrowserHistory,
+	webAccessLog:   middleware.CollectWebAccessLog,
 }
 
 // RescanTimelineDims 重采「文件时间线」「日志审计」「Web 访问日志」三个按天数过滤的维度。
@@ -100,6 +102,7 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 		setProgress("采集日志审计…")
 		el = runPart(tr, model.DimLogAudit, shared.PartSysLog, slowPartMult,
 			func() []model.EventLogItem { return src.eventLogs(days) })
+		el = append(el, runLogDiscovery(tr, opt, days, src.discoveredLogs)...)
 		el = append(el, runPart(tr, model.DimLogAudit, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return src.webSrvLogs(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, partBrowserHist, 1, src.browserHist)...)

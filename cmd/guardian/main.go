@@ -63,6 +63,7 @@ func main() {
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
 	cloudAudit := flag.String("cloud-audit", "", "离线导入云控制面审计日志或配置快照（.json/.jsonl/.json.gz 文件或目录）")
+	logDirs := flag.String("log-dir", "", "额外扫描的日志目录（逗号分隔，例如 /data/logs,/opt/app/logs）")
 	cloudLive := flag.Bool("cloud-live", false, "实时只读检查云安全组与 OSS/S3 公网暴露")
 	cloudProvider := flag.String("cloud-provider", "auto", "实时云检查提供方：auto|aws|aliyun")
 	cloudRegion := flag.String("cloud-region", "", "实时云检查地域")
@@ -164,6 +165,11 @@ func main() {
 	scanOptions := func() scan.ScanOptions {
 		opt := parseSkip(*skip)
 		opt.CloudAuditPath = *cloudAudit
+		for dir := range strings.SplitSeq(*logDirs, ",") {
+			if dir = strings.TrimSpace(dir); dir != "" {
+				opt.LogDirs = append(opt.LogDirs, dir)
+			}
+		}
 		opt.CloudLive = *cloudLive
 		opt.CloudProvider = *cloudProvider
 		opt.CloudRegion = *cloudRegion
