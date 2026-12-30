@@ -32,7 +32,7 @@ type lastlogLayout struct {
 
 func loginLayouts(goarch string) (utmpLayout, lastlogLayout) {
 	switch goarch {
-	case "arm64", "loong64", "riscv64", "mips64", "mips64le":
+	case "arm64", "loong64":
 		return utmpLayout{recordSize: 400, tvSecOffset: 344, timeSize: 8, addrOffset: 360},
 			lastlogLayout{recordSize: 296, timeSize: 8, lineOffset: 8, hostOffset: 40}
 	default:
