@@ -222,7 +222,7 @@ type record struct {
 
 func logTime(f fields, now time.Time) (time.Time, bool) {
 	s := f.get("timestamp", "datetime", "eventtime", "timegenerated", "datecreated", "starttime", "receivetime", "accesslogtimestamp",
-		"transactiontime", "transactiontimestamp", "transactiontimestring", "rt", "headertime", "start")
+		"transactiontime", "transactiontimestamp", "transactiontimestring", "rt", "start")
 	if s == "" {
 		if d := f.get("date"); d != "" && f.get("time") != "" {
 			s = d + " " + f.get("time") + f.get("tz", "timezone")
@@ -230,9 +230,18 @@ func logTime(f fields, now time.Time) (time.Time, bool) {
 			s = f.get("time", "date")
 		}
 	}
-	if s == "" {
-		return time.Time{}, true
+	if s != "" {
+		if at, ok := parseLogTime(s, now); ok {
+			return at, true
+		}
 	}
+	if header := f.get("headertime"); header != "" {
+		return parseLogTime(header, now)
+	}
+	return time.Time{}, s == ""
+}
+
+func parseLogTime(s string, now time.Time) (time.Time, bool) {
 	if ts, err := strconv.ParseInt(s, 10, 64); err == nil && ts > 0 {
 		switch {
 		case ts >= 1e18:
@@ -252,7 +261,7 @@ func logTime(f fields, now time.Time) (time.Time, bool) {
 		}
 		return t, true
 	}
-	for _, layout := range []string{"2006-01-02 15:04:05-0700", "2006-01-02 15:04:05Z07:00", "Jan 2 15:04:05 2006", "Mon Jan 2 15:04:05.999999 2006", "2006-01-02 15:04:05 MST"} {
+	for _, layout := range []string{"2006-01-02 15:04:05-0700", "2006-01-02 15:04:05Z07:00", "Jan 2 15:04:05 2006", "Jan 2 2006 15:04:05", "Mon Jan 2 15:04:05.999999 2006", "2006-01-02 15:04:05 MST"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t, true
 		}

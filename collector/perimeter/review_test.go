@@ -29,3 +29,13 @@ func TestAWSManagedRuleMatches(t *testing.T) {
 		})
 	}
 }
+
+func TestCEFReceiptTime(t *testing.T) {
+	for rt, want := range map[string]string{"Jan 02 2026 15:04:05": "2026-01-02T15:04:05Z", "not a timestamp": "2026-01-03T08:09:10Z"} {
+		path := writeLog(t, t.TempDir(), "cef.log", "<165>1 2026-01-03T08:09:10Z host waf - - - CEF:0|Example|WAF|1|1|Attack matched|8|act=log src=203.0.113.2 rt="+rt)
+		out := CollectPerimeter(path, 0)
+		if len(out) != 1 || out[0].Time != want {
+			t.Errorf("rt=%q: want timestamp %q, got %+v", rt, want, out)
+		}
+	}
+}
