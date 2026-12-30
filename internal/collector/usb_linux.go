@@ -153,6 +153,7 @@ var (
 // kern.log 常常更长。两个都读、由解析层按设备去重，比二选一得到的历史更完整。
 func readUSBKernelLog() usbLogRead {
 	r := usbLogRead{refTime: time.Now()}
+	src := SourceFor(DimLogAudit, partSysLog)
 
 	usbApplyJournalResult(&r, usbJournalLines())
 
@@ -171,12 +172,8 @@ func readUSBKernelLog() usbLogRead {
 	}
 	for _, fp := range files {
 		lines, w, trunc, capped, err := usbScanLogFile(fp, r.refTime)
-		switch {
-		case err != nil && isPermissionish(err):
-			// kern.log 的属主模式是 syslog:adm 0640——非 root 且不在 adm 组一律读不到。
-			r.denied = append(r.denied, fp+"（属主 syslog:adm，需 root 或 adm 组）")
-			continue
-		case err != nil:
+		usbRecordLogFile(&r, src, fp, len(lines), trunc || capped, err)
+		if err != nil {
 			continue
 		}
 		if trunc {
@@ -218,6 +215,18 @@ func readUSBKernelLog() usbLogRead {
 		r.name = "无可用数据源"
 	}
 	return r
+}
+
+func usbRecordLogFile(r *usbLogRead, src SourceScope, path string, count int, limited bool, err error) {
+	switch {
+	case isPermissionish(err):
+		r.denied = append(r.denied, path+"（当前用户无读取权限）")
+		src.NoPermission(path, err.Error())
+	case err != nil:
+		collectionFileError(src, path, err)
+	default:
+		recordLinuxSnapshot(src, path, count, limited, false)
+	}
 }
 
 // usbDedupLines 去掉被多个来源重复记录的同一行内核消息。
@@ -521,7 +530,7 @@ func usbScanLogFile(fp string, ref time.Time) (lines []string, win usbLogWindow,
 	}
 	win.note(earliest)
 	win.note(mtime)
-	return lines, win, truncated, capped, nil
+	return lines, win, truncated, capped, sc.Err()
 }
 
 // usbFilterLines 过滤出 USB 相关行，用于 journalctl / dmesg 这类已在内存里的输出。

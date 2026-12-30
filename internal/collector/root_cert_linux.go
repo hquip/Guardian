@@ -2,6 +2,8 @@ package collector
 
 import (
 	"crypto/sha256"
+	"encoding/asn1"
+	"encoding/pem"
 	"fmt"
 	"io/fs"
 	"os"
@@ -15,11 +17,18 @@ type rootCertSources struct {
 	referenceDirs, referenceFiles, bundles, localDirs, hashedDirs []string
 }
 
+const rpmRootBundle = "/etc/pki/tls/certs/ca-bundle.crt"
+const p11RootReference = "/usr/share/pki/ca-trust-source/ca-bundle.trust.p11-kit"
+
 func collectRootCertificates() []PersistenceItem {
+	referenceFiles := []string{"/usr/share/pki/ca-trust-source/ca-bundle.trust.crt", rpmRootBundle}
+	if _, err := os.Stat(p11RootReference); !os.IsNotExist(err) {
+		referenceFiles = []string{p11RootReference}
+	}
 	return auditRootCertificates(rootCertSources{
 		referenceDirs:  []string{"/usr/share/ca-certificates", "/usr/share/pki/ca-trust-source/anchors"},
-		referenceFiles: []string{"/usr/share/pki/ca-trust-source/ca-bundle.trust.crt", "/etc/pki/tls/certs/ca-bundle.crt"},
-		bundles:        []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"},
+		referenceFiles: referenceFiles,
+		bundles:        []string{"/etc/ssl/certs/ca-certificates.crt", rpmRootBundle},
 		localDirs:      []string{"/usr/local/share/ca-certificates", "/etc/ca-certificates/trust-source/anchors", "/etc/pki/ca-trust/source/anchors"},
 		hashedDirs:     []string{"/etc/ssl/certs"},
 	}, SourceFor(DimPersistence, rootCertCategory), newPackageVerifier())
@@ -107,13 +116,55 @@ func readRootCerts(path string, src SourceScope, reference bool) ([]rootCert, bo
 		src.Record(source, state, 0, detail)
 		return nil, false
 	}
-	certs, invalid := parseRootCerts([]byte(body), reference)
+	var certs []rootCert
+	var invalid bool
+	if reference && filepath.Ext(path) == ".p11-kit" {
+		certs, invalid = parseP11RootCerts(body)
+	} else {
+		certs, invalid = parseRootCerts([]byte(body), reference)
+	}
 	if invalid || len(certs) == 0 {
 		src.Record(source, SourceNoPermission, len(certs), "未能完整解析 PEM X.509 证书")
 		return certs, false
 	}
 	src.Read(source, len(certs), "")
 	return certs, true
+}
+
+func parseP11RootCerts(body string) ([]rootCert, bool) {
+	var certs []rootCert
+	invalid := false
+	for object := range strings.SplitSeq(body, "[p11-kit-object-v1]") {
+		trusted, distrusted := false, false
+		for line := range strings.SplitSeq(object, "\n") {
+			switch strings.TrimSpace(line) {
+			case "trusted: true":
+				trusted = true
+			case "x-distrusted: true":
+				distrusted = true
+			}
+		}
+		if !trusted || distrusted {
+			continue
+		}
+		block, _ := pem.Decode([]byte(object))
+		if block == nil || block.Type != "CERTIFICATE" {
+			invalid = true
+			continue
+		}
+		var envelope struct {
+			TBS       asn1.RawValue
+			Algorithm asn1.RawValue
+			Signature asn1.BitString
+		}
+		if rest, err := asn1.Unmarshal(block.Bytes, &envelope); err != nil || len(rest) != 0 ||
+			envelope.TBS.Tag != asn1.TagSequence || envelope.Algorithm.Tag != asn1.TagSequence {
+			invalid = true
+			continue
+		}
+		certs = append(certs, rootCert{fingerprint: sha256.Sum256(block.Bytes)})
+	}
+	return certs, invalid
 }
 
 func isOpenSSLHashedCert(name string) bool {

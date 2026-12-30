@@ -152,8 +152,7 @@ func journaldStorage(content string) string {
 //
 // 分级的依据是这个文件在一台正常运行的机器上会不会自然为空：
 // wtmp 只要有人登录过就有内容，为 0 基本只能是被 truncate；
-// btmp 记录失败登录，一台从未被爆破过的机器上确实可能是 0，所以不能同等对待。
-// 把这两者报成同一个级别，等于用高危去淹没高危。
+// btmp 可能从未记录任何失败登录，不以空文件作为清除证据。
 var criticalLogs = []struct {
 	path  string
 	score int
@@ -166,7 +165,6 @@ var criticalLogs = []struct {
 	{"/var/log/messages", 55, "系统日志被清空"},
 	{"/var/log/syslog", 55, "系统日志被清空"},
 	{"/var/log/cron", 40, "计划任务日志被清空"},
-	{"/var/log/btmp", 30, "失败登录记录为空（也可能从未有失败登录）"},
 	{"/var/log/lastlog", 30, "最后登录记录为空（也可能是新装系统）"},
 }
 

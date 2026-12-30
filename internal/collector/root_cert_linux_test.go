@@ -88,4 +88,33 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 		t.Fatalf("unreadable reference must not classify the entire stock store as untrusted: %+v", got)
 	}
 	dbAssertState(t, tracker.List(), "根证书软件包指纹参考", SourceMissingDep)
+
+	const header = "[p11-kit-object-v1]\n"
+	p11 := filepath.Join(root, "bundle.p11-kit")
+	verifyP11 := func(path string, _ SourceScope) pkgFileStatus {
+		if path != p11 {
+			t.Fatalf("unexpected reference %s", path)
+		}
+		return pkgVerified
+	}
+	paths = rootCertSources{referenceFiles: []string{p11}, bundles: []string{filepath.Join(root, "bundle.pem")}}
+	for _, tt := range []struct {
+		name, body string
+		state      SourceState
+		findings   int
+	}{
+		{"trusted only", header + "trusted: true\n" + stock + header + "x-distrusted: true\n" + untrusted, SourceRead, 1},
+		{"no trusted objects", header + untrusted, SourceNoPermission, 0},
+		{"malformed trusted object", header + "trusted: true\n" + stock + header + "trusted: true\ninvalid\n", SourceNoPermission, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			writeLinuxGapFixture(t, root, "bundle.p11-kit", tt.body)
+			tr := NewSourceTracker()
+			got := auditRootCertificates(paths, tr.Scope(DimPersistence, rootCertCategory), verifyP11)
+			if len(got) != tt.findings {
+				t.Fatalf("got %+v; want %d findings", got, tt.findings)
+			}
+			dbAssertState(t, tr.List(), "根证书参考: "+p11, tt.state)
+		})
+	}
 }

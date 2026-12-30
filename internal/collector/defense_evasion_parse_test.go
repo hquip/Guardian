@@ -184,6 +184,9 @@ func TestLogTruncVerdict(t *testing.T) {
 	if sb >= sw {
 		t.Errorf("btmp(%d) 的分数应低于 wtmp(%d)：前者天然可能为空", sb, sw)
 	}
+	if sb != 0 {
+		t.Errorf("仅 btmp 为空不应报，得到 %d", sb)
+	}
 	// 刚轮转过的空日志是必然现象，报了就是每天固定误报一次。
 	if score, _ := logTruncVerdict("/var/log/auth.log", true); score != 0 {
 		t.Errorf("刚轮转过不应报，得到 %d", score)
