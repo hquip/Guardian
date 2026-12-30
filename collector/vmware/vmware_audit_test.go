@@ -1,6 +1,7 @@
 package vmware
 
 import (
+	"bytes"
 	"compress/gzip"
 	"fmt"
 	"os"
@@ -121,6 +122,30 @@ func TestAuditAuthorizedKeysUnderRootBundle(t *testing.T) {
 	path := put(t, t.TempDir(), "root/bundle/home/alice/.ssh/authorized_keys", "ssh-ed25519 AAAA")
 	if got := CollectAudit(path, 0); len(got) != 0 {
 		t.Fatalf("unexpected root key findings for Alice: %+v", got)
+	}
+}
+
+func TestAuditCompressedRootAuthorizedKeys(t *testing.T) {
+	var data bytes.Buffer
+	gz := gzip.NewWriter(&data)
+	if _, err := gz.Write([]byte("ssh-ed25519 AAAA\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"keys-root/authorized_keys.gz", "root/.ssh/authorized_keys.GZ", "root/bundle/home/alice/.ssh/authorized_keys.gz"} {
+		t.Run(name, func(t *testing.T) {
+			path := put(t, t.TempDir(), name, data.String())
+			got := CollectAudit(path, 0)
+			if strings.Contains(name, "alice") {
+				if len(got) != 0 {
+					t.Fatalf("unexpected root key finding for Alice: %+v", got)
+				}
+			} else if len(got) != 1 || got[0].Category != "root SSH 授权公钥" || got[0].Detail != path+":1" {
+				t.Fatalf("expected a root key finding at the compressed source: %+v", got)
+			}
+		})
 	}
 }
 

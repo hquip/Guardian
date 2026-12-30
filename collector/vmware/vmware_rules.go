@@ -204,6 +204,7 @@ func (a *audit) inspect(e evidence, name, text string) {
 	case name == "authorized_keys":
 		if pos := keyType.FindStringIndex(text); pos != nil {
 			path := "/" + strings.ToLower(filepath.ToSlash(filepath.Clean(e.path)))
+			path = strings.TrimSuffix(path, ".gz")
 			if strings.HasSuffix(path, "/keys-root/authorized_keys") || strings.HasSuffix(path, "/root/.ssh/authorized_keys") {
 				a.add(e, "root SSH 授权公钥", 55)
 			}
