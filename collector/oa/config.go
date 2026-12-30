@@ -266,7 +266,7 @@ func attachmentPHP(data string) bool {
 	type block struct {
 		inAttach, plainAttach, phpRegex, attachPHPGuard bool
 		fastCGI, denied, attachmentPrefix, siblingPHP   bool
-		guarded                                         bool
+		guarded, allowed                                bool
 	}
 	var args []string
 	stack := []block{{}}
@@ -303,7 +303,8 @@ func attachmentPHP(data string) bool {
 			if len(args) > 1 {
 				b := &stack[len(stack)-1]
 				b.fastCGI = b.fastCGI || args[0] == "fastcgi_pass"
-				b.denied = b.denied || (args[0] == "deny" && args[1] == "all") || args[0] == "return"
+				b.denied = b.denied || (args[0] == "deny" && args[1] == "all" && !b.allowed) || args[0] == "return"
+				b.allowed = b.allowed || args[0] == "allow"
 			}
 			args = args[:0]
 		default:

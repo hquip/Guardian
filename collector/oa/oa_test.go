@@ -272,6 +272,12 @@ func TestAttachmentRouting(t *testing.T) {
 	if attachmentPHP(`server { location /attach/ {} } server { location ~ \.php$ { fastcgi_pass php; } }`) {
 		t.Fatal("locations in different servers cannot override each other")
 	}
+	if !attachmentPHP(`server { location /attach/ { allow 192.0.2.0/24; deny all; fastcgi_pass php; } }`) {
+		t.Fatal("clients allowed before a catch-all denial can still reach FastCGI")
+	}
+	if attachmentPHP(`server { location /attach/ { deny all; allow 192.0.2.0/24; fastcgi_pass php; } }`) {
+		t.Fatal("a catch-all denial before an allow still blocks FastCGI")
+	}
 }
 
 func TestSeeyonExactUnauthenticatedConstraint(t *testing.T) {
