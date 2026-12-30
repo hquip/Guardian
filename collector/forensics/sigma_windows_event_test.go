@@ -91,6 +91,7 @@ func TestSigmaWindowsPowerShellLongFields(t *testing.T) {
 		{"ps_classic_start", rules.SigmaWindowsPowerShellClassic, "Data", "\nHostApplication=fixture.exe", 400},
 		{"ps_module", rules.SigmaWindowsPowerShellCore, "Payload", "fixture.exe", 4103},
 		{"ps_module", rules.SigmaWindowsPowerShellCore, "ContextInfo", "\nHostName=fixture.exe", 4103},
+		{"ps_script", rules.SigmaWindowsPowerShell, "ScriptBlockText", "fixture.exe", 4104},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			input := "title: PS fixture\nlogsource: {product: windows, category: " + tc.category +

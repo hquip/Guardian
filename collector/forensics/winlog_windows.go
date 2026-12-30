@@ -274,6 +274,17 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 //   - 高量、模板稳定的 4624 用位置化 Properties 快速过滤网络/RDP 登录（免逐条 XML 开销）；
 //   - 其余高级事件（4662/4663/5145/5136/4738… 多需高级审计策略，通常事件量很少）走 XML 命名字段。
 func runWinEventQuery(days int, includeSigmaFields bool) []rawWinEvent {
+	names, body := winEventQueryScript(days, includeSigmaFields)
+	var events []rawWinEvent
+	scope := shared.SourceFor(model.DimLogAudit, "Windows 事件日志")
+	for _, result := range shared.ReadWinExtSources[rawWinEvent](scope, names, body, 120*time.Second) {
+		shared.RecordWinExtSource(scope, result)
+		events = append(events, result.Rows...)
+	}
+	return events
+}
+
+func winEventQueryScript(days int, includeSigmaFields bool) ([]string, string) {
 	// fallback 传 0：事件日志默认不按时间限制，改用「最近 N 条」控制量。命令行 -days
 	// 设了全局口径时才加 StartTime——把默认改成有窗口会砍掉覆盖面，那是在丢证据。
 	days = shared.EffectiveDays(days, 0)
@@ -282,10 +293,10 @@ func runWinEventQuery(days int, includeSigmaFields bool) []rawWinEvent {
 		gstart = fmt.Sprintf("$gstart=(Get-Date).AddDays(-%d)\n", days) // 仅按「近N天」采集
 	}
 	// 4104（脚本块日志）单独一套查询函数：它不在 Security/System 通道，且正文可能几十 KB，
-	// 必须在 PowerShell 侧截断——否则一次扫描回传的 JSON 能到几十 MB。
+	// 未启用 Sigma 时在 PowerShell 侧截断，控制回传 JSON 的体积。
 	// _len 带回截断前的真实长度，让判定侧能如实声明「只看了前 N 字符」而不是假装看了全文。
 	psFns := fmt.Sprintf(`function _qps($log,$lvl,$max){ _query @{LogName=$log; Id=%d; Level=$lvl} $max }
-function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Length; if($t.Length -gt %d){ $d['%s']=$t.Substring(0,%d) }; $d['%s']=$lv; _emit $e $d }
+function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Length; if(-not $includeSigmaFields -and $t.Length -gt %d){ $d['%s']=$t.Substring(0,%d) }; $d['%s']=$lv; _emit $e $d $includeSigmaFields }
 `, psEventScriptBlock, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel)
 
 	// Warning 与 Verbose 分两次查、各拿各自的配额，而不是一次 Level=@(3,5)。
@@ -304,12 +315,12 @@ function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Le
 			channel, psLevelWarning, psMaxWarningEvents, psLevelWarning,
 			channel, psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
 		if includeSigmaFields {
-			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emit $_ (_nd $_) }\n", channel, rules.SigmaPowerShellModuleID, psMaxVerboseEvents)
+			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emit $_ (_nd $_) $true }\n", channel, rules.SigmaPowerShellModuleID, psMaxVerboseEvents)
 		}
 	}
 	if includeSigmaFields {
 		for _, id := range rules.SigmaPowerShellClassicIDs() {
-			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emit $_ (_nd $_) }\n", rules.SigmaWindowsPowerShellClassic, id, psMaxVerboseEvents)
+			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emit $_ (_nd $_) $true }\n", rules.SigmaWindowsPowerShellClassic, id, psMaxVerboseEvents)
 		}
 	}
 
@@ -329,7 +340,7 @@ function _nd($e){
     }catch{}
     return $d
 }
-function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; recordId=$e.RecordId; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
+function _emit($e,$d,$fullMessage=$false){ $m=''; try{ if($e.Message){ $m=$e.Message; if(-not $fullMessage -and $m.Length -gt 300){ $m=$m.Substring(0,300) } } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; recordId=$e.RecordId; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
 function _query($filter,$max){
     $name=$filter.LogName
     if(-not $coverage.ContainsKey($name)){
@@ -385,13 +396,7 @@ $results=@(foreach($name in $coverage.Keys){
 })
 $json = ConvertTo-Json -InputObject $results -Compress -Depth 6`
 
-	var events []rawWinEvent
-	scope := shared.SourceFor(model.DimLogAudit, "Windows 事件日志")
-	for _, result := range shared.ReadWinExtSources[rawWinEvent](scope, names, body, 120*time.Second) {
-		shared.RecordWinExtSource(scope, result)
-		events = append(events, result.Rows...)
-	}
-	return events
+	return names, body
 }
 
 type kvCount struct {
