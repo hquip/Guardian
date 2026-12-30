@@ -187,11 +187,7 @@ func main() {
 	runScan := func() model.ScanResult {
 		res := scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
 		if *otSaveBaseline != "" {
-			var files []model.OTProjectFile
-			if res.Industrial != nil {
-				files = res.Industrial.ProjectFiles
-			}
-			if err := ot.SaveBaseline(*otSaveBaseline, files); err != nil {
+			if err := saveOTBaseline(*otSaveBaseline, res, scan.ScanAborted()); err != nil {
 				fmt.Fprintln(os.Stderr, "保存 OT 基线失败:", err)
 				os.Exit(1)
 			}
@@ -441,6 +437,30 @@ func printBaselineUncompared(gaps []scan.BaselineInventoryGap) {
 }
 
 // scanWithIOC 执行一次扫描（按 skip 跳过维度），用合并后的 IOC 命中标注，并应用白名单降级。
+func saveOTBaseline(path string, res model.ScanResult, aborted bool) error {
+	if aborted {
+		return fmt.Errorf("本次扫描已中断，拒绝导出 OT 基线")
+	}
+	for _, part := range res.Timeouts {
+		if part.Aborted {
+			return fmt.Errorf("本次扫描已中断，拒绝导出 OT 基线")
+		}
+		if part.Dimension == model.DimIndustrial {
+			return fmt.Errorf("OT 采集未完成（%s 超时），拒绝导出基线", part.Part)
+		}
+	}
+	for _, source := range res.SourcesByDimension(model.DimIndustrial) {
+		if source.Incomplete() || source.Status == model.SourceNotFound {
+			return fmt.Errorf("OT 采集源 %q 未完整读取（%s），拒绝导出基线", source.Source, source.Status)
+		}
+	}
+	var files []model.OTProjectFile
+	if res.Industrial != nil {
+		files = res.Industrial.ProjectFiles
+	}
+	return ot.SaveBaseline(path, files)
+}
+
 func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions) model.ScanResult {
 	restore := installAbortOnInterrupt()
 	defer restore()
