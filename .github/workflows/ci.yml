@@ -43,6 +43,9 @@ jobs:
       - name: Attack replay test set
         run: make replay
 
+      - name: Live attack replay (disposable host)
+        run: make replay-live
+
       - name: Build Docker image
         run: docker build --tag guardian:ci .
 
