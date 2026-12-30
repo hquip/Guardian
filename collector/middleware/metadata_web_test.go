@@ -8,7 +8,30 @@ import (
 	"testing"
 
 	"guardian/model"
+	"guardian/rules"
 )
+
+func TestWebLogSigmaObservesRequestsWithoutClientIP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	lines := []string{
+		`{"request":"POST /fixture HTTP/1.1","status":403}`,
+		"#Fields: c-ip cs-method cs-uri-stem sc-status",
+		"- POST /fixture 403",
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var observed int
+	got := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil, func(e rules.SigmaEvent) {
+		observed++
+		if e.Fields["cs-method"] != "POST" || e.Fields["cs-uri"] != "/fixture" || e.Fields["c-ip"] != "" {
+			t.Errorf("unexpected event fields: %v", e.Fields)
+		}
+	})
+	if observed != 2 || len(got) != 0 {
+		t.Fatalf("observed=%d aggregate findings=%v", observed, got)
+	}
+}
 
 func TestCloudMetadataWebAccessLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "access.log")

@@ -379,7 +379,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				continue
 			}
 			h, ok := parseWebLine(line, w3cIdx)
-			if !ok || h.ip == "" {
+			if !ok {
 				continue
 			}
 			ip, tm, path, status, ua := h.ip, h.tm, h.path, h.status, h.ua
@@ -392,6 +392,9 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				if observe != nil {
 					observe(h.sigmaEvent(fp, line))
 				}
+			}
+			if ip == "" || ip == "-" {
+				continue
 			}
 			a := aggs[ip]
 			if a == nil {
