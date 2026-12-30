@@ -18,6 +18,25 @@ func CaseJSON(c model.CaseCorrelation) ([]byte, error) {
 	return json.MarshalIndent(c, "", "  ")
 }
 
+// SanitizeCSVCell 防止电子表格软件（如 Excel）把攻击者可控证据字段当作公式执行。
+// 当字段以 \t/\r 开头或去除前导空白后以 =/+/-/@ 开头时，前置单引号中和公式语义。
+func SanitizeCSVCell(s string) string {
+	if s == "" {
+		return s
+	}
+	if s[0] == '\t' || s[0] == '\r' {
+		return "'" + s
+	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	return s
+}
+
 // CaseCSV 将案件级统一时间线导出为 CSV（UTF-8，可导入 Timesketch / Excel）。
 func CaseCSV(c model.CaseCorrelation) ([]byte, error) {
 	var buf bytes.Buffer
@@ -27,15 +46,15 @@ func CaseCSV(c model.CaseCorrelation) ([]byte, error) {
 	}
 	writeRow := func(ev model.CaseTimelineEvent) error {
 		return w.Write([]string{
-			ev.HostID,
-			ev.Hostname,
-			ev.Time,
+			SanitizeCSVCell(ev.HostID),
+			SanitizeCSVCell(ev.Hostname),
+			SanitizeCSVCell(ev.Time),
 			strconv.FormatInt(ev.Unix, 10),
-			ev.Kind,
-			string(ev.RiskLevel),
-			ev.Summary,
-			ev.Detail,
-			strings.Join(ev.CorrelationTags, "; "),
+			SanitizeCSVCell(ev.Kind),
+			SanitizeCSVCell(string(ev.RiskLevel)),
+			SanitizeCSVCell(ev.Summary),
+			SanitizeCSVCell(ev.Detail),
+			SanitizeCSVCell(strings.Join(ev.CorrelationTags, "; ")),
 		})
 	}
 	for _, ev := range c.Timeline {

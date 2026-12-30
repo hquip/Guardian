@@ -780,7 +780,14 @@ func exportTimelineCSV(r model.ScanResult, path string) {
 	defer w.Flush()
 	_ = w.Write([]string{"time", "unix", "kind", "risk", "summary", "detail"})
 	for _, e := range r.Timeline {
-		_ = w.Write([]string{e.Time, strconv.FormatInt(e.Unix, 10), e.Kind, string(e.RiskLevel), e.Summary, e.Detail})
+		_ = w.Write([]string{
+			report.SanitizeCSVCell(e.Time),
+			strconv.FormatInt(e.Unix, 10),
+			report.SanitizeCSVCell(e.Kind),
+			report.SanitizeCSVCell(string(e.RiskLevel)),
+			report.SanitizeCSVCell(e.Summary),
+			report.SanitizeCSVCell(e.Detail),
+		})
 	}
 	fmt.Printf("已导出攻击时间线 CSV: %s（%d 条）\n", path, len(r.Timeline))
 }

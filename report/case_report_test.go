@@ -179,3 +179,50 @@ func TestCaseReports_HTMLJSONCSV(t *testing.T) {
 		t.Errorf("unexpected CSV row: %+v", rows[1])
 	}
 }
+
+func TestCaseCSV_NeutralizesSpreadsheetFormulas(t *testing.T) {
+	c := model.CaseCorrelation{
+		Timeline: []model.CaseTimelineEvent{
+			{
+				Time:            "2026-12-30 10:00:00",
+				Unix:            1798624800,
+				HostID:          "H1",
+				Hostname:        "=cmd|'/C calc'!A0",
+				Kind:            "+Web",
+				Summary:         "  -2+3",
+				Detail:          "@SUM(1+1)",
+				RiskLevel:       model.RiskHigh,
+				CorrelationTags: []string{"\t=HYPERLINK(\"http://evil\")"},
+			},
+			{
+				Time:      "2026-12-30 10:01:00",
+				Unix:      1798624860,
+				HostID:    "H2",
+				Hostname:  "clean-01",
+				Kind:      "登录",
+				Summary:   "normal summary",
+				Detail:    "\r=1+1",
+				RiskLevel: model.RiskLow,
+			},
+		},
+	}
+	csvBytes, err := CaseCSV(c)
+	if err != nil {
+		t.Fatalf("CaseCSV failed: %v", err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(string(csvBytes))).ReadAll()
+	if err != nil {
+		t.Fatalf("CaseCSV parse failed: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("CSV rows = %d, want 3", len(rows))
+	}
+	for _, cell := range []string{rows[1][1], rows[1][4], rows[1][6], rows[1][7], rows[1][8], rows[2][7]} {
+		if !strings.HasPrefix(cell, "'") {
+			t.Errorf("expected formula-like cell to be prefixed with single quote, got %q", cell)
+		}
+	}
+	if rows[2][1] != "clean-01" || rows[2][6] != "normal summary" {
+		t.Errorf("non-formula cells should remain unchanged, got hostname=%q summary=%q", rows[2][1], rows[2][6])
+	}
+}
