@@ -1,17 +1,20 @@
 package collector
 
 import (
+	"encoding/json"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 )
 
 const (
-	kernelBaselinePart   = "内核模块基线"
-	serverForensicsPart  = "服务端取证补全"
-	baselineReadHeader   = "# GUARDIAN_READ|"
-	baselineUnreadHeader = "# GUARDIAN_UNREAD|"
-	baselineNonLinux     = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
+	kernelBaselinePart    = "内核模块基线"
+	serverForensicsPart   = "服务端取证补全"
+	baselineReadHeader    = "# GUARDIAN_READ|"
+	baselineUnreadHeader  = "# GUARDIAN_UNREAD|"
+	baselineMissingHeader = "# GUARDIAN_MISSING_DEP|"
+	baselineNonLinux      = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
 )
 
 var baselineInventories = [...]struct {
@@ -38,7 +41,12 @@ type BaselineInventoryIssue struct {
 type BaselineSnapshot struct {
 	Fingerprints []string
 	unread       map[string]BaselineInventoryIssue
+	missingDeps  map[[3]string]bool
 	nonLinux     bool
+}
+
+func (b BaselineSnapshot) WasMissingDependency(source SourceStatus) bool {
+	return b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}]
 }
 
 func CaptureBaseline(r *ScanResult) BaselineSnapshot {
@@ -47,6 +55,12 @@ func CaptureBaseline(r *ScanResult) BaselineSnapshot {
 		hostOS = runtime.GOOS
 	}
 	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux"}
+	b.missingDeps = make(map[[3]string]bool)
+	for _, source := range r.Sources {
+		if source.Status == SourceMissingDep {
+			b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}] = true
+		}
+	}
 	for _, inv := range baselineDimensions {
 		if issue := baselineDimensionIssue(r, hostOS, inv.dimension); issue.State != "" {
 			b.unread[inv.prefix] = issue
@@ -166,6 +180,12 @@ func (b BaselineSnapshot) Lines() []string {
 			lines = b.appendInventoryLine(lines, inv.prefix)
 		}
 	}
+	start := len(lines)
+	for source := range b.missingDeps {
+		value, _ := json.Marshal(source)
+		lines = append(lines, baselineMissingHeader+string(value))
+	}
+	sort.Strings(lines[start:])
 	return append(lines, b.Fingerprints...)
 }
 
@@ -177,7 +197,7 @@ func (b BaselineSnapshot) appendInventoryLine(lines []string, prefix string) []s
 }
 
 func ParseBaseline(data string) BaselineSnapshot {
-	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue)}
+	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), missingDeps: make(map[[3]string]bool)}
 	read := make(map[string]bool)
 	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
 		line = strings.TrimSuffix(line, "\r")
@@ -194,6 +214,11 @@ func ParseBaseline(data string) BaselineSnapshot {
 					detail = fields[2]
 				}
 				b.unread[fields[0]] = BaselineInventoryIssue{fields[1], detail}
+			}
+		case strings.HasPrefix(line, baselineMissingHeader):
+			var fields []string
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, baselineMissingHeader)), &fields) == nil && len(fields) == 3 {
+				b.missingDeps[[3]string{fields[0], fields[1], fields[2]}] = true
 			}
 		case line != "" && !strings.HasPrefix(line, "#"):
 			b.Fingerprints = append(b.Fingerprints, line)

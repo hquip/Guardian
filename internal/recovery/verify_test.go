@@ -120,7 +120,7 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 	clean := collector.CaptureBaseline(&scan)
 	got := VerifyBaseline(clean, scan)
 	if !got.Passed || len(got.IncompleteSources) != 1 || got.IncompleteSources[0] != limit ||
-		!strings.Contains(got.Summary, "1 个因缺少依赖或执行痕迹/文件时间线触发上限，不影响复核") {
+		!strings.Contains(got.Summary, "1 个因基线已缺相同依赖或执行痕迹/文件时间线触发上限，不影响复核") {
 		t.Fatalf("execution-history limit should be reported without blocking verification: %+v", got)
 	}
 
@@ -130,7 +130,7 @@ func TestVerifyBaselineExecArtifactLimitDoesNotBlock(t *testing.T) {
 	}{
 		{collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/shadow", Status: collector.SourceNoPermission}, false},
 		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "/proc/1/exe", Status: collector.SourceNoPermission}, false},
-		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep}, true},
+		{collector.SourceStatus{Dimension: collector.DimExecArtifacts, Source: "lastcomm", Status: collector.SourceMissingDep}, false},
 		{collector.SourceStatus{Dimension: collector.DimAccounts, Source: "/etc/passwd", Status: collector.SourceHitLimit}, false},
 	} {
 		scan = baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{limit, tc.source}})
@@ -150,14 +150,12 @@ func TestVerifyBaselineWithOptionalGaps(t *testing.T) {
 	clean := collector.ParseBaseline(strings.Join(collector.CaptureBaseline(&before).Lines(), "\n"))
 	after := baselineReady(collector.ScanResult{
 		Sources:     []collector.SourceStatus{missing, limit},
-		Connections: []collector.Connection{{LocalPort: 60999, Status: "LISTEN"}},
+		Connections: []collector.Connection{{LocalPort: 32768, Status: "LISTEN"}},
 	})
 	got := VerifyBaseline(clean, after)
 	if !got.Passed || !slices.Equal(got.IncompleteSources, []collector.SourceStatus{missing, limit}) ||
 		len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != "PERSIST" ||
-		!slices.Equal(got.Added.ListeningPorts, []string{"LISTEN|60999"}) ||
-		!slices.Equal(got.Removed.ListeningPorts, []string{"LISTEN|32768"}) ||
-		!strings.Contains(got.Summary, "2 项临时端口变化不影响复核") {
+		got.AddedCount != 0 || got.RemovedCount != 0 {
 		t.Fatalf("non-blocking conditions should remain visible: %+v", got)
 	}
 	for _, tc := range []struct {
@@ -171,10 +169,17 @@ func TestVerifyBaselineWithOptionalGaps(t *testing.T) {
 		{"listener", func(s *collector.ScanResult) {
 			s.Connections = []collector.Connection{{LocalPort: 19999, Status: "LISTEN"}}
 		}},
+		{"added listener in ephemeral range", func(s *collector.ScanResult) {
+			s.Connections = append(slices.Clone(s.Connections), collector.Connection{LocalPort: 40000, Status: "LISTEN"})
+		}},
+		{"removed listener in ephemeral range", func(s *collector.ScanResult) { s.Connections = nil }},
 		{"permission denied", func(s *collector.ScanResult) {
 			s.Sources = append(s.Sources, collector.SourceStatus{Dimension: collector.DimPersistence, Source: "protected", Status: collector.SourceNoPermission})
 		}},
 		{"one-sided gap", func(s *collector.ScanResult) { s.Sources = s.Sources[1:] }},
+		{"newly missing source in the same inventory", func(s *collector.ScanResult) {
+			s.Sources = append(s.Sources, collector.SourceStatus{Dimension: collector.DimPersistence, Source: "psql", Status: collector.SourceMissingDep})
+		}},
 		{"high risk", func(s *collector.ScanResult) {
 			s.Processes = []collector.ProcessInfo{{Name: "residue", RiskLevel: collector.RiskHigh}}
 		}},
@@ -185,6 +190,36 @@ func TestVerifyBaselineWithOptionalGaps(t *testing.T) {
 			tc.edit(&scan)
 			if result := VerifyBaseline(clean, scan); result.Passed {
 				t.Fatalf("blocking condition passed: %+v", result)
+			}
+		})
+	}
+}
+
+func TestVerifyBaselineRequiresRecordedMissingDependency(t *testing.T) {
+	source := collector.SourceStatus{Dimension: collector.DimExecArtifacts, Part: "process accounting", Source: "lastcomm|local", Status: collector.SourceRead}
+	before := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{source}})
+	source.Status = collector.SourceMissingDep
+	after := baselineReady(collector.ScanResult{Sources: []collector.SourceStatus{source}})
+	path := filepath.Join(t.TempDir(), "clean.txt")
+	for _, tc := range []struct {
+		name string
+		scan collector.ScanResult
+		pass bool
+	}{
+		{"dependency present at baseline", before, false},
+		{"same dependency missing at baseline", after, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(strings.Join(collector.CaptureBaseline(&tc.scan).Lines(), "\n")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			clean, err := LoadBaseline(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := VerifyBaseline(clean, after)
+			if got.Passed != tc.pass || !slices.Equal(got.IncompleteSources, []collector.SourceStatus{source}) {
+				t.Fatalf("want pass=%t and visible missing dependency: %+v", tc.pass, got)
 			}
 		})
 	}

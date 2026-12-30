@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 
 	"guardian/internal/collector"
@@ -82,7 +81,7 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 	}
 	nonBlockingSources := 0
 	for _, source := range r.IncompleteSources {
-		if source.Status == collector.SourceMissingDep || (source.Status == collector.SourceHitLimit &&
+		if (source.Status == collector.SourceMissingDep && clean.WasMissingDependency(source)) || (source.Status == collector.SourceHitLimit &&
 			(source.Dimension == collector.DimExecArtifacts || source.Dimension == collector.DimFileTimeline)) {
 			nonBlockingSources++
 		}
@@ -93,17 +92,13 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 			nonBlockingGaps++
 		}
 	}
-	portDrift := ephemeralPortCount(r.Added.ListeningPorts) + ephemeralPortCount(r.Removed.ListeningPorts)
-	r.Passed = r.AddedCount+r.RemovedCount == portDrift && len(r.RemainingHighRisk) == 0 &&
+	r.Passed = r.AddedCount == 0 && r.RemovedCount == 0 && len(r.RemainingHighRisk) == 0 &&
 		len(r.Uncompared) == nonBlockingGaps && len(r.Timeouts) == 0 && len(r.IncompleteSources) == nonBlockingSources
 	status := "未通过"
 	if r.Passed {
 		status = "通过"
 	}
 	r.Summary = fmt.Sprintf("恢复基线复核%s：新增 %d，消失 %d，剩余高危 %d", status, r.AddedCount, r.RemovedCount, len(r.RemainingHighRisk))
-	if portDrift > 0 {
-		r.Summary += fmt.Sprintf("（其中 %d 项临时端口变化不影响复核）", portDrift)
-	}
 	if len(r.Uncompared) > 0 {
 		r.Summary += fmt.Sprintf("，%d 类清单未比对", len(r.Uncompared))
 		if nonBlockingGaps > 0 {
@@ -116,21 +111,10 @@ func VerifyBaseline(clean collector.BaselineSnapshot, scan collector.ScanResult)
 	if len(r.IncompleteSources) > 0 {
 		r.Summary += fmt.Sprintf("，%d 个采集源未完整读取", len(r.IncompleteSources))
 		if nonBlockingSources > 0 {
-			r.Summary += fmt.Sprintf("（其中 %d 个因缺少依赖或执行痕迹/文件时间线触发上限，不影响复核）", nonBlockingSources)
+			r.Summary += fmt.Sprintf("（其中 %d 个因基线已缺相同依赖或执行痕迹/文件时间线触发上限，不影响复核）", nonBlockingSources)
 		}
 	}
 	return r
-}
-
-func ephemeralPortCount(fingerprints []string) int {
-	count := 0
-	for _, fp := range fingerprints {
-		port, err := strconv.ParseUint(strings.TrimPrefix(fp, "LISTEN|"), 10, 16)
-		if err == nil && port >= 32768 && port <= 60999 {
-			count++
-		}
-	}
-	return count
 }
 
 func categorizeDrift(fingerprints []string) BaselineDrift {
