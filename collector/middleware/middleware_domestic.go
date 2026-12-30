@@ -374,7 +374,11 @@ func (r *middlewareReader) parseDomesticSite(c middlewareConfig, root domesticXM
 				r.parseDomesticSite(c, n, append([]string{name}, aliases...), tongweb)
 				return
 			}
-			r.domesticWebRoot(c, n.get("appbase", "applicationdirectory"), "", true, !domesticDisabled(n.get("autodeploy")))
+			disabled := domesticDisabled(n.get("autodeploy"))
+			if disabled {
+				r.disableDomesticAutoDeployment(c, "autodeploy")
+			}
+			r.domesticWebRoot(c, n.get("appbase", "applicationdirectory"), "", true, !disabled)
 			if !domesticDisabled(n.get("accesslogenabled", "accesslog")) {
 				if dir := n.get("accesslogdirectory", "accesslogdir"); dir != "" {
 					if tongweb {
@@ -403,6 +407,11 @@ func (r *middlewareReader) parseDomesticSite(c middlewareConfig, root domesticXM
 			if !domesticDisabled(n.get("enabled", "enable")) {
 				value := n.get("directory", "location", "path", "appbase")
 				r.domesticWebRoot(c, value, "", true, true)
+			} else {
+				r.disableDomesticAutoDeployment(c, "autodeploy")
+				if c.kind == "bes" {
+					r.disableDomesticAutoDeployment(c, "hotdeploy")
+				}
 			}
 		case "accesslog", "accesslogconfig":
 			if !domesticDisabled(n.get("enabled", "enable", "globalaccesslogenabled")) {
@@ -438,6 +447,13 @@ func domesticDisabled(value string) bool {
 		return true
 	}
 	return false
+}
+
+func (r *middlewareReader) disableDomesticAutoDeployment(c middlewareConfig, directory string) {
+	if r.domesticAutoDisabled == nil {
+		r.domesticAutoDisabled = make(map[[3]string]bool)
+	}
+	r.domesticAutoDisabled[[3]string{c.kind, shared.PathKey(c.base), directory}] = true
 }
 
 func (r *middlewareReader) domesticAccessLog(c middlewareConfig, cfg domesticLog, roots []middlewareRoot, hosts []string) {
@@ -520,7 +536,9 @@ func (r *middlewareReader) readDomesticLayout(c middlewareConfig) {
 		}
 	}
 	for _, deployment := range deployments {
-		r.domesticWebRoot(c, deployment, "", true, deployment == "autodeploy" || deployment == "hotdeploy")
+		automatic := (deployment == "autodeploy" || deployment == "hotdeploy") &&
+			!r.domesticAutoDisabled[[3]string{c.kind, shared.PathKey(c.base), deployment}]
+		r.domesticWebRoot(c, deployment, "", true, automatic)
 	}
 	logs := filepath.Join(c.base, "logs")
 	r.tomcatLogs = append(r.tomcatLogs, r.domesticLogFiles(logs, serverLogs...)...)

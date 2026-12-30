@@ -43,10 +43,11 @@ type middlewareDiscovery struct {
 
 type middlewareReader struct {
 	middlewareDiscovery
-	seen          map[string]bool
-	scope         model.SourceScope
-	domesticDirs  map[string][]os.DirEntry
-	domesticBases map[[2]string]bool
+	seen                 map[string]bool
+	scope                model.SourceScope
+	domesticDirs         map[string][]os.DirEntry
+	domesticBases        map[[2]string]bool
+	domesticAutoDisabled map[[3]string]bool
 }
 
 func defaultMiddlewareConfigs() []middlewareConfig {
@@ -592,11 +593,12 @@ func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]b
 				Engine struct {
 					Valves []tomcatValve `xml:"Valve"`
 					Hosts  []struct {
-						Base     string        `xml:"appBase,attr"`
-						Name     string        `xml:"name,attr"`
-						Aliases  []string      `xml:"Alias"`
-						Valves   []tomcatValve `xml:"Valve"`
-						Contexts []struct {
+						Base       string        `xml:"appBase,attr"`
+						AutoDeploy string        `xml:"autoDeploy,attr"`
+						Name       string        `xml:"name,attr"`
+						Aliases    []string      `xml:"Alias"`
+						Valves     []tomcatValve `xml:"Valve"`
+						Contexts   []struct {
 							Path   string        `xml:"path,attr"`
 							Doc    string        `xml:"docBase,attr"`
 							Valves []tomcatValve `xml:"Valve"`
@@ -658,6 +660,9 @@ func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]b
 				}
 				base = tomcatPath(c.base, base)
 				if domestic {
+					if domesticDisabled(host.AutoDeploy) {
+						r.disableDomesticAutoDeployment(c, "autodeploy")
+					}
 					base = r.domesticWebRoot(c, base, "", true, false)
 				} else if base = middlewarePath(c.base, base); base != "" {
 					r.root(c.base, base, "")

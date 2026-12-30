@@ -205,6 +205,29 @@ func TestBESMiddlewareEvidence(t *testing.T) {
 	domesticAssertState(t, tracker, native, model.SourceRead)
 }
 
+func TestDomesticDisabledAutodeploymentStillInspectsWARs(t *testing.T) {
+	for _, fixture := range []struct{ name, kind, path, config string }{
+		{"TongWeb virtual host", "tongweb", "tongweb.xml", `<tongweb><virtual-host name="localhost" auto-deploy="false"/></tongweb>`},
+		{"TongWeb autodeploy", "tongweb", "tongweb.xml", `<tongweb><autodeploy enabled="false" directory="custom"/></tongweb>`},
+		{"BES hotdeploy", "bes", "server.config", `<bes-server><hotdeploy-config enabled="false" directory="hotdeploy"/></bes-server>`},
+		{"BES host", "bes", "server.xml", `<Server><Service><Engine><Host autoDeploy="false"/></Engine></Service></Server>`},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			root := t.TempDir()
+			config := middlewareFixture(t, root, "conf/"+fixture.path, fixture.config)
+			war := middlewareFixture(t, root, "autodeploy/webshell.war", "")
+			writeWebshellZip(t, war, webshellZipEntry{"WEB-INF/web.xml", "<web-app><listener><listener-class>fixture.ShellListener</listener-class></listener></web-app>"})
+			items := auditMiddleware(discoverMiddleware([]middlewareConfig{{kind: fixture.kind, path: config}}, model.SourceScope{}))
+			domesticAssertFinding(t, items, war+"!/WEB-INF/web.xml", "WEB-INF listener-class", model.RiskHigh)
+			for _, item := range items {
+				if strings.HasSuffix(item.Name, " 可疑自动部署 WAR") {
+					t.Errorf("disabled automatic deployment emitted a finding: %+v", item)
+				}
+			}
+		})
+	}
+}
+
 func TestDomesticMiddlewareUnreadSources(t *testing.T) {
 	root := t.TempDir()
 	cfg := middlewareFixture(t, root, "conf/tongweb.xml", "<unclosed>")
