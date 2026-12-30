@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -183,16 +184,17 @@ func applyIOCToPhish(analyses []*email.EmailAnalysis, set ioc.Set) {
 }
 
 func matchURLAgainstIOC(rawURL string, set ioc.Set) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return ""
-	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	host := extractURLOrUNCHost(rawURL)
 	if host == "" {
 		return ""
 	}
-	if _, ok := set.IPs[host]; ok {
-		return "IP " + host
+	if hostAddr, err := netip.ParseAddr(host); err == nil {
+		for ip := range set.IPs {
+			if ipAddr, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil && ipAddr == hostAddr {
+				return "IP " + ip
+			}
+		}
+		return ""
 	}
 	for d := range set.Domains {
 		dl := strings.ToLower(strings.TrimSuffix(d, "."))
@@ -201,6 +203,22 @@ func matchURLAgainstIOC(rawURL string, set ioc.Set) string {
 		}
 	}
 	return ""
+}
+
+func extractURLOrUNCHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, `\\`) {
+		rest := strings.TrimPrefix(s, `\\`)
+		if idx := strings.IndexAny(rest, `\/`); idx >= 0 {
+			rest = rest[:idx]
+		}
+		return strings.ToLower(strings.TrimSuffix(rest, "."))
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 }
 
 func dashEmpty(s string) string {

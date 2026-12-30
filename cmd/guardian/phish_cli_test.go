@@ -52,4 +52,12 @@ func TestPhishCLIRefusesOverwriteInputAndMatchesAttachmentURL(t *testing.T) {
 	if hit := matchURLAgainstIOC("https://sub.evil-c2.example/page", set); hit == "" {
 		t.Fatalf("subdomain of IOC domain should match")
 	}
+	// UNC server host and uppercase IPv6 IOC must match.
+	if hit := matchURLAgainstIOC(`\\evil-c2.example\share\payload.dll`, set); hit == "" {
+		t.Fatalf("UNC target host should match domain IOC")
+	}
+	v6Set := ioc.Set{IPs: map[string]struct{}{"2001:DB8::1": {}}}
+	if hit := matchURLAgainstIOC("http://[2001:db8::1]/stage", v6Set); hit == "" {
+		t.Fatalf("uppercase IPv6 IOC should match lowercase IPv6 URL host")
+	}
 }
