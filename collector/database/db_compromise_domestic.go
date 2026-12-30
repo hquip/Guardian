@@ -232,7 +232,7 @@ func (d *dbCheck) kingbaseFiles(data, servers []string) {
 		dataDir := root
 		if value := cfg["data_directory"]; value != "" {
 			dataDir = dbLogPath(root, value)
-			if shared.PathKey(dataDir) != shared.PathKey(root) {
+			if filepath.Clean(dataDir) != filepath.Clean(root) {
 				load(filepath.Join(dataDir, "kingbase.auto.conf"))
 			}
 		}
