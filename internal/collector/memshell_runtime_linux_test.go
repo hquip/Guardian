@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,9 +68,27 @@ func TestNodeInspectorPort(t *testing.T) {
 	}
 }
 
+func TestNodeNamespacePIDs(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		want   []int32
+	}{
+		{"Name:\tnode\nNSpid:\t42\t7\t1\n", []int32{42, 7, 1}},
+		{"NSpid:\t7\t7\n", []int32{42, 7}},
+		{"NSpid:\t42\t7\tnot-a-pid", []int32{42}},
+		{"NSpid:\t42\t0", []int32{42}},
+		{"Name:\tnode\n", []int32{42}},
+		{"NSpid:\n", []int32{42}},
+	} {
+		if got := nodeNamespacePIDs(42, tc.status); !slices.Equal(got, tc.want) {
+			t.Errorf("status=%q: got %v, want %v", tc.status, got, tc.want)
+		}
+	}
+}
+
 func TestNodeInspectorProtocol(t *testing.T) {
 	const target = "/01234567-8abc-def0-1234-56789abcdef0"
-	for _, mode := range []string{"normal", "empty", "external", "bad-handshake", "exception"} {
+	for _, mode := range []string{"normal", "namespace", "empty", "external", "bad-handshake", "exception", "pid-mismatch"} {
 		t.Run(mode, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -121,10 +140,15 @@ func TestNodeInspectorProtocol(t *testing.T) {
 					if !bytes.Contains(payload, []byte("Runtime.evaluate")) || !bytes.Contains(payload, []byte("process.pid === 42")) {
 						t.Errorf("unexpected CDP command")
 					}
+					if mode == "namespace" && !bytes.Contains(payload, []byte("process.pid === 42 || process.pid === 7")) {
+						t.Error("CDP guard omitted the inner PID")
+					}
 					first := `{"id":1,"result":{`
 					last := `"result":{"value":{"hits":[],"limited":false}}}}`
 					if mode == "exception" {
 						last = `"exceptionDetails":{}}}`
+					} else if mode == "pid-mismatch" {
+						last = `"result":{"value":null}}}`
 					}
 					_, _ = rw.Write(append([]byte{0x01, byte(len(first))}, first...))
 					_, _ = rw.Write(append([]byte{0x80, byte(len(last))}, last...))
@@ -146,8 +170,12 @@ func TestNodeInspectorProtocol(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, err := evaluateNode(ctx, srv.Client(), endpoint, 42)
-			if mode != "normal" {
+			pids := []int32{42}
+			if mode == "namespace" {
+				pids = nodeNamespacePIDs(42, "NSpid:\t42\t7\n")
+			}
+			body, err := evaluateNode(ctx, srv.Client(), endpoint, pids)
+			if mode != "normal" && mode != "namespace" {
 				if err == nil {
 					t.Fatal("bad handshake or CDP exception was accepted")
 				}

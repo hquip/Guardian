@@ -29,6 +29,8 @@ func inspectNode(pid int32, args, env []string) runtimeEvidence {
 	if state != SourceRead {
 		return runtimeEvidence{state: state, detail: detail}
 	}
+	status, _, _ := readLinuxSnapshot(fmt.Sprintf("/proc/%d/status", pid), 64*1024)
+	pids := nodeNamespacePIDs(pid, status)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	client := &http.Client{
@@ -55,7 +57,7 @@ func inspectNode(pid int32, args, env []string) runtimeEvidence {
 			lastErr = err
 			continue
 		}
-		data, err := evaluateNode(ctx, client, endpoint, pid)
+		data, err := evaluateNode(ctx, client, endpoint, pids)
 		if err == nil {
 			return parseRuntimeResult("Node.js", data)
 		}
@@ -71,6 +73,30 @@ func inspectNode(pid int32, args, env []string) runtimeEvidence {
 		return runtimeEvidence{state: SourceNoPermission, detail: lastErr.Error()}
 	}
 	return runtimeEvidence{state: SourceUnsupported, detail: "未发现进程拥有的本机 V8 Inspector 监听；不会自动启用调试端口"}
+}
+
+func nodeNamespacePIDs(hostPID int32, status string) []int32 {
+	pids := []int32{hostPID}
+	for line := range strings.SplitSeq(status, "\n") {
+		value, ok := strings.CutPrefix(line, "NSpid:")
+		if !ok {
+			continue
+		}
+		seen := map[int32]bool{hostPID: true}
+		for _, field := range strings.Fields(value) {
+			n, err := strconv.ParseInt(field, 10, 32)
+			if err != nil || n <= 0 {
+				return pids[:1]
+			}
+			pid := int32(n)
+			if !seen[pid] {
+				pids = append(pids, pid)
+				seen[pid] = true
+			}
+		}
+		break
+	}
+	return pids
 }
 
 func nodeInspectorPort(args, env []string) uint32 {

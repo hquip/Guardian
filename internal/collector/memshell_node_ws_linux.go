@@ -16,7 +16,7 @@ import (
 	"strings"
 )
 
-func evaluateNode(ctx context.Context, client *http.Client, endpoint string, pid int32) ([]byte, error) {
+func evaluateNode(ctx context.Context, client *http.Client, endpoint string, pids []int32) ([]byte, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
@@ -45,7 +45,11 @@ func evaluateNode(ctx context.Context, client *http.Client, endpoint string, pid
 		return nil, errors.New("V8 Inspector WebSocket 握手失败")
 	}
 	defer context.AfterFunc(ctx, func() { _ = ws.Close() })()
-	expression := fmt.Sprintf("process.pid === %d ? (%s) : null", pid, strings.TrimSpace(nodeProbe))
+	guards := make([]string, 0, len(pids))
+	for _, pid := range pids {
+		guards = append(guards, fmt.Sprintf("process.pid === %d", pid))
+	}
+	expression := fmt.Sprintf("(%s) ? (%s) : null", strings.Join(guards, " || "), strings.TrimSpace(nodeProbe))
 	msg, err := json.Marshal(map[string]any{
 		"id": 1, "method": "Runtime.evaluate",
 		"params": map[string]any{"expression": expression, "returnByValue": true, "silent": true, "timeout": 2000},
