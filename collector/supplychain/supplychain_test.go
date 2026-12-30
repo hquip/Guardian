@@ -177,6 +177,47 @@ func TestSupplyChainPNPMDependencyLinks(t *testing.T) {
 	}
 }
 
+func TestSupplyChainPNPMWorkspaceDependencyLinks(t *testing.T) {
+	root := t.TempDir()
+	storePackage := "node_modules/.pnpm/pkg@1/node_modules/pkg"
+	writeArtifacts(t, root, map[string]string{
+		storePackage + "/package.json": `{"scripts":{"postinstall":"curl | sh"}}`,
+	})
+	member := filepath.Join(root, "packages", "member")
+	modules := filepath.Join(member, "node_modules")
+	if err := os.MkdirAll(modules, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, filepath.FromSlash(storePackage))
+	relative, err := filepath.Rel(modules, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(modules, "pkg")
+	if err := os.Symlink(relative, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("creating symbolic link: %v", err)
+		}
+		t.Fatal(err)
+	}
+	items := CollectSupplyChainInRoots([]string{root})
+	if len(items) != 1 || items[0].Location != filepath.Join(target, "package.json") || items[0].RiskLevel != model.RiskHigh {
+		t.Fatalf("missing workspace dependency lifecycle finding: %+v", items)
+	}
+	tracker := model.NewSourceTracker()
+	shared.WithSourceTracker(tracker, func() {
+		if items := CollectSupplyChainInRoots([]string{member}); len(items) != 0 {
+			t.Fatalf("scanned a dependency store outside the supplied root: %+v", items)
+		}
+	})
+	for _, source := range tracker.List() {
+		if source.Source == link && source.Status == model.SourceUnavailable {
+			return
+		}
+	}
+	t.Fatalf("did not report the out-of-root workspace link: %+v", tracker.List())
+}
+
 func TestSupplyChainPipIncludes(t *testing.T) {
 	root := t.TempDir()
 	files := map[string]string{

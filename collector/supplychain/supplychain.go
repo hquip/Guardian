@@ -180,7 +180,7 @@ func (a *audit) walkRoots(roots []string) {
 		}
 		before := len(a.items)
 		limited := false
-		a.walk(path, 0, &remaining, &limited)
+		a.walk(path, path, 0, &remaining, &limited)
 		if limited {
 			a.src.HitLimit(path, len(a.items)-before, "达到供应链目录深度或条目扫描上限")
 		}
@@ -248,7 +248,7 @@ func classify(path string) artifactKind {
 	return unknown
 }
 
-func (a *audit) walk(path string, depth int, remaining *int, limited *bool) {
+func (a *audit) walk(root, path string, depth int, remaining *int, limited *bool) {
 	if shared.ScanAborted() {
 		return
 	}
@@ -290,7 +290,7 @@ func (a *audit) walk(path string, depth int, remaining *int, limited *bool) {
 			child := filepath.Join(path, entry.Name())
 			if name == "node_modules" && (entry.IsDir() || entry.Type()&fs.ModeSymlink != 0) && !strings.HasPrefix(entry.Name(), ".") {
 				*remaining--
-				a.nodePackage(path, child, strings.HasPrefix(entry.Name(), "@"), remaining, limited)
+				a.nodePackage(root, path, child, strings.HasPrefix(entry.Name(), "@"), remaining, limited)
 				continue
 			}
 			if !entry.IsDir() {
@@ -311,7 +311,7 @@ func (a *audit) walk(path string, depth int, remaining *int, limited *bool) {
 				*remaining--
 				continue
 			}
-			a.walk(child, depth+1, remaining, limited)
+			a.walk(root, child, depth+1, remaining, limited)
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -333,7 +333,7 @@ func isPackageDir(name string) bool {
 	return false
 }
 
-func (a *audit) nodePackage(modules, path string, scope bool, remaining *int, limited *bool) {
+func (a *audit) nodePackage(root, modules, path string, scope bool, remaining *int, limited *bool) {
 	if shared.ScanAborted() {
 		return
 	}
@@ -348,7 +348,7 @@ func (a *audit) nodePackage(modules, path string, scope bool, remaining *int, li
 			return
 		}
 		var ok bool
-		path, ok = a.pnpmPackage(modules, path)
+		path, ok = a.pnpmPackage(root, modules, path)
 		if !ok {
 			return
 		}
@@ -371,7 +371,7 @@ func (a *audit) nodePackage(modules, path string, scope bool, remaining *int, li
 			}
 			*remaining--
 			if entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
-				a.nodePackage(modules, filepath.Join(path, entry.Name()), false, remaining, limited)
+				a.nodePackage(root, modules, filepath.Join(path, entry.Name()), false, remaining, limited)
 			}
 		}
 		if err != nil {
@@ -386,7 +386,7 @@ func (a *audit) nodePackage(modules, path string, scope bool, remaining *int, li
 	}
 }
 
-func (a *audit) pnpmPackage(modules, link string) (string, bool) {
+func (a *audit) pnpmPackage(root, modules, link string) (string, bool) {
 	target, err := os.Readlink(link)
 	if err != nil {
 		a.fileError(link, err)
@@ -399,15 +399,18 @@ func (a *audit) pnpmPackage(modules, link string) (string, bool) {
 		}
 		target = filepath.Join(filepath.Dir(link), target)
 	}
-	store := filepath.Join(modules, ".pnpm")
-	rel, err := filepath.Rel(store, target)
-	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+	if !inPNPMStore(root, modules, target) {
 		a.src.Unavailable(link, "包链接不在项目的 pnpm 存储目录内")
 		return "", false
 	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		a.src.Unavailable(link, "pnpm 包链接超出扫描目录")
+		return "", false
+	}
 	// Check each component without following a second link, including the store itself.
-	path := modules
-	for component := range strings.SplitSeq(filepath.Join(".pnpm", rel), string(filepath.Separator)) {
+	path := root
+	for component := range strings.SplitSeq(rel, string(filepath.Separator)) {
 		path = filepath.Join(path, component)
 		entry, err := os.Lstat(path)
 		if err != nil {
@@ -420,6 +423,20 @@ func (a *audit) pnpmPackage(modules, link string) (string, bool) {
 		}
 	}
 	return path, true
+}
+
+func inPNPMStore(root, modules, target string) bool {
+	for {
+		rel, err := filepath.Rel(filepath.Join(modules, ".pnpm"), target)
+		if err == nil && filepath.IsLocal(rel) && rel != "." {
+			return true
+		}
+		project := filepath.Dir(modules)
+		if modules == root || project == root || filepath.Dir(project) == project {
+			return false
+		}
+		modules = filepath.Join(filepath.Dir(project), "node_modules")
+	}
 }
 
 type artifactSource struct {
