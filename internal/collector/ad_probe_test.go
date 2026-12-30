@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,6 +63,17 @@ func TestADProbeExtendedProtection(t *testing.T) {
 			t.Errorf("%s: unbound=%t wrong=%t", policy, unbound, wrong)
 		}
 		server.Close()
+	}
+}
+
+func TestADAuthChallenges(t *testing.T) {
+	header := http.Header{}
+	header.Add("Www-Authenticate", "negotiate, ntlm")
+	header.Add("Www-Authenticate", `basic realm="a, b"`)
+	header.Add("Www-Authenticate", "Ntlm dHlwZTI=")
+	want := []adAuthChallenge{{"Negotiate", ""}, {"NTLM", ""}, {"Basic", `realm="a`}, {"NTLM", "dHlwZTI="}}
+	if got := adAuthChallenges(header); !slices.Equal(got, want) {
+		t.Fatalf("%q", got)
 	}
 }
 

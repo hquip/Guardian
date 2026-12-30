@@ -71,6 +71,32 @@ func adProbeGet(client *http.Client, target, authorization string) (*http.Respon
 	return resp, nil
 }
 
+type adAuthChallenge struct{ scheme, token string }
+
+// adAuthChallenges 解析 WWW-Authenticate：认证方案名不区分大小写，一个头可列出多个方案。
+func adAuthChallenges(header http.Header) []adAuthChallenge {
+	var out []adAuthChallenge
+	for _, value := range header.Values("WWW-Authenticate") {
+		for _, part := range strings.Split(value, ",") {
+			fields := strings.Fields(part)
+			if len(fields) == 0 {
+				continue
+			}
+			// 只认用到的方案，引号参数里的逗号切出的片段随之忽略。
+			for _, scheme := range []string{"Negotiate", "NTLM", "Basic"} {
+				if strings.EqualFold(fields[0], scheme) {
+					c := adAuthChallenge{scheme: scheme}
+					if len(fields) > 1 {
+						c.token = fields[1]
+					}
+					out = append(out, c)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // adChannelBinding 按 RFC 5929 tls-server-end-point 计算通道绑定数据。
 func adChannelBinding(cert *x509.Certificate) []byte {
 	var sum []byte
@@ -115,9 +141,9 @@ func adAuthenticate(client *http.Client, target, scheme, spn string, binding []b
 			return true, nil
 		}
 		challenge = nil
-		for _, header := range resp.Header.Values("WWW-Authenticate") {
-			if value, ok := strings.CutPrefix(header, scheme+" "); ok {
-				challenge, err = base64.StdEncoding.DecodeString(value)
+		for _, c := range adAuthChallenges(resp.Header) {
+			if c.scheme == scheme && c.token != "" {
+				challenge, err = base64.StdEncoding.DecodeString(c.token)
 				if err != nil {
 					return false, err
 				}
@@ -142,10 +168,9 @@ func adProbeEndpoint(target string, factory adHandshakeFactory) (adProbeResult, 
 		return result, err
 	}
 	result.Status = resp.StatusCode
-	for _, header := range resp.Header.Values("WWW-Authenticate") {
-		scheme, _, _ := strings.Cut(header, " ")
-		if !slices.Contains(result.Schemes, scheme) {
-			result.Schemes = append(result.Schemes, scheme)
+	for _, c := range adAuthChallenges(resp.Header) {
+		if !slices.Contains(result.Schemes, c.scheme) {
+			result.Schemes = append(result.Schemes, c.scheme)
 		}
 	}
 	scheme := ""
