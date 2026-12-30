@@ -127,6 +127,12 @@ def inspect_runtime():
                         inspect_function(fn, label)
                         if isinstance(fn, type):
                             inspect_function(vars(fn).get('dispatch'), label)
+                    if any(base.__module__ == 'starlette.middleware' and base.__name__ == 'Middleware'
+                           for base in type(entry).__mro__):
+                        for key in ('options', 'kwargs'):
+                            kwargs = info.get(key)
+                            if isinstance(kwargs, dict):
+                                inspect_function(dict.get(kwargs, 'dispatch'), label)
                     for key in ('routes', 'url_patterns', 'urlconf_name'):
                         if type(info.get(key)) in (list, tuple):
                             traverse(info[key], label, depth + 1)

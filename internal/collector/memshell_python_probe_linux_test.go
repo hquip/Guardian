@@ -65,3 +65,25 @@ def fixture_callback(name, filename):
 	}
 	return probe
 }
+
+func TestPythonStarletteMiddlewareDispatch(t *testing.T) {
+	probe := runPythonProbeFixture(t, `
+app = type('Starlette', (), {'__module__': 'starlette.applications'})()
+middleware = type('Middleware', (), {'__module__': 'starlette.middleware'})
+legacy, current, clean, empty = middleware(), middleware(), middleware(), middleware()
+legacy.options = {'dispatch': fixture_callback('legacy_dispatch', '<exec>')}
+current.kwargs = {'dispatch': fixture_callback('current_dispatch', '<exec>')}
+clean.kwargs = {'dispatch': fixture_callback('clean_dispatch', os.__file__)}
+empty.options = None
+app.user_middleware = [legacy, current, clean, empty]
+`)
+	joined := strings.Join(probe.hits, "\n")
+	for _, hit := range []string{"user_middleware legacy_dispatch", "user_middleware current_dispatch"} {
+		if !strings.Contains(joined, hit) {
+			t.Errorf("missing %q: %v", hit, probe.hits)
+		}
+	}
+	if strings.Contains(joined, "clean_dispatch") {
+		t.Errorf("ordinary file-backed dispatch was reported: %v", probe.hits)
+	}
+}
