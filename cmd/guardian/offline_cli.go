@@ -5,7 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path/filepath"
 
 	"guardian/assets"
 	"guardian/collector/memshell"
@@ -45,6 +47,13 @@ type offlineOutput struct {
 }
 
 func runOfflineCLI(w io.Writer, opts scan.OfflineOptions, iocPath, allowPath, rulesPath string, output offlineOutput) error {
+	for _, path := range []string{output.out, output.csv} {
+		if path != "" {
+			if err := protectOfflineInputs(path, opts); err != nil {
+				return err
+			}
+		}
+	}
 	opts.IOC = ioc.Parse(assets.SilverfoxIOCSeed)
 	if iocPath != "" {
 		b, err := os.ReadFile(iocPath)
@@ -113,6 +122,63 @@ func runOfflineCLI(w io.Writer, opts scan.OfflineOptions, iocPath, allowPath, ru
 			for _, f := range r.Findings {
 				fmt.Fprintf(w, "  (%s) [%s] %s — %s\n    %v\n",
 					f.RiskLevel, safeField(f.Category), safeField(f.Title), safeField(f.Source), safeFieldSlice(f.RiskReasons))
+			}
+		}
+	}
+	return nil
+}
+
+func protectOfflineInputs(output string, opts scan.OfflineOptions) error {
+	outPath, err := filepath.Abs(output)
+	if err != nil {
+		return err
+	}
+	outInfo, err := os.Stat(output)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	conflict := fmt.Errorf("导出路径 %q 指向离线证据，拒绝覆盖", output)
+	for _, input := range []string{opts.EVTXPath, opts.DiskPath, opts.MemDumpPath, opts.EvidencePath} {
+		if input == "" {
+			continue
+		}
+		inPath, err := filepath.Abs(input)
+		if err != nil {
+			return err
+		}
+		if outPath == inPath {
+			return conflict
+		}
+		if outInfo == nil {
+			continue
+		}
+		inInfo, err := os.Stat(input)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if os.SameFile(inInfo, outInfo) {
+			return conflict
+		}
+		if inInfo.IsDir() {
+			dir, err := filepath.EvalSymlinks(input)
+			if err != nil {
+				return err
+			}
+			err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil || !entry.Type().IsRegular() {
+					return err
+				}
+				info, err := entry.Info()
+				if err == nil && os.SameFile(info, outInfo) {
+					return conflict
+				}
+				return err
+			})
+			if err != nil {
+				return err
 			}
 		}
 	}

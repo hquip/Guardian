@@ -34,6 +34,50 @@ func TestOfflineCLIOptions(t *testing.T) {
 	}
 }
 
+func TestOfflineCLIRefusesEvidenceOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "memory.raw")
+	payload := []byte("unmodified offline evidence")
+	if err := os.WriteFile(input, payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(t.TempDir(), "timeline.csv")
+	check := func(t *testing.T, opts scan.OfflineOptions, output offlineOutput) {
+		t.Helper()
+		if err := runOfflineCLI(&bytes.Buffer{}, opts, "", "", "", output); err == nil || !strings.Contains(err.Error(), "拒绝覆盖") {
+			t.Fatalf("got %v, want evidence overwrite refusal", err)
+		}
+		if data, err := os.ReadFile(input); err != nil || !bytes.Equal(data, payload) {
+			t.Fatalf("evidence changed: %q, %v", data, err)
+		}
+		if _, err := os.Stat(unrelated); !os.IsNotExist(err) {
+			t.Fatalf("unrelated export was created before validation: %v", err)
+		}
+	}
+	opts := scan.OfflineOptions{MemDumpPath: input}
+	t.Run("clean path", func(t *testing.T) {
+		alias := dir + string(os.PathSeparator) + "." + string(os.PathSeparator) + filepath.Base(input)
+		check(t, opts, offlineOutput{out: alias, csv: unrelated})
+	})
+	t.Run("hard link", func(t *testing.T) {
+		alias := filepath.Join(t.TempDir(), "hardlink")
+		if err := os.Link(input, alias); err != nil {
+			t.Skipf("hard links unavailable: %v", err)
+		}
+		check(t, opts, offlineOutput{csv: alias})
+	})
+	t.Run("symbolic link", func(t *testing.T) {
+		alias := filepath.Join(dir, "symlink")
+		if err := os.Symlink(input, alias); err != nil {
+			t.Skipf("symbolic links unavailable: %v", err)
+		}
+		check(t, opts, offlineOutput{out: alias})
+	})
+	t.Run("directory entry", func(t *testing.T) {
+		check(t, scan.OfflineOptions{EvidencePath: dir}, offlineOutput{out: input})
+	})
+}
+
 func TestOfflineCLIOutputs(t *testing.T) {
 	dir := t.TempDir()
 	put := func(name, data string) string {
