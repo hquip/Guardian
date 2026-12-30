@@ -74,7 +74,8 @@ func Load(path string, extensions []string, visit func(string, []byte) []Issue) 
 		return []Issue{{Source: path, Reason: "not a regular file or directory"}}
 	}
 	var n int
-	err = filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
+	err = fs.WalkDir(os.DirFS(path), ".", func(name string, entry fs.DirEntry, err error) error {
+		name = filepath.Join(path, filepath.FromSlash(name))
 		if err != nil {
 			issues = append(issues, Issue{Source: name, Reason: err.Error()})
 			return nil
