@@ -136,6 +136,7 @@ guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
 guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
 guardian -out report.json -perimeter-log ./perimeter-logs  # 离线分析 VPN / 防火墙 / 堡垒机 / WAF 日志
+guardian -json -cloud-office-audit ./office-logs -days 7  # 离线审计云办公账号
 guardian -cli -cloud-live -cloud-provider aws -cloud-region us-east-1  # 实时只读检查 EC2 / S3
 guardian -cli -cloud-imds     # 同时检查云元数据 IMDSv1（默认关闭）
 guardian -cli -k8s-api        # 同时用 kubectl 查询 Kubernetes API（默认关闭，仅 Linux）
@@ -210,6 +211,7 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 - **Windows 根证书信任基线**：Guardian 按证书指纹比对本机 Microsoft AuthRoot，不按颁发者或主题名称判断可信。可在启动前设置 `$env:GUARDIAN_TRUSTED_ROOTS = 'C:\Guardian\approved-roots.txt'`，指向经组织审核且受写权限保护的本地文件。支持 PEM 证书包、单张 DER 证书或文本清单（每行一个 SHA-256 或 SHA-1 十六进制指纹，可使用 `sha256:` / `sha1:` 前缀；`#` 开头的行被忽略）。优先使用 SHA-256；仅在需要兼容旧清单时使用 SHA-1。此配置不会安装证书或更新系统信任，不可读的基线会显示在采集源状态中。
 - **默认关闭的外连检查**：`-cloud-imds` 向 169.254.169.254 与 100.100.100.200 发无令牌请求，检查 IMDSv1 是否开放；端点超时记为「触发上限」，无法连接记为「依赖缺失」。`-k8s-api` 按当前 kubeconfig 运行 `kubectl get`（DaemonSet、CronJob、RBAC、准入 Webhook），集群可能在远程；控制平面节点上需要这些检查时也须显式开启。静态 Pod 清单与本地审计日志不受此开关影响。
 - **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
+- **离线云办公审计**：`-cloud-office-audit` 导入 Microsoft 365（Entra ID / Purview）、飞书、钉钉和企业微信的 `.json`、`.jsonl`、`.json.gz` 或 UTF-8 `.csv` 导出文件或目录，检查风险登录、MFA 与凭据变更、应用授权、邮箱与文档操作等，并关联密码喷洒、爆破、短时跨国登录和批量下载。会话吊销仅作为低风险遏制记录；不会连接租户或执行处置。若导出不含可区分的平台字段，可在记录中加入 `provider` 列或字段（`m365`、`feishu`、`dingtalk`、`wecom`）。请按租户分开导入缺少租户标识的日志，避免错误关联；无发现不代表未入侵，请同时查看数据来源状态。
 - **实时云检查（默认关闭）**：`-cloud-live` 启用 AWS EC2/S3 或阿里云 ECS/OSS 的只读 API 盘点；`-cloud-provider auto|aws|aliyun` 默认按已配置凭据选择，若两者均已配置请明确指定。AWS 使用 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（临时凭据还需 `AWS_SESSION_TOKEN`）或共享凭据文件，区域默认 `us-east-1`，可用 `-cloud-account` 跳过 STS 查询。阿里云使用 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`（或 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`），请指定 `-cloud-region` 或配置 `ALIBABA_CLOUD_REGION_ID`。如需使用自定义端点（包括 AWS 的 `AWS_ENDPOINT_URL`），只将凭据发给可信服务；仅回环地址允许 HTTP。
 - 实时结果基于配置推导，不连接业务端口或下载对象内容。网络检查限所选地域和直接公网路径（公网地址、默认路由、已附加安全组和入站 ACL），不验证应用是否监听、返回路径或负载均衡等间接路径；对象存储只检查前 64 个桶及每桶最多 20 个对象 ACL（`-cloud-object-sample` 可调至 100）。权限不足、响应无法读取或达到采集上限时查看「数据来源状态」；无发现不等于全部私有。
 - **Web 端访问控制**：无论监听地址是否为回环，启动时都会生成一次性访问 token 并打印在终端（自动打开的 URL 已带上，操作员无感）。回环不是可信边界——本机任意低权用户都能访问 `127.0.0.1:8088`，而 Web 端能杀进程、删账号、整机断网。

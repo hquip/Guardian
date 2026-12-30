@@ -43,6 +43,9 @@ type ScanOptions struct {
 	CloudEndpoint     string
 	CloudAccount      string
 	CloudObjectSample int
+
+	CloudOfficeAuditPath string // 离线云办公审计日志文件或目录；留空不导入。
+
 	// TimelineDays 时间相关维度的采集回溯天数：文件时间线、事件日志、Web 日志、
 	// 持久化取证都按它过滤。> 0 时所有片段一致采用它（上限 timelineDaysMax）。
 	//
@@ -220,6 +223,12 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		if opt.PerimeterLogPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, perimeter.PartPerimeter, 1,
 				func() []model.EventLogItem { return perimeter.CollectPerimeter(opt.PerimeterLogPath, opt.TimelineDays) })...)
+		}
+		if opt.CloudOfficeAuditPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartOfficeAudit, 1,
+				func() []model.EventLogItem {
+					return cloud.CollectOfficeAudit(opt.CloudOfficeAuditPath, opt.TimelineDays)
+				})...)
 		}
 		if opt.CloudLive {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartLive, 1,
