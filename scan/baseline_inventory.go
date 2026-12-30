@@ -10,6 +10,7 @@ import (
 
 	"guardian/collector/cloud"
 	"guardian/collector/host"
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -21,6 +22,7 @@ const (
 	baselineMissingHeader = "# GUARDIAN_MISSING_DEP|"
 	baselineProbeHeader   = "# GUARDIAN_ENABLED_PROBE|"
 	baselineNonLinux      = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
+	baselineWebshell      = "PERSIST " + middleware.WebshellCategory
 )
 
 var baselineInventories = [...]struct {
@@ -71,10 +73,17 @@ func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
 			key := imdsEndpointKey(shared.BaselineField.Replace(source.Source))
 			b.unread[key] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
 		}
+		if _, exists := b.unread[baselineWebshell]; !exists && source.Dimension == model.DimPersistence &&
+			source.Part == middleware.PartWebshell && source.Incomplete() {
+			b.unread[baselineWebshell] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
+		}
 	}
 	for _, timeout := range r.Timeouts {
 		if timeout.Dimension == model.DimPersistence && timeout.Part == cloud.PartIMDS {
 			b.unread[cloudIMDSFlag] = BaselineInventoryIssue{"未采集", "云元数据采集片段超时或中止，结果未返回"}
+		}
+		if timeout.Dimension == model.DimPersistence && timeout.Part == middleware.PartWebshell {
+			b.unread[baselineWebshell] = baselineTimeoutIssue(timeout)
 		}
 	}
 	for _, inv := range baselineDimensions {
@@ -128,13 +137,18 @@ func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
 	return b
 }
 
+func baselineTimeoutIssue(timeout model.TimedOutPart) BaselineInventoryIssue {
+	if timeout.Aborted {
+		return BaselineInventoryIssue{"未采集", "采集片段已中断，结果未返回"}
+	}
+	return BaselineInventoryIssue{"未采集", "采集片段超时，结果未返回"}
+}
+
 func baselineDimensionIssue(r *model.ScanResult, hostOS, dim string) BaselineInventoryIssue {
 	for _, timeout := range r.Timeouts {
-		if timeout.Dimension == dim && timeout.Part != host.KernelBaselinePart && timeout.Part != cloud.PartIMDS {
-			if timeout.Aborted {
-				return BaselineInventoryIssue{"未采集", "采集片段已中断，结果未返回"}
-			}
-			return BaselineInventoryIssue{"未采集", "采集片段超时，结果未返回"}
+		if timeout.Dimension == dim && timeout.Part != host.KernelBaselinePart && timeout.Part != cloud.PartIMDS &&
+			(dim != model.DimPersistence || timeout.Part != middleware.PartWebshell) {
+			return baselineTimeoutIssue(timeout)
 		}
 	}
 	executed := false
@@ -161,7 +175,8 @@ func baselineDimensionIssue(r *model.ScanResult, hostOS, dim string) BaselineInv
 	readRequired := false
 	var missing BaselineInventoryIssue
 	for _, src := range r.Sources {
-		if src.Dimension != dim || (dim == model.DimPersistence && (src.Part == host.KernelBaselinePart || src.Part == "eBPF" || src.Part == cloud.PartIMDS)) {
+		if src.Dimension != dim || (dim == model.DimPersistence && (src.Part == host.KernelBaselinePart || src.Part == "eBPF" ||
+			src.Part == cloud.PartIMDS || src.Part == middleware.PartWebshell)) {
 			continue
 		}
 		if src.Status == model.SourceMissingDep && missing.State == "" {
@@ -190,6 +205,9 @@ func (b BaselineSnapshot) Lines() []string {
 	}
 	for _, inv := range baselineDimensions {
 		lines = b.appendInventoryLine(lines, inv.prefix)
+	}
+	if _, ok := b.unread[baselineWebshell]; ok {
+		lines = b.appendInventoryLine(lines, baselineWebshell)
 	}
 	for _, inv := range baselineInventories {
 		if !b.nonLinux {
@@ -315,6 +333,9 @@ func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
 		}
 	}
+	if issue, ok := b.unread[baselineWebshell]; ok {
+		out = append(out, BaselineInventoryGap{Prefix: baselineWebshell, Baseline: issue})
+	}
 	for _, inv := range baselineInventories {
 		if issue, ok := b.unread[inv.prefix]; ok && !b.nonLinux {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
@@ -340,6 +361,7 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	for _, inv := range baselineDimensions {
 		addGap(inv.prefix, saved.unread[inv.prefix], current.unread[inv.prefix])
 	}
+	addGap(baselineWebshell, saved.unread[baselineWebshell], current.unread[baselineWebshell])
 	for _, probe := range []string{cloudIMDSFlag, k8sAPIFlag} {
 		old, now := saved.unread[probe], current.unread[probe]
 		if probe == cloudIMDSFlag {
@@ -382,7 +404,11 @@ func baselineComparable(fingerprints []string, blocked map[string]BaselineInvent
 	_, programsBlocked := blocked["EBPF"]
 	_, pinsBlocked := blocked["EBPF_PIN"]
 	_, imdsBlocked := blocked[cloudIMDSFlag]
+	_, webshellBlocked := blocked[baselineWebshell]
 	for _, fp := range fingerprints {
+		if webshellBlocked && strings.HasPrefix(fp, "PERSIST|"+middleware.WebshellCategory+"|") {
+			continue
+		}
 		if (programsBlocked || pinsBlocked) && strings.HasPrefix(fp, ebpfPersistencePrefix) {
 			continue
 		}

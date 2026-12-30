@@ -47,6 +47,8 @@ var webshellSigs = []string{
 }
 
 const (
+	PartWebshell        = "Webshell 扫描"
+	WebshellCategory    = "Webshell"
 	webshellMaxFileSize = 2 * 1024 * 1024 // 大于此的脚本基本不是 webshell，跳过
 	webshellRecentDays  = 30              // 近 N 天修改的 web 脚本视为可疑
 	webshellMaxFiles    = 200000          // 单根目录遍历上限，防极端目录
@@ -59,7 +61,7 @@ const (
 
 // CollectWebshell 扫描 Web 目录中命中危险特征或近期修改的脚本文件，作为高危持久化项上报（可隔离）。
 func CollectWebshell() []model.PersistenceItem {
-	return collectWebshell(WebRoots, webshellMaxFiles, shared.SourceFor(model.DimPersistence, "Webshell 扫描"))
+	return collectWebshell(WebRoots, webshellMaxFiles, shared.SourceFor(model.DimPersistence, PartWebshell))
 }
 
 func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []model.PersistenceItem {
@@ -158,7 +160,7 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 				return nil // 只上报命中特征或近期修改的脚本
 			}
 
-			item := shared.NewPersistItem("Webshell", filepath.Base(path), path, filepath.Dir(path), "")
+			item := shared.NewPersistItem(WebshellCategory, filepath.Base(path), path, filepath.Dir(path), "")
 			setWebshellFileMetadata(&item, info)
 			if ok {
 				item = shared.BumpPersistence(item, 60, "Web 脚本含 Webshell 危险特征: "+strings.TrimSpace(hit))
@@ -193,7 +195,7 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 }
 
 func scanWebshellArchive(path string, modTime, cutoff time.Time, src model.SourceScope) (model.PersistenceItem, bool) {
-	item := shared.NewPersistItem("Webshell", filepath.Base(path), path, filepath.Dir(path), "")
+	item := shared.NewPersistItem(WebshellCategory, filepath.Base(path), path, filepath.Dir(path), "")
 	f, err := os.Open(path)
 	if err != nil {
 		if !src.RecordFileErr(path, err, "") {
