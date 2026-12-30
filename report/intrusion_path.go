@@ -3,6 +3,7 @@ package report
 import (
 	"fmt"
 	"html/template"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -29,6 +30,43 @@ type pathDiagram struct {
 type pathReport struct {
 	Linked, Unlinked []model.PathNode
 	Links, Context   []model.PathEdge
+}
+
+type pathSourcePreview struct {
+	Names, Groups []string
+	Other         int
+}
+
+var pathProcExeSource = regexp.MustCompile(`^/proc/[0-9]+/exe$`)
+var pathMemorySource = regexp.MustCompile(`\(pid=[0-9]+\) 内存扫描$`)
+
+func summarizePathSources(sources []string) pathSourcePreview {
+	const previewLimit = 5
+	var preview pathSourcePreview
+	var logs, other []string
+	var exe, memory int
+	for _, source := range sources {
+		switch {
+		case pathProcExeSource.MatchString(source):
+			exe++
+		case pathMemorySource.MatchString(source):
+			memory++
+		case strings.Contains(source, "/var/log/") || strings.Contains(strings.ToLower(source), "auditd"):
+			logs = append(logs, source)
+		default:
+			other = append(other, source)
+		}
+	}
+	names := append(logs, other...)
+	preview.Names = names[:min(len(names), previewLimit)]
+	preview.Other = len(names) - len(preview.Names)
+	if exe > 0 {
+		preview.Groups = append(preview.Groups, fmt.Sprintf("/proc/*/exe：%d 个进程的可执行文件链接未能读取", exe))
+	}
+	if memory > 0 {
+		preview.Groups = append(preview.Groups, fmt.Sprintf("进程内存扫描：%d 个进程未完整采集", memory))
+	}
+	return preview
 }
 
 func splitPathReport(g *model.IntrusionPathGraph) pathReport {
@@ -136,8 +174,9 @@ func AddIntrusionPathTemplate(t *template.Template) (*template.Template, error) 
 		"pathDiagram": func(g *model.IntrusionPathGraph, view pathReport) pathDiagram {
 			return layoutIntrusionPath(&model.IntrusionPathGraph{Nodes: view.Linked, Edges: view.Links, Chains: g.Chains})
 		},
-		"pathReport":  splitPathReport,
-		"pathSources": func(s []string) string { return strings.Join(s, "、") },
+		"pathReport":        splitPathReport,
+		"pathSourcePreview": summarizePathSources,
+		"pathSources":       func(s []string) string { return strings.Join(s, "、") },
 	}).Parse(intrusionPathTemplate)
 }
 
@@ -178,8 +217,18 @@ const intrusionPathTemplate = `{{define "intrusionPath"}}
 {{end}}
 {{if .Gaps}}<h3>断链 / 缺日志</h3>
 {{range .Gaps}}<div style="border-left:4px solid {{if .MissingSources}}#e05a56{{else}}#d29228{{end}};padding:0.5em 0.8em;margin:0.5em 0">
-<strong>{{if .MissingSources}}缺日志/采集盲区{{else}}断链{{end}} · {{.StageLabel}}</strong>（{{.Between}}）：{{.Reason}}
-{{with .MissingSources}}<div>缺失来源：{{pathSources .}}</div>{{end}}<div>{{.Impact}}</div>
+<strong>{{if .MissingSources}}缺日志/采集盲区{{else}}断链{{end}} · {{.StageLabel}}</strong>（{{.Between}}）
+{{if .MissingSources}}
+{{with pathSourcePreview .MissingSources}}
+{{with .Names}}<div><strong>缺失来源：</strong>{{pathSources .}}</div>{{end}}
+{{range .Groups}}<div>{{.}}</div>{{end}}
+{{if .Other}}<div>另有 {{.Other}} 个来源，见明细。</div>{{end}}
+{{end}}
+<details><summary>查看全部 {{len .MissingSources}} 个来源及原因</summary>
+<ul>{{range .MissingSources}}<li>{{.}}</li>{{end}}</ul>{{with .Reason}}<div>{{.}}</div>{{end}}
+</details>
+{{else}}<div>{{.Reason}}</div>{{end}}
+<div>{{.Impact}}</div>
 </div>{{end}}
 {{end}}
 {{end}}

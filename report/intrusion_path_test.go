@@ -84,3 +84,46 @@ func TestIntrusionPathDiagramPrioritizesMultiStageRoutes(t *testing.T) {
 		t.Fatalf("cross-stage edge does not route above intervening nodes: %s", layout.Edges[0].D)
 	}
 }
+
+func TestIntrusionPathGapSummarizesRepeatedSources(t *testing.T) {
+	sources := []string{
+		"/proc/117/exe", "/proc/452/exe", "worker(pid=117) 内存扫描", "worker(pid=452) 内存扫描",
+		"source-a", "source-b", "source-c", "source-d", "/var/log/auth.log", "/var/log/nginx/access.log", "auditd",
+	}
+	g := &model.IntrusionPathGraph{Gaps: []model.PathGap{{
+		StageLabel: "执行", MissingSources: sources, Reason: "readlink /proc/117/exe: permission denied",
+	}}}
+	b, err := HTML(model.ScanResult{IntrusionPath: g})
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(b)
+	start := strings.Index(html, "<h3>断链 / 缺日志</h3>")
+	if start < 0 {
+		t.Fatal("missing gap section")
+	}
+	preview, details, ok := strings.Cut(html[start:], "<details><summary>查看全部 11 个来源及原因</summary>")
+	details, _, closed := strings.Cut(details, "</details>")
+	if !ok || !closed {
+		t.Fatal("missing collapsed source details")
+	}
+	for _, want := range []string{"/var/log/auth.log", "/var/log/nginx/access.log", "auditd",
+		"/proc/*/exe：2 个进程", "进程内存扫描：2 个进程", "另有 2 个来源"} {
+		if !strings.Contains(preview, want) {
+			t.Errorf("preview is missing %q", want)
+		}
+	}
+	for _, source := range sources {
+		if !strings.Contains(details, "<li>"+source+"</li>") {
+			t.Errorf("full list is missing %q", source)
+		}
+	}
+	for _, hidden := range []string{"/proc/117/exe", "worker(pid=", "source-d", "permission denied"} {
+		if strings.Contains(preview, hidden) {
+			t.Errorf("preview leaks detail %q", hidden)
+		}
+	}
+	if !strings.Contains(details, g.Gaps[0].Reason) {
+		t.Error("full details lost the collector reason")
+	}
+}
