@@ -362,7 +362,7 @@ func corrWindows(r *model.ScanResult) bool {
 		return true
 	}
 	for _, e := range r.EventLogs {
-		if corrWindowsChannel(e.Channel) {
+		if e.WindowsEvidence != nil || corrWindowsChannel(e.Channel) {
 			return true
 		}
 	}
@@ -394,6 +394,9 @@ func collectWindowsCorrelations(r *model.ScanResult, Add func(int, string, strin
 	var failures, successes, accountChanges, clearLogs []model.EventLogItem
 	for _, e := range r.EventLogs {
 		if e.Channel == "correlation" || e.Channel != "" && !corrWindowsChannel(e.Channel) {
+			continue
+		}
+		if e.WindowsEvidence != nil && e.RiskLevel == model.RiskInfo && e.Detail == "" {
 			continue
 		}
 		switch {

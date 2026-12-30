@@ -234,7 +234,10 @@ func scoreWinExtEvents(events []winExtEvent) []model.EventLogItem {
 		}
 		f := winExtEventFinding(e)
 		if f.category == "" {
-			continue
+			if e.Channel != winExtSysmon || windowsPathEvidence(e.Channel, e.ID, e.Data) == nil {
+				continue
+			}
+			f.category = "Sysmon 取证记录"
 		}
 		if e.Channel == "Security" && e.ID == 4624 && e.Data["LogonType"] == "3" {
 			ip := strings.TrimSpace(e.Data["IpAddress"])
@@ -285,7 +288,8 @@ func scoreWinExtEvents(events []winExtEvent) []model.EventLogItem {
 }
 
 func winExtLogItem(e winExtEvent, f winExtFinding, detail string) model.EventLogItem {
-	item := model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID, Category: f.category, Detail: detail}
+	item := model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID, Category: f.category, Detail: detail,
+		WindowsEvidence: windowsPathEvidence(e.Channel, e.ID, e.Data)}
 	var r shared.RiskAccumulator
 	if f.reason == "" {
 		f.reason = f.category

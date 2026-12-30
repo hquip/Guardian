@@ -50,7 +50,8 @@ func wlData(e rawWinEvent, key string) string {
 
 // wlItem 用单一原因构造一个已评分的 EventLogItem。
 func wlItem(e rawWinEvent, category string, score int, reason string) model.EventLogItem {
-	it := model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID, Category: category, Detail: cleanWinMsg(e.Msg)}
+	it := model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID, Category: category, Detail: cleanWinMsg(e.Msg),
+		WindowsEvidence: windowsPathEvidence(e.Channel, e.ID, e.Data)}
 	var r shared.RiskAccumulator
 	r.Add(score, reason)
 	it.RiskLevel, it.RiskScore, it.RiskReasons = r.Result()

@@ -3,6 +3,7 @@ package forensics
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,7 +87,7 @@ func ScoreOfflineWindowsEvents(events []WindowsLogEvent, computer string) []mode
 		}
 	}
 	out, candidates, _ := scoreWinEvents(core, strings.ToUpper(strings.TrimSpace(computer)))
-	return finalizeWinEvents(append(out, scoreWinExtEvents(extended)...), candidates)
+	return finalizeWinEvents(append(out, scoreWinExtEvents(extended)...), candidates, core)
 }
 
 func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []model.EventLogItem, scriptBlockCount int) {
@@ -105,11 +106,12 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 		}
 		for _, e := range evts {
 			item := model.EventLogItem{
-				Time:     e.Time,
-				Channel:  e.Channel,
-				EventID:  id,
-				Category: meta.cat,
-				Detail:   cleanWinMsg(e.Msg),
+				Time:            e.Time,
+				Channel:         e.Channel,
+				EventID:         id,
+				Category:        meta.cat,
+				Detail:          cleanWinMsg(e.Msg),
+				WindowsEvidence: windowsPathEvidence(e.Channel, e.ID, e.Data),
 			}
 			var r shared.RiskAccumulator
 			score, reason := meta.score, meta.reason
@@ -259,7 +261,25 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 	return out, logonCandidates, len(byID[psEventScriptBlock])
 }
 
-func finalizeWinEvents(out, logonCandidates []model.EventLogItem) []model.EventLogItem {
+func finalizeWinEvents(out, logonCandidates []model.EventLogItem, raw []rawWinEvent) []model.EventLogItem {
+	var context []model.EventLogItem
+	byID := make(map[int][]rawWinEvent)
+	for _, e := range raw {
+		switch e.ID {
+		case 4688, 4625, 4624:
+			byID[e.ID] = append(byID[e.ID], e)
+		}
+	}
+	context = append(context, winPathContextEvents(byID[4688], out, "进程创建记录")...)
+	context = append(context, winPathContextEvents(byID[4625], out, "登录失败记录")...)
+	context = append(context, winPathContextEvents(byID[4624], out, "登录成功记录")...)
+	out = slices.DeleteFunc(out, func(e model.EventLogItem) bool {
+		if e.WindowsEvidence != nil && e.RiskLevel == model.RiskInfo {
+			context = append(context, e)
+			return true
+		}
+		return false
+	})
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
@@ -267,7 +287,39 @@ func finalizeWinEvents(out, logonCandidates []model.EventLogItem) []model.EventL
 		return out[i].Time > out[j].Time
 	})
 	out = ApplyEventLogCap(out, EventLogMaxWindows)
-	return append(out, shared.RelatedWindowsLogons(out, logonCandidates)...)
+	for _, logon := range shared.RelatedWindowsLogons(out, logonCandidates) {
+		logon.WindowsEvidence = nil
+		out = append(out, logon)
+	}
+	return append(out, context...)
+}
+
+func winPathContextEvents(raw []rawWinEvent, scored []model.EventLogItem, category string) []model.EventLogItem {
+	type key struct {
+		at       string
+		id       int
+		evidence model.WindowsEventEvidence
+	}
+	seen := make(map[key]bool)
+	for _, e := range scored {
+		if e.WindowsEvidence != nil {
+			seen[key{e.Time, e.EventID, *e.WindowsEvidence}] = true
+		}
+	}
+	var out []model.EventLogItem
+	for _, e := range raw {
+		w := windowsPathEvidence(e.Channel, e.ID, e.Data)
+		if w == nil || e.ID != 4688 && wlMachineAcct(w.User) {
+			continue
+		}
+		k := key{e.Time, e.ID, *w}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID,
+				Category: category, RiskLevel: model.RiskInfo, WindowsEvidence: w})
+		}
+	}
+	return out
 }
 
 type kvCount struct {
@@ -343,7 +395,7 @@ func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 			Warning: strings.TrimSpace(wlData(e, psFieldLevel)) == strconv.Itoa(psLevelWarning),
 		})
 	}
-	return psScriptBlockItems(blocks)
+	return psScriptBlockEvidenceItems(blocks, true)
 }
 
 // psAtoi 宽松地把字段转成整数，非数字或空串返回 0。
