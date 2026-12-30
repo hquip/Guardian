@@ -188,6 +188,11 @@ func matchURLAgainstIOC(rawURL string, set ioc.Set) string {
 	if host == "" {
 		return ""
 	}
+	for ip := range set.IPs {
+		if strings.EqualFold(strings.TrimSpace(ip), host) {
+			return "IP " + ip
+		}
+	}
 	if hostAddr, err := netip.ParseAddr(host); err == nil {
 		for ip := range set.IPs {
 			if ipAddr, err := netip.ParseAddr(strings.TrimSpace(ip)); err == nil && ipAddr == hostAddr {
