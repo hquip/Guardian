@@ -3,6 +3,7 @@ package memshell
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"guardian/collector/forensics"
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // ScanRule 一条轻量规则：多模式（字符串/hex/正则）+ 命中阈值（命中 >= Threshold 个模式即判定）。
@@ -25,6 +27,7 @@ type ScanRule struct {
 	Hexes     [][]byte // 字节序列
 	Regexps   []*regexp.Regexp
 	diskType  ruleDiskType
+	standard  *rules.YARA
 }
 
 type ruleDiskType uint8
@@ -54,11 +57,29 @@ func SetExtraRulesText(text string) {
 	extraRules = ParseRules(text)
 }
 
+func IsSimplifiedRuleText(text string) bool {
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		return strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") && len(parseRules(text)) != 0
+	}
+	return false
+}
+
 func AllRules() []ScanRule {
 	extraRulesMu.RLock()
 	defer extraRulesMu.RUnlock()
 	out := builtinRules()
 	return append(out, extraRules...)
+}
+
+func WithStandardYARA(legacy []ScanRule, imported []*rules.YARA) []ScanRule {
+	for _, r := range imported {
+		legacy = append(legacy, ScanRule{Name: r.Name, Family: r.Meta["family"], Threshold: 1, standard: r})
+	}
+	return legacy
 }
 
 func builtinRules() []ScanRule {
@@ -119,14 +140,18 @@ func ParseRules(text string) []ScanRule {
 		}
 		switch {
 		case strings.HasPrefix(line, "str:"):
-			cur.Strings = append(cur.Strings, strings.ToLower(strings.TrimSpace(line[4:])))
+			if s := strings.TrimSpace(line[4:]); s != "" {
+				cur.Strings = append(cur.Strings, strings.ToLower(s))
+			}
 		case strings.HasPrefix(line, "hex:"):
 			if b, err := hex.DecodeString(strings.ReplaceAll(strings.TrimSpace(line[4:]), " ", "")); err == nil && len(b) > 0 {
 				cur.Hexes = append(cur.Hexes, b)
 			}
 		case strings.HasPrefix(line, "re:"):
-			if re, err := regexp.Compile(strings.TrimSpace(line[3:])); err == nil {
-				cur.Regexps = append(cur.Regexps, re)
+			if pattern := strings.TrimSpace(line[3:]); pattern != "" {
+				if re, err := regexp.Compile(pattern); err == nil {
+					cur.Regexps = append(cur.Regexps, re)
+				}
 			}
 		}
 	}
@@ -241,6 +266,12 @@ func matchRule(content []byte, low string, r ScanRule) (int, []string) {
 }
 
 func matchDiskRule(content []byte, low, ext string, r ScanRule) (int, []string) {
+	if r.standard != nil {
+		if matched, evidence := r.standard.Match(content); matched {
+			return 1, evidence
+		}
+		return 0, nil
+	}
 	if !ruleAppliesToExt(r, ext) {
 		return 0, nil
 	}
@@ -286,118 +317,123 @@ func MatchCollectedText(path string, content []byte, rules []ScanRule) []model.R
 
 // CollectRuleHits 用规则集扫描落地目录中的脚本 / 可执行文件，命中阈值即上报。
 func CollectRuleHits(rules []ScanRule) []model.RuleHitItem {
-	return collectRuleHits(rules, forensics.TimelineDirs(), ruleScanMaxFiles, shared.SourceFor("规则引擎", "文件规则扫描"))
+	return CollectRuleHitsScoped(rules, shared.SourceFor("规则引擎", "文件规则扫描"))
 }
 
-func collectRuleHits(rules []ScanRule, roots []string, maxFiles int, src model.SourceScope) []model.RuleHitItem {
+func collectRuleHits(rules []ScanRule, roots []string, maxFiles int, scope model.SourceScope) []model.RuleHitItem {
+	return scanRuleFiles(roots, rules, false, maxFiles, ruleScanMaxItems, scope)
+}
+
+func ScanRuleDirs(roots []string, rules []ScanRule) []model.RuleHitItem {
+	return scanRuleFiles(roots, rules, false, ruleScanMaxFiles, ruleScanMaxItems, model.SourceScope{})
+}
+
+func CollectRuleHitsScoped(rules []ScanRule, scope model.SourceScope) []model.RuleHitItem {
+	return scanRuleFiles(forensics.TimelineDirs(), rules, false, ruleScanMaxFiles, ruleScanMaxItems, scope)
+}
+
+func scanRuleFiles(roots []string, rules []ScanRule, broad bool, maxFiles, maxHits int, scope model.SourceScope) []model.RuleHitItem {
 	if len(rules) == 0 {
 		return nil
 	}
-	return ScanRuleDirs(forensics.TimelineDirs(), rules)
-}
-
-// ScanRuleDirs scans the supplied directories using the given disk rules.
-func ScanRuleDirs(roots []string, rules []ScanRule) []model.RuleHitItem {
-	if len(rules) == 0 {
-		return nil
+	hasStandard := false
+	for _, r := range rules {
+		hasStandard = hasStandard || r.standard != nil
 	}
 	var out []model.RuleHitItem
 	seen := map[string]bool{}
 	cnt := 0
+	limit := fmt.Errorf("file scan limit reached")
 	for _, root := range roots {
-		fi, err := os.Stat(root)
-		if err != nil {
-			if !os.IsNotExist(err) {
-				if !src.RecordFileErr(root, err, "") {
-					src.Unavailable(root, err.Error())
-				}
-			}
-			continue
-		}
-		if !fi.IsDir() {
-			continue
-		}
-		hitLimit := false
-		walkErr := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
-				if !src.RecordFileErr(path, err, "") {
-					src.Unavailable(path, err.Error())
+				if !scope.RecordFileErr(path, err, "") {
+					scope.Unavailable(path, err.Error())
 				}
 				return nil
 			}
 			if info.IsDir() {
-				if forensics.TimelineSkipDirNames[strings.ToLower(info.Name())] {
+				if broad && (path == "/proc" || path == "/sys" || path == "/dev" || path == "/run") ||
+					forensics.TimelineSkipDirNames[strings.ToLower(info.Name())] {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if cnt == maxFiles {
-				hitLimit = true
-				return filepath.SkipAll
+			if !info.Mode().IsRegular() || seen[path] {
+				return nil
 			}
 			cnt++
-			if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > ruleScanMaxFileSize {
-				return nil
+			if cnt > maxFiles {
+				return limit
 			}
 			ext := strings.ToLower(filepath.Ext(path))
-			if !ruleScanExt(ext) || seen[path] {
+			legacyEligible := ruleScanExt(ext) && info.Size() > 0
+			importEligible := hasStandard && (broad || ruleScanExt(ext))
+			if !legacyEligible && !importEligible {
 				return nil
 			}
-			content, err := readRuleFile(path, info.Size())
+			if info.Size() > ruleScanMaxFileSize {
+				scope.HitLimit(path, 0, "file exceeds YARA scan size limit")
+				return nil
+			}
+			f, err := os.Open(path)
 			if err != nil {
-				if !src.RecordFileErr(path, err, "") {
-					src.Unavailable(path, err.Error())
+				if !scope.RecordFileErr(path, err, "") {
+					scope.Unavailable(path, err.Error())
 				}
-			}
-			if len(content) == 0 {
 				return nil
 			}
+			content, err := io.ReadAll(io.LimitReader(f, ruleScanMaxFileSize+1))
+			f.Close()
+			if err != nil {
+				scope.Unavailable(path, err.Error())
+				return nil
+			}
+			if len(content) > ruleScanMaxFileSize {
+				scope.HitLimit(path, 0, "file exceeds YARA scan size limit")
+				return nil
+			}
+			seen[path] = true
 			low := strings.ToLower(string(content))
+			legacyHit := false
 			for _, r := range rules {
+				if r.standard == nil && (!legacyEligible || legacyHit) || r.standard != nil && !importEligible {
+					continue
+				}
 				if h, what := matchDiskRule(content, low, ext, r); h >= r.Threshold {
-					seen[path] = true
 					item := model.RuleHitItem{Rule: r.Name, Family: r.Family, Path: path, Matched: strings.Join(what, ", ")}
 					var ra shared.RiskAccumulator
-					fam := ""
-					if r.Family != "" {
-						fam = "（家族 " + r.Family + "）"
+					if r.standard == nil {
+						legacyHit = true
+						fam := ""
+						if r.Family != "" {
+							fam = "（家族 " + r.Family + "）"
+						}
+						if broad {
+							ra.Add(70, "全盘 YARA 命中规则 "+r.Name+fam)
+						} else {
+							ra.Add(70, "规则命中 ["+r.Name+"]"+fam+"："+item.Matched)
+						}
+					} else {
+						ra.Add(50, "YARA 命中 ["+r.Name+"]："+r.standard.Source)
 					}
-					ra.Add(70, "规则命中 ["+r.Name+"]"+fam+"："+item.Matched)
 					item.RiskLevel, item.RiskScore, item.RiskReasons = ra.Result()
 					out = append(out, item)
-					break
+					if len(out) >= maxHits {
+						return limit
+					}
 				}
-			}
-			if len(out) >= ruleScanMaxItems {
-				return filepath.SkipAll
 			}
 			return nil
 		})
-		if walkErr != nil {
-			src.Unavailable(root, walkErr.Error())
-		}
-		if hitLimit {
-			src.HitLimit(root, cnt, "文件规则扫描达到文件访问上限")
-			break
-		}
-		if len(out) >= ruleScanMaxItems {
-			src.HitLimit(root, len(out), "文件规则扫描达到上报条数上限")
+		if err == limit {
+			if cnt > maxFiles {
+				scope.HitLimit(root, maxFiles, "文件规则扫描达到文件访问上限")
+			} else {
+				scope.HitLimit(root, len(out), "文件规则扫描达到上报条数上限")
+			}
 			break
 		}
 	}
 	return out
-}
-
-func readRuleFile(path string, size int64) ([]byte, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	buf := make([]byte, size)
-	n, err := io.ReadFull(f, buf)
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
-		err = nil
-	}
-	return buf[:n], err
 }

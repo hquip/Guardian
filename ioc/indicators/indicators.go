@@ -212,6 +212,9 @@ func Annotate(res *model.ScanResult, s Set) int {
 
 	for i := range res.EventLogs {
 		e := &res.EventLogs[i]
+		if e.SigmaRule != nil {
+			continue
+		}
 		if h := matchHashInText(s, e.Detail); h != "" {
 			mark(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, "哈希 "+shortHash(h))
 		} else if kw := matchText(s, e.Detail); kw != "" {

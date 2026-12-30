@@ -1,14 +1,85 @@
 package forensics
 
 import (
+	"encoding/json"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
+
+func TestWinEventQueryPowerShellScriptBlock(t *testing.T) {
+	if _, err := exec.LookPath("powershell"); err != nil {
+		t.Skip("Windows PowerShell is unavailable")
+	}
+	const fixture = `
+function Get-WinEvent($FilterHashtable,$MaxEvents,$ErrorAction) {
+    if($FilterHashtable.Id -ne 4104 -or $FilterHashtable.Level -ne 5){ return }
+    $text=('x' * 4533) + 'fixture-tail'
+    $e=[pscustomobject]@{
+        Id=4104; RecordId=1; LogName=$FilterHashtable.LogName; ProviderName='Fixture';
+        TimeCreated=[datetime]'2026-01-01'; Message=$text;
+        RawXml="<Event><EventData><Data Name='ScriptBlockText'>$text</Data></EventData></Event>"
+    }
+    $e | Add-Member ScriptMethod ToXml { $this.RawXml }
+    $e
+}
+`
+	list, skipped := rules.ParseSigma("tail.yml", []byte(`
+title: Long script block
+logsource: {product: windows, category: ps_script}
+detection:
+  selection: {ScriptBlockText|endswith: fixture-tail, Message|endswith: fixture-tail}
+  condition: selection
+`))
+	if len(list) != 1 || len(skipped) != 0 {
+		t.Fatalf("rules=%v skipped=%v", list, skipped)
+	}
+	for _, tc := range []struct {
+		name     string
+		sigma    bool
+		channels []string
+	}{
+		{"built-in", false, []string{psOperationalChannel}},
+		{"Sigma", true, []string{psOperationalChannel, rules.SigmaWindowsPowerShellCore}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, body := winEventQueryScript(0, tc.sigma)
+			var results []shared.WinSourceResult[rawWinEvent]
+			if err := json.Unmarshal(shared.PSRunJSON(shared.WinSourcePSSupport+fixture+body, 30*time.Second), &results); err != nil {
+				t.Fatal(err)
+			}
+			var channels []string
+			for _, result := range results {
+				for _, row := range result.Rows {
+					channels = append(channels, row.Channel)
+					wantLen := 4533 + len("fixture-tail")
+					if row.Data[psFieldTextLen] != strconv.Itoa(wantLen) {
+						t.Fatalf("%s: missing original script length", row.Channel)
+					}
+					event := sigmaWindowsEvent(row.Channel, row.Time, row.Msg, row.Provider, row.ID, row.RecordID, row.Data)
+					if tc.sigma {
+						if len(row.Data[psFieldScriptText]) != wantLen || !list[0].Matches(event) {
+							t.Fatalf("%s: Sigma did not match full script and message", row.Channel)
+						}
+					} else if len(row.Data[psFieldScriptText]) != psScriptTextLimit || len(row.Msg) != 300 {
+						t.Fatalf("%s: built-in query did not retain its size limits", row.Channel)
+					}
+				}
+			}
+			slices.Sort(channels)
+			if !slices.Equal(channels, tc.channels) {
+				t.Fatalf("channels = %v, want %v", channels, tc.channels)
+			}
+		})
+	}
+}
 
 func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
 	tests := []struct {
@@ -119,6 +190,30 @@ func TestWindowsRDPFindingsLimitReportsPartialCoverage(t *testing.T) {
 			}
 			t.Fatal("missing log audit coverage")
 		})
+	}
+}
+
+func TestCollectEventLogsPowerShellFragmentBudgetWithFullText(t *testing.T) {
+	const signature = "VirtualAlloc"
+	events := []rawWinEvent{
+		{ID: psEventScriptBlock, Channel: psOperationalChannel, Data: map[string]string{
+			psFieldBlockID: "fixture", psFieldMsgNum: "2", psFieldMsgTotal: "2",
+			psFieldScriptText: signature,
+		}},
+		{ID: psEventScriptBlock, Channel: psOperationalChannel, Data: map[string]string{
+			psFieldBlockID: "fixture", psFieldMsgNum: "1", psFieldMsgTotal: "2",
+			psFieldScriptText: strings.Repeat("x", psScriptMergedLimit+1),
+		}},
+	}
+	empty := func() []model.EventLogItem { return nil }
+	items := collectEventLogs(events, empty, empty, empty, func(int) (model.EventLogItem, bool) {
+		return model.EventLogItem{}, false
+	})
+	if len(items) != 1 || !strings.Contains(strings.Join(items[0].RiskReasons, " "), "T1055") {
+		t.Fatalf("built-in detector missed the signature in the later fragment: %+v", items)
+	}
+	if len(events[1].Data[psFieldScriptText]) != psScriptMergedLimit+1 {
+		t.Fatal("built-in detector mutated the full event")
 	}
 }
 

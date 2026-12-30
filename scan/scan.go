@@ -19,6 +19,7 @@ import (
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // ScanOptions 控制本次扫描启用哪些维度（零值表示全部启用）。
@@ -33,6 +34,7 @@ type ScanOptions struct {
 	SkipCmdHistory    bool
 	SkipIntegrity     bool
 	SkipRules         bool
+	ImportedRules     *rules.Imported
 	LogDirs           []string // 额外扫描的日志目录。
 	CloudAuditPath    string   // 离线云控制面审计日志文件或目录；留空不导入。
 	PerimeterLogPath  string   // 离线边界设备日志文件或目录；留空不导入。
@@ -222,7 +224,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		setProgress("采集日志审计…")
 		const dim = model.DimLogAudit
 		eventLogs = runPart(tr, dim, shared.PartSysLog, slowPartMult,
-			func() []model.EventLogItem { return forensics.CollectEventLogs(opt.TimelineDays) })
+			func() []model.EventLogItem { return collectEventRules(opt, forensics.CollectEventLogs) })
 		eventLogs = append(eventLogs, runLogDiscovery(tr, opt, opt.TimelineDays, forensics.CollectDiscoveredLogs)...)
 		eventLogs = append(eventLogs, runPart(tr, dim, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return middleware.CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
@@ -262,9 +264,11 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	var webLogs []model.WebLogItem
 	if !opt.SkipWebLog {
 		setProgress("分析 Web 访问日志…")
-		webLogs = runPart(tr, model.DimWebLog, middleware.PartAccessLog, slowPartMult,
-			func() []model.WebLogItem { return middleware.CollectWebAccessLog(opt.TimelineDays) })
+		collected := runPart(tr, model.DimWebLog, middleware.PartAccessLog, slowPartMult,
+			func() webRulesResult { return collectWebRules(opt, middleware.CollectWebAccessLog) })
+		webLogs, eventLogs = collected.logs, append(eventLogs, collected.findings...)
 	}
+	recordSigmaOmissions(opt)
 	var cmdHistory []model.CmdHistoryItem
 	if !opt.SkipCmdHistory {
 		setProgress("分析命令历史…")
@@ -279,11 +283,18 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	var ruleHits []model.RuleHitItem
 	if !opt.SkipRules {
 		setProgress("规则引擎扫描…")
-		const dim = "规则引擎"
+		const dim = model.DimRules
+		imported := opt.importedRules()
+		configured := memshell.WithStandardYARA(memshell.AllRules(), imported.YARA)
+		rules.RecordIssues(shared.SourceFor(dim, "YARA import"), imported.YARAIssues)
 		ruleHits = runPart(tr, dim, "文件规则扫描", slowPartMult,
-			func() []model.RuleHitItem { return memshell.CollectRuleHits(memshell.AllRules()) })
+			func() []model.RuleHitItem {
+				return memshell.CollectRuleHitsScoped(configured, shared.SourceFor(dim, "文件规则扫描"))
+			})
 		ruleHits = append(ruleHits, runPart(tr, dim, "进程内存规则扫描", slowPartMult,
-			func() []model.RuleHitItem { return memshell.CollectMemRuleHits(procs, memshell.AllRules()) })...) // -yara-mem 开启时扫进程内存
+			func() []model.RuleHitItem {
+				return memshell.CollectMemRuleHitsScoped(procs, configured, shared.SourceFor(dim, "进程内存规则扫描"))
+			})...) // -yara-mem 开启时扫进程内存
 	}
 
 	setProgress("采集程序执行痕迹…")

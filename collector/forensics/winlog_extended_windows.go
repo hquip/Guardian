@@ -10,6 +10,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 const (
@@ -41,7 +42,7 @@ var winExtLogQueries = []struct {
 	{winExtWinRM, winExtIDFilters(6, 91, 169)},
 	{winExtSysmon, winExtIDFilters(1, 3, 7, 8, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22)},
 	{winExtDefender, winExtIDFilters(1116, 1117, 5001, 5007)},
-	{winExtTasks, winExtIDFilters(106, 140, 200)},
+	{winExtTasks, winExtIDFilters(rules.SigmaTaskSchedulerEventIDs()...)},
 	{winExtWMI, winExtIDFilters(5857, 5858, 5859, 5860, 5861)},
 	{"Application", []winExtLogFilter{
 		{"Provider[@Name='MsiInstaller'] and EventID=1033", ""}, {"Provider[@Name='MsiInstaller'] and EventID=1034", ""},
@@ -61,6 +62,10 @@ func winExtIDFilters(ids ...int) []winExtLogFilter {
 }
 
 func CollectExtendedWinEventLogs(days int) []model.EventLogItem {
+	return collectExtendedWinEventLogs(days, nil)
+}
+
+func collectExtendedWinEventLogs(days int, observe rules.SigmaObserver) []model.EventLogItem {
 	days = shared.EffectiveDays(days, 0)
 	scope := shared.SourceFor(model.DimLogAudit, "扩展事件日志")
 	names, script := winExtEventQuery(days)
@@ -68,6 +73,11 @@ func CollectExtendedWinEventLogs(days int) []model.EventLogItem {
 	for _, result := range shared.ReadWinExtSources[winExtEvent](scope, names, script, 100*time.Second) {
 		shared.RecordWinExtSource(scope, result)
 		events = append(events, result.Rows...)
+		if observe != nil {
+			for _, e := range result.Rows {
+				observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.RecordID, e.Data))
+			}
+		}
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].Time > events[j].Time })
 	return scoreWinExtEvents(events)
@@ -147,7 +157,7 @@ $results=@(foreach($channel in $channels){
                     }
                     $msg=''
                     try { $msg=[string]$e.Message; $msg=$msg.Substring(0,[Math]::Min(500,$msg.Length)) } catch {}
-                    $rows.Add([pscustomobject]@{Time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss');ID=$e.Id;Channel=$name;Provider=$e.ProviderName;Msg=$msg;Data=$d})
+                    $rows.Add([pscustomobject]@{Time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss');ID=$e.Id;RecordId=$e.RecordId;Channel=$name;Provider=$e.ProviderName;Msg=$msg;Data=$d})
                 }
                 if($capped){ $caps+="${limit}: $($filter.XPath)" }
             } catch {

@@ -95,6 +95,7 @@ type EventLogItem struct {
 	RiskReasons        []string              `json:"riskReasons"`
 	LoginFailures      []LoginFailure        `json:"-"`
 	WinFailures        []time.Time           `json:"-"`
+	SigmaRule          *SigmaRuleInfo        `json:"sigmaRule,omitempty"`
 	WindowsEvidence    *WindowsEventEvidence `json:"-"`
 	matchHiddenCommand func(string) bool
 }
@@ -110,6 +111,14 @@ type WindowsEventEvidence struct {
 	LogonID                    string
 	Endpoint, Object           string
 	Port                       uint16
+}
+
+type SigmaRuleInfo struct {
+	ID     string   `json:"id,omitempty"`
+	Title  string   `json:"title"`
+	Level  string   `json:"level,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
+	Source string   `json:"source"`
 }
 
 // LoginIdentity identifies the source and account in a login event.

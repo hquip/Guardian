@@ -23,6 +23,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 const auditDir = "/var/log/audit"
@@ -471,12 +472,22 @@ func (e *auditEvent) detail() string {
 
 // CollectAuditLog 将 auditd 当前和轮转日志的高危事件并入「日志审计」。
 func CollectAuditLog(days int) []model.EventLogItem {
+	return collectAuditLog(days, nil)
+}
+
+func collectAuditLog(days int, observe rules.SigmaObserver) []model.EventLogItem {
 	scope := shared.SourceFor(model.DimLogAudit, shared.PartSysLog)
 	var cutoff time.Time
 	if days > 0 {
 		cutoff = time.Now().AddDate(0, 0, -days)
 	}
-	return AuditLogFindings(ReadAuditEvents(auditDir, cutoff, scope), scope)
+	events := ReadAuditEvents(auditDir, cutoff, scope)
+	if observe != nil {
+		for _, e := range events {
+			e.observeSigma(observe)
+		}
+	}
+	return AuditLogFindings(events, scope)
 }
 
 func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.EventLogItem {

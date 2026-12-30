@@ -27,6 +27,7 @@ const (
 type winExtEvent struct {
 	Time     string
 	ID       int
+	RecordID uint64
 	Channel  string
 	Provider string
 	Msg      string

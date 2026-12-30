@@ -7,6 +7,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // PowerShell 4104 脚本块内容的判定逻辑。不带平台标签，便于用真实脚本样本验证。
@@ -27,9 +28,9 @@ import (
 // 查询串（winlog_windows.go）和判定侧引用同一份定义——字段名写错的后果是静默拿到空串，
 // 判定会一路正常跑完并得出「这台机器没有可疑脚本」，是最难发现的一类错。
 const (
-	psOperationalChannel = "Microsoft-Windows-PowerShell/Operational"
+	psOperationalChannel = rules.SigmaWindowsPowerShell
 	psChannelLabel       = "PowerShell/Operational" // 报告里的显示名，全称太长会挤掉表格其它列
-	psEventScriptBlock   = 4104
+	psEventScriptBlock   = rules.SigmaPowerShellScriptID
 
 	psFieldScriptText = "ScriptBlockText"
 	psFieldPath       = "Path"
@@ -46,8 +47,7 @@ const (
 
 	psMaxWarningEvents = 200
 	psMaxVerboseEvents = 300
-	// psScriptTextLimit 单条事件回传的正文上限（字符）。4104 的正文可达几十 KB，
-	// 不截断则一次扫描的 JSON 能到几十 MB。
+	// psScriptTextLimit 内置检测的单条 4104 正文上限（UTF-16 码元）。
 	psScriptTextLimit = 4000
 	// psScriptMergedLimit 分片合并后的总长上限，防止一个超大脚本吃掉整份报告。
 	psScriptMergedLimit = 12000

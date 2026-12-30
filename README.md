@@ -163,6 +163,19 @@ guardian -version             # 打印版本号、构建信息与运行平台
 
 `-skip` 同样适用于 Web 端的首次扫描和重扫。可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules`。
 
+### 导入 Sigma / YARA 规则
+
+```sh
+guardian -cli -sigma ./sigma-rules -yara ./yara-rules
+guardian -cli -rules ./mixed-rules
+guardian -yara ./signatures.yar -yara-scan /path/to/evidence
+guardian -rules ./guardian-rules.txt
+```
+
+- `-sigma` 接受 YAML 文件（包括多文档）或目录。支持字段选择、通配符、常用修饰符（`contains`、`startswith`、`endswith`、`re`、`all`、`base64`、`base64offset` 等）和布尔/数量条件。规则针对 Guardian 实际收集的 Windows Security/System 等事件、Sysmon、Task Scheduler、Windows PowerShell（经典及 Operational）和 PowerShellCore、Linux auditd/认证日志及常见格式的 Web 访问日志运行。Windows 仅涵盖当前收集的事件 ID 和保留条数；无法匹配任何已配置采集事件的规则、Sigma 关联规则及未映射的日志源会跳过。报告保留规则标题、ID、原始级别和标签；导入的 High 按中危提示，Critical 按高危提示。
+- `-yara` 接受 `.yar`/`.yara` 文件或目录。纯 Go 支持文本及常见修饰符、带通配符/跳跃/分支的十六进制模式、RE2 正则，以及布尔条件、字符串集合、文本计数/固定偏移、文件大小和定偏移整数读取。不加载模块、include 或执行全局/私有规则。常规扫描沿用已有落地文件范围，`-yara-scan` 对指定路径的普通文件不限扩展名。启用 `-yara-mem` 后，仅运行能在分块读取的内存上求值的规则；依赖文件偏移、计数或取反的规则不在内存中运行。
+- `-rules` 接受 Sigma/YARA 文件或目录（可混放 `.yml`/`.yaml` 和 `.yar`/`.yara`），也保留项目简化规则文件格式（`[规则名|家族|阈值]` 和 `str:`、`hex:`、`re:`）。Web 的规则导入表单可上传文件或选择格式后粘贴；每次上传替换同格式的自定义规则。CLI 在 stderr 列出跳过原因，Web 和完整扫描报告在来源状态中列出。跳过、不可读或采集受限不等于未发现威胁。
+
 `$MFT` 导出：`-mft-export MFT.bin` 写出原始 `$MFT`（保留磁盘上的 update sequence 修复值，供外部取证工具解析），`-mft-csv records.csv` 写出全部记录清单，可单独或同时使用；`-mft-source` 指定卷（默认系统盘）、卷影副本设备路径、NTFS 卷镜像，清单还接受已导出的 `$MFT` 文件。读取卷需要管理员权限，清单中以 `=` `+` `-` `@` 开头的名称前加单引号，避免被电子表格当公式执行；输出文件不能已存在，失败时保留为 `.partial`。输出应放在被调查卷之外，避免覆盖已删除数据。
 
 域控检查（在域控上运行）默认只读取本机与本地目录服务（含林根域查询）。`-ad-remote` 额外读取跨域 GPO 链接目标及其 SYSVOL、远程 CA 的 `EditFlags`（经远程注册表，需 Remote Registry 服务）、远程注册主机经管理共享的 `applicationHost.config` / `web.config`，并对注册端点发送匿名 GET；`-ad-auth-probe` 再用当前账户做 NTLM 握手实测 EPA。**后者会把当前账户的认证凭证发给目录中登记的主机（HTTP 端点上可被中继），仅在确认这些主机可信时使用；** 握手只能发现扩展保护未启用，对 Windows 客户端 IIS 的 `Allow` 与 `Require` 表现相同，需看 IIS 配置项；HTTPS 证书未通过验证时不发送凭证，本机端点不做回环实测。未开启或读取失败的项目在来源状态中列出，不代表无风险。GPO 有效访问按目录 DACL 与 SYSVOL 目录 ACL 计算，不含 SMB 共享权限、GPT 内单个文件的独立 ACL 和条件 ACE。

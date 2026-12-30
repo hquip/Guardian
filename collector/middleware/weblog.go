@@ -20,6 +20,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // weblogPaths 返回常见 Web 访问日志路径（含通配，自动展开 + 去重）。
@@ -105,11 +106,12 @@ const (
 
 // reAccess 解析 Apache/Nginx/Tomcat/Lighttpd 的 combined/common 日志：
 // IP - - [time] "METHOD path PROTO" status size "referer" "user-agent"
-var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "[A-Z]+ ([^"]*?) [^"]*" (\d{3}) \S+(?: "[^"]*" "([^"]*)")?`)
+var reAccess = regexp.MustCompile(`^(\S+) \S+ \S+ \[([^\]]*)\] "([A-Z]+) ([^"]*?) [^"]*" (\d{3}) \S+(?: "([^"]*)" "([^"]*)")?`)
 
 // webHit 一行访问日志解析出的关键字段（跨格式统一）。
 type webHit struct {
 	ip, tm, path, status, ua, host, upstream, upstreamAddr string
+	method, referer                                        string
 	iis                                                    bool
 }
 
@@ -142,7 +144,7 @@ func parseCLF(line string) (webHit, bool) {
 		}
 		host = normalizeWebHost(prefix)
 	}
-	return webHit{ip: m[1], tm: m[2], path: m[3], status: m[4], ua: m[5], host: host}, true
+	return webHit{ip: m[1], tm: m[2], method: m[3], path: m[4], status: m[5], referer: m[6], ua: m[7], host: host}, true
 }
 
 // parseJSONLine 解析 JSON 格式访问日志（现代 nginx log_format / K8s ingress / Caddy 等），
@@ -176,8 +178,10 @@ func parseJSONLine(line string) (webHit, bool) {
 		ip = strings.TrimSpace(strings.Split(xff, ",")[0])
 	}
 	path := ""
+	method := get("request_method", "method", "cs-method")
 	if req := get("request", "request_line"); req != "" {
 		if parts := strings.Fields(req); len(parts) >= 2 {
+			method = parts[0]
 			path = parts[1] // METHOD path PROTO
 		} else {
 			path = req
@@ -201,7 +205,8 @@ func parseJSONLine(line string) (webHit, bool) {
 		}
 	}
 	return webHit{ip: ip, tm: tm, path: path, status: status, ua: ua, host: host,
-		upstream: get("upstream"), upstreamAddr: get("upstream_addr")}, true
+		upstream: get("upstream"), upstreamAddr: get("upstream_addr"), method: method,
+		referer: get("http_referer", "referer", "referrer", "cs-referer")}, true
 }
 
 // parseW3CFields 解析 IIS W3C 日志的「#Fields:」指令，建立 列名→位置 映射（列名小写）。
@@ -252,7 +257,7 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	if host == "" {
 		host = normalizeWebHost(at("s-sitename"))
 	}
-	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host, iis: true}, true
+	return webHit{ip: ip, tm: tm, path: path, status: at("sc-status"), ua: ua, host: host, method: at("cs-method"), referer: at("cs(referer)"), iis: true}, true
 }
 
 // parseWebLine 依次尝试 IIS W3C(需表头) / CLF·Combined / JSON 三种格式。
@@ -383,9 +388,85 @@ func (a *webLogAgg) addPath(seed maphash.Seed, path string) {
 	}
 }
 
+func (a *webLogAgg) observeRequest(h webHit, source string) {
+	var metadata string
+	for _, target := range []string{h.path, h.host, h.upstreamAddr, h.upstream} {
+		if metadata = shared.CloudMetadataIndicator(target, false); metadata != "" {
+			break
+		}
+	}
+	if metadata != "" {
+		a.metadata = metadata
+		a.suspPath = metadata
+		a.sampleTime, a.sampleSource = h.tm, source
+	} else {
+		if h.ua != "" {
+			a.ua = h.ua
+		}
+		if _, ok := shared.MatchAny(strings.ToLower(h.ua), scannerUA); ok {
+			a.scanner = true
+		}
+	}
+	lp := strings.ToLower(h.path)
+	if hit, ok := shared.MatchAny(lp, suspiciousReqSigs); ok {
+		if a.suspKinds == nil {
+			a.suspKinds = map[string]bool{}
+		}
+		a.suspKinds[hit] = true
+		if a.suspPath == "" {
+			a.suspPath = h.path
+			a.sampleTime, a.sampleSource = h.tm, source
+		}
+	}
+	if _, ok := shared.MatchAny(lp, shared.SensitivePaths); ok {
+		a.sensitive = true
+		if a.suspPath == "" {
+			a.suspPath = h.path
+			a.sampleTime, a.sampleSource = h.tm, source
+		}
+	}
+}
+
+func (a *webLogAgg) addRequestRisk(r *shared.RiskAccumulator) {
+	if a.scanner {
+		r.Add(60, "扫描/攻击工具 UA: "+a.ua)
+	}
+	if len(a.suspKinds) > 0 {
+		kinds := make([]string, 0, len(a.suspKinds))
+		for k := range a.suspKinds {
+			kinds = append(kinds, k)
+		}
+		r.Add(55, "请求含攻击特征(注入/穿越/Webshell): "+strings.Join(kinds, " "))
+	}
+	if a.sensitive {
+		r.Add(25, "探测敏感路径(后台/.env/.git/phpmyadmin 等)")
+	}
+	if a.metadata != "" {
+		r.Add(70, "请求涉及云元数据端点（T1552.005）: "+a.metadata)
+	}
+}
+
+func addWebDiskRisk(r *shared.RiskAccumulator, uri string) {
+	r.Add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
+}
+
+func (a *webLogAgg) finding(ip, source string, risk shared.RiskAccumulator) model.WebLogItem {
+	item := model.WebLogItem{
+		Source: source, ClientIP: ip, Hits: a.hits, Bad4xx: a.bad4xx, Paths: a.distinct, UserAgent: a.ua,
+		SamplePath: a.suspPath, SampleTime: a.sampleTime, SampleSource: a.sampleSource, LastTime: a.lastTime,
+		IISRequestTimes: a.iisRequestTimes,
+	}
+	item.RiskLevel, item.RiskScore, item.RiskReasons = risk.Result()
+	return item
+}
+
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
 // 对 Webshell·敏感路径的访问 / SQL 注入·路径穿越特征，作为可疑来源上报。
 func CollectWebAccessLog(days int) []model.WebLogItem {
+	return CollectWebAccessLogObserved(days, nil)
+}
+
+func CollectWebAccessLogObserved(days int, observe rules.SigmaObserver) []model.WebLogItem {
 	scope := shared.SourceFor(model.DimWebLog, PartAccessLog)
 	d := discoverMiddleware(defaultMiddlewareConfigs(), model.SourceScope{})
 	roots := d.roots
@@ -394,7 +475,7 @@ func CollectWebAccessLog(days int) []model.WebLogItem {
 			roots = append(roots, middlewareRoot{directory: p})
 		}
 	}
-	return collectWebAccessLog(days, shared.DedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots, d.accessLogHosts)
+	return collectWebAccessLog(days, shared.DedupPaths(d.accessLogs, weblogPaths()), roots, scope, d.AccessLogRoots, d.accessLogHosts, observe)
 }
 
 // ScanWebAccessLogs analyzes only the supplied access log files.
@@ -402,7 +483,7 @@ func ScanWebAccessLogs(days int, files []string) []model.WebLogItem {
 	return collectWebAccessLog(days, files, nil, model.SourceScope{}, nil, nil)
 }
 
-func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope model.SourceScope, bindings map[string][]middlewareRoot, hosts map[string]map[string][]middlewareRoot) []model.WebLogItem {
+func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope model.SourceScope, bindings map[string][]middlewareRoot, hosts map[string]map[string][]middlewareRoot, observers ...rules.SigmaObserver) []model.WebLogItem {
 	// fallback 传 0：访问日志本身按时间滚动切割，默认解析全部而不设窗口。命令行 -days
 	// 给了全局口径时才截断——那是用户明确要求的范围，不是这里替他缩小覆盖面。
 	days = shared.EffectiveDays(days, 0)
@@ -413,6 +494,29 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	files = selectWebLogFiles(files, weblogMaxFiles, time.Time{}, scope, "Web 访问日志文件列表")
 	roots = existingMiddlewareRoots(roots)
 	clients := webLogClients{aggs: make(map[string]*webLogAgg), seed: maphash.MakeSeed()}
+	type anonymousAlert struct{ source, uri, reasons string }
+	anonymous := map[anonymousAlert]int{}
+	anonymousByScore := map[int]int{}
+	var out []model.WebLogItem
+	anonymousLimit := false
+	recordAnonymous := func(a webLogAgg, source, uri string, risk shared.RiskAccumulator) {
+		if risk.Score == 0 {
+			return
+		}
+		key := anonymousAlert{source, retainWebLogField(uri), strings.Join(risk.Reasons, "\x00")}
+		if idx, ok := anonymous[key]; ok {
+			out[idx].Hits += a.hits
+			out[idx].LastTime = a.lastTime
+			return
+		}
+		if anonymousByScore[risk.Score] >= weblogMaxItems {
+			anonymousLimit = true
+			return
+		}
+		anonymousByScore[risk.Score]++
+		anonymous[key] = len(out)
+		out = append(out, a.finding("", source, risk))
+	}
 	type route struct{ log, host, uri string }
 	type request struct {
 		ip string
@@ -421,6 +525,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	type requestSample struct {
 		time      string
 		routeHits *int
+		count     int
 	}
 	requests := map[request]*requestSample{}
 	hits := map[route]*int{}
@@ -467,7 +572,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				continue
 			}
 			h, ok := parseWebLine(line, w3cIdx)
-			if !ok || h.ip == "" || len(h.ip) > 1024 {
+			if !ok || len(h.ip) > 1024 {
 				continue
 			}
 			ip, tm, path, status, ua := h.ip, h.tm, h.path, h.status, h.ua
@@ -476,11 +581,19 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					continue
 				}
 			}
+			for _, observe := range observers {
+				if observe != nil {
+					observe(h.sigmaEvent(fp, line))
+				}
+			}
 			var metadata string
 			for _, target := range []string{path, h.host, h.upstreamAddr, h.upstream} {
 				if metadata = shared.CloudMetadataIndicator(target, false); metadata != "" {
 					break
 				}
+			}
+			if ip == "-" {
+				ip = ""
 			}
 			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
 				if uri := webDiskURI(path); uri != "" {
@@ -504,6 +617,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					}
 					if sample != nil {
 						sample.time = retainWebLogField(tm)
+						sample.count++
 						if *sample.routeHits < 3 {
 							(*sample.routeHits)++
 						}
@@ -516,6 +630,15 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			_, scanner := shared.MatchAny(strings.ToLower(ua), scannerUA)
 			scanner = scanner && metadata == ""
 			bad4xx := len(status) == 3 && status[0] == '4'
+			if ip == "" {
+				h.path, h.ua, h.tm = retainWebLogField(path), retainWebLogField(ua), retainWebLogField(tm)
+				a := webLogAgg{hits: 1, lastTime: h.tm}
+				a.observeRequest(h, fp)
+				var risk shared.RiskAccumulator
+				a.addRequestRisk(&risk)
+				recordAnonymous(a, fp, path, risk)
+				continue
+			}
 			a := clients.get(ip, fp, scanner || hit != "" || sensitive || metadata != "", bad4xx)
 			if a == nil {
 				continue
@@ -599,10 +722,19 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	}
 	samples := map[string]route{}
 	for req, sample := range requests {
+		if !missing[req.route] {
+			continue
+		}
+		if req.ip == "" {
+			var risk shared.RiskAccumulator
+			addWebDiskRisk(&risk, req.uri)
+			recordAnonymous(webLogAgg{hits: sample.count, suspPath: req.uri, lastTime: sample.time, sampleTime: sample.time, sampleSource: req.log}, req.log, req.uri, risk)
+			continue
+		}
 		picked := samples[req.ip]
-		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
+		if picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
 			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri &&
-				(req.log < picked.log || req.log == picked.log && req.host < picked.host)))) {
+				(req.log < picked.log || req.log == picked.log && req.host < picked.host))) {
 			a := clients.get(req.ip, req.log, true, false)
 			if a == nil {
 				continue
@@ -621,28 +753,12 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		scope.HitLimit(PartAccessLog, len(clients.aggs), "访问日志来源聚合达到上限，部分来源的计数或明细未保留")
 	}
 
-	var out []model.WebLogItem
 	for ip, a := range clients.aggs {
 		var r shared.RiskAccumulator
 		if uri := samples[ip].uri; uri != "" {
-			r.Add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
+			addWebDiskRisk(&r, uri)
 		}
-		if a.scanner {
-			r.Add(60, "扫描/攻击工具 UA: "+a.ua)
-		}
-		if len(a.suspKinds) > 0 {
-			kinds := make([]string, 0, len(a.suspKinds))
-			for k := range a.suspKinds {
-				kinds = append(kinds, k)
-			}
-			r.Add(55, "请求含攻击特征(注入/穿越/Webshell): "+strings.Join(kinds, " "))
-		}
-		if a.sensitive {
-			r.Add(25, "探测敏感路径(后台/.env/.git/phpmyadmin 等)")
-		}
-		if a.metadata != "" {
-			r.Add(70, "请求涉及云元数据端点（T1552.005）: "+a.metadata)
-		}
+		a.addRequestRisk(&r)
 		switch {
 		case a.bad4xx >= 50:
 			r.Add(40, "大量 4xx 响应("+shared.Itoa(a.bad4xx)+")，疑似目录爆破/探测")
@@ -658,34 +774,39 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if shared.IsPublicIP(ip) {
 			r.Add(10, "来源为公网 IP")
 		}
-		item := model.WebLogItem{
-			Source:          a.source,
-			ClientIP:        ip,
-			Hits:            a.hits,
-			Bad4xx:          a.bad4xx,
-			Paths:           a.distinct,
-			UserAgent:       a.ua,
-			SamplePath:      a.suspPath,
-			SampleTime:      a.sampleTime,
-			SampleSource:    a.sampleSource,
-			IISRequestTimes: a.iisRequestTimes,
-			LastTime:        a.lastTime,
-		}
-		item.RiskLevel, item.RiskScore, item.RiskReasons = r.Result()
-		out = append(out, item)
+		out = append(out, a.finding(ip, a.source, r))
 	}
 
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
 		}
+		if (out[i].ClientIP == "") != (out[j].ClientIP == "") {
+			return out[i].ClientIP != ""
+		}
 		return out[i].ClientIP < out[j].ClientIP
 	})
-	if len(out) > weblogMaxItems {
+	if len(out) > weblogMaxItems || anonymousLimit {
 		scope.HitLimit(PartAccessLog, weblogMaxItems, "风险条目达到上报上限")
-		out = out[:weblogMaxItems]
+		out = out[:min(len(out), weblogMaxItems)]
 	}
 	return out
+}
+
+func (h webHit) sigmaEvent(source, line string) rules.SigmaEvent {
+	stem, query, _ := strings.Cut(h.path, "?")
+	fields := map[string]string{}
+	for key, value := range map[string]string{
+		"c-ip": h.ip, "src_ip": h.ip, "sourceip": h.ip, "cs-uri": h.path, "url": h.path,
+		"cs-uri-stem": stem, "cs-uri-query": query, "sc-status": h.status, "status": h.status,
+		"cs-user-agent": h.ua, "cs(user-agent)": h.ua, "useragent": h.ua, "cs-host": h.host,
+		"cs-method": h.method, "cs-referer": h.referer, "cs(referer)": h.referer,
+	} {
+		if value != "" && value != "-" {
+			fields[key] = value
+		}
+	}
+	return rules.SigmaEvent{Stream: rules.SigmaWeb, Channel: source, Time: h.tm, Message: line, Fields: fields}
 }
 
 func webDiskURI(raw string) string {

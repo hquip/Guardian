@@ -8,9 +8,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // winEventMeta 关键安全事件 ID -> 中文含义 / 基础风险分 / 命中原因。
@@ -44,6 +46,7 @@ type WindowsLogEvent struct {
 	ID       int    `json:"id"`
 	Channel  string `json:"channel"`
 	Provider string `json:"provider,omitempty"`
+	RecordID uint64 `json:"recordId,omitempty"`
 	Msg      string `json:"msg"`
 	// Data 为该事件的 EventData 命名字段（语言无关），由 PowerShell 侧从事件 XML 提取。
 	// 高级检测（DCSync/LSASS/RDP/管理共享/UAC 标志等）据此判定，不依赖中文/英文渲染文本。
@@ -94,6 +97,9 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 	scope := shared.SourceFor(model.DimLogAudit, "Windows 事件日志")
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
+		if e.Channel == rules.SigmaWindowsPowerShellCore && e.ID == psEventScriptBlock {
+			continue
+		}
 		byID[e.ID] = append(byID[e.ID], e)
 	}
 
@@ -407,6 +413,11 @@ func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 	truncated := 0
 	for _, e := range evts {
 		script := e.Data[psFieldScriptText]
+		if len(script) > psScriptTextLimit {
+			if units := utf16.Encode([]rune(script)); len(units) > psScriptTextLimit {
+				script = string(utf16.Decode(units[:psScriptTextLimit]))
+			}
+		}
 		if strings.TrimSpace(script) == "" {
 			continue
 		}

@@ -552,7 +552,7 @@ func corrEventSample(e model.EventLogItem) string {
 func collectWindowsCorrelations(r *model.ScanResult, Add func(int, string, string, string)) {
 	var failures, successes, accountChanges, clearLogs []model.EventLogItem
 	for _, e := range r.EventLogs {
-		if e.Channel == "correlation" || e.Channel != "" && !corrWindowsChannel(e.Channel) {
+		if e.SigmaRule != nil || e.Channel == "correlation" || e.Channel != "" && !corrWindowsChannel(e.Channel) {
 			continue
 		}
 		if e.WindowsEvidence != nil && e.RiskLevel == model.RiskInfo && e.Detail == "" {

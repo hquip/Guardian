@@ -13,11 +13,16 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // CollectJournalAuth 当系统无 auth.log/secure（仅 systemd-journald 二进制日志，现代精简系统/容器常见）时，
 // 通过 journalctl 提取 SSH/sudo 认证事件，避免整段漏掉登录与提权记录。
 func CollectJournalAuth(days int) []model.EventLogItem {
+	return collectJournalAuth(days, nil)
+}
+
+func collectJournalAuth(days int, observe rules.SigmaObserver) []model.EventLogItem {
 	src := shared.SourceFor(model.DimLogAudit, shared.PartSysLog)
 	if hasTextAuthLog([]string{"/var/log/auth.log", "/var/log/secure"}, src) {
 		return nil
@@ -44,6 +49,7 @@ func CollectJournalAuth(days int) []model.EventLogItem {
 		if line == "" {
 			continue
 		}
+		observeSigmaJournal(observe, line)
 		low := strings.ToLower(line)
 		switch {
 		case strings.Contains(line, "Accepted "):
@@ -80,6 +86,7 @@ func CollectJournalAuth(days int) []model.EventLogItem {
 
 	n := 0
 	for _, line := range strings.Split(read("sudo"), "\n") {
+		observeSigmaJournal(observe, line)
 		if line == "" || !strings.Contains(line, "COMMAND=") || n >= 30 {
 			continue
 		}
@@ -91,6 +98,7 @@ func CollectJournalAuth(days int) []model.EventLogItem {
 
 	n = 0
 	for _, line := range strings.Split(read("useradd"), "\n") {
+		observeSigmaJournal(observe, line)
 		if n >= 20 || !strings.Contains(strings.ToLower(line), "new user:") {
 			continue
 		}

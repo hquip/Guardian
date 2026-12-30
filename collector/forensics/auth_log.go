@@ -10,7 +10,7 @@ import (
 	"guardian/model"
 )
 
-func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, visit func(string, func(string) bool) (int, error)) []model.EventLogItem {
+func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, visit func(string, func(string) bool) (int, error), observers ...func(string, string, string)) []model.EventLogItem {
 	var out []model.EventLogItem
 	failCount := 0
 	failures := shared.FailureTimes{}
@@ -23,6 +23,9 @@ func collectTextAuth(files []string, cutoff time.Time, src model.SourceScope, vi
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
 				return true
+			}
+			for _, observe := range observers {
+				observe(line, ts, f)
 			}
 			low := strings.ToLower(line)
 			switch {

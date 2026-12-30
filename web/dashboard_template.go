@@ -315,8 +315,10 @@ const dashboardHTML = `<!DOCTYPE html>
               <textarea name="allow" placeholder="白名单基线（路径/哈希/IP/域名/关键词，每行一个）— 命中即降级为正常，压制已知良性的误报"></textarea>
               <button class="btn" type="submit">✓ 导入白名单并重扫</button>
             </form>
-            <form method="post" action="/rules" style="margin-top:8px">
-              <textarea name="rules" placeholder="自定义规则：[规则名|家族|阈值] 后接 str:明文 / hex:4D5A / re:正则 — 追加到内置规则，扫描落地脚本·可执行文件"></textarea>
+            <form method="post" action="/rules" enctype="multipart/form-data" style="margin-top:8px">
+              <select name="format" aria-label="规则格式"><option value="auto">按文件扩展名识别（文本默认简化格式）</option><option value="sigma">Sigma YAML</option><option value="yara">YARA</option><option value="legacy">简化格式</option></select>
+              <input type="file" name="file" accept=".yar,.yara,.yml,.yaml,.txt" aria-label="规则文件">
+              <textarea name="rules" placeholder="上传文件或粘贴规则。简化格式：[规则名|家族|阈值] 后接 str: / hex: / re:"></textarea>
               <button class="btn" type="submit">✓ 导入规则并重扫</button>
             </form>
           </div>
@@ -552,12 +554,12 @@ const dashboardHTML = `<!DOCTYPE html>
     <table id="tw"><thead><tr><th>风险</th><th>来源 IP</th><th>请求数</th><th>4xx</th><th>路径数</th><th>User-Agent</th><th>代表请求</th><th>最近时间</th><th>处置</th></tr></thead><tbody>
     {{range .Res.WebLogs}}<tr>
       <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
-      <td class="mono">{{.ClientIP}}{{if .RiskReasons}}<br><span class="reasons">{{join .RiskReasons}}</span>{{end}}</td>
+      <td class="mono">{{if .ClientIP}}{{.ClientIP}}{{else}}未知{{end}}{{if .RiskReasons}}<br><span class="reasons">{{join .RiskReasons}}</span>{{end}}</td>
       <td>{{.Hits}}</td><td>{{.Bad4xx}}</td><td>{{.Paths}}</td>
       <td class="mono">{{.UserAgent}}</td>
       <td class="mono">{{.SamplePath}}</td>
       <td class="mono">{{.LastTime}}</td>
-      <td><form class="inline" method="post" action="/action/ban" onsubmit="return confirm('确认用防火墙封禁 {{.ClientIP}} ？')"><input type="hidden" name="ip" value="{{.ClientIP}}"><button class="act danger" type="submit">封禁IP</button></form></td>
+      <td>{{if .ClientIP}}<form class="inline" method="post" action="/action/ban" onsubmit="return confirm('确认用防火墙封禁 {{.ClientIP}} ？')"><input type="hidden" name="ip" value="{{.ClientIP}}"><button class="act danger" type="submit">封禁IP</button></form>{{end}}</td>
     </tr>{{end}}
     </tbody></table>
     {{if not .Res.WebLogs}}<div class="empty">当前结果未返回可疑 Web 访问；请核查 Web 访问日志的读取状态。</div>{{end}}
