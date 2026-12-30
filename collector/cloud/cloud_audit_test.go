@@ -40,6 +40,26 @@ func TestCloudAuditBulkObjectReads(t *testing.T) {
 	}
 }
 
+func TestCloudAuditBulkObjectReadsSeparateAccounts(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			var records strings.Builder
+			for i := range 100 {
+				account := "111111111111"
+				if split && i%2 == 0 {
+					account = "222222222222"
+				}
+				fmt.Fprintf(&records, `{"eventName":"GetObject","eventTime":"2026-01-01T00:00:00Z","eventSource":"s3.amazonaws.com","sourceIPAddress":"8.8.8.8","userIdentity":{"accountId":%q,"userName":"reader"},"requestParameters":{"bucketName":"example","key":"sample-%d"}}`+"\n", account, i)
+			}
+			log := putCloudAuditTestFile(t, t.TempDir(), "reads.jsonl", records.String())
+			got := CollectAudit(log, 0)
+			if split && len(got) != 0 || !split && (len(got) != 1 || got[0].Category != shared.CloudBulkReadCategory) {
+				t.Fatalf("unexpected account grouping: %+v", got)
+			}
+		})
+	}
+}
+
 func putCloudAuditTestFile(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)

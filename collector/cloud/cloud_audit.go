@@ -148,8 +148,8 @@ type cloudAuditResult struct {
 }
 
 type cloudObjectReadKey struct {
-	provider, principal, ip, bucket string
-	window                          int64
+	provider, account, principal, ip, bucket string
+	window                                   int64
 }
 
 type cloudObjectReads struct {
@@ -164,6 +164,14 @@ func (r *cloudAuditResult) countObjectRead(record cloudAuditObject, provider str
 	bucket, name := params.text("bucketName", "bucket"), params.text("key", "objectName", "objectKey")
 	ip := record.text("sourceIPAddress", "sourceIp", "clientIp", "remoteIp")
 	principal := record.principal()
+	identity := record.object("userIdentity", "user", "identity")
+	account := identity.text("accountId")
+	if account == "" && provider == "AWS CloudTrail" {
+		arn := strings.SplitN(identity.text("arn"), ":", 6)
+		if len(arn) == 6 && arn[0] == "arn" {
+			account = arn[4]
+		}
+	}
 	if bucket == "" || name == "" || len(bucket) > 256 || len(name) > 2048 ||
 		principal == "-" || !shared.IsPublicIP(ip) {
 		return
@@ -171,7 +179,7 @@ func (r *cloudAuditResult) countObjectRead(record cloudAuditObject, provider str
 	if r.objectReads == nil {
 		r.objectReads = make(map[cloudObjectReadKey]*cloudObjectReads)
 	}
-	key := cloudObjectReadKey{provider, principal, ip, bucket, at.Unix() / 300}
+	key := cloudObjectReadKey{provider, account, principal, ip, bucket, at.Unix() / 300}
 	group := r.objectReads[key]
 	if group == nil {
 		group = &cloudObjectReads{names: make(map[string]struct{})}
