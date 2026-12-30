@@ -591,3 +591,32 @@ func TestCorrelateCase_MixedTimezoneHostOrder(t *testing.T) {
 		t.Errorf("last event = %s (%s), want lin-utc (2026-12-30 10:05:00)", last.Hostname, last.Time)
 	}
 }
+
+func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testing.T) {
+	pkgHash := strings.Repeat("b", 64)
+	dropHash := strings.Repeat("c", 64)
+	makeHost := func(name string) LoadedScan {
+		return LoadedScan{
+			SourceFile: name + ".json",
+			Result: model.ScanResult{
+				Host:     model.HostInfo{Hostname: name, OS: "linux"},
+				ScanTime: "2026-12-30 10:00:00",
+				FileTimeline: []model.FileTimelineItem{
+					{Path: "/etc/pam.d/chsh", SHA256: pkgHash, Timestomp: true, RiskLevel: model.RiskMedium},
+					{Path: "/tmp/implant.sh", SHA256: dropHash, Timestomp: false, RiskLevel: model.RiskMedium},
+				},
+				Summary: model.Summary{MediumCount: 2},
+			},
+		}
+	}
+	res := CorrelateCase([]LoadedScan{makeHost("h1"), makeHost("h2")}, nil, CaseOptions{Window: 24 * time.Hour})
+	var hashes []string
+	for _, ind := range res.SharedIndicators {
+		if ind.Kind == model.IndicatorFileHash {
+			hashes = append(hashes, ind.Value)
+		}
+	}
+	if len(hashes) != 1 || hashes[0] != dropHash {
+		t.Fatalf("shared file_hash = %v, want only dropped payload hash %s", hashes, dropHash)
+	}
+}

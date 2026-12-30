@@ -1044,6 +1044,25 @@ func riskRank(l model.RiskLevel) int {
 	}
 }
 
+// isCorrelatableFileHash 判断 FileTimeline 条目的 SHA256 是否适合作为跨主机共享恶意哈希指标。
+// 同镜像/同发行版主机的包管理解包或 /etc/skel 复制会产生大量完全相同的系统配置哈希（仅因 ctime>mtime 标为 medium），
+// 仅保留高危文件，或非系统包目录且非纯时间戳倒挂的可疑落地文件（如 /tmp/implant.sh）。
+func isCorrelatableFileHash(f model.FileTimelineItem) bool {
+	if f.RiskLevel == model.RiskHigh {
+		return true
+	}
+	if f.RiskLevel != model.RiskMedium || f.Timestomp {
+		return false
+	}
+	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(f.Path), `\`, `/`))
+	for _, prefix := range []string{"/etc/", "/usr/", "/lib/", "/lib64/", "/var/lib/", "/boot/", "c:/windows/"} {
+		if strings.HasPrefix(p, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
 func isAcceptedServerConn(src *hostContext, c model.Connection) bool {
 	_, remoteIsLat := lateralPortTech(c.RemotePort)
 	_, localIsLat := lateralPortTech(c.LocalPort)
@@ -1536,7 +1555,7 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			}
 		}
 		for _, f := range c.res.FileTimeline {
-			if !isCaseRisk(f.RiskLevel) {
+			if !isCorrelatableFileHash(f) {
 				continue
 			}
 			h := strings.ToLower(strings.TrimSpace(f.SHA256))
@@ -1544,6 +1563,9 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 				unix, tstr := f.ModUnix, f.ModTime
 				if f.Timestomp && f.TrustUnix > 0 {
 					unix, tstr = f.TrustUnix, f.TrustTime
+				}
+				if unix > 0 {
+					tstr = time.Unix(unix, 0).UTC().Format("2006-01-02 15:04:05")
 				}
 				add(model.IndicatorFileHash, "跨主机相同恶意哈希", h, c, f.RiskLevel, unix, tstr,
 					model.DimFileTimeline, fmt.Sprintf("落地文件 %s", f.Path))
