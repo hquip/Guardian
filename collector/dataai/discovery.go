@@ -180,13 +180,26 @@ func (c *check) discoverProcesses(all []service) {
 }
 
 func (c *check) processConfig(id int, s *service, args []string, env map[string]string, source string, cwd func() (string, error)) {
-	resolve := func(path string) string {
-		if path == "" || filepath.IsAbs(path) {
-			return path
+	workDir := func() string {
+		if cwd == nil {
+			return ""
 		}
 		dir, err := cwd()
 		if err != nil {
 			c.fileError(source+" 工作目录", err)
+			return ""
+		}
+		if !localPath(dir) {
+			return ""
+		}
+		return dir
+	}
+	resolve := func(path string) string {
+		if path == "" || filepath.IsAbs(path) {
+			return path
+		}
+		dir := workDir()
+		if dir == "" {
 			return ""
 		}
 		return filepath.Join(dir, path)
@@ -309,8 +322,10 @@ func (c *check) processConfig(id int, s *service, args []string, env map[string]
 		}
 		s.configs = append(s.configs, joinPatterns([]string{env["JUPYTER_CONFIG_DIR"], filepath.Join(env["HOME"], ".jupyter")}, "jupyter*_config.py", "jupyter*_config.json")...)
 		s.extras = append(s.extras, joinPatterns([]string{env["JUPYTER_RUNTIME_DIR"], filepath.Join(env["HOME"], ".local", "share", "jupyter", "runtime")}, "nbserver-*.json", "jpserver-*.json")...)
-		s.extras = append(s.extras, joinPatterns(append(kv("--notebook-dir"), kv("--ServerApp.root_dir")...), "*.ipynb")...)
-		c.jupyterSettings(source, jupyterArgs(args))
+		cfg := jupyterArgs(args)
+		s.extras = append(s.extras, joinPatterns([]string{workDir()}, "*.ipynb")...)
+		s.extras = append(s.extras, jupyterNotebookPatterns(cfg, resolve)...)
+		c.jupyterSettings(source, cfg)
 	case ollamaID:
 		s.logs = append(s.logs, joinPatterns([]string{env["HOME"]}, ".ollama/logs/server.log")...)
 		if c.ollamaSettings(source, env) {

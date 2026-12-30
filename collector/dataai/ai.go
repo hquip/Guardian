@@ -19,6 +19,7 @@ var jupyterSignals = []signal{
 var jupyterAuth = regexp.MustCompile(`(?i)invalid (?:token|credentials)|\b(?:401|403)\s+POST\s+/[^\s]*login\b`)
 
 func jupyter(c *check, s service) {
+	extras := s.extras
 	c.configs(s, func(path string, b []byte) {
 		cfg := make(map[string]string)
 		switch filepath.Ext(path) {
@@ -44,8 +45,14 @@ func jupyter(c *check, s service) {
 			}
 		}
 		c.jupyterSettings(path, cfg)
+		extras = append(extras, jupyterNotebookPatterns(cfg, func(root string) string {
+			if filepath.IsAbs(root) {
+				return root
+			}
+			return filepath.Join(filepath.Dir(path), root)
+		})...)
 	})
-	for _, path := range c.paths(s.extras) {
+	for _, path := range c.paths(extras) {
 		switch filepath.Ext(path) {
 		case ".ipynb":
 			c.notebook(path)
@@ -54,6 +61,16 @@ func jupyter(c *check, s service) {
 		}
 	}
 	c.logs(s.logs, jupyterSignals, jupyterAuth)
+}
+
+func jupyterNotebookPatterns(cfg map[string]string, resolve func(string) string) []string {
+	var roots []string
+	for _, key := range []string{"root_dir", "notebook_dir"} {
+		if root := cfg[key]; root != "" {
+			roots = append(roots, resolve(root))
+		}
+	}
+	return joinPatterns(roots, "*.ipynb")
 }
 
 func jupyterArgs(args []string) map[string]string {
@@ -77,6 +94,9 @@ func jupyterArgs(args []string) map[string]string {
 		}
 		if key == "allow-root" {
 			key = "allow_root"
+		}
+		if key == "notebook-dir" {
+			key = "notebook_dir"
 		}
 		cfg[key] = setting(value)
 	}
