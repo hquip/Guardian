@@ -116,6 +116,22 @@ CREATE ROLE fixture SUPERUSER;
 	dbAssertState(t, states, library, model.SourceRead)
 }
 
+func TestKingbaseAutoConfigInSeparateDataDirectory(t *testing.T) {
+	root := t.TempDir()
+	dbFixture(t, filepath.Join(root, "kingbase.conf"), "data_directory='data'\n")
+	dbFixture(t, filepath.Join(root, "kingbase.auto.conf"), "archive_command='cp %p /backup/%f'\n")
+	data := filepath.Join(root, "data")
+	if err := os.Mkdir(data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	auto := dbFixture(t, filepath.Join(data, "kingbase.auto.conf"), "archive_command='/bin/bash fixture'\n")
+	items, states := dbCheckFixture(t, "KingbaseES", func(d *dbCheck) {
+		d.kingbaseFiles([]string{root}, nil)
+	})
+	dbAssertHigh(t, items, auto, "异常 archive_command")
+	dbAssertState(t, states, auto, model.SourceRead)
+}
+
 func TestDomesticDBUnreadSources(t *testing.T) {
 	for _, engine := range []string{"Dameng", "KingbaseES"} {
 		t.Run(engine, func(t *testing.T) {

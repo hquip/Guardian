@@ -220,17 +220,21 @@ func (d *dbCheck) kingbaseFiles(data, servers []string) {
 	for _, root := range d.paths(data) {
 		pkglibdir := domesticDBLibDir(append([]string{filepath.Join(filepath.Dir(root), "Server")}, servers...))
 		cfg, sources := make(map[string]string), make(map[string]string)
-		for _, filename := range []string{"kingbase.conf", "kingbase.auto.conf"} {
-			path := filepath.Join(root, filename)
+		load := func(path string) {
 			if text, ok := d.read(path, dbConfigLimit, false); ok {
 				for key, val := range dbKeyValues(text, false) {
 					cfg[key], sources[key] = val, path
 				}
 			}
 		}
+		load(filepath.Join(root, "kingbase.conf"))
+		load(filepath.Join(root, "kingbase.auto.conf"))
 		dataDir := root
 		if value := cfg["data_directory"]; value != "" {
 			dataDir = dbLogPath(root, value)
+			if shared.PathKey(dataDir) != shared.PathKey(root) {
+				load(filepath.Join(dataDir, "kingbase.auto.conf"))
+			}
 		}
 		hba := dbLogPath(root, cfg["hba_file"])
 		if hba == "" {
