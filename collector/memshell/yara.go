@@ -259,6 +259,31 @@ func matchDiskRule(content []byte, low, ext string, r ScanRule) (int, []string) 
 	return matchRule(content, low, r)
 }
 
+// MatchCollectedText evaluates rules on archived scripts, history, and logs.
+// Generic text signatures need corroboration before they can be rated high.
+func MatchCollectedText(path string, content []byte, rules []ScanRule) []model.RuleHit {
+	low := strings.ToLower(string(content))
+	var out []model.RuleHit
+	for _, r := range rules {
+		n, patterns := matchRule(content, low, r)
+		if r.Threshold <= 0 || n < r.Threshold {
+			continue
+		}
+		score := 70
+		switch strings.ToLower(r.Family) {
+		case "webshell", "obfuscation", "download-exec", "reverseshell":
+			score = 35
+		}
+		matched := strings.Join(patterns, ", ")
+		out = append(out, model.RuleHit{
+			Rule: r.Name, Family: r.Family, Path: path, Matched: matched,
+			RiskLevel: shared.LevelFromScore(score), RiskScore: score,
+			RiskReasons: []string{"规则命中 [" + r.Name + "]：" + matched},
+		})
+	}
+	return out
+}
+
 // CollectRuleHits 用规则集扫描落地目录中的脚本 / 可执行文件，命中阈值即上报。
 func CollectRuleHits(rules []ScanRule) []model.RuleHitItem {
 	return collectRuleHits(rules, forensics.TimelineDirs(), ruleScanMaxFiles, shared.SourceFor("规则引擎", "文件规则扫描"))

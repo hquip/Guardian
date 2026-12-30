@@ -76,3 +76,27 @@ func TestHTMLRendersMissingRuntimeEnv(t *testing.T) {
 		t.Error("缺少 Runtime 字段时报告里一个字都没提")
 	}
 }
+
+func TestHTMLRendersOfflineFindings(t *testing.T) {
+	res := model.ScanResult{Runtime: model.RuntimeEnv{Kind: model.EnvOffline}}
+	empty, err := HTML(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unwanted := range []string{"离线内存异常", "离线发现", "关键系统命令完整性正常"} {
+		if strings.Contains(string(empty), unwanted) {
+			t.Errorf("empty offline report contains %q", unwanted)
+		}
+	}
+	res.MemoryAnomalies = []model.MemoryAnomaly{{Kind: "unbacked-mapping", Address: 16, RiskLevel: model.RiskMedium}}
+	res.Findings = []model.Finding{{Category: model.DimIntegrity, Title: "<mismatched entry>", RiskLevel: model.RiskHigh}}
+	filled, err := HTML(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"离线内存异常（1）", "unbacked-mapping", "0x10", "离线发现（1）", "&lt;mismatched entry&gt;"} {
+		if !strings.Contains(string(filled), want) {
+			t.Errorf("offline report does not contain %q", want)
+		}
+	}
+}

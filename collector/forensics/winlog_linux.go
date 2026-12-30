@@ -4,7 +4,6 @@ package forensics
 
 import (
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -41,20 +40,6 @@ func CollectEventLogs(days int) []model.EventLogItem {
 		return []model.EventLogItem{}
 	}
 	return out
-}
-
-func SortLinuxEventLogs(events []model.EventLogItem) {
-	sort.SliceStable(events, func(i, j int) bool {
-		a, b := events[i], events[j]
-		if a.RiskScore != b.RiskScore {
-			return a.RiskScore > b.RiskScore
-		}
-		at, bt := shared.CorrelationTime(model.EventLogItem{Time: a.Time}), shared.CorrelationTime(model.EventLogItem{Time: b.Time})
-		if at.IsZero() && bt.IsZero() {
-			return a.Time > b.Time
-		}
-		return at.After(bt)
-	})
 }
 
 // collectAuthLog 解析 SSH/sudo 认证日志：登录成功、登录失败（聚合判爆破）、sudo 提权、新建用户。

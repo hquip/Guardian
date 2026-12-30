@@ -106,7 +106,7 @@ var psScriptSigs = []psSuspectSig{
 	{regexp.MustCompile(`(?i)Get-Net(User|Group|Computer|Domain|Session|Share)|Invoke-ShareFinder|Find-DomainShare|Get-ADUser\s+-Filter\s+\*`),
 		55, "域内侦察(PowerView 类)", "T1087.002"},
 	// 持久化：计划任务 / WMI 订阅 / 注册表自启。
-	{regexp.MustCompile(`(?i)Register-(Scheduled|WmiEvent)|New-ScheduledTask|__EventFilter|CommandLineEventConsumer`),
+	{psPersistenceSig,
 		60, "脚本内建立持久化(计划任务/WMI 订阅)", "T1053.005/T1546.003"},
 	// 反射式 DLL 注入与常见攻击框架函数名。
 	{regexp.MustCompile(`(?i)Invoke-(ReflectivePEInjection|Shellcode|DllInjection|Mimikatz|PSInject|TokenManipulation)`),
@@ -248,6 +248,12 @@ var (
 	psReverseRe = regexp.MustCompile(`(?i)(\[array\]::reverse|ToCharArray\(\)[\s\S]{0,40}Reverse)`)
 )
 
+var (
+	psPersistenceSig    = regexp.MustCompile(`(?i)Register-(Scheduled|WmiEvent)|New-ScheduledTask|__EventFilter|CommandLineEventConsumer`)
+	psWMIPersistenceSig = regexp.MustCompile(`(?i)Register-WmiEvent|__EventFilter|CommandLineEventConsumer`)
+	psTaskInvocation    = regexp.MustCompile(`(?im)(?:^|[;|={}])[ \t]*(?:&[ \t]+)?(?:ScheduledTasks\\)?(?:Register|New)-ScheduledTask[\w-]*[ \t]+[-$@]`)
+)
+
 // psScriptBlockVerdict 综合判定一个脚本块。
 //
 // 判定分两层，这个结构本身就是结论：
@@ -270,10 +276,17 @@ var (
 // 「Windows 认为这是恶意的」：该通道未开启 ScriptBlockLogging 时的默认留痕级别就是
 // Warning，而系统内置的可疑判定宽泛到会把整批自动生成的模块代码算进去。同样只配加权。
 func psScriptBlockVerdict(script string, fromFile, warningLevel bool) (int, []string) {
+	low := strings.ToLower(script)
+	taskWrapper := strings.Contains(strings.ReplaceAll(low, "\\", "/"), "root/microsoft/windows/taskscheduler") &&
+		strings.Contains(low, "__cmdletization_")
 	var sigScore int
 	var reasons []string
 	for _, s := range psScriptSigs {
-		if s.re.MatchString(script) {
+		match := s.re.MatchString(script)
+		if match && taskWrapper && s.re == psPersistenceSig {
+			match = psWMIPersistenceSig.MatchString(script) || psTaskInvocation.MatchString(script)
+		}
+		if match {
 			sigScore += s.score
 			reasons = append(reasons, s.label+"（"+s.mitre+"）")
 		}

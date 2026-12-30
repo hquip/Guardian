@@ -127,12 +127,21 @@ func (d coverageDim) supportedOn(goos string) bool {
 
 // BuildCoverage 汇总指定平台、跳过设置和持久化检查说明对应的覆盖情况。
 func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persistenceNotes []string) []CoverageItem {
+	return buildCoverage(goos, r, skipped, persistenceNotes, false)
+}
+
+// BuildOfflineCoverage reports evidence analysis without making live-platform claims.
+func BuildOfflineCoverage(r *ScanResult, analyzed map[string]bool) []CoverageItem {
+	return buildCoverage("", r, analyzed, nil, true)
+}
+
+func buildCoverage(goos string, r *ScanResult, dimensions map[string]bool, persistenceNotes []string, offline bool) []CoverageItem {
 	if r == nil {
 		return nil
 	}
 	count := map[string]int{
 		"进程":       len(r.Processes),
-		"中间件内存马":   len(r.MemShell),
+		"中间件内存马":   len(r.MemShell) + len(r.MemoryAnomalies),
 		"网络连接":     len(r.Connections),
 		"自启/持久化":   len(r.Persistence),
 		"账号安全":     len(r.Accounts),
@@ -145,6 +154,13 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 		"程序执行痕迹":   len(r.ExecArtifacts),
 		"网络现场快照":   len(r.NetRecon),
 		"攻击时间线":    len(r.Timeline),
+	}
+	if offline {
+		for _, f := range r.Findings {
+			if f.Standalone && f.Category == DimIntegrity {
+				count[DimIntegrity]++
+			}
+		}
 	}
 
 	timedOut := timedOutDims(r.Timeouts)
@@ -160,13 +176,22 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 		// 整个维度都不支持时不再合并：那时说某个片段没有是废话。
 		note := d.note
 		srcIssues := 0
-		if d.supportedOn(goos) {
+		supported := offline || d.supportedOn(goos)
+		skipped := dimensions[d.name]
+		if offline {
+			skipped = !dimensions[d.name]
+			note = "仅分析提供的离线证据；未采集现场主机"
+			if skipped {
+				note = "提供的离线证据未覆盖该维度"
+			}
+		}
+		if supported {
 			note = MergeGapNote(note, gaps[d.name])
-			if !skipped[d.name] {
+			if !skipped {
 				note, srcIssues = MergeSourceGapNote(note, srcs[d.name])
 			}
 		}
-		if d.name == DimPersistence && !skipped[d.name] {
+		if d.name == DimPersistence && !skipped {
 			for _, n := range persistenceNotes {
 				if note != "" {
 					note += "；"
@@ -176,12 +201,12 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 		}
 		it := CoverageItem{Dimension: d.name, Count: count[d.name], SourceIssues: srcIssues, Note: note}
 		switch {
-		case !d.supportedOn(goos):
+		case !supported:
 			// 平台不支持优先于「已跳过」：即便用户加了 -skip，事实仍是这个平台没有这项能力，
 			// 报成「已跳过」会让人以为去掉参数就能查到。
 			it.Status = CoverageUnsupported
 			it.Count = 0
-		case skipped[d.name]:
+		case skipped:
 			it.Status = CoverageSkipped
 			it.Count = 0
 			if it.Note == "" {

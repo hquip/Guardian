@@ -16,6 +16,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -122,11 +123,24 @@ func main() {
 	correlateCSV := flag.String("correlate-csv", "", "与 -correlate 同用：将案件级统一时间线导出为 CSV（可导入 Timesketch/Excel）")
 	correlateWindow := flag.Int("correlate-window", 24, "与 -correlate 同用：跨主机关联时间窗（小时，默认 24；0 表示不限时）")
 	showVersion := flag.Bool("version", false, "打印版本号、构建信息与运行平台后退出")
+	offline := registerOfflineFlags(flag.CommandLine)
 	flag.Parse()
 
 	// -version 先于一切副作用返回：查版本不该顺带改全局状态或碰文件系统。
 	if *showVersion {
 		fmt.Println(buildinfo.Full())
+		return
+	}
+	if selected, err := offlineFlagsSelected(flag.CommandLine); selected {
+		offline.TimelineDays = *days
+		if err == nil {
+			err = runOfflineCLI(os.Stdout, *offline, *iocFile, *allowFile, *rulesFile,
+				offlineOutput{json: *asJSON, out: *out, csv: *tlCSV, cli: *cli})
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "离线分析失败:", safeField(err.Error()))
+			os.Exit(1)
+		}
 		return
 	}
 	if *mftExport != "" || *mftCSV != "" {
@@ -781,21 +795,25 @@ func exportTimelineCSV(r model.ScanResult, path string) {
 		fmt.Fprintln(os.Stderr, "创建 CSV 失败:", err)
 		os.Exit(1)
 	}
-	defer f.Close()
-	w := csv.NewWriter(f)
-	defer w.Flush()
-	_ = w.Write([]string{"time", "unix", "kind", "risk", "summary", "detail"})
-	for _, e := range r.Timeline {
-		_ = w.Write([]string{
-			report.SanitizeCSVCell(e.Time),
-			strconv.FormatInt(e.Unix, 10),
-			report.SanitizeCSVCell(e.Kind),
-			report.SanitizeCSVCell(string(e.RiskLevel)),
-			report.SanitizeCSVCell(e.Summary),
-			report.SanitizeCSVCell(e.Detail),
-		})
+	if err := errors.Join(writeTimelineCSV(f, r), f.Close()); err != nil {
+		fmt.Fprintln(os.Stderr, "写入 CSV 失败:", err)
+		os.Exit(1)
 	}
 	fmt.Printf("已导出攻击时间线 CSV: %s（%d 条）\n", path, len(r.Timeline))
+}
+
+func writeTimelineCSV(out io.Writer, r model.ScanResult) error {
+	w := csv.NewWriter(out)
+	if err := w.Write([]string{"time", "unix", "kind", "risk", "summary", "detail"}); err != nil {
+		return err
+	}
+	for _, e := range r.Timeline {
+		if err := w.Write([]string{report.SanitizeCSVCell(e.Time), strconv.FormatInt(e.Unix, 10), report.SanitizeCSVCell(e.Kind), report.SanitizeCSVCell(string(e.RiskLevel)), report.SanitizeCSVCell(e.Summary), report.SanitizeCSVCell(e.Detail)}); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
 }
 
 // writeRecoveryReport 生成 AI 快速恢复与溯源报告：输出恢复优先级、根因候选、证据和验证清单。

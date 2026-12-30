@@ -231,6 +231,19 @@ type RuleHitItem struct {
 	RiskReasons []string  `json:"riskReasons"`
 }
 
+// RuleHit is a rule match in file or memory evidence.
+type RuleHit = RuleHitItem
+
+// MemoryAnomaly identifies a suspicious mapping or pattern in a dump.
+type MemoryAnomaly struct {
+	Kind        string    `json:"kind"`
+	Path        string    `json:"path,omitempty"`
+	Address     uint64    `json:"address"`
+	RiskLevel   RiskLevel `json:"riskLevel"`
+	RiskScore   int       `json:"riskScore"`
+	RiskReasons []string  `json:"riskReasons"`
+}
+
 // Summary 一次扫描的统计概览。
 type Summary struct {
 	ProcessCount       int `json:"processCount"`
@@ -246,6 +259,8 @@ type Summary struct {
 	CmdHistoryCount    int `json:"cmdHistoryCount"`
 	IntegrityCount     int `json:"integrityCount"`
 	RuleHitCount       int `json:"ruleHitCount"`
+	MemoryAnomalyCount int `json:"memoryAnomalyCount,omitempty"`
+	FindingCount       int `json:"findingCount,omitempty"`
 	MemShellScanned    int `json:"memShellScanned"`
 	MemShellCount      int `json:"memShellCount"`
 	ExecArtifactCount  int `json:"execArtifactCount"`
@@ -304,27 +319,29 @@ type ScanResult struct {
 	ScanTime string   `json:"scanTime"`
 	// ToolVersion 采集用的工具版本。取证产出必须能自证来源：同一台主机两次扫描结论不同时，
 	// 没有版本号就分不清是主机变了还是工具的判据变了；对外交付的报告也需要这一项才站得住。
-	ToolVersion   string              `json:"toolVersion"`
-	DurationMs    int64               `json:"durationMs"`
-	Processes     []ProcessInfo       `json:"processes"`
-	Connections   []Connection        `json:"connections"`
-	Persistence   []PersistenceItem   `json:"persistence"`
-	EnabledProbes []string            `json:"enabledProbes,omitempty"`
-	KernelModules []string            `json:"kernelModules,omitempty"`
-	EbpfInventory []string            `json:"ebpfInventory,omitempty"`
-	Accounts      []AccountItem       `json:"accounts"`
-	EventLogs     []EventLogItem      `json:"eventLogs"`
-	FileTimeline  []FileTimelineItem  `json:"fileTimeline"`
-	WebLogs       []WebLogItem        `json:"webLogs"`
-	Timeline      []TimelineEvent     `json:"timeline"`
-	IntrusionPath *IntrusionPathGraph `json:"intrusionPath,omitempty"`
-	CmdHistory    []CmdHistoryItem    `json:"cmdHistory"`
-	Integrity     []IntegrityItem     `json:"integrity"`
-	RuleHits      []RuleHitItem       `json:"ruleHits"`
-	MemShell      []MemShellItem      `json:"memShell"`
-	ExecArtifacts []ExecArtifactItem  `json:"execArtifacts"`
-	NetRecon      []NetReconItem      `json:"netRecon"`
-	Summary       Summary             `json:"summary"`
+	ToolVersion     string              `json:"toolVersion"`
+	DurationMs      int64               `json:"durationMs"`
+	Processes       []ProcessInfo       `json:"processes"`
+	Connections     []Connection        `json:"connections"`
+	Persistence     []PersistenceItem   `json:"persistence"`
+	EnabledProbes   []string            `json:"enabledProbes,omitempty"`
+	KernelModules   []string            `json:"kernelModules,omitempty"`
+	EbpfInventory   []string            `json:"ebpfInventory,omitempty"`
+	Accounts        []AccountItem       `json:"accounts"`
+	EventLogs       []EventLogItem      `json:"eventLogs"`
+	FileTimeline    []FileTimelineItem  `json:"fileTimeline"`
+	WebLogs         []WebLogItem        `json:"webLogs"`
+	Timeline        []TimelineEvent     `json:"timeline"`
+	IntrusionPath   *IntrusionPathGraph `json:"intrusionPath,omitempty"`
+	CmdHistory      []CmdHistoryItem    `json:"cmdHistory"`
+	Integrity       []IntegrityItem     `json:"integrity"`
+	RuleHits        []RuleHitItem       `json:"ruleHits"`
+	MemShell        []MemShellItem      `json:"memShell"`
+	MemoryAnomalies []MemoryAnomaly     `json:"memoryAnomalies,omitempty"`
+	Findings        []Finding           `json:"findings,omitempty"`
+	ExecArtifacts   []ExecArtifactItem  `json:"execArtifacts"`
+	NetRecon        []NetReconItem      `json:"netRecon"`
+	Summary         Summary             `json:"summary"`
 	// Coverage 本次扫描各维度的执行情况。空维度既可能是「干净」也可能是「没查」，
 	// 两者在报告里长得一样而结论相反，所以每份结果都要自带这份清单。
 	Coverage []CoverageItem `json:"coverage"`

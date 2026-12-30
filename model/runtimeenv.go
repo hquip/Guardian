@@ -7,6 +7,7 @@ const (
 	EnvContainer = "容器内"
 	EnvWSL       = "WSL 内"
 	EnvUnknown   = "未能判定"
+	EnvOffline   = "离线证据"
 )
 
 // RuntimeEnv 本次扫描所处的运行环境，以及由此决定的结果适用范围。
