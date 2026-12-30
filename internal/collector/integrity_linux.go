@@ -25,13 +25,7 @@ var integrityTargets = []string{
 func CollectIntegrity() []IntegrityItem {
 	src := SourceFor(DimIntegrity, "包管理器校验")
 	if _, err := exec.LookPath("rpm"); err == nil {
-		items, timedOut := integrityRPM()
-		if timedOut > 0 {
-			src.HitLimit("rpm -V", len(items), "有 "+itoa(timedOut)+" 个关键命令校验超时，校验结果不完整")
-		} else {
-			src.Read("rpm -V", len(items), "")
-		}
-		return items
+		return integrityRPM(integrityTargets, src, runPackageCommand)
 	}
 	if _, err := exec.LookPath("dpkg"); err == nil {
 		items, timedOut := integrityDpkg()
@@ -74,37 +68,74 @@ func newIntegrityItem(path, tool, flags string) IntegrityItem {
 	return item
 }
 
-func integrityRPM() ([]IntegrityItem, int) {
+func integrityRPM(targets []string, src SourceScope, run pkgRun) []IntegrityItem {
 	var out []IntegrityItem
 	seen := map[string]bool{}
-	timedOut := 0
-	for _, path := range integrityTargets {
-		if _, err := os.Stat(path); err != nil || seen[path] {
+	summary, detail := SourceRead, ""
+	for _, path := range targets {
+		path = rpmParentCanonicalPath(path)
+		if seen[path] {
 			continue
 		}
-		res, ok := runVerifyCmd(15*time.Second, "rpm", "-Vf", path)
-		if !ok {
-			timedOut++
+		seen[path] = true
+		res, state, note := run("rpm", "-Vf", "--noscripts", "--nodeps", "--", path)
+		trimmed := strings.TrimSpace(res)
+		if state == SourceNoPermission && (rpmUnowned(path, res) ||
+			(trimmed == "error: file "+path+": No such file or directory" && rpmTargetAbsent(path))) {
+			src.NotFound("rpm -V: "+path, "没有已安装的 RPM 软件包提供该目标")
 			continue
 		}
-		for _, line := range strings.Split(res, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || !strings.Contains(line, path) {
+		if state == SourceRead || state == SourceNoPermission && trimmed != "" {
+			valid, unreadable := true, false
+			for _, line := range strings.Split(trimmed, "\n") {
+				if line == "" {
+					continue
+				}
+				flags, recorded, ok := rpmVerificationLine(line)
+				if !ok {
+					valid = false
+					continue
+				}
+				if !rpmPathMatches(path, recorded) {
+					continue
+				}
+				unreadable = unreadable || strings.Contains(flags, "?")
+				if item := newIntegrityItem(path, "rpm -V", flags); item.RiskScore > 0 {
+					out = append(out, item)
+				}
+			}
+			if valid && !unreadable {
 				continue
 			}
-			fields := strings.Fields(line)
-			if len(fields) == 0 {
-				continue
+			state, note = SourceNoPermission, "RPM 未能完整校验目标"
+			if !valid && trimmed != "" {
+				note += "：" + strings.SplitN(trimmed, "\n", 2)[0]
 			}
-			item := newIntegrityItem(path, "rpm -V", fields[0])
-			if item.RiskScore > 0 {
-				seen[path] = true
-				out = append(out, item)
-			}
-			break
+		}
+		src.Record("rpm -V: "+path, state, 0, note)
+		if summary == SourceRead || summary == SourceHitLimit {
+			summary, detail = state, note
 		}
 	}
-	return out, timedOut
+	src.Record("rpm -V", summary, len(out), detail)
+	return out
+}
+
+func rpmTargetAbsent(path string) bool {
+	_, err := os.Lstat(path)
+	return os.IsNotExist(err)
+}
+
+func rpmVerificationLine(line string) (flags, path string, ok bool) {
+	flags, rest, ok := strings.Cut(strings.TrimSpace(line), " ")
+	if !ok || (flags != "missing" && (len(flags) != 9 || strings.Trim(flags, ".SM5DLUGTP?") != "")) {
+		return "", "", false
+	}
+	i := strings.Index(" "+rest, " /")
+	if i < 0 {
+		return "", "", false
+	}
+	return flags, rest[i:], true
 }
 
 func integrityDpkg() ([]IntegrityItem, bool) {

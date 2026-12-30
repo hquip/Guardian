@@ -59,7 +59,8 @@ func CollectDefenseEvasion() []PersistenceItem {
 			"已安装 auditd 但进程不在运行，审计链路中断（攻击者停用审计以掩盖 execve 痕迹 T1562.002）")
 	}
 	// 审计规则被清空：auditd 在跑但没有任何规则，等于开着录像机没装带子。
-	if auditInstalled && auditRulesEmpty() {
+	if auditInstalled && auditRulesEmpty("/etc/audit/audit.rules", "/etc/audit/rules.d",
+		SourceFor(DimPersistence, "防御绕过"), readLinuxSnapshot, os.ReadDir) {
 		add(45, "auditd 规则为空", "/etc/audit/rules.d",
 			"auditd 已安装但未配置任何审计规则，execve/关键文件改动不会被记录")
 	}
@@ -197,37 +198,49 @@ func procRunning(name string) bool {
 }
 
 // auditRulesEmpty 判断 auditd 是否没有任何有效审计规则。
-func auditRulesEmpty() bool {
+func auditRulesEmpty(main, dir string, src SourceScope, read func(string, int64) (string, SourceState, string),
+	readDir func(string) ([]os.DirEntry, error)) bool {
 	hasRule := func(content string) bool {
 		for _, l := range strings.Split(content, "\n") {
 			l = strings.TrimSpace(l)
 			if l == "" || strings.HasPrefix(l, "#") {
 				continue
 			}
-			// -D（清空规则）和 -b（缓冲区大小）是模板里的样板行，不算实际审计规则。
-			if strings.HasPrefix(l, "-D") || strings.HasPrefix(l, "-b") || strings.HasPrefix(l, "-f") {
+			// 清空、缓冲和失败模式属于审计子系统设置，不是匹配规则。
+			switch strings.Fields(l)[0] {
+			case "-D", "-b", "-f", "--backlog_wait_time":
 				continue
 			}
 			return true
 		}
 		return false
 	}
-	if hasRule(readFileLimit("/etc/audit/audit.rules", 512*1024)) {
+	readAny, incomplete := false, false
+	readRules := func(path string) bool {
+		body, state, detail := read(path, 512*1024)
+		src.Record(path, state, 0, detail)
+		readAny = readAny || state == SourceRead
+		incomplete = incomplete || state != SourceRead && state != SourceNotFound
+		return hasRule(body)
+	}
+	if readRules(main) {
 		return false
 	}
-	entries, err := os.ReadDir("/etc/audit/rules.d")
+	entries, err := readDir(dir)
 	if err != nil {
-		return true
+		collectionFileError(src, dir, err)
+		return readAny && !incomplete && os.IsNotExist(err)
 	}
+	src.Read(dir, len(entries), "目录条目")
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".rules") {
 			continue
 		}
-		if hasRule(readFileLimit(filepath.Join("/etc/audit/rules.d", e.Name()), 512*1024)) {
+		if readRules(filepath.Join(dir, e.Name())) {
 			return false
 		}
 	}
-	return true
+	return !incomplete
 }
 
 // rotatedRecently 判断日志文件是否刚被 logrotate 转过。

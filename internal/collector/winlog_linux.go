@@ -59,31 +59,33 @@ func sortLinuxEventLogs(events []EventLogItem) {
 // collectAuthLog 解析 SSH/sudo 认证日志：登录成功、登录失败（聚合判爆破）、sudo 提权、新建用户。
 // days 控制回溯时间窗：仅统计最近 days 天内的事件（兼容 ISO8601 与传统 syslog 时间戳）。
 func collectAuthLog(days int) []EventLogItem {
-	src := SourceFor(DimLogAudit, partSysLog)
 	files := []string{
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
 	}
-	cutoff := time.Now().AddDate(0, 0, -normDays(days))
+	return collectTextAuth(files, time.Now().AddDate(0, 0, -normDays(days)), SourceFor(DimLogAudit, partSysLog), scanTextLines)
+}
+
+func collectTextAuth(files []string, cutoff time.Time, src SourceScope, read func(string) ([]string, error)) []EventLogItem {
 	var out []EventLogItem
 	failCount := 0
 	failures := failureTimes{}
 	var lastFailTime, lastFailDetail string
 	var success, sudoN, userN int
-	readAny := false
+	readAny, unreadable := false, false
 
 	for _, f := range files {
-		fp, err := os.Open(f)
+		lines, err := read(f)
 		if err != nil {
-			if st, ok := ClassifyFileErr(err); ok && st == SourceNoPermission {
-				src.NoPermission(f, "无权限读取认证日志："+err.Error())
+			if os.IsNotExist(err) {
+				continue
 			}
-			continue
+			unreadable = true
+			src.Record(f, SourceNoPermission, len(lines), "无法完整读取认证日志："+err.Error())
+		} else {
+			readAny = true
+			src.Read(f, len(lines), "")
 		}
-		fp.Close()
-		readAny = true
-		lines := readLines(f)
-		src.Read(f, len(lines), "")
 		for _, line := range lines {
 			ts, evtTime := parseAuthTime(line)
 			if !evtTime.IsZero() && evtTime.Before(cutoff) {
@@ -91,6 +93,13 @@ func collectAuthLog(days int) []EventLogItem {
 			}
 			low := strings.ToLower(line)
 			switch {
+			case sudoAuthLogLine(line):
+				if sudoN < 40 {
+					var r riskAccumulator
+					r.add(10, "sudo 执行命令")
+					out = append(out, newAuthEvent(ts, "sudo 提权命令", line, r))
+				}
+				sudoN++
 			case strings.Contains(line, "Accepted "):
 				if success < 40 {
 					var r riskAccumulator
@@ -105,13 +114,6 @@ func collectAuthLog(days int) []EventLogItem {
 				failCount++
 				lastFailTime, lastFailDetail = ts, line
 				failures.add(eventLoginIdentity(line), evtTime)
-			case strings.Contains(line, "sudo:") && strings.Contains(line, "COMMAND="):
-				if sudoN < 40 {
-					var r riskAccumulator
-					r.add(10, "sudo 执行命令")
-					out = append(out, newAuthEvent(ts, "sudo 提权命令", line, r))
-				}
-				sudoN++
 			case strings.Contains(low, "new user:") && strings.Contains(low, "useradd"):
 				if userN < 20 {
 					var r riskAccumulator
@@ -124,7 +126,12 @@ func collectAuthLog(days int) []EventLogItem {
 	}
 
 	if !readAny {
-		src.NotFound("文本认证日志(/var/log/auth.log, /var/log/secure)", "本机未发现文本认证日志或均无权限读取")
+		const source = "文本认证日志(/var/log/auth.log, /var/log/secure)"
+		if unreadable {
+			src.NoPermission(source, "发现认证日志，但没有来源可完整读取")
+		} else {
+			src.NotFound(source, "本机未发现文本认证日志")
+		}
 	}
 	if failCount > 0 {
 		var r riskAccumulator
@@ -141,6 +148,37 @@ func collectAuthLog(days int) []EventLogItem {
 		out = append(out, event)
 	}
 	return out
+}
+
+func sudoAuthLogLine(line string) bool {
+	prefix, _, ok := strings.Cut(line, "COMMAND=")
+	if !ok {
+		return false
+	}
+	for token := range strings.FieldsSeq(prefix) {
+		isSudo := token == "sudo:"
+		if strings.HasPrefix(token, "sudo[") && strings.HasSuffix(token, "]:") {
+			pid := strings.TrimSuffix(strings.TrimPrefix(token, "sudo["), "]:")
+			isSudo = pid != "" && strings.Trim(pid, "0123456789") == ""
+		}
+		_, prefix, _ = strings.Cut(prefix, token)
+		if !isSudo {
+			continue
+		}
+		message, _, _ := strings.Cut(prefix, ";")
+		message = strings.ToLower(message)
+		for _, denial := range []string{
+			"not in sudoers", "command not allowed", "authentication failure",
+			"incorrect password attempt", "not allowed to execute", "not allowed to run sudo",
+			"not allowed to run on", "a password is required", "no password was provided",
+		} {
+			if strings.Contains(message, denial) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func newAuthEvent(ts, cat, detail string, r riskAccumulator) EventLogItem {

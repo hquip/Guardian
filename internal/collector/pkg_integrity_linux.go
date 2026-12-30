@@ -261,10 +261,25 @@ func rpmDigestEnabled(digest, flags string) bool {
 	return err == nil && f&1 != 0 && hexErr == nil && len(decoded) >= md5.Size
 }
 
+func rpmUnowned(path, output string) bool {
+	return strings.TrimSpace(output) == "file "+path+" is not owned by any package"
+}
+
+func rpmParentCanonicalPath(path string) string {
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		return filepath.Join(dir, filepath.Base(path))
+	}
+	return path
+}
+
+func rpmPathMatches(path, recorded string) bool {
+	return path == recorded || filepath.IsAbs(recorded) && rpmParentCanonicalPath(recorded) == path
+}
+
 func verifyRPM(path string, run pkgRun) pkgResult {
 	body, state, detail := run("rpm", "-qf", "--qf", "%{NAME}\\n", "--", path)
 	if state != SourceRead {
-		if state == SourceNoPermission && strings.TrimSpace(body) == "file "+path+" is not owned by any package" {
+		if state == SourceNoPermission && rpmUnowned(path, body) {
 			return pkgKnown(pkgUnowned, "")
 		}
 		return pkgUnavailable(state, detail)
@@ -280,7 +295,7 @@ func verifyRPM(path string, run pkgRun) pkgResult {
 	digestPresent := false
 	for line := range strings.SplitSeq(body, "\n") {
 		fields := strings.Split(line, "\t")
-		if len(fields) == 3 && fields[0] == path && rpmDigestEnabled(fields[1], fields[2]) {
+		if len(fields) == 3 && rpmPathMatches(path, fields[0]) && rpmDigestEnabled(fields[1], fields[2]) {
 			digestPresent = true
 			break
 		}
@@ -297,18 +312,18 @@ func verifyRPM(path string, run pkgRun) pkgResult {
 	}
 	matched := false
 	for line := range strings.SplitSeq(strings.TrimRight(body, "\n"), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || (fields[0] != "missing" && (len(fields[0]) != 9 || strings.Trim(fields[0], ".SM5DLUGTP?") != "")) {
+		flags, recorded, ok := rpmVerificationLine(line)
+		if !ok {
 			return pkgUnavailable(SourceNoPermission, "RPM 校验未完整执行")
 		}
-		if !strings.HasSuffix(line, " "+path) {
+		if !rpmPathMatches(path, recorded) {
 			continue
 		}
 		matched = true
 		switch {
-		case fields[0] == "missing" || strings.ContainsAny(fields[0], "5S"):
+		case flags == "missing" || strings.ContainsAny(flags, "5S"):
 			return pkgKnown(pkgModified, owner)
-		case strings.Contains(fields[0], "?"):
+		case strings.Contains(flags, "?"):
 			return pkgUnavailable(SourceNoPermission, "RPM 无法读取该文件的校验属性")
 		}
 	}

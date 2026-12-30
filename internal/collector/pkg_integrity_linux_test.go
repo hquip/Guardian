@@ -94,3 +94,36 @@ func TestRPMPackageFileVerification(t *testing.T) {
 		t.Errorf("RPM unowned path: %+v", got)
 	}
 }
+
+func TestRPMModuleUsrmerge(t *testing.T) {
+	root := t.TempDir()
+	writeLinuxGapFixture(t, root, "usr/lib/modules/test/module.ko", "stock")
+	if err := os.Symlink("usr/lib", filepath.Join(root, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	canonical := filepath.Join(root, "usr/lib/modules/test/module.ko")
+	alias := filepath.Join(root, "lib/modules/test/module.ko")
+	for _, tc := range []struct {
+		output string
+		state  SourceState
+		want   pkgFileStatus
+	}{
+		{"", SourceRead, pkgVerified},
+		{"S.5......   " + alias, SourceNoPermission, pkgModified},
+		{"..?......   " + alias, SourceNoPermission, pkgUnknown},
+	} {
+		got := verifyRPM(canonical, func(_ string, args ...string) (string, SourceState, string) {
+			switch {
+			case args[0] == "-Vf":
+				return tc.output, tc.state, ""
+			case strings.Contains(args[2], "FILEDIGESTS"):
+				return alias + "\t0123456789abcdef0123456789abcdef\t4294967295\n", SourceRead, ""
+			default:
+				return "kernel-modules\n", SourceRead, ""
+			}
+		})
+		if got.status != tc.want {
+			t.Errorf("RPM output %q: got %+v, want %v", tc.output, got, tc.want)
+		}
+	}
+}
