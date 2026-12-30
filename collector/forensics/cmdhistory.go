@@ -16,6 +16,7 @@ import (
 const (
 	cmdHistMaxLinesPerFile = 20000 // 单历史文件解析行数上限
 	cmdHistMaxItems        = 300   // 上报条数上限
+	trafficHistoryMaxItems = 60
 )
 
 // 各类可疑命令特征（小写匹配）。
@@ -127,7 +128,7 @@ func histMeta(path string) (user, shell string) {
 }
 
 // scoreHistoryCmd 对单条命令按可疑模式评分，返回分数与命中原因。
-func scoreHistoryCmd(cmd string) (int, []string) {
+func scoreHistoryCmd(cmd string) (int, []string, bool) {
 	l := strings.ToLower(cmd)
 	var sc int
 	var rs []string
@@ -161,13 +162,15 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 		sc += 30
 		rs = append(rs, "管道直接执行（下载即运行）")
 	}
+	trafficOnly := false
 	if traffic := shared.TrafficCommandReasons(cmd); len(traffic) > 0 {
+		trafficOnly = sc == 0 || len(rs) == 1 && strings.HasPrefix(rs[0], "下载工具: ")
 		if sc == 0 {
 			sc = 15
 		}
 		rs = append(rs, traffic...)
 	}
-	return sc, rs
+	return sc, rs, trafficOnly
 }
 
 // CollectCmdHistory 解析全用户命令历史，上报命中可疑模式的命令（按风险分降序）。
@@ -178,6 +181,8 @@ func CollectCmdHistory() []model.CmdHistoryItem {
 func CollectCmdHistoryFrom(paths []string) []model.CmdHistoryItem {
 	src := shared.SourceFor(model.DimCmdHistory, "命令历史")
 	var out []model.CmdHistoryItem
+	var traffic []model.CmdHistoryItem
+	trafficLimited := false
 	seen := map[string]bool{}
 	readFiles := 0
 	hitItemLimit := false
@@ -226,7 +231,7 @@ collect:
 				ts = lastTS
 			}
 			lastTS = ""
-			score, reasons := scoreHistoryCmd(line)
+			score, reasons, trafficOnly := scoreHistoryCmd(line)
 			if score <= 0 {
 				continue
 			}
@@ -248,6 +253,14 @@ collect:
 			}
 			if command != line {
 				item.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(line))
+			}
+			if trafficOnly {
+				if len(traffic) < trafficHistoryMaxItems {
+					traffic = append(traffic, item)
+				} else {
+					trafficLimited = true
+				}
+				continue
 			}
 			out = append(out, item)
 			if len(out) >= cmdHistMaxItems {
@@ -271,6 +284,10 @@ collect:
 	if readFiles == 0 && !hitItemLimit {
 		src.NotFound("用户命令历史文件", "常见 bash/zsh/PowerShell 历史文件在本机均未找到")
 	}
+	if trafficLimited {
+		src.HitLimit("数据归集、传输或洪泛命令", trafficHistoryMaxItems, "流量取证命令达到独立上报上限")
+	}
+	out = append(out, traffic...)
 
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && out[j].RiskScore > out[j-1].RiskScore; j-- {

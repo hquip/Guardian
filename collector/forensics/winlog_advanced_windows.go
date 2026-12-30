@@ -566,6 +566,8 @@ func wlDetectAdminGroupAdd(evts []rawWinEvent) []model.EventLogItem {
 // ── 4688：进程创建命令行恶意签名（结构化 CommandLine 优先，兜底通用特征）──
 func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 	var out []model.EventLogItem
+	const trafficLimit = 20
+	var trafficItems []model.EventLogItem
 	seen := map[string]bool{}
 	for _, e := range evts {
 		text := strings.TrimSpace(wlData(e, "NewProcessName") + " " + wlData(e, "CommandLine"))
@@ -574,16 +576,6 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 		}
 		command := strings.TrimSpace(wlData(e, "CommandLine"))
 		traffic := shared.TrafficCommandReasons(command)
-		if len(traffic) > 0 && !seen["traffic|"+wlTrim(command, 120)] {
-			seen["traffic|"+wlTrim(command, 120)] = true
-			it := wlItem(e, "数据归集、传输或洪泛命令", 15, traffic[0])
-			it.Detail = "进程创建事件 (4688)"
-			it.RiskReasons = traffic
-			out = append(out, it)
-			if len(out) >= 60 {
-				break
-			}
-		}
 		matchedSig := false
 		for _, s := range wlCmdSigs {
 			if !s.re.MatchString(text) {
@@ -593,7 +585,9 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			key := s.label + "|" + wlTrim(text, 120)
 			if !seen[key] {
 				seen[key] = true
-				out = append(out, wlItem(e, "可疑进程创建", s.score, s.label+"（进程创建 4688，"+s.mitre+"）"))
+				it := wlItem(e, "可疑进程创建", s.score, s.label+"（进程创建 4688，"+s.mitre+"）")
+				it.RiskReasons = append(it.RiskReasons, traffic...)
+				out = append(out, it)
 			}
 			break
 		}
@@ -610,6 +604,14 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			hit, ok = shared.MatchAny(low, shared.MinerNames)
 		}
 		if !ok {
+			key := "traffic|" + wlTrim(command, 120)
+			if len(traffic) > 0 && len(trafficItems) < trafficLimit && !seen[key] {
+				seen[key] = true
+				it := wlItem(e, "数据归集、传输或洪泛命令", 15, traffic[0])
+				it.Detail = "进程创建事件 (4688)"
+				it.RiskReasons = traffic
+				trafficItems = append(trafficItems, it)
+			}
 			continue
 		}
 		key := "generic|" + wlTrim(text, 120)
@@ -617,10 +619,12 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			continue
 		}
 		seen[key] = true
-		out = append(out, wlItem(e, "可疑进程创建", 60, "进程创建命令行含高危特征: "+strings.TrimSpace(hit)))
+		it := wlItem(e, "可疑进程创建", 60, "进程创建命令行含高危特征: "+strings.TrimSpace(hit))
+		it.RiskReasons = append(it.RiskReasons, traffic...)
+		out = append(out, it)
 		if len(out) >= 60 {
 			break
 		}
 	}
-	return out
+	return append(out, trafficItems...)
 }
