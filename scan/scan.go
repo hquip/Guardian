@@ -16,6 +16,7 @@ import (
 	"guardian/collector/middleware"
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
+	"guardian/collector/vmware"
 	"guardian/model"
 )
 
@@ -38,6 +39,12 @@ type ScanOptions struct {
 	CloudEndpoint     string
 	CloudAccount      string
 	CloudObjectSample int
+	VMwareAuditPath   string
+	VMwareLive        bool
+	VMwareURL         string
+	VMwareUser        string
+	VMwarePass        string
+	VMwareInsecure    bool
 	// TimelineDays 时间相关维度的采集回溯天数：文件时间线、事件日志、Web 日志、
 	// 持久化取证都按它过滤。> 0 时所有片段一致采用它（上限 timelineDaysMax）。
 	//
@@ -190,6 +197,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		ebpfInventory = forensics.ebpfInventory
 		persist = append(persist, runPart(tr, dim, cloud.PartEnvironment, 1, cloud.CollectEnvironment)...)
 		persist = append(persist, runPart(tr, dim, cloud.PartIMDS, 1, cloud.CollectIMDS)...)
+		persist = append(persist, runPart(tr, dim, vmware.PartHost, 1, vmware.CollectLocalHost)...)
 		persist = append(persist, escapeItems...) // 容器逃逸面：仅当本工具正跑在容器内且命中判据时非空
 		persist = shared.SortPersistence(persist)
 	}
@@ -215,6 +223,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)
 		}
+		eventLogs = append(eventLogs, collectVMwareLogs(tr, opt)...)
 	}
 	var fileTimeline []model.FileTimelineItem
 	if !opt.SkipFileTimeline {
@@ -418,4 +427,23 @@ func collectCloudLive(opt ScanOptions) []model.EventLogItem {
 		Endpoint: opt.CloudEndpoint, Account: opt.CloudAccount, ObjectSample: opt.CloudObjectSample,
 		Timeout: opt.partTimeout(),
 	})
+}
+
+func collectVMwareLogs(tr *timeoutTracker, opt ScanOptions) []model.EventLogItem {
+	const dim = model.DimLogAudit
+	var events []model.EventLogItem
+	if opt.VMwareAuditPath != "" {
+		events = runPart(tr, dim, vmware.PartAudit, 1, func() []model.EventLogItem {
+			return vmware.CollectAudit(opt.VMwareAuditPath, opt.TimelineDays)
+		})
+	}
+	if opt.VMwareLive {
+		events = append(events, runPart(tr, dim, vmware.PartLive, 1, func() []model.EventLogItem {
+			return vmware.CollectLive(vmware.LiveOptions{
+				Enabled: opt.VMwareLive, URL: opt.VMwareURL, User: opt.VMwareUser,
+				Pass: opt.VMwarePass, Insecure: opt.VMwareInsecure, Timeout: opt.partTimeout(),
+			})
+		})...)
+	}
+	return events
 }

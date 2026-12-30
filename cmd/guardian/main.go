@@ -69,6 +69,12 @@ func main() {
 	cloudEndpoint := flag.String("cloud-endpoint", "", "实时云检查自定义 API 端点")
 	cloudAccount := flag.String("cloud-account", "", "AWS 账号 ID（用于读取账号级公开访问阻止设置）")
 	cloudObjectSample := flag.Int("cloud-object-sample", 20, "每桶最多检查的对象 ACL 数量（上限 100）")
+	vmwareAudit := flag.String("vmware-audit", "", "离线检查 ESXi/vCenter 日志、配置文件或已解包的支持包目录")
+	vmwareLive := flag.Bool("vmware-live", false, "开启 vCenter API 实时只读检查")
+	vmwareURL := flag.String("vmware-url", "", "vCenter HTTPS 地址（也可用 GOVC_URL 或 VCENTER_URL）")
+	vmwareUser := flag.String("vmware-user", "", "vCenter 用户（也可用 GOVC_USERNAME 或 VCENTER_USER）")
+	vmwarePass := flag.String("vmware-pass", "", "vCenter 密码（建议用 GOVC_PASSWORD 或 VCENTER_PASSWORD，避免写进命令行）")
+	vmwareInsecure := flag.Bool("vmware-insecure", false, "跳过 vCenter TLS 证书校验（不安全）")
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
@@ -170,6 +176,12 @@ func main() {
 		opt.CloudEndpoint = *cloudEndpoint
 		opt.CloudAccount = *cloudAccount
 		opt.CloudObjectSample = *cloudObjectSample
+		opt.VMwareAuditPath = *vmwareAudit
+		opt.VMwareLive = *vmwareLive
+		opt.VMwareURL = *vmwareURL
+		opt.VMwareUser = *vmwareUser
+		opt.VMwarePass = *vmwarePass
+		opt.VMwareInsecure = *vmwareInsecure
 		return opt
 	}
 	runScan := func() model.ScanResult {

@@ -111,6 +111,7 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)
 		}
+		el = append(el, collectVMwareLogs(tr, opt)...)
 	}
 
 	var wl []model.WebLogItem
