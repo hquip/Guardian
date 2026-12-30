@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -152,13 +153,42 @@ func ScanOAAccessLog(path, product string, scope model.SourceScope) []OAAccessIn
 	}
 	defer rc.Close()
 	const limit = 2 << 20
+	var fields map[string]int
+	tail := false
+	if f, ok := rc.(*os.File); ok {
+		info, err := f.Stat()
+		if err != nil {
+			recordOAAccessError(scope, path, err)
+			return nil
+		}
+		if info.Mode().IsRegular() && info.Size() > limit {
+			header := bufio.NewScanner(io.LimitReader(f, 16<<10))
+			for header.Scan() && strings.HasPrefix(header.Text(), "#") {
+				if strings.HasPrefix(strings.ToLower(header.Text()), "#fields:") {
+					fields = parseW3CFields(header.Text())
+				}
+			}
+			if _, err := f.Seek(info.Size()-limit-1, io.SeekStart); err != nil {
+				recordOAAccessError(scope, path, err)
+				return nil
+			}
+			tail = true
+		}
+	}
 	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
 	if err != nil {
 		recordOAAccessError(scope, path, err)
 		return nil
 	}
-	truncated := len(data) > limit
-	if truncated {
+	truncated := tail || len(data) > limit
+	if tail {
+		start := bytes.IndexByte(data, '\n')
+		if start < 0 {
+			data = nil
+		} else {
+			data = data[start+1:]
+		}
+	} else if truncated {
 		end := bytes.LastIndexByte(data[:limit], '\n')
 		data = data[:end+1]
 	}
@@ -166,7 +196,6 @@ func ScanOAAccessLog(path, product string, scope model.SourceScope) []OAAccessIn
 	sc.Buffer(make([]byte, 0, 32<<10), 256<<10)
 	var indicators []OAAccessIndicator
 	seen := make(map[string]int)
-	var fields map[string]int
 	lines, parsed := 0, 0
 	for sc.Scan() {
 		line := sc.Text()

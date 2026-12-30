@@ -82,3 +82,22 @@ func TestOAAccessMalformedLog(t *testing.T) {
 		t.Fatalf("unrecognized log must not be marked read: %+v", statuses)
 	}
 }
+
+func TestOAAccessReadsRecentTail(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "u_ex.log")
+	data := "#Fields: date time c-ip cs-uri-stem sc-status\n" +
+		"2026-06-18 13:55:37 192.0.2.1 /servlet/~ic/bsh.servlet.BshServlet 200\n" +
+		strings.Repeat("2026-06-18 13:55:38 192.0.2.1 /index.html 200\n", 50000) +
+		"2026-06-18 13:55:39 192.0.2.1 /service/~aim/bsh.servlet.BshServlet 200\n"
+	if err := os.WriteFile(log, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tracker := model.NewSourceTracker()
+	hits := ScanOAAccessLog(log, "用友", tracker.Scope(model.DimPersistence, "OA"))
+	if len(hits) != 1 || hits[0].Path != "/service/~aim/bsh.servlet.bshservlet" {
+		t.Fatalf("wanted only the recent match: %+v", hits)
+	}
+	if states := tracker.List(); len(states) != 1 || states[0].Status != model.SourceHitLimit {
+		t.Fatalf("wanted truncated source status: %+v", states)
+	}
+}
