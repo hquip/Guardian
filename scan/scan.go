@@ -1,11 +1,13 @@
 package scan
 
 import (
+	"context"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"guardian/action"
 	"guardian/buildinfo"
 	"guardian/collector/ad"
 	"guardian/collector/cloud"
@@ -14,6 +16,7 @@ import (
 	"guardian/collector/host"
 	"guardian/collector/memshell"
 	"guardian/collector/middleware"
+	"guardian/collector/ot"
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
 	"guardian/model"
@@ -21,6 +24,9 @@ import (
 
 // ScanOptions 控制本次扫描启用哪些维度（零值表示全部启用）。
 type ScanOptions struct {
+	OTGuard           bool
+	OTDirs            []string
+	OTBaselinePath    string
 	SkipProcess       bool
 	SkipNetwork       bool
 	SkipPersistence   bool
@@ -111,6 +117,10 @@ func ScanAll() *model.ScanResult { return ScanAllWith(ScanOptions{}) }
 // + Web 日志 + 命令历史 + 系统完整性，聚合攻击时间线并汇总统计；被 Skip 的维度结果为空。
 func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	start := time.Now()
+	forceOT := opt.OTGuard || action.OTGuardFromEnv()
+	if forceOT {
+		action.SetOTGuard(true, "扫描配置强制启用 OT/ICS 保护")
+	}
 	tr := newTimeoutTracker(opt.partTimeout())
 	st := model.NewSourceTracker()
 	defer shared.BindSourceTracker(st)()
@@ -154,6 +164,20 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		setProgress("采集网络连接…")
 		conns = runPart(tr, "网络连接", "网络连接", 1,
 			func() []model.Connection { return host.CollectConnections(pidNames) })
+	}
+	if ot.DetectRuntime(procs, conns) {
+		action.SetOTGuard(true, "扫描检测到 OT/ICS 进程或工业协议端口")
+	}
+	setProgress("只读采集 OT/ICS…")
+	otCtx, cancelOT := context.WithCancel(context.Background())
+	industrial := runPart(tr, ot.Part, ot.Part, 1, func() *model.IndustrialInfo {
+		return ot.CollectWithContext(otCtx, ot.Options{
+			ForceGuard: forceOT, ExtraDirs: opt.OTDirs, BaselinePath: opt.OTBaselinePath, TimelineDays: opt.TimelineDays,
+		}, procs, conns)
+	})
+	cancelOT()
+	if industrial != nil && industrial.Detected {
+		action.SetOTGuard(true, "扫描识别为 "+industrial.HostRole)
 	}
 
 	var persist []model.PersistenceItem
@@ -267,6 +291,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		ToolVersion:   buildinfo.Short(),
 		Processes:     procs,
 		Connections:   conns,
+		Industrial:    industrial,
 		Persistence:   persist,
 		EnabledProbes: enabledProbes,
 		KernelModules: kernelModules,
@@ -346,6 +371,12 @@ func summarize(r model.ScanResult) model.Summary {
 			s.MediumCount++
 		case model.RiskLow:
 			s.LowCount++
+		}
+	}
+	if r.Industrial != nil {
+		s.OTFindingCount = len(r.Industrial.Findings)
+		for _, finding := range r.Industrial.Findings {
+			count(finding.RiskLevel)
 		}
 	}
 	sf := func(reasons []string) {

@@ -50,6 +50,7 @@ func TestDimConstantsMatchCoverageDims(t *testing.T) {
 		DimRules:         true,
 		DimExecArtifacts: true,
 		DimNetRecon:      true,
+		DimIndustrial:    true,
 		DimTimeline:      true,
 	}
 	if len(want) != len(coverageDims) {

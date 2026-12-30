@@ -136,7 +136,7 @@ func TestIsolationManagesAvailableFirewallFamilies(t *testing.T) {
 func TestIsolationRollsBackAfterIPv6RuleFailure(t *testing.T) {
 	log := fakeFirewallTools(t, "")
 	t.Setenv("FW_IPV6_APPLY_ERROR", "IPv6 rule rejected")
-	if err := IsolateHost(); err == nil || !strings.Contains(err.Error(), "IPv6 rule rejected") {
+	if err := runIsolationRules(true, disableIPv6Path); err == nil || !strings.Contains(err.Error(), "IPv6 rule rejected") {
 		t.Fatalf("isolation error = %v, want IPv6 rule rejection", err)
 	}
 	data, err := os.ReadFile(log)

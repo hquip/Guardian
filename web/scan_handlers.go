@@ -49,7 +49,7 @@ func (s *Server) startScan() {
 			s.rescanPending = false
 			s.mu.Unlock()
 
-			res := s.scanAll(opt)
+			res := s.scanWithGuard(opt)
 			if !set.Empty() {
 				ioc.Annotate(&res, set)
 			}
@@ -188,7 +188,7 @@ func (s *Server) ensureResult() model.ScanResult {
 	s.scanning = true // 否则这段同步扫描期间 /api/status 会一直谎报空闲
 	s.mu.Unlock()
 
-	res := s.scanAll(opt)
+	res := s.scanWithGuard(opt)
 	if !set.Empty() {
 		ioc.Annotate(&res, set)
 	}
