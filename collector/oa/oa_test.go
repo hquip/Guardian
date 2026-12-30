@@ -202,6 +202,32 @@ func TestOACustomResinHome(t *testing.T) {
 	}
 }
 
+func TestOAResinHomeRequiresWeaverEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		want         int
+	}{
+		{"standalone", `<resin><web-app root-directory="webapps/example"/></resin>`, 0},
+		{"comment only", `<resin><!-- former weaver deployment --></resin>`, 0},
+		{"Weaver reference", `<resin><web-app root-directory="/apps/Weaver/ecology"/></resin>`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			writeFixture(t, base, "conf/resin.conf", tc.config)
+			writeFixture(t, base, "WEB-INF/web.xml", "<web-app/>")
+			var roots []string
+			addProcessPath(&roots, "-Dresin.home="+base)
+			c := newCheck(model.SourceScope{})
+			for _, hints := range []map[int][]string{nil, {0: {base}}} {
+				apps := c.discover(roots, hints)
+				if len(apps) != tc.want || tc.want == 1 && apps[0].product.name != "泛微" {
+					t.Fatalf("wanted %d Weaver installations, got %+v (hints: %v)", tc.want, apps, hints)
+				}
+			}
+		})
+	}
+}
+
 func TestOALogLookback(t *testing.T) {
 	base := t.TempDir()
 	writeFixture(t, base, "WEB-INF/web.xml", "<web-app/>")

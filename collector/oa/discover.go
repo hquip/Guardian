@@ -3,6 +3,7 @@ package oa
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -26,7 +27,7 @@ var products = []product{
 		name:           "泛微",
 		layouts:        words("weaver weaver/ecology ecology weaver/Resin weaver/eoffice eoffice e-office weaver/emobile emobile e-mobile E-mobile webapps/ecology webapps/eoffice webapps/emobile"),
 		children:       words("ecology eoffice e-office emobile e-mobile E-mobile Resin/webapps/ecology webapps/ecology webapps/eoffice webapps/emobile"),
-		markers:        words("ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties WEB-INF/web.xml eoffice e-office emobile e-mobile Resin conf/resin.conf conf/resin.xml general App mobile"),
+		markers:        words("ecology/WEB-INF Resin/webapps/ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties WEB-INF/web.xml eoffice e-office emobile e-mobile general App mobile"),
 		runtimeMarkers: words("conf/resin.conf conf/resin.xml"),
 		configs:        words("WEB-INF/web.xml WEB-INF/weaver.properties WEB-INF/prop/weaver.properties weaver.properties WeaverSecurity.properties WEB-INF/WeaverSecurity.properties WEB-INF/prop/WeaverSecurity.properties WEB-INF/classes/WeaverSecurity.properties WEB-INF/prop/weaver_security_rules.xml WEB-INF/weaver_security_rules.xml WEB-INF/classes/weaver_security_rules.xml weaver_security_rules.xml WEB-INF/securityRule/E6/weaver_security_rules.xml WEB-INF/securityRule/E7/weaver_security_rules.xml WEB-INF/securityRule/E8/weaver_security_rules.xml WEB-INF/securityRule/E9/weaver_security_rules.xml WEB-INF/prop/weaver_fix.properties WEB-INF/prop/weaver_fix_001.properties conf/resin.conf conf/resin.xml Resin/conf/resin.conf Resin/conf/resin.xml"),
 		dataDirs:       words("upload uploads temp tmp attachment attachments filesystem webroot/upload webroot/attachment webroot/temp general/attachment web/attachment web/upload web/temp"),
@@ -66,6 +67,8 @@ var products = []product{
 
 func words(s string) []string { return strings.Fields(s) }
 
+var weaverResinReference = regexp.MustCompile(`(?i)\b(?:weaver|ecology)\b`)
+
 type installation struct {
 	product *product
 	root    string
@@ -73,6 +76,34 @@ type installation struct {
 
 func localPath(p string) bool {
 	return filepath.IsAbs(p) && (runtime.GOOS != "windows" || !strings.HasPrefix(strings.ReplaceAll(p, `\`, "/"), "//"))
+}
+
+func (c *oaCheck) weaverRuntime(app installation) (runtime, weaver bool) {
+	var configs []string
+	for _, marker := range app.product.runtimeMarkers {
+		path := join(app.root, marker)
+		if _, err := os.Lstat(path); err == nil {
+			runtime = true
+			configs = append(configs, path)
+		} else if !os.IsNotExist(err) {
+			runtime = true
+			c.fileError(path, err)
+		}
+	}
+	if !runtime {
+		return false, false
+	}
+	for _, marker := range words("ecology/WEB-INF webapps/ecology/WEB-INF WEB-INF/weaver.properties WEB-INF/prop/weaver.properties WEB-INF/prop/weaver_fix.properties") {
+		if c.exists(app, join(app.root, marker)) {
+			return true, true
+		}
+	}
+	for _, path := range configs {
+		if data, ok := c.read(app, path, configBytes); ok && weaverResinReference.MatchString(xmlComment.ReplaceAllString(data, "")) {
+			return true, true
+		}
+	}
+	return true, false
 }
 
 func discoverDefault(c *oaCheck) []installation {
@@ -154,19 +185,27 @@ func (c *oaCheck) discover(bases []string, hints map[int][]string) []installatio
 				}
 				seen[rkey] = true
 			}
-			for _, marker := range pr.markers {
-				path := join(real, marker)
-				if _, err := os.Stat(path); err == nil {
-					result = append(result, installation{pr, real})
-					if depth < 2 {
-						for _, child := range pr.children {
-							probe(join(real, child), false, depth+1)
-						}
+			app := installation{pr, real}
+			isRuntime, matched := c.weaverRuntime(app)
+			if !isRuntime {
+				for _, marker := range pr.markers {
+					path := join(real, marker)
+					if _, err := os.Stat(path); err == nil {
+						matched = true
+						break
+					} else if !os.IsNotExist(err) {
+						c.fileError(path, err)
 					}
-					return
-				} else if !os.IsNotExist(err) {
-					c.fileError(path, err)
 				}
+			}
+			if matched {
+				result = append(result, app)
+				if depth < 2 {
+					for _, child := range pr.children {
+						probe(join(real, child), false, depth+1)
+					}
+				}
+				return
 			}
 			if explicit {
 				c.src.NotFound(real, "未发现产品安装特征")
