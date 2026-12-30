@@ -381,10 +381,17 @@ func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows b
 func directPathLink(a, b pathFinding, ips []string, windows bool) (string, string) {
 	if windows && (a.win != nil || b.win != nil) {
 		if a.Kind == "WindowsLogon" && pathRisk(a.RiskLevel) && b.Kind == "Process" {
-			if !windowsPathOrdered(a, b) {
+			if a.Unix <= 0 || b.Unix < a.Unix {
 				return "", ""
 			}
-			return pathEventLink(a.event, b, ips, windows)
+			if b.Unix-a.Unix <= pathWindow {
+				return pathEventLink(a.event, b, ips, windows)
+			}
+			_, peer := shared.WinLogonIdentity(a.event.Detail)
+			if peer.IsValid() && slices.ContainsFunc(ips, func(ip string) bool { return shared.CorrelationIP(ip) == peer }) {
+				return "event-ip", "日志与进程连接记录的 IP 相同：" + peer.String()
+			}
+			return "", ""
 		}
 		return windowsPathLink(a, b)
 	}

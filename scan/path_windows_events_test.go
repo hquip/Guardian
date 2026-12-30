@@ -32,6 +32,16 @@ func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
 		}
 	}
 	r.EventLogs[0].RiskLevel = model.RiskMedium
+	r.Processes[0].CreateTime = time.Date(2026, 1, 2, 11, 0, 0, 0, time.UTC).UnixMilli()
+	if g := BuildIntrusionPath(&r); len(g.Chains) != 1 || len(g.Edges) != 1 || g.Edges[0].Relation != "event-ip" {
+		t.Fatalf("ordered exact peer match lost after 30 minutes: %+v", g)
+	}
+	r.Processes[0].Username = "operator"
+	r.Connections[0].RemoteAddr = "192.0.2.8"
+	if g := BuildIntrusionPath(&r); len(g.Chains) != 0 || len(g.Edges) != 0 {
+		t.Fatalf("long-window RDP link without the same peer: %+v", g)
+	}
+	r.Connections[0].RemoteAddr = "192.0.2.7"
 	r.Processes[0].CreateTime = time.Date(2026, 1, 2, 9, 59, 0, 0, time.UTC).UnixMilli()
 	if g := BuildIntrusionPath(&r); len(g.Edges) != 0 || len(g.Chains) != 0 {
 		t.Fatalf("RDP logon linked to an earlier process: %+v", g)
