@@ -2,6 +2,8 @@ package host
 
 import (
 	"fmt"
+	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ func CollectProcesses() []model.ProcessInfo {
 
 	hashCache := make(map[string]string)
 	out := make([]model.ProcessInfo, 0, len(procs))
+	cwdDenied := 0
 
 	for _, p := range procs {
 		name, _ := p.Name()
@@ -48,6 +51,14 @@ func CollectProcesses() []model.ProcessInfo {
 		cpu, _ := p.Percent(0) // 相对上一次采样的瞬时 CPU 占用（100% = 一个核心）
 		mem, _ := p.MemoryPercent()
 		ctime, _ := p.CreateTime()
+		var cwd string
+		if runtime.GOOS == "linux" {
+			var err error
+			cwd, err = p.Cwd()
+			if os.IsPermission(err) {
+				cwdDenied++
+			}
+		}
 
 		info := model.ProcessInfo{
 			PID:        p.Pid,
@@ -55,6 +66,7 @@ func CollectProcesses() []model.ProcessInfo {
 			Name:       name,
 			Exe:        exe,
 			Cmdline:    cmd,
+			Cwd:        cwd,
 			Username:   user,
 			CPUPercent: cpu,
 			MemPercent: mem,
@@ -68,6 +80,9 @@ func CollectProcesses() []model.ProcessInfo {
 	annotateMemAnomaly(out)
 	annotateProcessTree(out)
 	src.Read("进程枚举", len(out), "")
+	if cwdDenied > 0 {
+		src.NoPermission("/proc/*/cwd", fmt.Sprintf("%d 个进程的工作目录无法读取", cwdDenied))
+	}
 
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {

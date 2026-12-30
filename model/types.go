@@ -24,6 +24,7 @@ type ProcessInfo struct {
 	Name        string    `json:"name"`
 	Exe         string    `json:"exe"`
 	Cmdline     string    `json:"cmdline"`
+	Cwd         string    `json:"cwd,omitempty"`
 	Username    string    `json:"username"`
 	CPUPercent  float64   `json:"cpuPercent"`
 	MemPercent  float32   `json:"memPercent"`
@@ -55,6 +56,7 @@ type PersistenceItem struct {
 	Name        string    `json:"name"`
 	Command     string    `json:"command"`
 	Location    string    `json:"location"`
+	ModUnix     int64     `json:"modUnix,omitempty"`
 	User        string    `json:"user"`
 	RiskLevel   RiskLevel `json:"riskLevel"`
 	RiskScore   int       `json:"riskScore"`

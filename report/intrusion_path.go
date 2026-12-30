@@ -186,7 +186,7 @@ const intrusionPathTemplate = `{{define "intrusionPath"}}
 <p>{{.Summary}}</p>
 {{$view := pathReport .}}
 {{if $view.Linked}}
-<p>实线：有证据（观测值匹配，不等于证明因果）；虚线：推测（仅时间接近）。</p>
+<p>实线：有证据（观测值匹配，不等于证明因果）；虚线：推测（间接线索，不足以核实关联）。</p>
 {{with pathDiagram . $view}}
 <div style="overflow:auto">
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="{{.Height}}" viewBox="0 0 1000 {{.Height}}" role="img" aria-label="单机入侵路径图">

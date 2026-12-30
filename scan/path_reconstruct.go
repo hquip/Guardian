@@ -34,6 +34,8 @@ type pathFinding struct {
 	model.PathNode
 	stage     int
 	file      string
+	cwd       string
+	name      string
 	command   string
 	user      string
 	pid, ppid int32
@@ -55,6 +57,13 @@ func BuildIntrusionPath(res *model.ScanResult) *model.IntrusionPathGraph {
 		g.Nodes = append(g.Nodes, f.PathNode)
 	}
 	routes, groups := linkPathFindings(g, findings, res.Connections, corrWindows(res))
+	linked := make(map[string]bool)
+	for _, e := range g.Edges {
+		linked[e.From], linked[e.To] = true, true
+	}
+	g.Nodes = slices.DeleteFunc(g.Nodes, func(n model.PathNode) bool {
+		return !pathRisk(n.RiskLevel) && !linked[n.ID]
+	})
 	g.Gaps = pathGaps(res, findings, routes)
 	groupIndex := make(map[int]int)
 	for _, chain := range routes {
@@ -126,7 +135,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 			timestamp, unix = f.TrustTime, f.TrustUnix
 			detail += "；mtime 不可信：" + f.ModTime + "；替代时间来源：" + f.TrustSource
 		}
-		add(pathFinding{stage: pathPayload, file: f.Path}, "FileTimeline", f.Path, timestamp, unix,
+		add(pathFinding{stage: pathPayload, file: f.Path, user: f.Owner}, "FileTimeline", f.Path, timestamp, unix,
 			f.RiskLevel, model.DimFileTimeline, detail, f.RiskReasons)
 	}
 	for _, f := range r.RuleHits {
@@ -148,14 +157,18 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		}
 	}
 	for _, p := range r.Processes {
-		if pathRisk(p.RiskLevel) || parents[p.PID] {
+		if pathRisk(p.RiskLevel) || pathDownstreamRisk(p.RiskLevel) || parents[p.PID] {
 			var unix int64
 			if p.CreateTime > 0 {
 				unix = time.UnixMilli(p.CreateTime).Unix()
 			}
-			add(pathFinding{stage: pathExecution, file: p.Exe, command: p.Cmdline, user: p.Username, pid: p.PID, ppid: p.PPID},
+			detail := fmt.Sprintf("PID=%d PPID=%d；%s；%s", p.PID, p.PPID, p.Exe, p.Cmdline)
+			if p.Cwd != "" {
+				detail += "；CWD=" + p.Cwd
+			}
+			add(pathFinding{stage: pathExecution, file: p.Exe, cwd: p.Cwd, name: p.Name, command: p.Cmdline, user: p.Username, pid: p.PID, ppid: p.PPID},
 				"Process", fmt.Sprintf("%s (PID %d)", p.Name, p.PID), "", unix,
-				p.RiskLevel, model.DimProcess, fmt.Sprintf("PID=%d PPID=%d；%s；%s", p.PID, p.PPID, p.Exe, p.Cmdline), p.RiskReasons)
+				p.RiskLevel, model.DimProcess, detail, p.RiskReasons)
 		}
 	}
 	for i := range r.CmdHistory {
@@ -172,7 +185,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		}
 	}
 	for _, p := range r.Persistence {
-		if !pathRisk(p.RiskLevel) {
+		if !pathRisk(p.RiskLevel) && (!pathDownstreamRisk(p.RiskLevel) || p.Category == "Webshell") {
 			continue
 		}
 		f := pathFinding{stage: pathPersistence, file: p.Location, command: p.Command, user: p.User}
@@ -180,7 +193,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		if p.Category == "Webshell" {
 			f.stage, f.file, kind = pathPayload, p.Command, "Webshell"
 		}
-		add(f, kind, p.Name, "", 0, p.RiskLevel, model.DimPersistence,
+		add(f, kind, p.Name, "", p.ModUnix, p.RiskLevel, model.DimPersistence,
 			p.Category+"；"+p.Location+"；"+p.Command, p.RiskReasons)
 	}
 	for _, a := range r.Accounts {
@@ -190,16 +203,25 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		}
 	}
 	for _, c := range r.Connections {
-		if pathRisk(c.RiskLevel) {
+		activePeer := c.RemoteAddr != "" && c.RemotePort > 0
+		listening := c.Status == "LISTEN" && c.LocalPort > 0
+		if pathRisk(c.RiskLevel) || (pathDownstreamRisk(c.RiskLevel) && c.PID > 0 && (activePeer || listening)) {
 			label := fmt.Sprintf("%s %s:%d", c.Proto, c.RemoteAddr, c.RemotePort)
+			detail := fmt.Sprintf("PID=%d；%s:%d → %s", c.PID, c.LocalAddr, c.LocalPort, label)
+			if !activePeer && listening {
+				label = fmt.Sprintf("%s %s:%d (%s)", c.Proto, c.LocalAddr, c.LocalPort, c.Status)
+				detail = fmt.Sprintf("PID=%d；%s", c.PID, label)
+			}
 			add(pathFinding{stage: pathImpact, pid: c.PID}, "Connection", label, "", 0, c.RiskLevel,
-				model.DimNetwork, fmt.Sprintf("PID=%d；%s:%d → %s", c.PID, c.LocalAddr, c.LocalPort, label), c.RiskReasons)
+				model.DimNetwork, detail, c.RiskReasons)
 		}
 	}
 	return out
 }
 
 func pathRisk(l model.RiskLevel) bool { return l == model.RiskHigh || l == model.RiskMedium }
+
+func pathDownstreamRisk(l model.RiskLevel) bool { return l == model.RiskInfo || l == model.RiskLow }
 
 func firstPathValue(a, b string) string {
 	if a != "" {
@@ -273,9 +295,7 @@ func pathReference(executable, command, file string, windows bool) string {
 		return file
 	}
 	if absolute {
-		for _, arg := range strings.FieldsFunc(pathNormalize(command, windows), func(r rune) bool {
-			return unicode.IsSpace(r) || strings.ContainsRune("\"';=|&()", r)
-		}) {
+		for _, arg := range pathCommandFields(pathNormalize(command, windows)) {
 			if pathAbsolute(arg, windows) && path.Clean(arg) == normalized {
 				return file
 			}
@@ -354,12 +374,14 @@ func directPathLink(a, b pathFinding, ips []string, windows bool) (string, strin
 			return "payload-process", "进程命令行或可执行文件引用载荷：" + name
 		}
 	case (a.Kind == "Process" || a.Kind == "CmdHistory") && b.stage == pathPersistence:
-		values := []string{b.file, b.command, b.Label}
+		values := []string{b.file, b.command}
 		if b.Kind == "Account" {
 			values = []string{b.user}
 			if !pathAccountCommand(a, windows) {
 				break
 			}
+		} else if pathNormalize(b.Label, windows) != pathNormalize(b.user, windows) {
+			values = append(values, b.Label)
 		}
 		for _, value := range values {
 			if pathToken(a.command, value, windows) || pathToken(a.file, value, windows) {
@@ -388,6 +410,127 @@ func pathAccountCommand(a pathFinding, windows bool) bool {
 		}
 	}
 	return false
+}
+
+func pathWebRuntime(f pathFinding) bool {
+	name := strings.ToLower(f.name)
+	switch name {
+	case "apache", "apache2", "httpd", "nginx", "caddy", "lighttpd", "tomcat", "uwsgi", "gunicorn", "uvicorn", "php-cgi":
+		return true
+	}
+	if name == "php-fpm" || strings.HasPrefix(name, "php-fpm") && len(name) > len("php-fpm") &&
+		name[len("php-fpm")] >= '0' && name[len("php-fpm")] <= '9' {
+		return true
+	}
+	for _, marker := range []string{"org.apache.catalina.startup.Bootstrap", "http.server", "gunicorn", "uvicorn", "uwsgi", "rackup"} {
+		if pathToken(f.command, marker, false) {
+			return true
+		}
+	}
+	return strings.HasPrefix(name, "php") && pathToken(f.command, "-S", false)
+}
+
+func pathWebChild(a, b pathFinding, fs []pathFinding, procs map[int32]int) (string, string) {
+	switch a.Kind {
+	case "Webshell", "FileTimeline", "RuleHit":
+	default:
+		return "", ""
+	}
+	if !path.IsAbs(a.file) || !path.IsAbs(b.cwd) || b.Unix <= 0 || pathWebRuntime(b) ||
+		(a.Unix > 0 && (b.Unix < a.Unix || b.Unix-a.Unix > pathWindow)) {
+		return "", ""
+	}
+	dir, cwd := path.Dir(a.file), path.Clean(b.cwd)
+	if dir == "/" || cwd != dir && !strings.HasPrefix(cwd, dir+"/") {
+		return "", ""
+	}
+	if b.ppid == 1 && cwd == dir && a.Unix > 0 && a.user != "" && a.user == b.user && a.user != "root" {
+		for _, runtime := range fs {
+			if runtime.Kind == "Process" && runtime.user == b.user && pathWebRuntime(runtime) {
+				return "web-cwd-process", fmt.Sprintf("PPID=1，原始谱系不可用；工作目录 %s、Web 服务账号 %s 与文件属主相同，进程晚于文件 %d 秒。", cwd, b.user, b.Unix-a.Unix)
+			}
+		}
+	}
+	seen := map[int32]bool{b.pid: true}
+	for ppid := b.ppid; ppid > 1 && !seen[ppid]; {
+		p, ok := procs[ppid]
+		if !ok || fs[p].Unix > b.Unix {
+			break
+		}
+		seen[ppid] = true
+		parent := fs[p]
+		if pathWebRuntime(parent) {
+			return "web-child-process", fmt.Sprintf("进程谱系包含 Web 服务 %s (PID %d)，工作目录 %s 位于载荷目录 %s；不能据此判定由该文件启动。", parent.name, parent.pid, cwd, dir)
+		}
+		ppid = parent.ppid
+	}
+	return "", ""
+}
+
+func pathCommandFields(command string) []string {
+	var fields []string
+	var field strings.Builder
+	var quote rune
+	for _, r := range command {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				field.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case unicode.IsSpace(r) || strings.ContainsRune(";=|&()", r):
+			if field.Len() != 0 {
+				fields = append(fields, field.String())
+				field.Reset()
+			}
+		default:
+			field.WriteRune(r)
+		}
+	}
+	if quote == 0 && field.Len() != 0 {
+		fields = append(fields, field.String())
+	}
+	return fields
+}
+
+func pathPersistenceProcess(a, b pathFinding) string {
+	if strings.HasPrefix(b.command, "Environment") {
+		return ""
+	}
+	fields := pathCommandFields(a.command)
+	if a.file != "" {
+		fields = append(fields, a.file)
+	}
+	targets := pathCommandFields(b.command)
+	for i, n := 0, len(targets); i+2 < n; i++ {
+		switch path.Base(targets[i]) {
+		case "sh", "bash", "dash", "ash", "ksh", "zsh":
+			switch targets[i+1] {
+			case "-c", "-lc", "-cl":
+				targets = append(targets, pathCommandFields(targets[i+2])...)
+			}
+		}
+	}
+	for _, field := range fields {
+		if !path.IsAbs(field) {
+			continue
+		}
+		file := path.Clean(field)
+		base := strings.TrimRight(strings.ToLower(path.Base(file)), "0123456789.")
+		switch base {
+		case "sh", "bash", "dash", "zsh", "ash", "ksh", "fish", "busybox", "python", "perl", "ruby", "node", "nodejs", "php", "php-cgi", "java", "lua", "env", "sudo", "su", "nohup", "timeout":
+			continue
+		}
+		for _, target := range targets {
+			if path.IsAbs(target) && path.Clean(target) == file {
+				return file
+			}
+		}
+	}
+	return ""
 }
 
 func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) ([][]int, []int) {
@@ -496,7 +639,12 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		directFromEarlier[link.to] = true
 	}
 	for stage := 1; stage < len(byStage); stage++ {
-		prev := slices.DeleteFunc(byStage[stage-1], func(i int) bool { return !eligible(fs[i]) || fs[i].Unix <= 0 })
+		var prev []int
+		for _, i := range byStage[stage-1] {
+			if eligible(fs[i]) && fs[i].Unix > 0 {
+				prev = append(prev, i)
+			}
+		}
 		sort.SliceStable(prev, func(i, j int) bool { return fs[prev[i]].Unix < fs[prev[j]].Unix })
 		byGroup := make(map[int][]int)
 		for _, i := range prev {
@@ -506,7 +654,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		}
 		for _, j := range byStage[stage] {
 			f := fs[j]
-			if !eligible(f) || f.Unix <= 0 || directFromEarlier[j] {
+			if !eligible(f) || f.Unix <= 0 || directFromEarlier[j] || f.Kind == "Persistence" {
 				continue
 			}
 			nearest := func(candidates []int) int {
@@ -526,6 +674,95 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 					fmt.Sprintf("相邻阶段相差 %d 秒（30 分钟时间窗推测）；没有直接证据。", f.Unix-fs[i].Unix), []model.PathEvidence{}, context)
 			}
 		}
+	}
+	extend := func(i, j int, relation, reason, confidence string) {
+		from, to := root(i), root(j)
+		if confidence == model.PathInferred && anchored[to] && from != to {
+			return
+		}
+		groups[to] = from
+		label := "有证据"
+		if confidence == model.PathInferred {
+			label = "推测"
+		}
+		add(i, j, relation, label, confidence, reason, []model.PathEvidence{fs[i].Evidence[0], fs[j].Evidence[0]}, false)
+	}
+	connected := func(i int) bool { return anchored[root(i)] }
+	hasLink := func(i, j int) bool {
+		for _, k := range out[i] {
+			if g.Edges[k].To == fs[j].ID {
+				return true
+			}
+		}
+		return false
+	}
+	for _, i := range byStage[pathPayload] {
+		if !connected(i) {
+			continue
+		}
+		a := fs[i]
+		for _, j := range byStage[pathExecution] {
+			b := fs[j]
+			if b.Kind != "Process" || b.pid <= 1 || hasLink(i, j) {
+				continue
+			}
+			relation, reason := directPathLink(a, b, nil, windows)
+			confidence := model.PathEvidenced
+			if relation == "" && !windows {
+				relation, reason = pathWebChild(a, b, fs, procs)
+				if relation == "web-cwd-process" {
+					confidence = model.PathInferred
+				}
+			}
+			if relation != "" {
+				extend(i, j, relation, reason, confidence)
+			}
+		}
+	}
+	nearest := make(map[int]int)
+	for _, i := range byStage[pathExecution] {
+		a := fs[i]
+		if a.Kind != "Process" || a.pid <= 1 || !connected(i) {
+			continue
+		}
+		for _, j := range byStage[pathPersistence] {
+			b := fs[j]
+			if b.Kind != "Persistence" || hasLink(i, j) {
+				continue
+			}
+			relation, reason := directPathLink(a, b, nil, windows)
+			if relation == "" && !windows {
+				if file := pathPersistenceProcess(a, b); file != "" {
+					relation, reason = "persistence-process", "持久化命令与进程引用同一可执行文件或脚本："+file+"；不能据此确定文件作者。"
+				}
+			}
+			if relation != "" {
+				extend(i, j, relation, reason, model.PathEvidenced)
+				continue
+			}
+			if !windows && a.Unix > 0 && b.Unix >= a.Unix && b.Unix-a.Unix <= pathWindow && a.user != "" && a.user != "root" && a.user == b.user {
+				if prior, ok := nearest[j]; !ok || a.Unix > fs[prior].Unix {
+					nearest[j] = i
+				}
+			}
+		}
+		for _, j := range byStage[pathImpact] {
+			if hasLink(i, j) {
+				continue
+			}
+			if relation, reason := directPathLink(a, fs[j], nil, windows); relation != "" {
+				extend(i, j, relation, reason, model.PathEvidenced)
+			}
+		}
+	}
+	for _, j := range byStage[pathPersistence] {
+		if i, ok := nearest[j]; ok && len(in[j]) == 0 {
+			extend(i, j, "time-window", fmt.Sprintf("同一账号 %s；持久化文件 mtime 晚于进程启动 %d 秒；不能据此确定文件作者。",
+				fs[i].user, fs[j].Unix-fs[i].Unix), model.PathInferred)
+		}
+	}
+	for i := range groups {
+		groups[i] = root(i)
 	}
 	return extractPathChains(g, in, out), groups
 }
@@ -584,7 +821,7 @@ func extractPathChains(g *model.IntrusionPathGraph, in, out [][]int) [][]int {
 	}
 	var chains [][]int
 	for i := range out {
-		if len(out[i]) != 0 || routes[i].previous < 0 {
+		if len(out[i]) != 0 || routes[i].evidence == 0 {
 			continue
 		}
 		var chain []int
