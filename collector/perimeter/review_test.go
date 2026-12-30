@@ -1,6 +1,8 @@
 package perimeter
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"guardian/model"
@@ -27,6 +29,56 @@ func TestAWSManagedRuleMatches(t *testing.T) {
 				t.Fatalf("high = %v, want %v", high, tc.high)
 			}
 		})
+	}
+}
+
+func TestProductLogShapes(t *testing.T) {
+	dir := t.TempDir()
+	writeLog(t, dir, "openvpn.log", strings.Repeat(
+		"2026-12-30 17:25:22 us=831632 127.0.0.1:55880 TLS Auth Error: Auth Username/Password verification failed for peer\n", 15))
+	writeLog(t, dir, "modsecurity.jsonl",
+		"{\"transaction\":{\"time\":\"30/Dec/2026:17:24:51.988408 +0000\",\"remote_address\":\"127.0.0.1\"},"+
+			"\"audit_data\":{\"messages\":[\"Warning. SQL Injection detection canary\"],\"producer\":\"ModSecurity for Apache/2.9.5\",\"engine_mode\":\"DETECTION_ONLY\"}}\n"+
+			"{\"transaction\":{\"time\":\"30/Dec/2026:17:24:51.988408 +0000\",\"remote_address\":\"127.0.0.1\"},"+
+			"\"audit_data\":{\"messages\":[],\"producer\":\"ModSecurity for Apache/2.9.5\",\"engine_mode\":\"DETECTION_ONLY\"}}")
+	writeLog(t, dir, "aws.jsonl", "{\"action\":\"ALLOW\",\"terminatingRuleId\":\"Default_Action\",\"httpRequest\":{\"clientIp\":\"203.0.113.2\"},"+
+		"\"nonTerminatingMatchingRules\":[{\"ruleId\":\"captcha-rule\",\"action\":\"CAPTCHA\",\"ruleMatchDetails\":[],\"captchaResponse\":{\"responseCode\":0}}]}")
+	var netfilter strings.Builder
+	for port := 18000; port < 18020; port++ {
+		fmt.Fprintf(&netfilter, "2026-12-30T17:26:29,741280+00:00 [UFW BLOCK] IN=lo OUT= SRC=127.0.0.1 DST=127.0.0.1 DPT=%d\n", port)
+	}
+	writeLog(t, dir, "netfilter.log", netfilter.String())
+	pan := make([]string, 36)
+	pan[0], pan[3], pan[6], pan[7], pan[8], pan[30], pan[34] = "1", "THREAT", "2026/12/30 17:26:29", "203.0.113.2", "10.0.0.1", "alert", "high"
+	writeLog(t, dir, "panos.log", "Dec 30 17:26:29 "+strings.Join(pan, ",")+",Some-Header:\"example.test, another.test\";,\n")
+	global := make([]string, 30)
+	global[0], global[3], global[6], global[8], global[9], global[12], global[28] = "1", "GLOBALPROTECT", "2026-12-30T17:26:29Z", "gateway-tunnel-latency", "tunnel", "same-user", "success"
+	global[15] = "10.3.3.3"
+	latencyV4 := "Dec 30 17:26:29 " + strings.Join(global, ",")
+	global[15], global[16] = "", "fc00::1234"
+	writeLog(t, dir, "globalprotect.log", latencyV4+"\nDec 30 17:26:29 "+strings.Join(global, ","))
+	want := map[string]int{"认证爆破": 1, "WAF 命中攻击但未拦截": 1, "防火墙端口扫描": 1, "防火墙高危威胁告警": 1}
+	got := map[string]int{}
+	var vpnRecords int
+	for _, e := range CollectPerimeter(dir, 0) {
+		if strings.Contains(e.Detail, "same-user") && e.Channel == VPN && e.Time != "" {
+			vpnRecords++
+		}
+		if e.RiskLevel == model.RiskHigh {
+			got[e.Category]++
+		}
+	}
+	if vpnRecords != 2 {
+		t.Errorf("normalized %d GlobalProtect latency records, want 2", vpnRecords)
+	}
+	for category, count := range got {
+		if want[category] != count {
+			t.Errorf("High %s = %d, want %d", category, count, want[category])
+		}
+		delete(want, category)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing High events: %v; got %v", want, got)
 	}
 }
 

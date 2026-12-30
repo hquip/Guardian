@@ -275,7 +275,7 @@ func readJSONValue(dec *json.Decoder, depth int, visit func(map[string]any), don
 func looksCSV(body []byte) bool {
 	line, _, _ := bytes.Cut(body, []byte{'\n'})
 	row, err := csv.NewReader(bytes.NewReader(line)).Read()
-	return err == nil && (csvHeader(row) || panOS(row) != nil)
+	return err == nil && csvHeader(row)
 }
 
 func csvHeader(row []string) bool {

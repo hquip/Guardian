@@ -72,6 +72,10 @@ func flatten(f fields, prefix string, m map[string]any, depth int) {
 					values = append(values, elem)
 				case map[string]any:
 					if key == "rulematches" || key == "nonterminatingmatchingrules" || key == "transactionmessages" || key == "messages" {
+						details, _ := elem["ruleMatchDetails"].([]any)
+						if key == "nonterminatingmatchingrules" && (elem["action"] == "CAPTCHA" || elem["action"] == "CHALLENGE") && len(details) == 0 {
+							continue
+						}
 						for _, field := range []string{"ruleId", "type", "message"} {
 							if val, ok := elem[field].(string); ok {
 								values = append(values, val)
@@ -114,8 +118,8 @@ func awsManagedMatches(groups []any) string {
 var (
 	kvPattern = regexp.MustCompile("([a-zA-Z][a-zA-Z0-9_.-]*)=(\"(?:\\\\.|[^\"\\\\])*\"|'[^']*'|[^\\s,]*)")
 	kvStart   = regexp.MustCompile("(?:^|[ \\t])([a-zA-Z][a-zA-Z0-9_.-]*)=")
-	sysTime   = regexp.MustCompile("^(?:<\\d{1,3}>)?(?:1 )?(\\d{4}[-/]\\d\\d[-/]\\d\\d[T ]\\d\\d:\\d\\d:\\d\\d(?:\\.\\d+)?(?:Z|[+-]\\d\\d:?\\d\\d)?|[A-Z][a-z]{2} +\\d{1,2} \\d\\d:\\d\\d:\\d\\d)\\s+")
-	sysTag    = regexp.MustCompile("^[^\\s]+\\s+(?:[\\w./-]+(?:\\[\\d+\\])?:\\s*|\\S+\\s+\\S+\\s+\\S+\\s+(?:-|(?:\\[(?:[^\\]\"\\\\]|\"(?:\\\\.|[^\"\\\\])*\")*\\])+)(?:\\s+|$))")
+	sysTime   = regexp.MustCompile("^(?:<\\d{1,3}>)?(?:1 )?(\\d{4}[-/]\\d\\d[-/]\\d\\d[T ]\\d\\d:\\d\\d:\\d\\d(?:[.,]\\d+)?(?:Z|[+-]\\d\\d:?\\d\\d)?|[A-Z][a-z]{2} +\\d{1,2} \\d\\d:\\d\\d:\\d\\d)\\s+")
+	sysTag    = regexp.MustCompile("^[^\\s]+\\s+(?:[\\w./-]+(?:\\[\\d+\\])?:(?:\\s+|$)|\\S+\\s+\\S+\\s+\\S+\\s+(?:-|(?:\\[(?:[^\\]\"\\\\]|\"(?:\\\\.|[^\"\\\\])*\")*\\])+)(?:\\s+|$))")
 	openTime  = regexp.MustCompile("^[A-Z][a-z]{2} ([A-Z][a-z]{2} +\\d{1,2} \\d\\d:\\d\\d:\\d\\d \\d{4})\\s+")
 	vpnUser   = regexp.MustCompile("(?i)(?:user(?:name)?\\s*[=:]\\s*|user(?:name)?\\s+|common name\\s*:\\s*)[<'\"\\[]?([\\w.@\\\\-]+)")
 	asaUser   = regexp.MustCompile("(?i)User\\s*<([^>]+)>")
@@ -152,20 +156,37 @@ func textFields(line string) (fields, string) {
 	if strings.Count(line, ",") >= 14 {
 		csvLine := line
 		if h := sysTime.FindString(line); h != "" {
-			if _, tail, ok := strings.Cut(line[len(h):], " "); ok {
+			if _, tail, ok := strings.Cut(line[len(h):], " "); ok && !strings.Contains(line[len(h):len(line)-len(tail)], ",") {
 				csvLine = tail
 			}
 		}
-		if row, err := csv.NewReader(strings.NewReader(csvLine)).Read(); err == nil {
-			if parsed := panOS(row); parsed != nil {
-				return parsed, ""
-			}
+		if parsed := panOSText(csvLine); parsed != nil {
+			return parsed, ""
 		}
 	}
 	for _, m := range kvPattern.FindAllStringSubmatch(line, -1) {
 		f[fieldKey(m[1])] = strings.Trim(m[2], "'\"")
 	}
 	return f, line
+}
+
+func panOSText(line string) fields {
+	first := strings.SplitN(line, ",", 5)
+	if len(first) != 5 {
+		return nil
+	}
+	switch first[3] {
+	case "THREAT", "TRAFFIC", "GLOBALPROTECT":
+	default:
+		return nil
+	}
+	r := csv.NewReader(strings.NewReader(line))
+	r.LazyQuotes = true
+	row, err := r.Read()
+	if err != nil {
+		return nil
+	}
+	return panOS(row)
 }
 
 func cefColumns(line string) []string {
@@ -190,6 +211,14 @@ func cefColumns(line string) []string {
 }
 
 func panOS(row []string) fields {
+	if len(row) > 28 && strings.EqualFold(row[3], "GLOBALPROTECT") {
+		src := row[15]
+		if src == "" || src == "0.0.0.0" {
+			src = row[16]
+		}
+		return fields{"product": "GlobalProtect", "timestamp": row[6], "event": row[8], "subtype": row[9],
+			"user": row[12], "src": src, "status": row[28]}
+	}
 	if len(row) <= 30 {
 		return nil
 	}
@@ -315,7 +344,7 @@ var (
 )
 
 func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
-	id := strings.ToLower(f.get("product", "device", "devicetype", "channel", "source", "service", "provider", "application", "vendor") + " " +
+	id := strings.ToLower(f.get("product", "device", "devicetype", "channel", "source", "service", "provider", "application", "vendor", "auditdataproducer") + " " +
 		f.get("type") + " " + f.get("subtype", "category", "eventtype"))
 	ev := strings.ToLower(f.get("action", "act", "outcome", "decision", "disposition", "wafaction", "responseaction"))
 	status := strings.ToLower(f.get("status", "result", "loginstatus", "success"))
@@ -349,7 +378,7 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 		return record{}, false
 	}
 	r.at = at
-	r.src = ipAddress(f.get("sourceip", "srcip", "src", "sourceaddress", "clientip", "clientaddr", "remoteip", "remoteaddr", "remip", "rhost",
+	r.src = ipAddress(f.get("sourceip", "srcip", "src", "sourceaddress", "clientip", "clientaddr", "remoteip", "remoteaddr", "remip", "rhost", "transactionremoteaddress",
 		"addr.remote", "addrremote", "peerip", "httpclientip", "httprequestclientip", "transactionclientip", "ipaddress", "realip", "source.ip", "ip"))
 	r.dst = ipAddress(f.get("destinationip", "dstip", "dst", "dstaddr", "destinationaddress", "targetip"))
 	r.user = f.get("username", "user", "account", "srcuser", "suser", "duser", "commonname", "operator", "principal", "login", "sourceuser")
@@ -396,7 +425,7 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 		r.allowed = true
 	case "timeout":
 		r.allowed = r.channel == Firewall
-	case "block", "blocked", "deny", "denied", "drop", "dropped", "reject", "rejected", "reset-client", "reset-server", "reset-both", "challenge", "captcha":
+	case "block", "blocked", "block-url", "deny", "denied", "drop", "dropped", "reject", "rejected", "reset-client", "reset-server", "reset-both", "challenge", "managed_challenge", "js_challenge", "captcha":
 		r.blocked = true
 	default:
 		r.blocked = contains(name, "[ufw block]", "[ufw reject]", "access denied with code", " denied ", " dropped ", "drop: ", "deny: ")
@@ -406,9 +435,12 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 	case VPN, Bastion:
 		auth := contains(name+" "+ev, "login", "auth", "tunnel", "log in", "log-in", "logon")
 		r.failure = failPattern.MatchString(name+" "+ev) || auth && contains(status+" "+ev, "fail", "error", "denied", "invalid", "false") ||
-			contains(name, "user authentication failed", "auth_failed", "aaa user authentication rejected", "113015:", "113005:")
+			contains(name, "user authentication failed", "auth_failed", "auth username/password verification failed", "aaa user authentication rejected", "113015:", "113005:")
 		r.login = !r.failure && (loginPattern.MatchString(name+" "+ev) || auth && contains(status+" "+ev, "success", "accepted", "allow", "true") ||
-			contains(name, "113004:", "113012:"))
+			contains(name, "username/password authentication succeeded", "113004:", "113012:"))
+		if strings.EqualFold(f.get("product"), "GlobalProtect") && strings.Contains(name, "gateway-tunnel-latency") {
+			r.login, r.failure = false, false
+		}
 		if r.channel == Bastion {
 			cmd := f.get("command", "cmd", "input", "execcommand", "sessioncommand")
 			if cmd == "" && contains(name+" "+ev, "command", "exec") {
@@ -437,7 +469,13 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 	case WAF:
 		ruleID := strings.ToLower(f.get("ruleid", "rule", "terminatingruleid"))
 		matches := strings.TrimSpace(f.get("rulematches", "nonterminatingmatchingrules", "transactionmessages", "messages") + " " + f.get("managedrulematches"))
-		rule := strings.ToLower(strings.Join([]string{ruleID, matches, f.get("attacktype", "attackcategory", "rulecategory"), message}, " "))
+		auditMessages := strings.ToLower(f.get("auditdatamessages"))
+		if strings.Contains(auditMessages, "access denied with code") {
+			r.blocked, r.allowed = true, false
+		} else if strings.EqualFold(f.get("auditdataenginemode"), "DETECTION_ONLY") && !r.blocked {
+			r.allowed = true
+		}
+		rule := strings.ToLower(strings.Join([]string{ruleID, matches, auditMessages, f.get("attacktype", "attackcategory", "rulecategory"), message}, " "))
 		match := strings.ToLower(f.get("attack", "attackmatched", "matched"))
 		r.attack = webAttack.MatchString(rule+" "+name) || match == "true" || match == "1" ||
 			contains(name, "attack matched", "attack detected", "waf match", "malicious request", "modsecurity: warning") ||
