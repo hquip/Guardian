@@ -107,6 +107,10 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,
 				func() []model.EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, days) })...)
 		}
+		if opt.CloudOfficeAuditPath != "" {
+			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartOfficeAudit, 1,
+				func() []model.EventLogItem { return cloud.CollectOfficeAudit(opt.CloudOfficeAuditPath, days) })...)
+		}
 		if opt.CloudLive {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)

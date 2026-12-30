@@ -57,3 +57,41 @@ func TestCloudAuditTimelineRescan(t *testing.T) {
 	}
 	t.Fatal("rescan did not carry cloud audit source status")
 }
+
+func TestCloudOfficeAuditTimelineRescan(t *testing.T) {
+	rescanStubs(t, 0)
+	log := putCloudAuditTestFile(t, t.TempDir(), "office.json", `{"value":[
+		{"activityDisplayName":"Add member to role","activityDateTime":"2025-01-10T10:11:12Z"},
+		{"activityDisplayName":"Delete conditional access policy","activityDateTime":"`+time.Now().UTC().Format(time.RFC3339)+`"}
+	]}`)
+	opt := ScanOptions{TimelineDays: 1, CloudOfficeAuditPath: log}
+	got := RescanTimelineDims(opt)
+	var officeItems []model.EventLogItem
+	for _, item := range got.EventLogs {
+		if item.Channel == "M365 / Entra ID" {
+			officeItems = append(officeItems, item)
+		}
+	}
+	if len(officeItems) != 1 || officeItems[0].Category != "Delete conditional access policy" {
+		t.Fatalf("unexpected date-filtered rescan events: %+v", got.EventLogs)
+	}
+	found := false
+	for _, s := range got.Sources {
+		if s.Source == log && s.Part == cloud.PartOfficeAudit && s.Status == model.SourceRead && s.Count == 2 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("rescan did not carry office audit source status: %+v", got.Sources)
+	}
+	opt.SkipEventLogs = true
+	got = RescanTimelineDims(opt)
+	if len(got.EventLogs) != 0 {
+		t.Fatalf("skipped log audit emitted events: %+v", got.EventLogs)
+	}
+	for _, s := range got.Sources {
+		if s.Part == cloud.PartOfficeAudit {
+			t.Fatalf("skipped log audit still read the office export: %+v", s)
+		}
+	}
+}
