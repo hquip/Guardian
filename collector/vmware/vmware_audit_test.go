@@ -193,6 +193,22 @@ func TestAuditBatchShutdownWindow(t *testing.T) {
 	})
 }
 
+func TestAuditYearlessSyslogInJanuary(t *testing.T) {
+	a := newAudit(model.SourceScope{})
+	a.now = time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	e := evidence{path: "shell.log"}
+	a.inspect(e, "shell.log", "Dec 31 23:50:00 shell[123]: ESXiArgs")
+	a.inspect(e, "shell.log", "2026-12-31T23:50:00Z shell[123]: ESXiArgs")
+	if len(a.items) != 2 {
+		t.Fatalf("expected two findings: %+v", a.items)
+	}
+	for i, want := range []string{"2025-12-31T23:50:00Z", "2026-12-31T23:50:00Z"} {
+		if got := a.items[i].when.Format(time.RFC3339); got != want {
+			t.Errorf("timestamp = %s, want %s", got, want)
+		}
+	}
+}
+
 func TestAuditSources(t *testing.T) {
 	dir := t.TempDir()
 	tracker := model.NewSourceTracker()

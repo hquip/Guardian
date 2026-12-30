@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -168,6 +169,25 @@ func (a *audit) match(e evidence, text string, rules []rule) {
 	}
 }
 
+func logTime(text string, now time.Time) time.Time {
+	for _, stamp := range []string{isoStamp.FindString(text), strings.Trim(accessStamp.FindString(text), "[]")} {
+		if when, ok := shared.ParseFlexTime(stamp); ok {
+			return when
+		}
+	}
+	stamp := syslogStamp.FindString(text)
+	for _, year := range []int{now.Year(), now.Year() - 1} {
+		when, err := time.Parse("2006 Jan 2 15:04:05", strconv.Itoa(year)+" "+stamp)
+		if err == nil {
+			if when.After(now.Add(24 * time.Hour)) {
+				when = when.AddDate(-1, 0, 0)
+			}
+			return when
+		}
+	}
+	return time.Time{}
+}
+
 func (a *audit) inspect(e evidence, name, text string) {
 	text = strings.TrimSpace(text)
 	if text == "" || strings.HasPrefix(text, "#") {
@@ -223,12 +243,7 @@ func (a *audit) inspect(e evidence, name, text string) {
 	}
 
 	if e.when.IsZero() {
-		for _, s := range []string{isoStamp.FindString(text), strings.Trim(accessStamp.FindString(text), "[]"), syslogStamp.FindString(text)} {
-			if when, ok := shared.ParseFlexTime(s); ok {
-				e.when = when
-				break
-			}
-		}
+		e.when = logTime(text, a.now)
 	}
 	if !a.cutoff.IsZero() && !e.when.IsZero() && e.when.Before(a.cutoff) {
 		return

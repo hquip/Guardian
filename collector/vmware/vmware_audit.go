@@ -61,6 +61,7 @@ func (f finding) event(channel string) model.EventLogItem {
 
 type audit struct {
 	scope     model.SourceScope
+	now       time.Time
 	cutoff    time.Time
 	bytes     int64
 	items     []finding
@@ -70,7 +71,7 @@ type audit struct {
 }
 
 func newAudit(scope model.SourceScope) *audit {
-	return &audit{scope: scope, failures: make(map[sshIdentity]int), powerOffs: make(map[shutdownSource]*shutdowns)}
+	return &audit{scope: scope, now: time.Now().UTC(), failures: make(map[sshIdentity]int), powerOffs: make(map[shutdownSource]*shutdowns)}
 }
 
 func (a *audit) add(e evidence, rule string, score int) {
@@ -87,7 +88,7 @@ func CollectAudit(path string, days int) []model.EventLogItem {
 	}
 	a := newAudit(shared.SourceFor(model.DimLogAudit, PartAudit))
 	if days = shared.EffectiveDays(days, 0); days > 0 {
-		a.cutoff = time.Now().AddDate(0, 0, -days)
+		a.cutoff = a.now.AddDate(0, 0, -days)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
