@@ -6,6 +6,17 @@ import (
 	"testing"
 )
 
+func TestUnifiedLogSudoDenialPrefix(t *testing.T) {
+	const log = `{"processImagePath":"/usr/bin/sudo","eventMessage":"test : USER=root ; COMMAND=/usr/bin/grep 'authentication failure'"}
+{"processImagePath":"/usr/bin/sudo","eventMessage":"test : command not allowed ; USER=root ; COMMAND=/usr/bin/id"}
+{"processImagePath":"/usr/bin/sudo","eventMessage":"test : a password is required"}`
+	out, _, err := parseUnifiedLog(strings.NewReader(log), 10)
+	if err != nil || len(out) != 3 || out[0].Category != "sudo 特权命令" ||
+		out[1].Category != "sudo 认证或授权失败" || out[2].Category != "sudo 认证或授权失败" {
+		t.Fatalf("out=%+v err=%v", out, err)
+	}
+}
+
 func TestUnifiedLogParse(t *testing.T) {
 	const ts = `"timestamp":"2026-03-05 12:30:01.000012-0700",`
 	log := strings.Repeat("{"+ts+`"processImagePath":"/usr/libexec/sshd-session","eventMessage":"Failed password for test from 192.0.2.2 port 12345 ssh2"}`+"\n", 5) +

@@ -122,9 +122,10 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 				b.count++
 			}
 		case proc == "sudo":
-			_, cmd, hasCommand := strings.Cut(row.Message, "COMMAND=")
+			prefix, cmd, hasCommand := strings.Cut(row.Message, "COMMAND=")
+			prefix = strings.ToLower(prefix)
 			switch {
-			case strings.Contains(text, "incorrect password") || strings.Contains(text, "authentication failure") || strings.Contains(text, "not in sudoers") || strings.Contains(text, "command not allowed") || strings.Contains(text, "a password is required"):
+			case strings.Contains(prefix, "incorrect password") || strings.Contains(prefix, "authentication failure") || strings.Contains(prefix, "not in sudoers") || strings.Contains(prefix, "command not allowed") || strings.Contains(prefix, "a password is required"):
 				add("sudo 认证或授权失败", 35, "sudo 提权请求未获授权")
 			case hasCommand:
 				score := 30
