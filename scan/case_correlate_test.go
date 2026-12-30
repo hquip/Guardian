@@ -622,3 +622,35 @@ func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testin
 		t.Fatalf("shared file_hash = %v, want /tmp and /usr/local/bin hashes only", got)
 	}
 }
+
+func TestCorrelateCase_IISW3CWebLogStaysUTCOnNonUTCHost(t *testing.T) {
+	utc10 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC).Unix()
+	iisHost := LoadedScan{
+		SourceFile: "iis-cst.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "iis-cst", OS: "windows"},
+			ScanTime: "2026-12-30 18:30:00",
+			FileTimeline: []model.FileTimelineItem{
+				{Path: `C:\Temp\a.exe`, ModTime: "2026-12-30 18:00:00", ModUnix: utc10, RiskLevel: model.RiskLow},
+			},
+			WebLogs: []model.WebLogItem{
+				{
+					Source:     `C:\inetpub\logs\LogFiles\W3SVC1\u_ex261230.log`,
+					ClientIP:   "198.51.100.77",
+					Hits:       10,
+					SamplePath: "/shell.aspx",
+					SampleTime: "2026-12-30 10:02:00",
+					RiskLevel:  model.RiskHigh,
+				},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+	res := CorrelateCase([]LoadedScan{iisHost}, nil, CaseOptions{Window: 24 * time.Hour})
+	if len(res.LateralEdges) != 1 {
+		t.Fatalf("edges = %d, want 1", len(res.LateralEdges))
+	}
+	if res.LateralEdges[0].FirstTime != "2026-12-30 10:02:00" {
+		t.Errorf("IIS W3C edge FirstTime = %q, want UTC 2026-12-30 10:02:00 (not shifted by host +08:00)", res.LateralEdges[0].FirstTime)
+	}
+}

@@ -655,7 +655,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				continue
 			}
 			srcIPStr := srcIP.String()
-			unix, tstr := parseEventUnixInLoc(firstNonEmptyStr(w.SampleTime, w.LastTime), dst.loc)
+			unix, tstr := parseEventUnixInLoc(firstNonEmptyStr(w.SampleTime, w.LastTime), webLogLocation(w, dst.loc))
 			detail := fmt.Sprintf("Web攻击源 %s（请求=%d 4xx=%d 样本=%s）", srcIPStr, w.Hits, w.Bad4xx, w.SamplePath)
 			if len(w.RiskReasons) > 0 {
 				detail += "；" + strings.Join(w.RiskReasons, "；")
@@ -1358,6 +1358,18 @@ func inferHostLocation(r *model.ScanResult) *time.Location {
 	return time.UTC
 }
 
+// webLogLocation 返回解析某条 WebLogItem 时间戳应使用的时区。
+// IIS W3C 日志（W3SVC / inetpub / u_ex*.log）默认以 UTC 落盘且不带时区后缀，不能按宿主机本地时区偏移。
+func webLogLocation(w model.WebLogItem, hostLoc *time.Location) *time.Location {
+	for _, src := range []string{w.Source, w.SampleSource} {
+		low := strings.ToLower(strings.ReplaceAll(src, `\`, `/`))
+		if strings.Contains(low, "w3svc") || strings.Contains(low, "inetpub") || strings.Contains(low, "/u_ex") || strings.HasPrefix(low, "u_ex") || strings.Contains(low, "iis") {
+			return time.UTC
+		}
+	}
+	return hostLoc
+}
+
 func parseEventUnixInLoc(stamp string, loc *time.Location) (int64, string) {
 	stamp = strings.TrimSpace(stamp)
 	if stamp == "" {
@@ -1518,7 +1530,7 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			if ip, ok := parseValidNonLoopbackIP(w.ClientIP); ok {
 				ipStr := ip.String()
 				if len(ipToHosts[ipStr]) == 0 {
-					unix, tstr := parseEventUnixInLoc(firstNonEmptyStr(w.SampleTime, w.LastTime), c.loc)
+					unix, tstr := parseEventUnixInLoc(firstNonEmptyStr(w.SampleTime, w.LastTime), webLogLocation(w, c.loc))
 					add(model.IndicatorAttackerIP, "共同攻击源 IP", ipStr, c, w.RiskLevel, unix, tstr,
 						model.DimWebLog, fmt.Sprintf("Web攻击（请求=%d 样本=%s）", w.Hits, w.SamplePath))
 				}
