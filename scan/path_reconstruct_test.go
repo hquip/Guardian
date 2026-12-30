@@ -231,6 +231,27 @@ func TestIntrusionPathRebuiltAfterRescanAndRiskChanges(t *testing.T) {
 	}
 }
 
+func TestIntrusionPathDoesNotEmitInferredOnlyChain(t *testing.T) {
+	const stamp = 1767348000
+	res := model.ScanResult{
+		Host: model.HostInfo{OS: "linux"},
+		Persistence: []model.PersistenceItem{{Category: "Webshell", Command: "/var/www/html/example.php",
+			User: "www-data", ModUnix: stamp, RiskLevel: model.RiskHigh}},
+		Processes: []model.ProcessInfo{
+			{Name: "php-fpm", PID: 10, Username: "www-data", RiskLevel: model.RiskInfo},
+			{Name: "worker", PID: 20, PPID: 1, Username: "www-data", Cwd: "/var/www/html",
+				CreateTime: (stamp + 1) * 1000, RiskLevel: model.RiskInfo},
+		},
+	}
+	g := BuildIntrusionPath(&res)
+	if len(g.Edges) != 1 || g.Edges[0].Relation != "web-cwd-process" || g.Edges[0].Confidence != model.PathInferred {
+		t.Fatalf("expected only one inferred web-CWD link: %+v", g.Edges)
+	}
+	if len(g.Chains) != 0 {
+		t.Fatalf("inferred link alone yielded a chain: %+v", g.Chains)
+	}
+}
+
 func TestIntrusionPathStandaloneFindingsAreNotChains(t *testing.T) {
 	r := model.ScanResult{
 		WebLogs:      []model.WebLogItem{{SamplePath: "/linked.php", RiskLevel: model.RiskMedium}},

@@ -787,7 +787,7 @@ func extractPathChains(g *model.IntrusionPathGraph, in, out [][]int) [][]int {
 	}
 	var chains [][]int
 	for i := range out {
-		if len(out[i]) != 0 || routes[i].previous < 0 {
+		if len(out[i]) != 0 || routes[i].evidence == 0 {
 			continue
 		}
 		var chain []int
