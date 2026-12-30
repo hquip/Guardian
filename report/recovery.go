@@ -12,23 +12,24 @@ import (
 )
 
 type RecoveryReport struct {
-	Generated      string             `json:"generated"`
-	Host           model.HostInfo     `json:"host"`
-	ScanTime       string             `json:"scanTime"`
-	IncidentLevel  string             `json:"incidentLevel"`
-	Confidence     string             `json:"confidence"`
-	Summary        string             `json:"summary"`
-	Impact         []RecoveryMetric   `json:"impact"`
-	RootCauses     []RecoveryFinding  `json:"rootCauses"`
-	PriorityAssets []RecoveryFinding  `json:"priorityAssets"`
-	Actions        []RecoveryAction   `json:"actions"`
-	Phases         []RecoveryPhase    `json:"phases"`
-	Evidence       []RecoveryEvidence `json:"evidence"`
-	RestoreMode    string             `json:"restoreMode"`
-	Verification   []string           `json:"verification"`
-	ResidualRisk   []string           `json:"residualRisk"`
-	IOCPreview     []string           `json:"iocPreview"`
-	Stats          model.Summary      `json:"stats"`
+	Generated      string                    `json:"generated"`
+	Host           model.HostInfo            `json:"host"`
+	ScanTime       string                    `json:"scanTime"`
+	IncidentLevel  string                    `json:"incidentLevel"`
+	Confidence     string                    `json:"confidence"`
+	Summary        string                    `json:"summary"`
+	Impact         []RecoveryMetric          `json:"impact"`
+	RootCauses     []RecoveryFinding         `json:"rootCauses"`
+	PriorityAssets []RecoveryFinding         `json:"priorityAssets"`
+	Actions        []RecoveryAction          `json:"actions"`
+	Phases         []RecoveryPhase           `json:"phases"`
+	Evidence       []RecoveryEvidence        `json:"evidence"`
+	RestoreMode    string                    `json:"restoreMode"`
+	Verification   []string                  `json:"verification"`
+	ResidualRisk   []string                  `json:"residualRisk"`
+	IOCPreview     []string                  `json:"iocPreview"`
+	Stats          model.Summary             `json:"stats"`
+	IntrusionPath  *model.IntrusionPathGraph `json:"intrusionPath,omitempty"`
 }
 
 type RecoveryMetric struct {
@@ -79,10 +80,11 @@ func RecoveryHTML(res model.ScanResult) ([]byte, error) {
 
 func BuildRecoveryReport(res model.ScanResult) RecoveryReport {
 	r := RecoveryReport{
-		Generated: time.Now().Format("2006-01-02 15:04:05"),
-		Host:      res.Host,
-		ScanTime:  res.ScanTime,
-		Stats:     res.Summary,
+		Generated:     time.Now().Format("2006-01-02 15:04:05"),
+		Host:          res.Host,
+		ScanTime:      res.ScanTime,
+		Stats:         res.Summary,
+		IntrusionPath: res.IntrusionPath,
 	}
 	signals := collectRecoverySignals(res)
 	r.IncidentLevel = incidentLevel(res, signals)
@@ -537,9 +539,9 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-var recoveryTmpl = template.Must(template.New("recovery").Funcs(template.FuncMap{
+var recoveryTmpl = template.Must(AddIntrusionPathTemplate(template.Must(template.New("recovery").Funcs(template.FuncMap{
 	"join": func(s []string) string { return strings.Join(s, "；") },
-}).Parse(recoveryHTML))
+}).Parse(recoveryHTML))))
 
 const recoveryHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -571,6 +573,7 @@ const recoveryHTML = `<!DOCTYPE html>
 
 <div class="cards">{{range .Impact}}<div class="card"><div class="num">{{.Value}}</div><div class="lbl">{{.Name}}</div><div class="sub">{{.Note}}</div></div>{{end}}</div>
 
+{{template "intrusionPath" .IntrusionPath}}
 <h2>根因候选</h2>
 <table><thead><tr><th>候选</th><th>依据</th><th>置信度</th></tr></thead><tbody>{{range .RootCauses}}<tr><td>{{.Title}}</td><td>{{.Detail}}</td><td><span class="pill">{{.Confidence}}</span></td></tr>{{end}}</tbody></table>
 

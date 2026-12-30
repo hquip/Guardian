@@ -279,16 +279,18 @@ func (g *gzLog) Read(p []byte) (int, error) { return g.gz.Read(p) }
 func (g *gzLog) Close() error               { g.gz.Close(); return g.f.Close() }
 
 type webLogAgg struct {
-	hits      int
-	bad4xx    int
-	ua        string
-	lastTime  string
-	paths     map[string]bool
-	scanner   bool
-	suspPath  string
-	suspKinds map[string]bool
-	sensitive bool
-	metadata  string
+	hits         int
+	bad4xx       int
+	ua           string
+	lastTime     string
+	paths        map[string]bool
+	scanner      bool
+	suspPath     string
+	sampleTime   string
+	sampleSource string
+	suspKinds    map[string]bool
+	sensitive    bool
+	metadata     string
 }
 
 // CollectWebAccessLog 解析 Web 访问日志，按来源 IP 聚合，识别扫描器 / 目录爆破 /
@@ -392,6 +394,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			if metadata != "" {
 				a.metadata = metadata
 				a.suspPath = metadata
+				a.sampleTime, a.sampleSource = tm, fp
 			}
 			if ua != "" && metadata == "" {
 				a.ua = ua
@@ -421,12 +424,14 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.suspKinds[hit] = true
 				if a.suspPath == "" {
 					a.suspPath = path
+					a.sampleTime, a.sampleSource = tm, fp
 				}
 			}
 			if _, ok := shared.MatchAny(lp, shared.SensitivePaths); ok {
 				a.sensitive = true
 				if a.suspPath == "" {
 					a.suspPath = path
+					a.sampleTime, a.sampleSource = tm, fp
 				}
 			}
 		}
@@ -462,6 +467,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			samples[req.ip] = req.route
 			a := aggs[req.ip]
 			a.suspPath, a.lastTime, source[req.ip] = req.uri, tm, req.log
+			a.sampleTime, a.sampleSource = tm, req.log
 		}
 	}
 
@@ -503,14 +509,16 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			r.Add(10, "来源为公网 IP")
 		}
 		item := model.WebLogItem{
-			Source:     source[ip],
-			ClientIP:   ip,
-			Hits:       a.hits,
-			Bad4xx:     a.bad4xx,
-			Paths:      len(a.paths),
-			UserAgent:  a.ua,
-			SamplePath: a.suspPath,
-			LastTime:   a.lastTime,
+			Source:       source[ip],
+			ClientIP:     ip,
+			Hits:         a.hits,
+			Bad4xx:       a.bad4xx,
+			Paths:        len(a.paths),
+			UserAgent:    a.ua,
+			SamplePath:   a.suspPath,
+			SampleTime:   a.sampleTime,
+			SampleSource: a.sampleSource,
+			LastTime:     a.lastTime,
 		}
 		item.RiskLevel, item.RiskScore, item.RiskReasons = r.Result()
 		out = append(out, item)

@@ -115,6 +115,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/scan.json", s.handleScanJSON)
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/timeline.json", s.handleTimelineJSON)
+	mux.HandleFunc("/api/path.json", s.handlePathJSON)
 	mux.HandleFunc("/api/filetimeline.json", s.handleFileTimelineJSON)
 	mux.HandleFunc("/api/eventlog.json", s.handleEventLogJSON)
 	mux.HandleFunc("/api/weblog.json", s.handleWebLogJSON)

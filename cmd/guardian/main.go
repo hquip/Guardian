@@ -595,6 +595,9 @@ func printSummary(w io.Writer, r model.ScanResult) {
 	if r.Summary.SilverFoxCount > 0 {
 		fmt.Fprintf(w, "🦊 检测到疑似银狐木马(ValleyRAT/Winos) %d 处！请重点排查标记项。\n\n", r.Summary.SilverFoxCount)
 	}
+	if r.IntrusionPath != nil {
+		fmt.Fprintf(w, "入侵路径还原：%s\n\n", safeField(r.IntrusionPath.Summary))
+	}
 
 	// 下面五段打的全是被调查主机上的内容——进程名、命令行、文件路径、日志正文。终端这条
 	// 路和 TSV 那条路面对的是同一批数据，但威胁不一样：TSV 怕分隔符，终端怕 ESC 和退格。

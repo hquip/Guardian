@@ -1,0 +1,150 @@
+package scan
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"guardian/model"
+)
+
+func TestBuildIntrusionPathDirectEvidence(t *testing.T) {
+	high := model.RiskHigh
+	res := model.ScanResult{
+		WebLogs: []model.WebLogItem{{Source: "aggregate.log", SampleSource: "site.log", ClientIP: "192.0.2.7",
+			SamplePath: "/uploads/agent%2Ephp?probe=1", SampleTime: "2026-01-02T10:00:00Z", RiskLevel: high}},
+		EventLogs: []model.EventLogItem{{Channel: "auth.log", Category: "登录聚合",
+			Detail: "addr=192.0.2.7 user=operator path=/etc/cron.d/path-test", RiskLevel: high}},
+		Persistence: []model.PersistenceItem{
+			{Category: "Webshell", Name: "agent.php", Command: "/srv/site/uploads/agent.php", RiskLevel: high},
+			{Category: "cron", Name: "path-test", Location: "/etc/cron.d/path-test", RiskLevel: high},
+		},
+		Processes: []model.ProcessInfo{
+			{Name: "normal-parent", PID: 20, RiskLevel: model.RiskInfo},
+			{Name: "interpreter", PID: 42, PPID: 20, Cmdline: "php /srv/site/uploads/agent.php /etc/cron.d/path-test", RiskLevel: high},
+			{Name: "unrelated-normal", PID: 21, RiskLevel: model.RiskInfo},
+		},
+		Connections: []model.Connection{{PID: 42, RemoteAddr: "192.0.2.7", RemotePort: 443, RiskLevel: high}},
+		FileTimeline: []model.FileTimelineItem{
+			{Path: "/srv/site/uploads/agent.php", RiskLevel: high},
+			{Path: "/etc/cron.d/path-test", RiskLevel: high},
+		},
+		RuleHits:   []model.RuleHitItem{{Path: "/srv/site/uploads/agent.php", Rule: "test", RiskLevel: high}},
+		MemShell:   []model.MemShellItem{{PID: 42, RiskLevel: high}},
+		CmdHistory: []model.CmdHistoryItem{{User: "admin", Command: "sudo useradd operator", RiskLevel: high}},
+		Accounts:   []model.AccountItem{{Username: "operator", RiskLevel: high}},
+	}
+	g := BuildIntrusionPath(&res)
+	if g.Nodes[0].Evidence[0].Source != "site.log" || g.Nodes[0].Unix != 1767348000 {
+		t.Fatalf("wrong request provenance: %+v", g.Nodes[0])
+	}
+	nodes := map[string]model.PathNode{}
+	for _, n := range g.Nodes {
+		if strings.Contains(n.Label, "unrelated-normal") {
+			t.Fatal("unrelated normal process was promoted")
+		}
+		nodes[n.ID] = n
+	}
+	edges := map[string]bool{}
+	for _, e := range g.Edges {
+		if e.Confidence != model.PathEvidenced || len(e.Evidence) < 2 {
+			t.Fatalf("missing direct evidence: %+v", e)
+		}
+		edges[e.Relation+" "+nodes[e.From].Kind+" "+nodes[e.To].Kind] = true
+	}
+	for _, want := range []string{
+		"web-file WebLog Webshell", "web-file WebLog FileTimeline", "web-file WebLog RuleHit",
+		"event-ip EventLog Process", "event-user EventLog Account", "event-path EventLog Persistence",
+		"parent-process Process Process", "payload-process Webshell Process", "payload-process FileTimeline Process",
+		"payload-process RuleHit Process", "payload-process MemShell Process", "command-persistence Process Persistence",
+		"command-persistence CmdHistory Account", "process-connection Process Connection", "file-persistence FileTimeline Persistence",
+	} {
+		if !edges[want] {
+			t.Errorf("missing %s", want)
+		}
+	}
+	for _, chain := range g.Chains {
+		for i := 1; i < len(chain.NodeIDs); i++ {
+			if !slices.ContainsFunc(g.Edges, func(e model.PathEdge) bool {
+				return e.From == chain.NodeIDs[i-1] && e.To == chain.NodeIDs[i]
+			}) {
+				t.Fatalf("chain includes unlinked nodes: %v", chain)
+			}
+		}
+	}
+}
+
+func TestBuildIntrusionPathInferenceUsesTrustedTime(t *testing.T) {
+	start := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	res := model.ScanResult{
+		WebLogs: []model.WebLogItem{{SamplePath: "/other.php", SampleTime: start.Format(time.RFC3339), RiskLevel: model.RiskMedium}},
+		FileTimeline: []model.FileTimelineItem{
+			{Path: "/srv/one.php", Timestomp: true, ModUnix: start.Add(time.Hour).Unix(), TrustUnix: start.Add(30 * time.Minute).Unix(), RiskLevel: model.RiskHigh},
+			{Path: "/srv/two.php", Timestomp: true, ModUnix: start.Add(time.Minute).Unix(), TrustUnix: start.Add(31 * time.Minute).Unix(), RiskLevel: model.RiskHigh},
+			{Path: "/srv/three.php", Timestomp: true, ModUnix: start.Add(time.Minute).Unix(), RiskLevel: model.RiskHigh},
+		},
+	}
+	g := BuildIntrusionPath(&res)
+	if len(g.Edges) != 1 || g.Edges[0].To != g.Nodes[1].ID || g.Edges[0].Confidence != model.PathInferred ||
+		!strings.Contains(g.Edges[0].Reason, "时间窗推测") || len(g.Edges[0].Evidence) != 0 {
+		t.Fatalf("expected only one time-window edge, got %+v", g.Edges)
+	}
+}
+
+func TestBuildIntrusionPathSourcesWithoutFindings(t *testing.T) {
+	res := model.ScanResult{Processes: []model.ProcessInfo{{PID: 42, RiskLevel: model.RiskLow}}}
+	g := BuildIntrusionPath(&res)
+	if len(g.Nodes)+len(g.Chains)+len(g.Edges)+len(g.Gaps) != 0 {
+		t.Fatalf("clean scan generated a graph: %+v", g)
+	}
+	res.Sources = []model.SourceStatus{
+		{Dimension: model.DimWebLog, Source: "denied.log", Status: model.SourceNoPermission},
+		{Dimension: model.DimWebLog, Source: "not-installed.log", Status: model.SourceNotFound},
+	}
+	res.Timeouts = []model.TimedOutPart{{Dimension: model.DimPersistence, Part: "Webshell 扫描"}}
+	res.Coverage = []model.CoverageItem{{Dimension: model.DimProcess, Status: model.CoverageSkipped}}
+	res.Unsupported = []model.UnsupportedPart{{Dimension: model.DimNetwork, Part: "socket owners"}}
+	g = BuildIntrusionPath(&res)
+	if len(g.Nodes) != 0 || len(g.Chains) != 0 || len(g.Gaps) != 4 {
+		t.Fatalf("expected a gap-only graph: %+v", g)
+	}
+	want := map[string]string{model.PathEntry: "denied.log", model.PathPayload: "Webshell 扫描",
+		model.PathExecution: model.DimProcess, model.PathImpact: "socket owners"}
+	for _, gap := range g.Gaps {
+		if !slices.Equal(gap.MissingSources, []string{want[gap.Stage]}) || gap.Impact == "" || gap.Between == "" {
+			t.Errorf("incorrect gap: %+v", gap)
+		}
+	}
+}
+
+func TestBuildIntrusionPathDoesNotMatchSubstringsOrCycles(t *testing.T) {
+	res := model.ScanResult{
+		WebLogs:      []model.WebLogItem{{SamplePath: "/prefix-agent.php", RiskLevel: model.RiskHigh}},
+		FileTimeline: []model.FileTimelineItem{{Path: "/srv/agent.php", RiskLevel: model.RiskHigh}},
+		Processes: []model.ProcessInfo{
+			{PID: 10, PPID: 11, Cmdline: "php /srv/agent.php.bak", RiskLevel: model.RiskHigh},
+			{PID: 11, PPID: 10, RiskLevel: model.RiskHigh},
+		},
+	}
+	g := BuildIntrusionPath(&res)
+	if len(g.Edges) != 1 || g.Edges[0].Relation != "parent-process" {
+		t.Fatalf("expected one acyclic parent link, got %+v", g.Edges)
+	}
+}
+
+func TestIntrusionPathRebuiltAfterRescanAndRiskChanges(t *testing.T) {
+	res := model.ScanResult{Persistence: []model.PersistenceItem{
+		{Category: "Webshell", Name: "a.php", Command: "/var/www/a.php", RiskLevel: model.RiskHigh},
+	}}
+	fresh := TimelineRescan{WebLogs: []model.WebLogItem{{SamplePath: "/a.php", RiskLevel: model.RiskMedium}}}
+	ApplyTimelineRescan(&res, fresh, ScanOptions{})
+	if len(res.IntrusionPath.Edges) != 1 || res.Summary.IntrusionPathCount != 1 {
+		t.Fatalf("rescan did not build the path: %+v", res.IntrusionPath)
+	}
+	res.WebLogs[0].RiskLevel = model.RiskInfo
+	Resummarize(&res)
+	if len(res.IntrusionPath.Edges) != 0 || len(res.IntrusionPath.Nodes) != 1 {
+		t.Fatalf("risk downgrade retained old evidence: %+v", res.IntrusionPath)
+	}
+}
