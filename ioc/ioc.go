@@ -312,7 +312,7 @@ func ApplyWhitelist(res *model.ScanResult, wl Set) int {
 	}
 	for i := range res.EventLogs {
 		e := &res.EventLogs[i]
-		if matchHashInText(wl, e.Detail) != "" || matchHiddenCommand(wl, e.HiddenCommandContains) {
+		if matchHiddenCommand(wl, e.HiddenCommandContains) {
 			clear(&e.RiskLevel, &e.RiskScore, &e.RiskReasons)
 		}
 	}
