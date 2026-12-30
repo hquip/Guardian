@@ -157,6 +157,12 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 				c.User+"："+c.Command, c.Time, 0, c.RiskLevel, c.Source, c.Command, c.RiskReasons)
 		}
 	}
+	for _, a := range r.ExecArtifacts {
+		if pathRisk(a.RiskLevel) {
+			add(pathFinding{stage: pathExecution, file: a.Name}, "ExecArtifact",
+				a.Name, a.Time, 0, a.RiskLevel, a.Source, a.Detail, a.RiskReasons)
+		}
+	}
 	for _, p := range r.Persistence {
 		if !pathRisk(p.RiskLevel) {
 			continue
@@ -247,7 +253,8 @@ func pathReference(context, file string, windows bool) string {
 		return ""
 	}
 	normalized := pathNormalize(file, windows)
-	absolute := path.IsAbs(normalized) || (windows && corrWindowsDrivePath(normalized))
+	absolute := path.IsAbs(normalized) || (windows && len(normalized) >= 3 &&
+		normalized[0] >= 'a' && normalized[0] <= 'z' && normalized[1:3] == ":/")
 	base := path.Base(normalized)
 	if pathTokenWithSlash(context, base, windows, !absolute) {
 		return base
@@ -308,12 +315,15 @@ func directPathLink(a, b pathFinding, ips []string, windows bool) (string, strin
 			(a.Unix == 0 || b.Unix == 0 || a.Unix <= b.Unix) {
 			return "parent-process", fmt.Sprintf("父进程 PID = 子进程 PPID = %d", a.pid)
 		}
-	case a.stage == pathPayload && b.Kind == "Process":
-		if a.Kind == "MemShell" && a.pid > 0 && a.pid == b.pid {
+	case a.stage == pathPayload && (b.Kind == "Process" || b.Kind == "ExecArtifact"):
+		if a.Kind == "MemShell" && b.Kind == "Process" && a.pid > 0 && a.pid == b.pid {
 			return "payload-process", fmt.Sprintf("内存马与进程的 PID 相同：%d", a.pid)
 		}
 		for _, context := range []string{b.file, b.command} {
 			if name := pathReference(context, a.file, windows); name != "" {
+				if b.Kind == "ExecArtifact" {
+					return "payload-exec-artifact", "程序执行记录引用载荷：" + name
+				}
 				return "payload-process", "进程命令行或可执行文件引用载荷：" + name
 			}
 		}

@@ -149,6 +149,29 @@ func TestIntrusionPathRebuiltAfterRescanAndRiskChanges(t *testing.T) {
 	}
 }
 
+func TestIntrusionPathLinksHistoricalExecution(t *testing.T) {
+	r := model.ScanResult{
+		FileTimeline: []model.FileTimelineItem{{Path: "/srv/marker", RiskLevel: model.RiskHigh}},
+		ExecArtifacts: []model.ExecArtifactItem{
+			{Source: "auditd", Name: "/srv/marker", Detail: "successful exec", Time: "2026-01-02T10:20:00Z", RiskLevel: model.RiskHigh},
+			{Source: "Prefetch", Name: "OTHER.EXE", Detail: "recent execution", RiskLevel: model.RiskMedium},
+			{Source: "UserAssist", Name: "normal", RiskLevel: model.RiskLow},
+		},
+	}
+	g := BuildIntrusionPath(&r)
+	if len(g.Nodes) != 3 || len(g.Edges) != 1 {
+		t.Fatalf("unexpected historical execution graph: %+v", g)
+	}
+	n := g.Nodes[1]
+	if n.Stage != model.PathExecution || n.Kind != "ExecArtifact" || n.Unix != 1767349200 ||
+		!slices.Contains(n.Evidence, model.PathEvidence{Source: "auditd", Detail: "successful exec"}) {
+		t.Fatalf("missing auditd evidence: %+v", n)
+	}
+	if e := g.Edges[0]; e.To != n.ID || e.Relation != "payload-exec-artifact" || e.Confidence != model.PathEvidenced {
+		t.Fatalf("missing historical execution link: %+v", e)
+	}
+}
+
 func TestIntrusionPathParsesUnzonedTimesAsLocal(t *testing.T) {
 	previous := time.Local
 	time.Local = time.FixedZone("test-east", 8*60*60)
