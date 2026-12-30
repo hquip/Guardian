@@ -36,6 +36,24 @@ func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
 	if g := BuildIntrusionPath(&r); len(g.Chains) != 1 || len(g.Edges) != 1 || g.Edges[0].Relation != "event-ip" {
 		t.Fatalf("ordered exact peer match lost after 30 minutes: %+v", g)
 	}
+	busy := r
+	busy.Processes = append([]model.ProcessInfo(nil), r.Processes...)
+	busy.Connections = append([]model.Connection(nil), r.Connections...)
+	for i := int32(43); i <= 54; i++ {
+		p := r.Processes[0]
+		p.PID = i
+		busy.Processes = append(busy.Processes, p)
+		busy.Connections = append(busy.Connections, model.Connection{PID: i, RemoteAddr: "192.0.2.7", RemotePort: 443})
+	}
+	recent := &busy.Processes[len(busy.Processes)-1]
+	recent.CreateTime = time.Date(2026, 1, 2, 10, 1, 0, 0, time.UTC).UnixMilli()
+	g = BuildIntrusionPath(&busy)
+	if len(g.Edges) != 12 || !slices.ContainsFunc(g.Nodes, func(n model.PathNode) bool {
+		return n.Unix == recent.CreateTime/1000 && n.Kind == "Process" &&
+			slices.ContainsFunc(g.Edges, func(e model.PathEdge) bool { return e.To == n.ID && e.Relation == "event-ip" })
+	}) {
+		t.Fatalf("long-delay peers consumed the recent link's budget: %+v", g.Edges)
+	}
 	r.Processes[0].Username = "operator"
 	r.Connections[0].RemoteAddr = "192.0.2.8"
 	if g := BuildIntrusionPath(&r); len(g.Chains) != 0 || len(g.Edges) != 0 {

@@ -244,13 +244,17 @@ func selectWindowsPathLinks(fs []pathFinding, links []windowsPathCandidate, live
 		}
 	}
 	priority := func(link windowsPathCandidate) int {
+		from, to := fs[link.from], fs[link.to]
+		if link.relation == "event-ip" && from.Kind == "WindowsLogon" && to.Kind == "Process" && to.Unix-from.Unix > pathWindow {
+			return 4
+		}
 		if link.relation == "iis-webshell-child" || link.relation == "windows-process-connection" {
 			return 0
 		}
 		if link.relation == "windows-event-account" {
 			return 3
 		}
-		if fs[link.from].RiskLevel == model.RiskHigh || fs[link.to].RiskLevel == model.RiskHigh {
+		if from.RiskLevel == model.RiskHigh || to.RiskLevel == model.RiskHigh {
 			return 1
 		}
 		return 2
