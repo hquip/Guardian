@@ -159,44 +159,54 @@ func ScanOAAccessLogSince(path, product string, scope model.SourceScope, cutoff 
 		return nil
 	}
 	defer rc.Close()
-	const limit = 2 << 20
+	const oaLogLimit = 2 << 20
 	var fields map[string]int
 	tail := false
+	skipPartial := false
+	readLimit := int64(oaLogLimit + 1)
 	if f, ok := rc.(*os.File); ok {
 		info, err := f.Stat()
 		if err != nil {
 			recordOAAccessError(scope, path, err)
 			return nil
 		}
-		if info.Mode().IsRegular() && info.Size() > limit {
+		if info.Mode().IsRegular() && info.Size() > oaLogLimit {
 			header := bufio.NewScanner(io.LimitReader(f, 16<<10))
 			for header.Scan() && strings.HasPrefix(header.Text(), "#") {
 				if strings.HasPrefix(strings.ToLower(header.Text()), "#fields:") {
 					fields = parseW3CFields(header.Text())
 				}
 			}
-			if _, err := f.Seek(info.Size()-limit-1, io.SeekStart); err != nil {
+			offset := info.Size() - oaLogLimit
+			var previous [1]byte
+			if _, err := f.ReadAt(previous[:], offset-1); err != nil {
+				recordOAAccessError(scope, path, err)
+				return nil
+			}
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
 				recordOAAccessError(scope, path, err)
 				return nil
 			}
 			tail = true
+			skipPartial = previous[0] != '\n'
+			readLimit = oaLogLimit
 		}
 	}
-	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	data, err := io.ReadAll(io.LimitReader(rc, readLimit))
 	if err != nil {
 		recordOAAccessError(scope, path, err)
 		return nil
 	}
-	truncated := tail || len(data) > limit
-	if tail {
+	truncated := tail || len(data) > oaLogLimit
+	if skipPartial {
 		start := bytes.IndexByte(data, '\n')
 		if start < 0 {
 			data = nil
 		} else {
 			data = data[start+1:]
 		}
-	} else if truncated {
-		end := bytes.LastIndexByte(data[:limit], '\n')
+	} else if !tail && truncated {
+		end := bytes.LastIndexByte(data[:oaLogLimit], '\n')
 		data = data[:end+1]
 	}
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -239,7 +249,7 @@ func ScanOAAccessLogSince(path, product string, scope model.SourceScope, cutoff 
 	case sc.Err() != nil:
 		recordOAAccessError(scope, path, sc.Err())
 	case truncated:
-		scope.HitLimit(path, limit, "达到 OA 日志读取字节上限")
+		scope.HitLimit(path, oaLogLimit, "达到 OA 日志读取字节上限")
 	case lines > 0 && parsed == 0:
 		scope.Unavailable(path, "无法识别 OA 访问日志格式")
 	default:

@@ -102,6 +102,29 @@ func TestOAAccessReadsRecentTail(t *testing.T) {
 	}
 }
 
+func TestOAAccessTailLineBoundary(t *testing.T) {
+	const header = "#Fields: date time c-ip cs-uri-stem sc-status\n"
+	const row = "2026-06-18 13:55:39 192.0.2.1 /service/~aim/bsh.servlet.BshServlet 200\n"
+	tail := row + "#" + strings.Repeat("\n", (2<<20)-len(row)-1)
+	for _, tc := range []struct {
+		name, prefix string
+		want         int
+	}{
+		{"complete", header, 1},
+		{"partial", header + "discard ", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "u_ex.log")
+			if err := os.WriteFile(log, []byte(tc.prefix+tail), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if hits := ScanOAAccessLog(log, "用友", model.SourceScope{}); len(hits) != tc.want {
+				t.Fatalf("got %+v, want %d matches", hits, tc.want)
+			}
+		})
+	}
+}
+
 func TestOAAccessPreservesMissingDiskSample(t *testing.T) {
 	base := t.TempDir()
 	log := filepath.Join(base, "access.log")
