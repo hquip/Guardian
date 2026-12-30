@@ -494,8 +494,7 @@ const dashboardHTML = `<!DOCTYPE html>
     <table id="te"><thead><tr><th>风险</th><th>时间</th><th>日志</th><th>事件ID</th><th>含义</th><th>详情</th></tr></thead><tbody>
     {{range .Res.EventLogs}}<tr>
       <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
-      <td class="mono">{{.Time}}</td><td>{{.Channel}}</td><td>{{if .EventID}}{{.EventID}}{{else}}-{{end}}</td>
-      <td>{{.Category}}{{if .RiskReasons}}<br><span class="reasons">{{join .RiskReasons}}</span>{{end}}</td>
+      <td class="mono">{{.Time}}</td><td>{{.Channel}}</td><td>{{if .EventID}}{{.EventID}}{{else}}-{{end}}</td> <td>{{.Category}}{{if .RiskReasons}}<br><span class="reasons">{{join .RiskReasons}}</span>{{end}}</td>
       <td class="mono">{{.Detail}}</td>
     </tr>{{end}}
     </tbody></table>
@@ -1039,7 +1038,7 @@ const dashboardHTML = `<!DOCTYPE html>
     tb.innerHTML = ev.map(function(e){
       var rs=(e.riskReasons&&e.riskReasons.length)?('<br><span class="reasons">'+tlEsc(e.riskReasons.join(' · '))+'</span>'):'';
       return '<tr><td><span class="badge b-'+tlEsc(e.riskLevel)+'">'+tlLabel(e.riskLevel)+'</span></td>'+
-        '<td class="mono">'+tlEsc(e.time)+'</td><td>'+tlEsc(e.channel)+'</td><td>'+(e.eventId?tlEsc(e.eventId):'-')+'</td>'+
+        '<td class="mono">'+tlEsc(e.time)+'</td><td>'+tlEsc(e.channel)+'</td><td>'+(e.eventId?tlEsc(e.eventId):'-')+'</td> '+
         '<td>'+tlEsc(e.category)+rs+'</td><td class="mono">'+tlEsc(e.detail)+'</td></tr>';
     }).join('');
     var c=document.getElementById('e_cur'); if(c) c.textContent=(tj&&tj.days)?tj.days:7;

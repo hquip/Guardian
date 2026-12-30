@@ -60,3 +60,30 @@ func TestSOCOverview(t *testing.T) {
 		})
 	}
 }
+
+func TestSOCWindowsEventEvidenceQueryMatchesRow(t *testing.T) {
+	s := NewServer()
+	s.last = model.ScanResult{
+		Host: model.HostInfo{Platform: "windows"},
+		EventLogs: []model.EventLogItem{
+			{Channel: "Security", EventID: 4625, Category: "登录失败", RiskLevel: model.RiskMedium},
+			{Channel: "USBSTOR", Category: "USB 接入", RiskLevel: model.RiskMedium},
+		},
+	}
+	s.hasLast = true
+	rr := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	body := rr.Body.String()
+	for _, tc := range []struct{ query, cells string }{
+		{"4625 登录失败", "<td>4625</td> <td>登录失败</td>"},
+		{"USB 接入", "<td>-</td> <td>USB 接入</td>"},
+	} {
+		if !strings.Contains(body, `data-finding-tab="eventlog" data-finding-label="`+tc.query+`"`) ||
+			!strings.Contains(body, tc.cells) {
+			t.Errorf("evidence query %q does not match the rendered event cells", tc.query)
+		}
+	}
+}
