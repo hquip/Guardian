@@ -258,6 +258,26 @@ func TestFindingUpgradesHigherRiskDuplicate(t *testing.T) {
 	}
 }
 
+func TestZabbixReadsIncludeDirectory(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "custom")
+	path := putFile(t, root, "zabbix_agentd.conf", "Include="+dir+"\n", 0600)
+	included := putFile(t, root, "custom/rules.conf", "AllowKey=system.run[*]\n", 0600)
+	putFile(t, root, "custom/nested/ignored.conf", "EnableRemoteCommands=1\n", 0600)
+	tracker := model.NewSourceTracker()
+	d := devopsCheck{src: tracker.Scope(model.DimPersistence, Part), platform: "Zabbix"}
+	d.zabbix([]string{path}, nil)
+	expectFindings(t, d.items, map[string]model.RiskLevel{"Zabbix 代理允许任意 system.run": model.RiskHigh})
+	if len(d.items) == 1 && d.items[0].Location != included {
+		t.Errorf("got %q, want included config %q", d.items[0].Location, included)
+	}
+	for _, status := range tracker.List() {
+		if status.Incomplete() {
+			t.Errorf("unexpected source status: %+v", status)
+		}
+	}
+}
+
 func TestDevOpsUnreadableFile(t *testing.T) {
 	path := putFile(t, t.TempDir(), "grafana.ini", "[security]\nadmin_password = admin\n", 0000)
 	if file, err := os.Open(path); err == nil {

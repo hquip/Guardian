@@ -97,7 +97,7 @@ func (d *devopsCheck) zabbix(configs, logs []string) {
 				}
 			case "Include":
 				if filepath.IsAbs(v) {
-					pending = append(pending, d.paths(v)...)
+					pending = append(pending, d.zabbixIncludes(v)...)
 				}
 			}
 		}
@@ -119,6 +119,38 @@ func (d *devopsCheck) zabbix(configs, logs []string) {
 		}
 	}
 	d.logs(logs, d.zabbixLog)
+}
+
+func (d *devopsCheck) zabbixIncludes(pattern string) []string {
+	var out []string
+	for _, path := range d.paths(pattern) {
+		resolved, ok := d.resolve(path)
+		if !ok {
+			continue
+		}
+		st, err := os.Stat(resolved)
+		if err != nil {
+			d.fileError(path, err)
+			continue
+		}
+		if !st.IsDir() {
+			out = append(out, path)
+		} else {
+			for _, entry := range d.entries(path) {
+				if entry.Type().IsRegular() {
+					out = append(out, filepath.Join(path, entry.Name()))
+				}
+				if len(out) == pathLimit {
+					break
+				}
+			}
+		}
+		if len(out) == pathLimit {
+			d.src.HitLimit(pattern, len(out), "达到 Zabbix Include 配置路径上限")
+			break
+		}
+	}
+	return out
 }
 
 func (d *devopsCheck) zabbixLog(path, content string) {
