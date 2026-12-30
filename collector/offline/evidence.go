@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
+	"unicode"
 
 	"guardian/collector/shared"
 	ioc "guardian/ioc/indicators"
@@ -238,6 +240,17 @@ func (a *evidenceAnalysis) verify(names []string, archiveErr error) {
 	}
 }
 
+var sourceEscapeSequence = regexp.MustCompile("(?:\x1b\\[|\u009b)[0-?]*[ -/]*[@-~]|(?:\x1b\\]|\u009d)[^\x07\x1b\u009c]*(?:\x07|\x1b\\\\|\u009c)|(?:\x1b[P^_X]|[\u0090\u0098\u009e\u009f])[^\x1b\u009c]*(?:\x1b\\\\|\u009c)|\x1b[ -/]*[@-Z\\\\-_]")
+
+func cleanCollectionSourceField(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return -1
+		}
+		return r
+	}, sourceEscapeSequence.ReplaceAllString(s, ""))
+}
+
 func (a *evidenceAnalysis) readCollectionSources() {
 	name := a.prefix + "SOURCES.json"
 	entry, exists := a.archive.entries[name]
@@ -254,13 +267,18 @@ func (a *evidenceAnalysis) readCollectionSources() {
 		return
 	}
 	var invalid int
-	for _, s := range a.out.CollectionSources {
+	for i := range a.out.CollectionSources {
+		s := &a.out.CollectionSources[i]
+		s.Dimension = cleanCollectionSourceField(s.Dimension)
+		s.Part = cleanCollectionSourceField(s.Part)
+		s.Source = cleanCollectionSourceField(s.Source)
+		s.Detail = cleanCollectionSourceField(s.Detail)
 		if !s.Valid() || s.Source == "" {
 			invalid++
 			continue
 		}
 		if s.Status != model.SourceRead {
-			a.statuses = append(a.statuses, s)
+			a.statuses = append(a.statuses, *s)
 		}
 	}
 	if invalid != 0 {

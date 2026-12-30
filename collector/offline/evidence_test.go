@@ -284,6 +284,25 @@ func TestAnalyzeEvidencePackageArchiveFailures(t *testing.T) {
 	}
 }
 
+func TestEvidenceCollectionSourcesStripControls(t *testing.T) {
+	want := model.SourceStatus{Dimension: model.DimLogAudit, Part: "SSH", Source: "/var/log/auth.log", Detail: "access denied", Count: 2, Status: model.SourceNoPermission}
+	saved := want
+	saved.Dimension += "\x1b[2K"
+	saved.Part += "\u009b31m"
+	saved.Source = "\x1b]0;title\x07" + saved.Source + "\r\n"
+	saved.Detail = "\u202eaccess\x00 denied\x1b]8;;https://example.test\x1b\\"
+	data, err := json.Marshal([]model.SourceStatus{saved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{"SOURCES.json": data}
+	files["MANIFEST.txt"] = packageFixtureManifest(files, true)
+	result, sources := AnalyzeEvidencePackage(writePackageFixture(t, "zip", files), 0, nil)
+	if !slices.Equal(result.CollectionSources, []model.SourceStatus{want}) || !slices.Contains(sources, want) {
+		t.Fatalf("collection sources=%+v, statuses=%+v", result.CollectionSources, sources)
+	}
+}
+
 func TestAnalyzeEvidencePackageCorruptArtifacts(t *testing.T) {
 	files := map[string][]byte{"SOURCES.json": []byte("{"), "logs/corrupt.evtx": []byte("ElfFile\x00")}
 	files["MANIFEST.txt"] = packageFixtureManifest(files, false)
