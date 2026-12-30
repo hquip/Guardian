@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/pem"
 	"encoding/xml"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestScoreWinTaskActions(t *testing.T) {
@@ -144,6 +146,14 @@ func TestLoadWinOrgRoots(t *testing.T) {
 	}
 	sha256 := fmt.Sprintf("%X", sha256.Sum256(der))
 	sha1 := strings.Repeat("AB", 20)
+	pemCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	encodeUTF16 := func(order binary.AppendByteOrder, text string) []byte {
+		data := order.AppendUint16(nil, 0xfeff)
+		for _, unit := range utf16.Encode([]rune(text)) {
+			data = order.AppendUint16(data, unit)
+		}
+		return data
+	}
 	for _, tc := range []struct {
 		name  string
 		data  []byte
@@ -151,10 +161,15 @@ func TestLoadWinOrgRoots(t *testing.T) {
 		state SourceState
 	}{
 		{"DER", der, winRootThumbprints{sha256: true}, SourceRead},
-		{"PEM", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), winRootThumbprints{sha256: true}, SourceRead},
+		{"PEM", pemCert, winRootThumbprints{sha256: true}, SourceRead},
+		{"UTF-8 BOM PEM", append([]byte("\uFEFF"), pemCert...), winRootThumbprints{sha256: true}, SourceRead},
+		{"UTF-16LE list", encodeUTF16(binary.LittleEndian, "# 组织根证书\r\n"+sha1+"\r\n"), winRootThumbprints{sha1: true}, SourceRead},
+		{"UTF-16BE PEM", encodeUTF16(binary.BigEndian, string(pemCert)), winRootThumbprints{sha256: true}, SourceRead},
+		{"PEM marker in comment", []byte("# -----BEGIN CERTIFICATE-----\n" + sha1), winRootThumbprints{sha1: true}, SourceRead},
 		{"list", []byte("# roots\nSHA256:cd:" + strings.Repeat("CD", 31) + "\nsha1: ab-" + sha1[2:]), winRootThumbprints{strings.Repeat("CD", 32): true, sha1: true}, SourceRead},
 		{"empty", []byte("# no roots\n"), nil, SourceRead},
 		{"invalid", []byte("not a fingerprint"), nil, SourceNoPermission},
+		{"truncated UTF-16", []byte{0xff, 0xfe, 0x41}, nil, SourceNoPermission},
 		{"missing", nil, nil, SourceNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

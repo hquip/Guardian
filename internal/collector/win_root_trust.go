@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+	"unicode/utf16"
 )
 
 const (
@@ -95,10 +97,27 @@ func parseWinOrgRoots(data []byte) (winRootThumbprints, bool) {
 		roots[fmt.Sprintf("%X", sha256.Sum256(cert.Raw))] = true
 		return roots, true
 	}
-	marker := []byte("-----BEGIN CERTIFICATE-----")
-	if expected := bytes.Count(data, marker); expected != 0 {
+	text, ok := decodeWinRootBaselineText(data)
+	if !ok {
+		return roots, false
+	}
+	var content strings.Builder
+	const marker = "-----BEGIN CERTIFICATE-----"
+	expected := 0
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if line == marker {
+			expected++
+		}
+		content.WriteString(line)
+		content.WriteByte('\n')
+	}
+	if expected != 0 {
 		parsed := 0
-		for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
+		for block, rest := pem.Decode([]byte(content.String())); block != nil; block, rest = pem.Decode(rest) {
 			if block.Type == "CERTIFICATE" {
 				if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
 					roots[fmt.Sprintf("%X", sha256.Sum256(cert.Raw))] = true
@@ -109,9 +128,9 @@ func parseWinOrgRoots(data []byte) (winRootThumbprints, bool) {
 		return roots, parsed == expected
 	}
 	valid := true
-	for raw := range strings.SplitSeq(strings.TrimPrefix(string(data), "\uFEFF"), "\n") {
+	for raw := range strings.SplitSeq(content.String(), "\n") {
 		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
 			continue
 		}
 		switch {
@@ -140,4 +159,25 @@ func parseWinOrgRoots(data []byte) (winRootThumbprints, bool) {
 		valid = false
 	}
 	return roots, valid
+}
+
+func decodeWinRootBaselineText(data []byte) (string, bool) {
+	var order binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}):
+		order = binary.LittleEndian
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		order = binary.BigEndian
+	default:
+		return strings.TrimPrefix(string(data), "\uFEFF"), true
+	}
+	data = data[2:]
+	if len(data)%2 != 0 {
+		return "", false
+	}
+	units := make([]uint16, len(data)/2)
+	for i := range units {
+		units[i] = order.Uint16(data[i*2:])
+	}
+	return string(utf16.Decode(units)), true
 }
