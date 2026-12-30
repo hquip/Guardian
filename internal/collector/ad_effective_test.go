@@ -54,6 +54,29 @@ func TestADEffectiveFolderScopes(t *testing.T) {
 	}
 }
 
+func TestADEffectiveWritersMemberDenies(t *testing.T) {
+	const group, alice, bob, other = adTestDomain + "-1200", adTestDomain + "-1400", adTestDomain + "-1401", adTestDomain + "-1500"
+	gpo := adGPO{ACL: []adACE{{SID: alice, Rights: 0x20}, {SID: other, Rights: 0x20}, {SID: group, Rights: 0x20, Allow: true}}}
+	principals := map[string]adPrincipal{group: {SID: group, Resolved: true, Members: []adMember{
+		{Name: "alice", SID: alice, Resolved: true},
+		{Name: "bob", SID: bob, Token: []string{other}, Resolved: true},
+	}}}
+	describe := func() string {
+		grants := adEffectiveWriters(gpo, principals, adTestDomain, adTestDomain)
+		if len(grants) != 1 {
+			t.Fatalf("%+v", grants)
+		}
+		return grants[0].describe(principals)
+	}
+	if text := describe(); strings.Contains(text, "组内成员：") || !strings.Contains(text, "授予组的权限") || !strings.Contains(text, "挡住的成员：alice、bob") {
+		t.Errorf("all denied: %s", text)
+	}
+	principals[group].Members[1].Token = nil
+	if text := describe(); !strings.Contains(text, "有效权限") || !strings.Contains(text, "组内成员：bob") || !strings.Contains(text, "挡住的成员：alice") {
+		t.Errorf("one denied: %s", text)
+	}
+}
+
 func TestADGPOEffectiveAndCrossDomain(t *testing.T) {
 	const child = "S-1-5-21-9-9-9"
 	const helpdesk, denied, foreign = adTestDomain + "-1200", adTestDomain + "-1201", child + "-1300"
@@ -69,7 +92,7 @@ func TestADGPOEffectiveAndCrossDomain(t *testing.T) {
 			ACL: []adACE{{SID: child + "-512", Rights: 0xF01FF, Allow: true}, {SID: foreign, Rights: 0x20, Allow: true}}},
 	}
 	snap.GPLinks = []adGPLink{{DN: snap.DomainDN, Links: "[LDAP://" + remote + ";2]"}}
-	snap.Principals = []adPrincipal{{SID: helpdesk, Resolved: true, Members: []string{"alice"}}}
+	snap.Principals = []adPrincipal{{SID: helpdesk, Resolved: true, Members: []adMember{{Name: "alice", SID: adTestDomain + "-1400", Resolved: true}}}}
 	snap.MissingGPOs = []string{"CN={C},CN=Policies,CN=System,DC=gone,DC=test"}
 	var all []string
 	for _, item := range adGPOFindings(snap, true, adTestNow) {

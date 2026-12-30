@@ -9,7 +9,15 @@ import (
 type adPrincipal struct {
 	SID, Name string
 	Token     []string
-	Members   []string
+	Members   []adMember
+	// MoreMembers 表示成员超过采集上限。
+	MoreMembers bool
+	Resolved    bool
+}
+
+type adMember struct {
+	Name, SID string
+	Token     []string
 	Resolved  bool
 }
 
@@ -103,6 +111,8 @@ func adToken(sid string, principals map[string]adPrincipal) map[string]bool {
 type adGrant struct {
 	SID               string
 	Directory, SYSVOL uint32
+	// Members 与 Blocked 是组内实际获得、以及被拒绝 ACE 挡住上述写权限的成员。
+	Members, Blocked []string
 }
 
 // adEffectiveWriters 返回对 GPO 目录对象或其 SYSVOL 目录实际可写的非默认主体。
@@ -127,16 +137,30 @@ func adEffectiveWriters(gpo adGPO, principals map[string]adPrincipal, domain, fo
 	add(gpo.SYSVOLOwner)
 	var grants []adGrant
 	for _, sid := range sids {
-		token := adToken(sid, principals)
-		grant := adGrant{SID: sid,
-			Directory: adDirectoryRights.effective(gpo.ACL, gpo.Owner, token),
-			SYSVOL:    adFileRights.effectiveFolder(gpo.SYSVOLACL, gpo.SYSVOLOwner, token),
+		grant := adGrant{SID: sid}
+		grant.Directory, grant.SYSVOL = adGPORights(gpo, adToken(sid, principals))
+		if grant.Directory == 0 && grant.SYSVOL == 0 {
+			continue
 		}
-		if grant.Directory != 0 || grant.SYSVOL != 0 {
-			grants = append(grants, grant)
+		for _, member := range principals[sid].Members {
+			token := adToken(member.SID, map[string]adPrincipal{member.SID: {Token: member.Token}})
+			token[sid] = true
+			directory, sysvol := adGPORights(gpo, token)
+			// 令牌未解析的成员不能判定为被挡住。
+			if member.Resolved && (grant.Directory == 0 || directory == 0) && (grant.SYSVOL == 0 || sysvol == 0) {
+				grant.Blocked = append(grant.Blocked, member.Name)
+			} else {
+				grant.Members = append(grant.Members, member.Name)
+			}
 		}
+		grants = append(grants, grant)
 	}
 	return grants
+}
+
+func adGPORights(gpo adGPO, token map[string]bool) (directory, sysvol uint32) {
+	return adDirectoryRights.effective(gpo.ACL, gpo.Owner, token),
+		adFileRights.effectiveFolder(gpo.SYSVOLACL, gpo.SYSVOLOwner, token)
 }
 
 func (g adGrant) describe(principals map[string]adPrincipal) string {
@@ -147,8 +171,13 @@ func (g adGrant) describe(principals map[string]adPrincipal) string {
 	if g.SYSVOL != 0 {
 		parts = append(parts, "SYSVOL 文件可写")
 	}
-	text := "有效权限：" + strings.Join(parts, "、")
 	p, ok := principals[g.SID]
+	label := "有效权限："
+	allBlocked := len(g.Blocked) > 0 && len(g.Members) == 0 && !p.MoreMembers
+	if allBlocked {
+		label = "授予组的权限："
+	}
+	text := label + strings.Join(parts, "、")
 	if p.Name != "" {
 		text = "主体：" + p.Name + "；" + text
 	}
@@ -156,8 +185,22 @@ func (g adGrant) describe(principals map[string]adPrincipal) string {
 	case g.SID == "S-1-1-0" || g.SID == "S-1-5-11" || g.SID == "S-1-5-7":
 	case !ok || !p.Resolved:
 		text += "；主体组成员关系未解析，嵌套组上的拒绝 ACE 未计入"
-	case len(p.Members) > 0:
-		text += "；组内成员：" + strings.Join(p.Members, "、")
+	default:
+		if names := g.Members; len(names) > 0 {
+			if p.MoreMembers {
+				names = append(slices.Clip(names), "...")
+			}
+			text += "；组内成员：" + strings.Join(names, "、")
+		}
+		if len(g.Blocked) > 0 {
+			text += "；被拒绝 ACE 挡住的成员：" + strings.Join(g.Blocked, "、")
+		}
+		if allBlocked {
+			text += "（当前成员均无法写入，新增成员仍会获得该权限）"
+		}
+		if slices.ContainsFunc(p.Members, func(m adMember) bool { return !m.Resolved }) {
+			text += "；部分成员的令牌未解析，针对其的拒绝 ACE 未计入"
+		}
 	}
 	return text
 }

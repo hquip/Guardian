@@ -613,7 +613,7 @@ if ($snapshot.DC) {
         foreach ($sid in $sids) {
             if ($sid -match '^S-1-(1-0|3-|5-(7|9|11|18|32-544)$)|^S-1-5-21-.*-(512|519)$') { continue }
             if ($snapshot.Principals.Count -ge 200) { Limit-Source $source 'Principal resolution limit (200)'; break }
-            $principal = @{SID = $sid; Name = ''; Token = @(); Members = @(); Resolved = $false}
+            $principal = @{SID = $sid; Name = ''; Token = @(); Members = @(); MoreMembers = $false; Resolved = $false}
             $snapshot.Principals.Add($principal)
             try {
                 $prefix = $ldap
@@ -630,9 +630,21 @@ if ($snapshot.DC) {
                     $dn = [string]$p['distinguishedname'][0]
                     $base = $dn.Substring($dn.IndexOf('DC=', [StringComparison]::OrdinalIgnoreCase))
                     $escaped = $dn.Replace('\','\5c').Replace('(','\28').Replace(')','\29').Replace('*','\2a')
-                    $members = @(Query-AD $base "(memberOf:1.2.840.113556.1.4.1941:=$escaped)" @('sAMAccountName') $source 26 -prefix $prefix)
-                    $principal.Members = @($members | Select-Object -First 25 | ForEach-Object { [string]$_['samaccountname'][0] })
-                    if ($members.Count -gt 25) { $principal.Members += '...' }
+                    $members = @(Query-AD $base "(memberOf:1.2.840.113556.1.4.1941:=$escaped)" @('sAMAccountName','objectSid') $source 26 -prefix $prefix)
+                    # A deny can name a member or another of its groups, so each member needs its own token.
+                    $principal.Members = @(foreach ($member in ($members | Select-Object -First 25)) {
+                        $entry = @{Name = [string]$member['samaccountname'][0]; SID = ''; Token = @(); Resolved = $false}
+                        try {
+                            $entry.SID = [Security.Principal.SecurityIdentifier]::new([byte[]]$member['objectsid'][0], 0).Value
+                            $m = Query-AD "<SID=$($entry.SID)>" '(objectClass=*)' @('tokenGroups') $source 1 Base -prefix $prefix
+                            if ($m) {
+                                $entry.Token = @($m['tokengroups'] | ForEach-Object { [Security.Principal.SecurityIdentifier]::new([byte[]]$_, 0).Value })
+                                $entry.Resolved = $true
+                            }
+                        } catch {}
+                        $entry
+                    })
+                    $principal.MoreMembers = $members.Count -gt 25
                 }
             } catch { $unresolved++ }
         }
