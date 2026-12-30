@@ -1,6 +1,7 @@
 package devops
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -223,6 +224,23 @@ func TestJenkinsStandaloneDefaultHome(t *testing.T) {
 		}
 	}
 	t.Fatalf("standalone Jenkins home config not reported: %+v", items)
+}
+
+func TestXXLJobReadsNewestLogsAtLimit(t *testing.T) {
+	root := t.TempDir()
+	for i := range pathLimit {
+		putFile(t, root, fmt.Sprintf("jobhandler/2025-01-01/%d.log", i+1), "Finished", 0600)
+	}
+	for i := range pathLimit {
+		putFile(t, root, fmt.Sprintf("jobhandler/2025-01-02/%d.log", i+1), "Finished", 0600)
+	}
+	newest := putFile(t, root, fmt.Sprintf("jobhandler/2025-01-02/%d.log", pathLimit+1), "GLUE_SHELL unexpected xmrig", 0600)
+	d := devopsCheck{platform: "XXL-JOB"}
+	d.xxlJob([]string{root}, nil, nil)
+	expectFindings(t, d.items, map[string]model.RiskLevel{"XXL-JOB 可疑 GLUE 任务": model.RiskHigh})
+	if len(d.items) == 1 && d.items[0].Location != newest {
+		t.Errorf("got %q, want newest log %q", d.items[0].Location, newest)
+	}
 }
 
 func TestDevOpsUnreadableFile(t *testing.T) {

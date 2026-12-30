@@ -3,6 +3,7 @@ package devops
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"guardian/model"
@@ -85,7 +86,7 @@ func (d *devopsCheck) xxlJob(homes, configs, logHomes []string) {
 	count := 0
 	jobRoots := append(under(append(homes, logHomes...), "jobhandler", "logs/jobhandler"), logHomes...)
 	for _, root := range d.paths(jobRoots...) {
-		d.walk(root, func(path string, entry os.DirEntry) bool {
+		d.walkOrdered(root, newerXXLJobEntry, func(path string, entry os.DirEntry) bool {
 			if entry.IsDir() {
 				return true
 			}
@@ -103,6 +104,23 @@ func (d *devopsCheck) xxlJob(homes, configs, logHomes []string) {
 			break
 		}
 	}
+}
+
+func newerXXLJobEntry(a, b os.DirEntry) bool {
+	if a.IsDir() != b.IsDir() {
+		return a.IsDir()
+	}
+	if !a.IsDir() {
+		ai, ae := strconv.ParseUint(strings.TrimSuffix(a.Name(), ".log"), 10, 64)
+		bi, be := strconv.ParseUint(strings.TrimSuffix(b.Name(), ".log"), 10, 64)
+		if (ae == nil) != (be == nil) {
+			return ae == nil
+		}
+		if ae == nil && ai != bi {
+			return ai > bi
+		}
+	}
+	return a.Name() > b.Name()
 }
 
 func (d *devopsCheck) xxlJobLog(path, content string) {

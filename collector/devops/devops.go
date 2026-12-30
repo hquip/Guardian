@@ -232,6 +232,10 @@ func (d *devopsCheck) paths(patterns ...string) []string {
 }
 
 func (d *devopsCheck) walk(root string, visit func(string, os.DirEntry) bool) {
+	d.walkOrdered(root, nil, visit)
+}
+
+func (d *devopsCheck) walkOrdered(root string, newer func(os.DirEntry, os.DirEntry) bool, visit func(string, os.DirEntry) bool) {
 	budget := dirLimit
 	var descend func(string, int)
 	descend = func(path string, depth int) {
@@ -239,7 +243,11 @@ func (d *devopsCheck) walk(root string, visit func(string, os.DirEntry) bool) {
 			d.src.HitLimit(path, 0, "达到平台目录深度上限")
 			return
 		}
-		for _, entry := range d.entries(path) {
+		entries := d.entries(path)
+		if newer != nil {
+			sort.Slice(entries, func(i, j int) bool { return newer(entries[i], entries[j]) })
+		}
+		for _, entry := range entries {
 			if budget == 0 {
 				return
 			}
