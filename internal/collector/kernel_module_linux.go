@@ -253,13 +253,22 @@ func moduleSignerProbe(tree string, src SourceScope) func(string) (string, bool)
 		src.MissingDep(source, "缺少 modinfo；仍检查运行模块的 taint")
 		return nil
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	return budgetedModuleSigner(src, 5*time.Second, signingSupported, func(timeout time.Duration, file string) (string, SourceState, string) {
+		return runLinuxSnapshotCommand(timeout, bin, "-F", "signer", file)
+	}, time.Now)
+}
+
+func budgetedModuleSigner(src SourceScope, budget time.Duration, signingSupported bool, run func(time.Duration, string) (string, SourceState, string), now func() time.Time) func(string) (string, bool) {
+	const source = "modinfo -F signer"
+	var elapsed time.Duration
 	count := 0
 	limited := false
 	return func(file string) (string, bool) {
-		if remaining := time.Until(deadline); remaining > 0 && count < 256 {
+		if remaining := budget - elapsed; remaining > 0 && count < 256 {
 			count++
-			body, state, detail := runLinuxSnapshotCommand(min(remaining, time.Second), bin, "-F", "signer", file)
+			start := now()
+			body, state, detail := run(min(remaining, time.Second), file)
+			elapsed += now().Sub(start)
 			if state != SourceRead {
 				src.Record(source+" "+file, state, 0, detail)
 				return "", false

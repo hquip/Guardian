@@ -168,6 +168,34 @@ func TestEbpfBenignOwnerRestartDoesNotDrift(t *testing.T) {
 	}
 }
 
+func TestModuleSignerExecutionBudget(t *testing.T) {
+	now := time.Unix(0, 0)
+	var timeouts []time.Duration
+	tracker := NewSourceTracker()
+	probe := budgetedModuleSigner(tracker.Scope(DimPersistence, "signers"), 1500*time.Millisecond, true,
+		func(timeout time.Duration, file string) (string, SourceState, string) {
+			timeouts = append(timeouts, timeout)
+			now = now.Add(timeout)
+			if file == "first" {
+				return "", SourceNoPermission, "cannot read"
+			}
+			return "Stock signer\n", SourceRead, ""
+		}, func() time.Time { return now })
+	now = now.Add(time.Hour)
+	if _, ok := probe("first"); ok {
+		t.Fatal("unreadable signature marked as read")
+	}
+	now = now.Add(time.Hour)
+	if signer, ok := probe("second"); !ok || signer != "Stock signer" {
+		t.Fatalf("idle time consumed the signer budget: %q, %v", signer, ok)
+	}
+	if _, ok := probe("third"); ok || len(timeouts) != 2 || timeouts[0] != time.Second || timeouts[1] != 500*time.Millisecond {
+		t.Fatalf("expected only two calls with decreasing timeout: %v", timeouts)
+	}
+	dbAssertState(t, tracker.List(), "modinfo -F signer first", SourceNoPermission)
+	dbAssertState(t, tracker.List(), "modinfo -F signer", SourceHitLimit)
+}
+
 func TestAuditKernelModuleSignerEvidence(t *testing.T) {
 	root := t.TempDir()
 	writeLinuxGapFixture(t, root, "proc/modules", "disk 1 0 - Live 0x0\nsigned 1 0 - Live 0x0\n")
