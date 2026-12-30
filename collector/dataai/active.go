@@ -112,7 +112,7 @@ func (c *check) activeXML(path string, b []byte) {
 			bind = bind || name == "host" && is(value, "0.0.0.0")
 		}
 		for _, attr := range e.Attr {
-			anonymous = anonymous || is(attr.Name.Local, "allowAnonymous") && is(attr.Value, "true")
+			anonymous = anonymous || (is(attr.Name.Local, "allowAnonymous") || is(attr.Name.Local, "anonymousAccessAllowed")) && is(attr.Value, "true")
 		}
 	}) {
 		return
