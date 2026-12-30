@@ -164,3 +164,27 @@ func TestCloudS3RestrictedBucketACL(t *testing.T) {
 		t.Fatalf("without a public policy, RestrictPublicBuckets alone must not suppress ACL findings: %+v", got)
 	}
 }
+
+func TestCloudOSSPolicySourceConditions(t *testing.T) {
+	for _, tc := range []struct {
+		condition string
+		public    bool
+	}{
+		{`{"StringEquals":{"acs:sOuRcEvPc":"vpc-fixture"}}`, false},
+		{`{"IpAddress":{"ACS:SourceIP":["198.51.100.0/24"]}}`, false},
+		{`{"StringLike":{"acs:SourceVpc":"vpc-*"}}`, true},
+		{`{"NotIpAddress":{"acs:SourceIp":"198.51.100.0/24"}}`, true},
+	} {
+		t.Run(tc.condition, func(t *testing.T) {
+			policy, err := cloudLivePolicy([]byte(`{"Statement":{"Effect":"Allow","Principal":"*","Action":"oss:GetObject","Resource":"acs:oss:*:*:fixture-bucket/*","Condition":` + tc.condition + `}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bucket := cloudBucketExposure{provider: "Aliyun OSS", name: "fixture-bucket", policy: policy,
+				account: cloudPAB{Known: true}, bucket: cloudPAB{Known: true}}
+			if got := bucket.evaluate(); (len(got) > 0) != tc.public {
+				t.Fatalf("public=%v, got %+v", tc.public, got)
+			}
+		})
+	}
+}
