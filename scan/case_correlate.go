@@ -150,6 +150,7 @@ type hostContext struct {
 	idx         int
 	host        model.CaseHost
 	res         model.ScanResult
+	loc         *time.Location
 	localIPs    map[string]bool
 	listenPorts map[uint32]bool
 	procRisk    map[int32]bool
@@ -331,6 +332,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			idx:         i,
 			host:        ch,
 			res:         sc.Result,
+			loc:         inferHostLocation(&sc.Result),
 			localIPs:    localIPSet,
 			listenPorts: listenPorts,
 			procRisk:    procRisk,
@@ -604,7 +606,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			if !evRisky && !isLatEvt {
 				continue
 			}
-			unix, tstr := parseEventUnix(e.Time)
+			unix, tstr := parseEventUnixInLoc(e.Time, dst.loc)
 			tech := inferEventTechnique(e)
 
 			if srcIdx, ok := unambiguousIP[srcIPStr]; ok && srcIdx != dst.idx {
@@ -653,7 +655,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				continue
 			}
 			srcIPStr := srcIP.String()
-			unix, tstr := parseEventUnix(firstNonEmptyStr(w.SampleTime, w.LastTime))
+			unix, tstr := parseEventUnixInLoc(firstNonEmptyStr(w.SampleTime, w.LastTime), dst.loc)
 			detail := fmt.Sprintf("Web攻击源 %s（请求=%d 4xx=%d 样本=%s）", srcIPStr, w.Hits, w.Bad4xx, w.SamplePath)
 			if len(w.RiskReasons) > 0 {
 				detail += "；" + strings.Join(w.RiskReasons, "；")
@@ -695,7 +697,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			if !isCaseRisk(c.RiskLevel) {
 				continue
 			}
-			unix, tstr := parseEventUnix(c.Time)
+			unix, tstr := parseEventUnixInLoc(c.Time, src.loc)
 			refs = append(refs, cmdRef{source: model.DimCmdHistory, text: c.Command, account: c.User, risk: c.RiskLevel, unix: unix, tstr: tstr})
 		}
 		for _, p := range src.res.Processes {
@@ -705,7 +707,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			var unix int64
 			var tstr string
 			if p.CreateTime > 0 {
-				t := time.UnixMilli(p.CreateTime)
+				t := time.UnixMilli(p.CreateTime).UTC()
 				unix = t.Unix()
 				tstr = t.Format("2006-01-02 15:04:05")
 			}
@@ -719,7 +721,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			var tstr string
 			if p.ModUnix > 0 {
 				unix = p.ModUnix
-				tstr = time.Unix(p.ModUnix, 0).Format("2006-01-02 15:04:05")
+				tstr = time.Unix(p.ModUnix, 0).UTC().Format("2006-01-02 15:04:05")
 			}
 			refs = append(refs, cmdRef{source: model.DimPersistence, text: p.Command, account: p.User, risk: p.RiskLevel, unix: unix, tstr: tstr})
 		}
@@ -731,7 +733,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			if !isCaseRisk(e.RiskLevel) {
 				continue
 			}
-			unix, tstr := parseEventUnix(e.Time)
+			unix, tstr := parseEventUnixInLoc(e.Time, src.loc)
 			acct, _ := extractEventSource(e)
 			refs = append(refs, cmdRef{source: model.DimLogAudit, text: e.Detail, account: acct, risk: e.RiskLevel, unix: unix, tstr: tstr})
 		}
@@ -1276,13 +1278,74 @@ func extractIPsFromText(text string) []string {
 	return out
 }
 
-func parseEventUnix(stamp string) (int64, string) {
+func inferHostLocation(r *model.ScanResult) *time.Location {
+	validOffset := func(sec int64) (*time.Location, bool) {
+		if sec < -12*3600 || sec > 14*3600 || sec%900 != 0 {
+			return nil, false
+		}
+		if sec == 0 {
+			return time.UTC, true
+		}
+		return time.FixedZone("", int(sec)), true
+	}
+	for _, f := range r.FileTimeline {
+		if f.ModUnix > 0 && f.ModTime != "" {
+			if parsed, err := time.Parse("2006-01-02 15:04:05", strings.TrimSpace(f.ModTime)); err == nil {
+				if loc, ok := validOffset(parsed.Unix() - f.ModUnix); ok {
+					return loc
+				}
+			}
+		}
+	}
+	for _, ev := range r.Timeline {
+		if ev.Unix > 0 && ev.Time != "" {
+			if parsed, err := time.Parse("2006-01-02 15:04:05", strings.TrimSpace(ev.Time)); err == nil {
+				if loc, ok := validOffset(parsed.Unix() - ev.Unix); ok {
+					return loc
+				}
+			}
+		}
+	}
+	zonedLayouts := []string{time.RFC3339, "02/Jan/2006:15:04:05 -0700"}
+	tryZoned := func(s string) (*time.Location, bool) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return nil, false
+		}
+		for _, layout := range zonedLayouts {
+			if t, err := time.Parse(layout, s); err == nil {
+				_, off := t.Zone()
+				return validOffset(int64(off))
+			}
+		}
+		return nil, false
+	}
+	if loc, ok := tryZoned(r.ScanTime); ok {
+		return loc
+	}
+	for _, w := range r.WebLogs {
+		if loc, ok := tryZoned(firstNonEmptyStr(w.SampleTime, w.LastTime)); ok {
+			return loc
+		}
+	}
+	for _, e := range r.EventLogs {
+		if loc, ok := tryZoned(e.Time); ok {
+			return loc
+		}
+	}
+	return time.UTC
+}
+
+func parseEventUnixInLoc(stamp string, loc *time.Location) (int64, string) {
 	stamp = strings.TrimSpace(stamp)
 	if stamp == "" {
 		return 0, ""
 	}
-	if t, ok := shared.ParseFlexTime(stamp); ok {
-		return t.Unix(), t.Format("2006-01-02 15:04:05")
+	if loc == nil {
+		loc = time.UTC
+	}
+	if t, ok := shared.ParseFlexTimeInLocation(stamp, loc); ok {
+		return t.Unix(), t.UTC().Format("2006-01-02 15:04:05")
 	}
 	return 0, stamp
 }
@@ -1379,7 +1442,7 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 				continue
 			}
 			acct, srcIP := extractEventSource(e)
-			unix, tstr := parseEventUnix(e.Time)
+			unix, tstr := parseEventUnixInLoc(e.Time, c.loc)
 
 			if isFailedLoginEvent(e) && len(e.LoginFailures) > 0 {
 				for _, lf := range e.LoginFailures {
@@ -1433,7 +1496,7 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			if ip, ok := parseValidNonLoopbackIP(w.ClientIP); ok {
 				ipStr := ip.String()
 				if len(ipToHosts[ipStr]) == 0 {
-					unix, tstr := parseEventUnix(firstNonEmptyStr(w.SampleTime, w.LastTime))
+					unix, tstr := parseEventUnixInLoc(firstNonEmptyStr(w.SampleTime, w.LastTime), c.loc)
 					add(model.IndicatorAttackerIP, "共同攻击源 IP", ipStr, c, w.RiskLevel, unix, tstr,
 						model.DimWebLog, fmt.Sprintf("Web攻击（请求=%d 样本=%s）", w.Hits, w.SamplePath))
 				}
@@ -1496,7 +1559,7 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			if acct == "" {
 				continue
 			}
-			unix, tstr := parseEventUnix(a.LastChange)
+			unix, tstr := parseEventUnixInLoc(a.LastChange, c.loc)
 			add(model.IndicatorAccount, "跨主机可疑账号", acct, c, a.RiskLevel, unix, tstr,
 				model.DimAccounts, fmt.Sprintf("异常账号（UID=%d %s）", a.UID, strings.Join(a.RiskReasons, "；")))
 		}
@@ -1506,7 +1569,7 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			}
 			acct := normalizeAccount(cmd.User)
 			if acct != "" && !builtinAccounts[acct] {
-				unix, tstr := parseEventUnix(cmd.Time)
+				unix, tstr := parseEventUnixInLoc(cmd.Time, c.loc)
 				add(model.IndicatorAccount, "跨主机可疑账号", acct, c, cmd.RiskLevel, unix, tstr,
 					model.DimCmdHistory, fmt.Sprintf("可疑命令：%s", truncateText(cmd.Command, 120)))
 			}
@@ -1934,7 +1997,9 @@ func buildCaseTimeline(ctxs []*hostContext, edges []model.LateralEdge, indicator
 			unix := ev.Unix
 			tstr := ev.Time
 			if unix <= 0 && tstr != "" {
-				unix, tstr = parseEventUnix(tstr)
+				unix, tstr = parseEventUnixInLoc(tstr, c.loc)
+			} else if unix > 0 {
+				tstr = time.Unix(unix, 0).UTC().Format("2006-01-02 15:04:05")
 			}
 			push(model.CaseTimelineEvent{
 				Time:      tstr,
@@ -1952,7 +2017,7 @@ func buildCaseTimeline(ctxs []*hostContext, edges []model.LateralEdge, indicator
 			if !isCaseRisk(cmd.RiskLevel) {
 				continue
 			}
-			unix, tstr := parseEventUnix(cmd.Time)
+			unix, tstr := parseEventUnixInLoc(cmd.Time, c.loc)
 			if unix <= 0 {
 				continue
 			}

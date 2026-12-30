@@ -537,3 +537,57 @@ func TestCorrelateCase_LinuxLoginFailuresBurstsPreserveAllSources(t *testing.T) 
 		t.Fatalf("expected shared password_spray for 198.51.100.88 even when last sampled line differed, got: %+v", res.SharedIndicators)
 	}
 }
+
+func TestCorrelateCase_MixedTimezoneHostOrder(t *testing.T) {
+	// Host A 在 UTC+8 采集：本地时间 18:00:00 == UTC 10:00:00；其 FileTimeline 提供 ModTime/ModUnix 偏移锚点。
+	// Host B 在 UTC 采集：UTC 10:05:00 收到来自 Host A 的登录（发生在 Host A 命令 5 分钟后）。
+	utc10 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC).Unix()
+	hA := LoadedScan{
+		SourceFile: "cst.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "win-cst", OS: "windows"},
+			ScanTime: "2026-12-30 18:30:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.50.0.1", LocalPort: 445, Status: "LISTEN"},
+			},
+			FileTimeline: []model.FileTimelineItem{
+				{Path: `C:\Temp\a.exe`, ModTime: "2026-12-30 18:00:00", ModUnix: utc10, RiskLevel: model.RiskLow},
+			},
+			CmdHistory: []model.CmdHistoryItem{
+				{Time: "2026-12-30 18:00:00", User: "ops", Command: "ssh ops@10.50.0.2", RiskLevel: model.RiskHigh},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+	hB := LoadedScan{
+		SourceFile: "utc.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "lin-utc", OS: "linux"},
+			ScanTime: "2026-12-30 10:30:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.50.0.2", LocalPort: 22, Status: "LISTEN"},
+			},
+			EventLogs: []model.EventLogItem{
+				{Time: "2026-12-30T10:05:00Z", Channel: "auth.log", Category: "SSH 成功登录", Detail: "Accepted password for ops from 10.50.0.1 port 51000 ssh2", RiskLevel: model.RiskHigh},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+
+	res := CorrelateCase([]LoadedScan{hA, hB}, nil, CaseOptions{Window: 24 * time.Hour})
+	for _, g := range res.Gaps {
+		if g.Scope == "clock_skew" {
+			t.Fatalf("unexpected clock_skew gap when CST (+08:00) host offset is inferred: %+v", g)
+		}
+	}
+	if len(res.Timeline) < 2 {
+		t.Fatalf("timeline events = %d, want >= 2", len(res.Timeline))
+	}
+	if res.Timeline[0].Hostname != "win-cst" || res.Timeline[0].Time != "2026-12-30 10:00:00" {
+		t.Errorf("first event = %s (%s), want win-cst (2026-12-30 10:00:00)", res.Timeline[0].Hostname, res.Timeline[0].Time)
+	}
+	last := res.Timeline[len(res.Timeline)-1]
+	if last.Hostname != "lin-utc" || last.Time != "2026-12-30 10:05:00" {
+		t.Errorf("last event = %s (%s), want lin-utc (2026-12-30 10:05:00)", last.Hostname, last.Time)
+	}
+}
