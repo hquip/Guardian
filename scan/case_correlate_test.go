@@ -1037,4 +1037,27 @@ func TestCorrelateCase_WindowsMojibake4625SprayAndDesktopIniFilter(t *testing.T)
 	if len(cleanRes.SharedIndicators) != 0 {
 		t.Fatalf("clean Windows hosts must have 0 shared indicators, got %+v", cleanRes.SharedIndicators)
 	}
+
+	// A planted malicious-looking task under Tasks\Microsoft\Windows must still correlate as a shared file_hash.
+	plantedHash := strings.Repeat("a", 64)
+	p1 := makeClean("WIN-WEB-01", "10.220.10.11")
+	p2 := makeClean("WIN-APP-01", "10.220.10.12")
+	plantedItem := model.FileTimelineItem{
+		Path:        `C:\Windows\System32\Tasks\Microsoft\Windows\UpdateHelperBackdoor`,
+		SHA256:      plantedHash,
+		RiskLevel:   model.RiskMedium,
+		RiskReasons: []string{"文件名含可疑关键词: backdoor", "24 小时内创建/修改"},
+	}
+	p1.Result.FileTimeline = append(p1.Result.FileTimeline, plantedItem)
+	p2.Result.FileTimeline = append(p2.Result.FileTimeline, plantedItem)
+	plantedRes := CorrelateCase([]LoadedScan{p1, p2}, nil, CaseOptions{Window: 24 * time.Hour})
+	foundPlanted := false
+	for _, ind := range plantedRes.SharedIndicators {
+		if ind.Kind == model.IndicatorFileHash && ind.Value == plantedHash && len(ind.HostIDs) == 2 {
+			foundPlanted = true
+		}
+	}
+	if !foundPlanted {
+		t.Fatalf("planted UpdateHelperBackdoor task under Tasks\\Microsoft\\Windows must correlate as shared file_hash, got %+v", plantedRes.SharedIndicators)
+	}
 }

@@ -1171,7 +1171,7 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 		"c:/programdata/microsoft/windows/apprepository/",
 	} {
 		if strings.HasPrefix(p, builtinPrefix) {
-			return f.RiskLevel == model.RiskHigh && hasStrongMaliciousFileReason(f.RiskReasons)
+			return hasCorrelatableBuiltinFileReason(p, f.RiskReasons)
 		}
 	}
 	if f.RiskLevel == model.RiskHigh {
@@ -1210,15 +1210,32 @@ func hasSuspiciousFileReason(reasons []string) bool {
 	return false
 }
 
-// hasStrongMaliciousFileReason 用于 Windows 内置系统目录（Tasks\Microsoft\Windows、AppRepository 等），
-// 排除仅因内置文件名（如 ShellExperienceHost、ExploitGuard）触发的「文件名含可疑关键词」误报。
-func hasStrongMaliciousFileReason(reasons []string) bool {
+// hasCorrelatableBuiltinFileReason 用于 Windows 内置系统目录（Tasks\Microsoft\Windows、AppRepository 等），
+// 保留真正的恶意/可疑信号（含 backdoor/高熵/伪装/IOC 等），仅排除内置组件名本身触发的关键词误报（ShellExperienceHost、ExploitGuard）。
+func hasCorrelatableBuiltinFileReason(normalizedPath string, reasons []string) bool {
 	for _, r := range reasons {
-		for _, kw := range []string{"伪装", "恶意", "挖矿", "高熵", "Webshell", "后门", "IOC"} {
+		if isBuiltinWindowsFilenameKeywordFP(normalizedPath, r) {
+			continue
+		}
+		for _, kw := range []string{"可疑关键词", "伪装", "恶意", "挖矿", "高熵", "Webshell", "后门", "IOC", "隐藏", "隐蔽"} {
 			if strings.Contains(r, kw) {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+func isBuiltinWindowsFilenameKeywordFP(normalizedPath, reason string) bool {
+	if !strings.Contains(reason, "文件名含可疑关键词") {
+		return false
+	}
+	lowReason := strings.ToLower(reason)
+	if strings.Contains(lowReason, "shell") && (strings.Contains(normalizedPath, "shellexperiencehost") || strings.Contains(normalizedPath, "powershell") || strings.Contains(normalizedPath, "microsoft.windows.shell")) {
+		return true
+	}
+	if strings.Contains(lowReason, "exploit") && strings.Contains(normalizedPath, "/exploitguard/") {
+		return true
 	}
 	return false
 }
