@@ -782,10 +782,8 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 					})
 					reasons = append(reasons, "存在跨主机时钟/时区偏差迹象")
 				} else if opt.Window > 0 && delta > opt.Window {
-					if acc.edge.Confidence == model.PathEvidenced && !acc.hostSourceHit {
-						acc.edge.Confidence = model.PathInferred
-					}
-					reasons = append(reasons, fmt.Sprintf("双端时间差 %s 超出设定的 %d 小时关联窗口", delta.Round(time.Minute), windowHours))
+					acc.edge.Confidence = model.PathInferred
+					reasons = []string{fmt.Sprintf("源主机出站与目标主机入站时间差 %s 超出设定的 %d 小时关联窗口，降级为推测", delta.Round(time.Minute), windowHours)}
 				}
 			}
 		}

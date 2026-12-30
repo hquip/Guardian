@@ -393,3 +393,41 @@ func TestBuildLateralChains_DenseGraphBounded(t *testing.T) {
 		t.Fatalf("chains = %d, want 1..%d", len(chains), maxLateralChains)
 	}
 }
+
+func TestCorrelateCase_WindowExceededDowngradesConfidence(t *testing.T) {
+	h1 := LoadedScan{
+		SourceFile: "h1.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "jump-01", OS: "linux"},
+			ScanTime: "2026-12-30 10:00:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.30.0.1", LocalPort: 22, Status: "LISTEN"},
+			},
+			CmdHistory: []model.CmdHistoryItem{
+				{Time: "2026-12-27 10:00:00", User: "ops", Command: "ssh ops@10.30.0.2", RiskLevel: model.RiskHigh},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+	h2 := LoadedScan{
+		SourceFile: "h2.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "srv-02", OS: "linux"},
+			ScanTime: "2026-12-30 10:00:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.30.0.2", LocalPort: 22, Status: "LISTEN"},
+			},
+			EventLogs: []model.EventLogItem{
+				{Time: "2026-12-30 09:00:00", Channel: "auth.log", Category: "SSH 成功登录", Detail: "Accepted password for ops from 10.30.0.1 port 41111 ssh2", RiskLevel: model.RiskHigh},
+			},
+			Summary: model.Summary{HighCount: 1},
+		},
+	}
+	res := CorrelateCase([]LoadedScan{h1, h2}, nil, CaseOptions{Window: 24 * time.Hour})
+	if len(res.LateralEdges) != 1 {
+		t.Fatalf("edges = %d, want 1", len(res.LateralEdges))
+	}
+	if res.LateralEdges[0].Confidence != model.PathInferred {
+		t.Errorf("edge confidence = %s, want inferred when timestamps exceed 24h window", res.LateralEdges[0].Confidence)
+	}
+}
