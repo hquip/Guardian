@@ -87,7 +87,7 @@ func cloudInternetPort(prefix netip.Prefix, protocol, port int, groups, acl []cl
 func cloudExposedPorts(world netip.Prefix, groups, acl []cloudIngress) []string {
 	protocols := make(map[int]bool)
 	for _, g := range groups {
-		if g.allow && g.source == world {
+		if g.allow && g.source.Addr().BitLen() == world.Addr().BitLen() && g.source.Bits() <= 1 {
 			protocols[g.protocol] = true
 		}
 	}
@@ -149,7 +149,7 @@ func cloudExposedPorts(world netip.Prefix, groups, acl []cloudIngress) []string 
 			if lo > hi {
 				continue
 			}
-			if cloudInternetPort(world, p, lo, groups, acl) {
+			if cloudGlobalIngress(world, p, lo, groups) && cloudInternetPort(world, p, lo, groups, acl) {
 				if start < 0 {
 					start = lo
 				}
@@ -169,6 +169,24 @@ func cloudExposedPorts(world netip.Prefix, groups, acl []cloudIngress) []string 
 		return []string{fmt.Sprintf("%d 个 IP 协议/端口范围（包括 %s）", len(spans), strings.Join(spans[:8], ", "))}
 	}
 	return spans
+}
+
+func cloudGlobalIngress(world netip.Prefix, protocol, port int, groups []cloudIngress) bool {
+	var first, second bool
+	for _, r := range groups {
+		if !r.allow || r.source.Addr().BitLen() != world.Addr().BitLen() ||
+			r.protocol != -1 && r.protocol != protocol || port < r.from || port > r.to {
+			continue
+		}
+		switch r.source.Bits() {
+		case 0:
+			return true
+		case 1:
+			first = first || r.source.Contains(world.Addr())
+			second = second || !r.source.Contains(world.Addr())
+		}
+	}
+	return first && second
 }
 
 func (n cloudNetworkInventory) evaluate(scope SourceScope) []EventLogItem {
@@ -202,7 +220,7 @@ func (n cloudNetworkInventory) evaluate(scope SourceScope) []EventLogItem {
 			world := netip.MustParsePrefix(family.world)
 			hasWildcard := false
 			for _, r := range rules {
-				hasWildcard = hasWildcard || r.allow && r.source == world
+				hasWildcard = hasWildcard || r.allow && r.source.Addr().BitLen() == world.Addr().BitLen() && r.source.Bits() <= 1
 			}
 			if !hasWildcard {
 				continue

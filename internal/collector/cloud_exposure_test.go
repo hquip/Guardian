@@ -64,6 +64,26 @@ func TestCloudNetworkExposure(t *testing.T) {
 			t.Fatalf("unexpected overlap: %v", got)
 		}
 	})
+	for _, cidrs := range [][3]string{{"0.0.0.0/0", "0.0.0.0/1", "128.0.0.0/1"}, {"::/0", "::/1", "8000::/1"}} {
+		t.Run("split "+cidrs[0], func(t *testing.T) {
+			world := netip.MustParsePrefix(cidrs[0])
+			groups := []cloudIngress{rule(cidrs[1], "tcp", 22, 443, 1, true), rule(cidrs[2], "tcp", 443, 8443, 1, true)}
+			acl := []cloudIngress{rule(cidrs[0], "all", 0, 0, 1, true)}
+			if got := cloudExposedPorts(world, groups, acl); strings.Join(got, ",") != "TCP/443" {
+				t.Fatalf("expected only common globally open port, got %v", got)
+			}
+			if got := cloudExposedPorts(world, groups[:1], acl); len(got) != 0 {
+				t.Fatalf("a single half is not globally open: %v", got)
+			}
+			w := cloudWorkload{id: "eni-split", subnet: "subnet-x", ipv4: world.Addr().Is4(), ipv6: world.Addr().Is6(), groups: []string{"a", "b"}}
+			inv := cloudNetworkInventory{"test", []cloudWorkload{w}, map[string][]cloudIngress{"a": groups[:1], "b": groups[1:]},
+				map[string]cloudNetworkPath{w.subnet: {public, public, acl, true}}}
+			got := inv.evaluate(NewSourceTracker().Scope(DimLogAudit, partCloudLive))
+			if len(got) != 1 || !strings.Contains(got[0].Detail, "TCP/443") {
+				t.Fatalf("split prefixes should reach inventory findings: %+v", got)
+			}
+		})
+	}
 }
 
 const cloudFixtureAllow = `{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::fixture-bucket/*"}`
