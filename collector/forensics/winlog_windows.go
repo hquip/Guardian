@@ -213,6 +213,7 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 	out = append(out, wlDetectSensitivePriv(byID[4672])...)
 	out = append(out, wlDetectDCSync(byID[4662])...)
 	out = append(out, wlDetectLSASS(wlConcat(byID[4663], byID[4656]))...)
+	out = append(out, wlDetectRemovableWrites(byID[4663])...)
 	out = append(out, wlDetectAdminShare(wlConcat(byID[5145], byID[5140]))...)
 	out = append(out, wlDetectSIDHistory(wlConcat(byID[4765], byID[4766]))...)
 	out = append(out, wlDetectADObjMod(byID[5136])...)
@@ -319,7 +320,7 @@ _q 'Security' @(4738,4742) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4648) 400 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4672) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4662) 300 | %{ _emit $_ (_nd $_) }
-_q 'Security' @(4663,4656) 400 | %{ _emit $_ (_nd $_) }
+_q 'Security' @(4663,4656) 400 | %{ $d=_nd $_; if($_.Id -eq 4663){ $d['AuditTask']=[string]$_.TaskDisplayName }; _emit $_ $d }
 _q 'Security' @(5145,5140) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4765,4766) 200 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5136) 400 | %{ _emit $_ (_nd $_) }

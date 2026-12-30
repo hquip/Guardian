@@ -179,7 +179,7 @@ func parseJSONLine(line string) (webHit, bool) {
 	}
 	status := get("status", "sc-status", "response_code", "code", "resp_status")
 	ua := get("http_user_agent", "user_agent", "agent", "useragent")
-	tm := get("time", "time_local", "time_iso8601", "timestamp", "@timestamp", "date")
+	tm := get("time", "time_local", "time_iso8601", "timestamp", "@timestamp", "date", "ts")
 	if ip == "" && path == "" {
 		return webHit{}, false
 	}
@@ -329,6 +329,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	fileRoots := map[string][]middlewareRoot{}
 	hostRoots := map[string]map[string][]middlewareRoot{}
 	uriLimit := false
+	var out []model.WebLogItem
 
 	for _, fp := range files {
 		key := webLogPathKey(fp)
@@ -353,6 +354,10 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		lines := 0
 		hitLineLimit := false
+		var flood webFlood
+		var lastTime string
+		var parsedTime time.Time
+		var timeOK bool
 		var w3cIdx map[string]int // 每文件独立的 IIS W3C 列映射（遇 #Fields: 重建）
 		for sc.Scan() {
 			lines++
@@ -372,10 +377,15 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				continue
 			}
 			ip, tm, path, status, ua := h.ip, h.tm, h.path, h.status, h.ua
-			if days > 0 && tm != "" { // 「近N天」：丢弃早于窗口的记录
-				if t, okt := shared.ParseFlexTime(tm); okt && t.Before(cutoff) {
+			if tm != lastTime {
+				lastTime = tm
+				parsedTime, timeOK = webLogTime(tm)
+			}
+			if timeOK {
+				if days > 0 && parsedTime.Before(cutoff) {
 					continue
 				}
+				flood.add(parsedTime, h)
 			}
 			a := aggs[ip]
 			if a == nil {
@@ -444,6 +454,10 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			scope.Read(fp, lines, "访问日志已读取")
 		}
 		rc.Close()
+		if flood.limited {
+			scope.HitLimit(fp+" (L7 CC/DDoS)", webFloodMaxKeys, "DDoS 请求聚合达到上限")
+		}
+		out = append(out, flood.findings(fp)...)
 	}
 	if uriLimit {
 		scope.HitLimit("日志-磁盘交叉比对", len(requests), "来源与 URI 组合数达到上限")
@@ -471,7 +485,6 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		}
 	}
 
-	var out []model.WebLogItem
 	for ip, a := range aggs {
 		var r shared.RiskAccumulator
 		if uri := samples[ip].uri; uri != "" {
@@ -528,7 +541,16 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
 		}
-		return out[i].ClientIP < out[j].ClientIP
+		if out[i].ClientIP != out[j].ClientIP {
+			return out[i].ClientIP < out[j].ClientIP
+		}
+		if out[i].SampleTime != out[j].SampleTime {
+			return out[i].SampleTime < out[j].SampleTime
+		}
+		if out[i].Source != out[j].Source {
+			return out[i].Source < out[j].Source
+		}
+		return strings.Join(out[i].RiskReasons, "") < strings.Join(out[j].RiskReasons, "")
 	})
 	if len(out) > weblogMaxItems {
 		scope.HitLimit(PartAccessLog, weblogMaxItems, "风险条目达到上报上限")

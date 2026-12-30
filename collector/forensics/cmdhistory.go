@@ -161,6 +161,12 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 		sc += 30
 		rs = append(rs, "管道直接执行（下载即运行）")
 	}
+	if traffic := shared.TrafficCommandReasons(cmd); len(traffic) > 0 {
+		if sc == 0 {
+			sc = 15
+		}
+		rs = append(rs, traffic...)
+	}
 	return sc, rs
 }
 
@@ -180,8 +186,8 @@ collect:
 	for _, fp := range paths {
 		f, err := os.Open(fp)
 		if err != nil {
-			if st, ok := model.ClassifyFileErr(err); ok && st == model.SourceNoPermission {
-				src.NoPermission(fp, "无权限读取命令历史："+err.Error())
+			if !src.RecordFileErr(fp, err, "") {
+				src.Record(fp, model.SourceUnavailable, 0, "无法读取命令历史")
 			}
 			continue
 		}
@@ -254,6 +260,10 @@ collect:
 		f.Close()
 		if hitLineLimit {
 			src.HitLimit(fp, cmdHistMaxLinesPerFile, "单文件解析达到上限 "+shared.Itoa(cmdHistMaxLinesPerFile)+" 行")
+		} else if err := sc.Err(); err != nil {
+			if !src.RecordFileErr(fp, err, "") {
+				src.HitLimit(fp, lines, "命令历史读取中断")
+			}
 		} else {
 			src.Read(fp, lines, "")
 		}

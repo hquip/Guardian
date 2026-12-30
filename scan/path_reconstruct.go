@@ -108,7 +108,7 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		out = append(out, f)
 	}
 	for _, w := range r.WebLogs {
-		if pathRisk(w.RiskLevel) {
+		if pathRisk(w.RiskLevel) && shared.WebFloodReason(w.RiskReasons) == "" {
 			source := firstPathValue(w.SampleSource, w.Source)
 			add(pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath)}, "WebLog", w.ClientIP+" "+w.SamplePath,
 				w.SampleTime, 0, w.RiskLevel, source, "来源 IP："+w.ClientIP+"；请求样本："+w.SamplePath, w.RiskReasons)

@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	TimelineRecentDays     = 7               // 收录最近 N 天内创建/修改的可疑文件
-	timelineMaxFilesPerDir = 80000           // 单根目录遍历文件数上限，防极端大目录拖慢
-	TimelineMaxItems       = 400             // 最终上报条数上限（按风险 + 时间取前 N）
+	TimelineRecentDays     = 7     // 收录最近 N 天内创建/修改的可疑文件
+	timelineMaxFilesPerDir = 80000 // 单根目录遍历文件数上限，防极端大目录拖慢
+	TimelineMaxItems       = 400   // 最终上报条数上限（按风险 + 时间取前 N）
+	timelineStagedReserve  = 20
 	timelineHashMaxSize    = 8 * 1024 * 1024 // 仅对 <=8MB 的文件算哈希（便于 IOC 比对）
 )
 
@@ -199,11 +200,11 @@ func applyTimelineCap(out []model.FileTimelineItem, days int) []model.FileTimeli
 		return out
 	}
 	dropped := len(out) - TimelineMaxItems
-	out = out[:TimelineMaxItems]
+	out = retainStagedTimelineEvidence(out)
 	shared.SourceFor(model.DimFileTimeline, shared.PartFileWalk).HitLimit(
 		"文件时间线上报汇总",
 		len(out),
-		"上报条数达到上限 "+shared.Itoa(TimelineMaxItems)+"，已丢弃 "+shared.Itoa(dropped)+" 条低风险条目",
+		"上报条数达到上限 "+shared.Itoa(TimelineMaxItems)+"，已丢弃 "+shared.Itoa(dropped)+" 条",
 	)
 	// 声明放在最前面，而且必须在截断之后构造。
 	//
@@ -212,6 +213,54 @@ func applyTimelineCap(out []model.FileTimelineItem, days int) []model.FileTimeli
 	// 一起。放末尾实测出来是第 402 行——一份 400 条的表格，最后一行没人会看到，声明写了
 	// 等于没写。插在开头也不影响其余条目的相对顺序。
 	return append([]model.FileTimelineItem{timelineTruncNotice(dropped, len(out), days)}, out...)
+}
+
+func retainStagedTimelineEvidence(ranked []model.FileTimelineItem) []model.FileTimelineItem {
+	head := ranked[:TimelineMaxItems]
+	var staged int
+	for _, item := range head {
+		if ok, _ := shared.StagedDataFile(item.Path); ok {
+			staged++
+		}
+	}
+	if staged >= timelineStagedReserve {
+		return head
+	}
+	var keep []model.FileTimelineItem
+	var dropped [TimelineMaxItems]bool
+	last := len(head) - 1
+	for _, item := range ranked[TimelineMaxItems:] {
+		if ok, _ := shared.StagedDataFile(item.Path); !ok {
+			continue
+		}
+		for last >= 0 {
+			entry := head[last]
+			isStaged, _ := shared.StagedDataFile(entry.Path)
+			if !isStaged && entry.RiskLevel != model.RiskHigh && entry.RiskScore < shared.RiskHighMin {
+				break
+			}
+			last--
+		}
+		if last < 0 {
+			break
+		}
+		dropped[last] = true
+		last--
+		keep = append(keep, item)
+		if staged+len(keep) >= timelineStagedReserve {
+			break
+		}
+	}
+	if len(keep) == 0 {
+		return head
+	}
+	out := make([]model.FileTimelineItem, 0, TimelineMaxItems)
+	for i, item := range head {
+		if !dropped[i] {
+			out = append(out, item)
+		}
+	}
+	return append(out, keep...)
 }
 
 // timelineTruncNotice 在上报条数触顶时声明「这份清单是截断过的」。
@@ -229,7 +278,7 @@ func applyTimelineCap(out []model.FileTimelineItem, days int) []model.FileTimeli
 func timelineTruncNotice(dropped, kept, days int) model.FileTimelineItem {
 	var r shared.RiskAccumulator
 	r.Add(30, "文件时间线上报条数触顶（上限 "+shared.Itoa(TimelineMaxItems)+" 条），已丢弃 "+
-		shared.Itoa(dropped)+" 条低风险条目，本次只呈现风险最高的 "+shared.Itoa(kept)+" 条")
+		shared.Itoa(dropped)+" 条，本次呈现 "+shared.Itoa(kept)+" 条，优先保留高风险与少量数据归集线索")
 	r.Add(0, "该结果为「未全部呈现」而非「仅此 "+shared.Itoa(kept)+" 条可疑文件」，条目总数不能作为排查完整度的依据")
 	r.Add(0, "被丢弃的是排序后分数最低的部分，高风险条目不会因此丢失；"+
 		"但若正在按时间做关联分析，注意本清单在本次回溯窗口（"+shared.Itoa(days)+" 天）内并不完整")
@@ -285,6 +334,7 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	stdBin := stdBinPath
 	nameKw, kwHit := shared.MatchAny(lname, timelineNameKeywords)
 	minerKw, minerHit := shared.MatchAny(lname, shared.MinerNames)
+	staged, _ := shared.StagedDataFile(path)
 
 	// ELF/PE 头探测：无可执行后缀但实为二进制的伪装载荷（仅对临时目录/可执行位文件做，省 IO）。
 	// .tmp/.dat/.part 等是安装器/下载器/运行时的「暂存」扩展名，本就常装二进制（Inno Setup 的
@@ -306,7 +356,7 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	// 收录条件：够「可疑」才入列，否则系统正常运行会产生海量近期文件（日志 / 缓存）造成噪音。
 	// 时间戳强证据（未来时间、纪元值、ctime 逆序）无法用搬运或解包解释，这种文件无论
 	// 什么类型都要看——正常业务不会去伪造自己文件的时间戳。
-	worthy := isScript || isExec || binHeader || disguise || kwHit || minerHit || stdBin ||
+	worthy := isScript || isExec || binHeader || disguise || kwHit || minerHit || stdBin || staged ||
 		(execBit && (temp || hidden)) || tsScore >= timestompStrongScore
 	if !worthy {
 		return model.FileTimelineItem{}, false
@@ -319,10 +369,13 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	case isExec || binHeader:
 		r.Add(20, "近期落地可执行/库文件")
 	}
-	if temp {
+	if temp && (!staged || isScript || isExec || binHeader || kwHit || minerHit) {
 		// 工作站的临时目录天然充斥安装器/运行时释放的近期可执行文件，单凭「在临时目录」权重过高会海量误报；
 		// 降权后，真正高危的落地（恶意命名 / 伪装文档图片扩展名 / 挖矿 / Web 目录脚本）仍由其它信号顶上。
 		r.Add(25, "位于临时目录（落地载荷高发区）")
+	}
+	if staged {
+		r.Add(5, "临时目录或 Web 根目录中的归档/备份")
 	}
 	webScript := isScript && isWebPath(lpath)
 	if webScript {

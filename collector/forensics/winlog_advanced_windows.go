@@ -5,6 +5,7 @@ package forensics
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"guardian/collector/shared"
@@ -63,6 +64,30 @@ func wlConcat(a, b []rawWinEvent) []rawWinEvent {
 	out := make([]rawWinEvent, 0, len(a)+len(b))
 	out = append(out, a...)
 	out = append(out, b...)
+	return out
+}
+
+func wlDetectRemovableWrites(events []rawWinEvent) []model.EventLogItem {
+	var out []model.EventLogItem
+	seen := make(map[string]bool)
+	for _, event := range events {
+		task := strings.ToLower(wlData(event, "AuditTask"))
+		if task != "removable storage" && task != "可移动存储" {
+			continue
+		}
+		mask, err := strconv.ParseUint(strings.ToLower(wlData(event, "AccessMask")), 0, 32)
+		name := wlData(event, "ObjectName")
+		if err != nil || mask&0x6 == 0 || !strings.EqualFold(wlData(event, "ObjectType"), "File") || name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		it := wlItem(event, shared.USBWriteCategory, 20, "4663 记录到可移动存储上的写入/追加访问，不代表完整文件已拷贝")
+		it.Detail = shared.CleanLine(name)
+		out = append(out, it)
+		if len(out) >= 60 {
+			break
+		}
+	}
 	return out
 }
 
@@ -546,6 +571,18 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 		text := strings.TrimSpace(wlData(e, "NewProcessName") + " " + wlData(e, "CommandLine"))
 		if text == "" {
 			text = e.Msg
+		}
+		command := strings.TrimSpace(wlData(e, "CommandLine"))
+		traffic := shared.TrafficCommandReasons(command)
+		if len(traffic) > 0 && !seen["traffic|"+wlTrim(command, 120)] {
+			seen["traffic|"+wlTrim(command, 120)] = true
+			it := wlItem(e, "数据归集、传输或洪泛命令", 15, traffic[0])
+			it.Detail = "进程创建事件 (4688)"
+			it.RiskReasons = traffic
+			out = append(out, it)
+			if len(out) >= 60 {
+				break
+			}
 		}
 		matchedSig := false
 		for _, s := range wlCmdSigs {

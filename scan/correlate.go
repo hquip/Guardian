@@ -351,6 +351,7 @@ chain:
 	if corrWindows(r) {
 		collectWindowsCorrelations(r, Add)
 	}
+	collectTrafficCorrelations(r, Add)
 	return out
 }
 

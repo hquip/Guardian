@@ -455,6 +455,13 @@ func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.Eve
 				r.Add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
 				cat = "可疑 execve"
 			}
+			if traffic := append(shared.TrafficCommandReasons(command), shared.TrafficCommandReasons(userCommand)...); len(traffic) > 0 {
+				if cat == "" {
+					cat = "数据归集、传输或洪泛命令"
+					r.Add(15, "")
+				}
+				r.Merge(0, traffic)
+			}
 		}
 		if e.userType == "ADD_USER" && e.addsUser && e.user["res"] == "success" {
 			r.Add(40, "auditd 记录到新建用户")
