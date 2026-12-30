@@ -401,7 +401,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	roots = existingMiddlewareRoots(roots)
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
-	type anonymousAlert struct{ uri, reasons string }
+	type anonymousAlert struct{ source, uri, reasons string }
 	anonymous := map[anonymousAlert]int{}
 	anonymousByScore := map[int]int{}
 	var out []model.WebLogItem
@@ -410,7 +410,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if risk.Score == 0 {
 			return
 		}
-		key := anonymousAlert{uri, strings.Join(risk.Reasons, "\x00")}
+		key := anonymousAlert{source, uri, strings.Join(risk.Reasons, "\x00")}
 		if idx, ok := anonymous[key]; ok {
 			item := &out[idx]
 			item.Hits += a.hits

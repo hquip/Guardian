@@ -152,3 +152,28 @@ func TestWebAccessLogMergesAnonymousAlertsByURIAndReason(t *testing.T) {
 		t.Fatalf("expected distinct alerts, merging repeats and ranking known clients first at equal scores: %+v", items)
 	}
 }
+
+func TestWebAccessLogKeepsAnonymousEvidenceSeparateByFile(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.log")
+	second := filepath.Join(dir, "second.log")
+	want := map[string]string{
+		first:  "2026-01-01T00:00:00Z",
+		second: "2026-01-02T00:00:00Z",
+	}
+	for path, stamp := range want {
+		if err := os.WriteFile(path, []byte(`{"uri":"/.env","status":403,"time":"`+stamp+`"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items := collectWebAccessLog(0, []string{first, second}, nil, model.SourceScope{}, nil, nil)
+	for _, item := range items {
+		if stamp, ok := want[item.Source]; !ok || item.SampleSource != item.Source || item.LastTime != stamp || item.Hits != 1 {
+			t.Fatalf("unexpected log evidence: %+v", item)
+		}
+		delete(want, item.Source)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing file evidence: %+v", want)
+	}
+}
