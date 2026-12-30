@@ -171,7 +171,7 @@ BEGIN
         SET @sql = N'SELECT TOP (@remaining) ''A '' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2)
                + '' '' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + '' '' + permission_set_desc
             FROM ' + QUOTENAME(@db) +
-            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (1,2,3) ORDER BY name;
+            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (1,2,3) ORDER BY permission_set DESC, name;
             SET @read = @@ROWCOUNT;';
         EXEC sys.sp_executesql @sql, N'@db sysname, @remaining int, @read int OUTPUT', @db, @remaining, @read OUTPUT;
         SET @remaining = @remaining - @read;
