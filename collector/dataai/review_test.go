@@ -1,12 +1,60 @@
 package dataai
 
 import (
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"guardian/model"
 )
+
+func TestOllamaJournalBufferCapsCopiedOutput(t *testing.T) {
+	input, err := os.Open(fixture(t, t.TempDir(), "journal.log", "first\nsecond\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	dst := &journalBuffer{limit: 6}
+	if n, err := io.Copy(dst, input); err != nil || n != 13 || !dst.hit || dst.data.String() != "first\n" {
+		t.Fatalf("copy wrote %d bytes, contents %q, limit reached %v, error %v", n, dst.data.String(), dst.hit, err)
+	}
+}
+
+func TestOllamaJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, output, diagnostic string
+		hit                      bool
+		err                      error
+		status                   model.SourceState
+		finding                  bool
+	}{
+		{"journal only", "[GIN] | 200 | 0.01s | 192.0.2.1 | POST \"/api/create\"\n", "", false, nil, model.SourceRead, true},
+		{"empty", "", "", false, nil, model.SourceNotFound, false},
+		{"restricted", "", "You are currently not seeing messages from other users", false, nil, model.SourceNoPermission, false},
+		{"missing command", "", "", false, exec.ErrNotFound, model.SourceMissingDep, false},
+		{"truncated", "[GIN] | 200 | 0.01s | 192.0.2.1 | POST \"/api/create\"\npartial", "", true, nil, model.SourceHitLimit, true},
+		{"command failure", "", "", false, os.ErrDeadlineExceeded, model.SourceUnavailable, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCheck("Ollama")
+			c.journal = func() ([]byte, bool) {
+				return c.ollamaJournalResult([]byte(tc.output), tc.diagnostic, tc.hit, tc.err)
+			}
+			ollama(c, service{})
+			got := c.src.RecordedSources()
+			if len(got) != 1 || got[0].Source != ollamaJournalSource || got[0].Status != tc.status {
+				t.Fatalf("journal coverage = %+v", got)
+			}
+			if tc.finding {
+				requireFindings(t, c, model.RiskMedium, "远程模型变更请求")
+			} else if len(c.items) != 0 {
+				t.Fatalf("unexpected findings: %+v", c.items)
+			}
+		})
+	}
+}
 
 func TestJupyterNotebookRoots(t *testing.T) {
 	const notebook = `{"cells":[{"cell_type":"code","source":"xmrig"}]}`

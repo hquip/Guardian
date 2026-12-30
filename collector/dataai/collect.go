@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/shirou/gopsutil/v3/process"
@@ -29,10 +30,11 @@ type service struct {
 }
 
 type check struct {
-	src   model.SourceScope
-	name  string
-	items []model.PersistenceItem
-	probe func(string) (probeResult, bool)
+	src     model.SourceScope
+	name    string
+	items   []model.PersistenceItem
+	probe   func(string) (probeResult, bool)
+	journal func() ([]byte, bool)
 }
 
 // CollectDataAICompromise 检查本地消息队列、大数据和 AI 服务的配置与入侵痕迹。
@@ -47,6 +49,9 @@ func CollectDataAICompromise() []model.PersistenceItem {
 	} {
 		c := check{src: src, name: all[i].name}
 		c.probe = c.probeLocal
+		if i == ollamaID && runtime.GOOS == "linux" {
+			c.journal = c.ollamaJournal
+		}
 		inspect(&c, all[i])
 		items = append(items, c.items...)
 	}

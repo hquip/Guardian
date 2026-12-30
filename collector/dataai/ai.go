@@ -203,17 +203,26 @@ func ollama(c *check, s service) {
 		if !ok {
 			continue
 		}
-		c.matchLog(path, b, ollamaSignals, nil)
-		for _, m := range ollamaRequest.FindAllSubmatch(b, -1) {
-			if !loopback(string(m[1])) {
-				c.finding(path, "远程模型变更请求", "非回环来源发出模型拉取、创建、删除或推送请求", medium)
-				break
-			}
+		c.matchOllamaLog(path, b)
+	}
+	if c.journal != nil {
+		if b, ok := c.journal(); ok {
+			c.matchOllamaLog(ollamaJournalSource, b)
 		}
 	}
 	if exposed {
 		if data, ok := c.probe(ollamaEndpoint); ok {
 			c.ollamaResponse(data.body)
+		}
+	}
+}
+
+func (c *check) matchOllamaLog(path string, b []byte) {
+	c.matchLog(path, b, ollamaSignals, nil)
+	for _, m := range ollamaRequest.FindAllSubmatch(b, -1) {
+		if !loopback(string(m[1])) {
+			c.finding(path, "远程模型变更请求", "非回环来源发出模型拉取、创建、删除或推送请求", medium)
+			break
 		}
 	}
 }
