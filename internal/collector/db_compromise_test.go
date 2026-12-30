@@ -1027,14 +1027,16 @@ func TestDBOracleUnifiedAudit(t *testing.T) {
 input=
 while IFS= read -r line; do input="$input $line"; done
 case "$input" in
-*"WHENEVER SQLERROR EXIT FAILURE"*"SYS_CONTEXT('USERENV','CON_ID')"*"CDB_UNIFIED_AUDIT_TRAIL"*"REGEXP_LIKE(OBJECT_NAME"*"REGEXP_LIKE(ACTION_NAME"*"REGEXP_LIKE(SQL_TEXT"*"ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST 200 ROWS ONLY"*) ;;
+*"WHENEVER SQLERROR EXIT FAILURE"*"SYS_CONTEXT('USERENV','CON_ID')"*"CDB_UNIFIED_AUDIT_TRAIL"*"REGEXP_LIKE(OBJECT_NAME"*"REGEXP_LIKE(ACTION_NAME"*"REGEXP_LIKE(SQL_TEXT"*"ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST 200 ROWS ONLY"*"DBMS_OUTPUT.PUT_LINE('GUARDIAN_ORACLE_AUDIT|' || counts)"*) ;;
 *) exit 1 ;;
 esac
 case "$GUARDIAN_AUDIT_TEST" in
 denied) printf 'ORA-01031: insufficient privileges %s\n' '`+dbFixtureSecret+`'; exit 1 ;;
-malformed) printf '1|2|0|0|0|0|0\n' ;;
-empty) printf '\n0|0|0|0|0|0|0\n\n' ;;
-*) printf '\n12|10|1|1|1|1|1\n\n' ;;
+malformed) printf 'GUARDIAN_ORACLE_AUDIT|1|2|0|0|0|0|0\n' ;;
+unmarked) printf '\n12|10|1|1|1|1|1\n\n' ;;
+empty) printf '\nGUARDIAN_ORACLE_AUDIT|0|0|0|0|0|0|0\n\n' ;;
+greeting) printf 'Error: maintenance notice from glogin.sql\r\nWelcome to SQL*Plus\r\nGUARDIAN_ORACLE_AUDIT|12|10|1|1|1|1|1\r\n' ;;
+*) printf '\nGUARDIAN_ORACLE_AUDIT|12|10|1|1|1|1|1\n\n' ;;
 esac
 `)
 	if err := os.Chmod(path, 0700); err != nil {
@@ -1048,12 +1050,13 @@ esac
 		want SourceState
 	}{
 		{"found", SourceRead}, {"empty", SourceRead}, {"denied", SourceNoPermission}, {"malformed", SourceNoPermission},
+		{"greeting", SourceRead}, {"unmarked", SourceNoPermission},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			t.Setenv("GUARDIAN_AUDIT_TEST", tc.mode)
 			items, states := dbCheckFixture(t, "Oracle", check)
 			dbAssertState(t, states, source, tc.want)
-			if tc.mode == "found" {
+			if tc.mode == "found" || tc.mode == "greeting" {
 				dbAssertFindings(t, items, "集中认证失败", "DBMS_SCHEDULER", "UTL_FILE", "UTL_HTTP", "Oracle JVM 操作", "GRANT DBA")
 			} else if len(items) != 0 {
 				t.Fatalf("unexpected findings: %+v", items)

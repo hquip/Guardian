@@ -424,7 +424,7 @@ func (d *dbCheck) cliInput(source string, names, args, dropEnv []string, input, 
 		strings.Contains(failure, "is the server running locally"),
 		strings.Contains(failure, "server was not found or was not accessible"):
 		d.src.NotFound(source, "本地数据库服务未响应")
-	case err != nil || strings.HasPrefix(failure, "error") || dbClientError(firstLine):
+	case err != nil || strings.HasPrefix(failure, "error") || names[0] != "sqlplus" && dbClientError(firstLine):
 		d.src.NoPermission(source, "客户端未能读取元数据（认证、权限或查询失败）")
 	default:
 		return output, true

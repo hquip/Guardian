@@ -755,6 +755,7 @@ func (d *dbCheck) oracleRuntimeIfAvailable(serverPaths []string) {
 
 func (d *dbCheck) oracleRuntime(names []string) {
 	const source = "sqlplus CLI: UNIFIED_AUDIT_TRAIL"
+	const rowPrefix = "GUARDIAN_ORACLE_AUDIT|"
 	var columns strings.Builder
 	columns.WriteString("SELECT COUNT(*) || '|' || NVL(SUM(CASE WHEN RETURN_CODE = 1017 THEN 1 ELSE 0 END),0)")
 	for _, sig := range oracleLogSignals {
@@ -774,17 +775,24 @@ BEGIN
     END IF;
     EXECUTE IMMEDIATE q'~%s FROM (SELECT RETURN_CODE, OBJECT_NAME, ACTION_NAME, SQL_TEXT FROM ~' ||
         audit_view || ' ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST %d ROWS ONLY)' INTO counts;
-    DBMS_OUTPUT.PUT_LINE(counts);
+    DBMS_OUTPUT.PUT_LINE('%s' || counts);
 END;
 /
 EXIT
-`, columns.String(), dbAuthWindow)
+`, columns.String(), dbAuthWindow, rowPrefix)
 	output, ok := d.cliInput(source, names, []string{"-S", "-L", "-R", "3", "/", "as", "sysdba"},
 		[]string{"TWO_TASK", "LOCAL", "SQLPATH", "ORACLE_PATH"}, script, "", nil)
 	if !ok {
 		return
 	}
-	counts, ok := d.aggregateCounts(source, strings.Split(strings.TrimSpace(output), "|"), 1+len(oracleLogSignals))
+	var row string
+	for line := range strings.SplitSeq(output, "\n") {
+		if value, found := strings.CutPrefix(line, rowPrefix); found {
+			row = strings.TrimSpace(value)
+			break
+		}
+	}
+	counts, ok := d.aggregateCounts(source, strings.Split(row, "|"), 1+len(oracleLogSignals))
 	if !ok {
 		return
 	}
