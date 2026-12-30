@@ -595,6 +595,7 @@ func TestCorrelateCase_MixedTimezoneHostOrder(t *testing.T) {
 func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testing.T) {
 	pkgHash := strings.Repeat("b", 64)
 	dropHash := strings.Repeat("c", 64)
+	localBinHash := strings.Repeat("d", 64)
 	makeHost := func(name string) LoadedScan {
 		return LoadedScan{
 			SourceFile: name + ".json",
@@ -604,19 +605,20 @@ func TestCorrelateCase_SkipsPackageConfigHashesKeepsDroppedPayloadHash(t *testin
 				FileTimeline: []model.FileTimelineItem{
 					{Path: "/etc/pam.d/chsh", SHA256: pkgHash, Timestomp: true, RiskLevel: model.RiskMedium},
 					{Path: "/tmp/implant.sh", SHA256: dropHash, Timestomp: false, RiskLevel: model.RiskMedium},
+					{Path: "/usr/local/bin/backdoor.sh", SHA256: localBinHash, Timestomp: false, RiskLevel: model.RiskMedium},
 				},
-				Summary: model.Summary{MediumCount: 2},
+				Summary: model.Summary{MediumCount: 3},
 			},
 		}
 	}
 	res := CorrelateCase([]LoadedScan{makeHost("h1"), makeHost("h2")}, nil, CaseOptions{Window: 24 * time.Hour})
-	var hashes []string
+	got := map[string]bool{}
 	for _, ind := range res.SharedIndicators {
 		if ind.Kind == model.IndicatorFileHash {
-			hashes = append(hashes, ind.Value)
+			got[ind.Value] = true
 		}
 	}
-	if len(hashes) != 1 || hashes[0] != dropHash {
-		t.Fatalf("shared file_hash = %v, want only dropped payload hash %s", hashes, dropHash)
+	if len(got) != 2 || !got[dropHash] || !got[localBinHash] || got[pkgHash] {
+		t.Fatalf("shared file_hash = %v, want /tmp and /usr/local/bin hashes only", got)
 	}
 }

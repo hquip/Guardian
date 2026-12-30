@@ -1055,6 +1055,9 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 		return false
 	}
 	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(f.Path), `\`, `/`))
+	if strings.HasPrefix(p, "/usr/local/") {
+		return true
+	}
 	for _, prefix := range []string{"/etc/", "/usr/", "/lib/", "/lib64/", "/var/lib/", "/boot/", "c:/windows/"} {
 		if strings.HasPrefix(p, prefix) {
 			return false
