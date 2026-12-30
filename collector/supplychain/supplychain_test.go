@@ -277,6 +277,25 @@ func TestSupplyChainNPMAdditionalLifecycleHooks(t *testing.T) {
 	}
 }
 
+func TestSupplyChainNPMQuotedScriptPaths(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		"package.json":            `{"scripts":{"preinstall":"node \"scripts/with space.js\"; node scripts\\windows.cjs","install":"node '.\\scripts\\with space.mjs'","postinstall":"'./scripts/start script.sh'","prepare":"node '..\\outside.js'","postprepare":"node scripts/windows.cjs.bak"}}`,
+		"scripts/with space.js":   "fetch(process.env)",
+		"scripts/windows.cjs":     "fetch(process.env)",
+		"scripts/with space.mjs":  "fetch(process.env)",
+		"scripts/start script.sh": "curl | sh",
+	})
+	items := CollectSupplyChainInRoots([]string{root})
+	got := make(map[string]bool)
+	for _, item := range items {
+		got[filepath.Base(item.Location)] = item.RiskLevel == model.RiskHigh
+	}
+	if len(items) != 4 || !got["with space.js"] || !got["windows.cjs"] || !got["with space.mjs"] || !got["start script.sh"] {
+		t.Fatalf("unexpected findings for script paths: %+v", items)
+	}
+}
+
 func TestSupplyChainSystemPythonLayout(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{

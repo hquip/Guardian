@@ -18,9 +18,25 @@ import (
 var lifecycle = []string{"preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare", "preuninstall", "postuninstall"}
 
 var (
-	scriptFile      = regexp.MustCompile(`(?i)(?:^|[;&|]\s*|\b(?:start|exec)\s+(?:/b\s+)?)(?:node(?:\.exe)?|(?:ba)?sh)\s+["']?([\w./-]+\.(?:js|cjs|mjs|sh))["']?(?:\s|$)`)
-	directShellFile = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)["']?(\./[\w./-]+\.sh)["']?(?:\s|$)`)
+	scriptFile      = regexp.MustCompile(`(?i)(?:^|[;&|]\s*|\b(?:start|exec)\s+(?:/b\s+)?)(?:node(?:\.exe)?|(?:ba)?sh)\s+("[^"\r\n]+\.(?:js|cjs|mjs|sh)"|'[^'\r\n]+\.(?:js|cjs|mjs|sh)'|[\w./\\-]+\.(?:js|cjs|mjs|sh))`)
+	directShellFile = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)("\.[/\\][^"\r\n]+\.sh"|'\.[/\\][^'\r\n]+\.sh'|\.[/\\][\w./\\-]+\.sh)`)
 )
+
+func npmScriptPaths(script string) []string {
+	script = strings.TrimSpace(script)
+	var paths []string
+	for _, pattern := range []*regexp.Regexp{scriptFile, directShellFile} {
+		for _, match := range pattern.FindAllStringSubmatchIndex(script, -1) {
+			end := match[3]
+			if end < len(script) && !strings.ContainsRune(" \t\r\n;&|", rune(script[end])) {
+				continue
+			}
+			path := strings.Trim(script[match[2]:end], `"'`)
+			paths = append(paths, filepath.FromSlash(strings.ReplaceAll(path, `\`, "/")))
+		}
+	}
+	return paths
+}
 
 func (a *audit) npmManifest(path, text string) error {
 	var pkg *struct {
@@ -34,11 +50,8 @@ func (a *audit) npmManifest(path, text string) error {
 		if score, reason := scriptRisk(script, true); score > 0 {
 			a.finding(path, "npm "+event, score, reason)
 		}
-		script = strings.TrimSpace(script)
-		matches := append(scriptFile.FindAllStringSubmatch(script, -1), directShellFile.FindAllStringSubmatch(script, -1)...)
-		for _, match := range matches {
-			relative := filepath.FromSlash(match[1])
-			if !filepath.IsLocal(relative) {
+		for _, relative := range npmScriptPaths(script) {
+			if !filepath.IsLocal(relative) || len(relative) >= 2 && relative[1] == ':' {
 				a.src.Unavailable(path, "npm 生命周期脚本引用包目录外的文件")
 				continue
 			}
