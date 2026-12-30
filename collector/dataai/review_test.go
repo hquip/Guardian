@@ -211,6 +211,34 @@ func TestJupyterExplicitConfigDoesNotInheritPassword(t *testing.T) {
 	}
 }
 
+func TestJupyterPositionalNotebookRoot(t *testing.T) {
+	dir := t.TempDir()
+	path := fixture(t, dir, "project/sample.ipynb", `{"cells":[{"cell_type":"code","source":"xmrig"}]}`)
+	args := [][]string{
+		{"jupyter", "notebook", filepath.Dir(path)},
+		{"jupyter-lab", "--no-browser", "project"},
+		{"python3", "-m", "jupyterlab", "--port", "8888", "project"},
+		{"jupyter-notebook", "--", "project"},
+	}
+	for _, argv := range args {
+		t.Run(argv[0], func(t *testing.T) {
+			c := testCheck("Jupyter")
+			s := service{}
+			c.processConfig(jupyterID, &s, argv, nil, "PID 1", func() (string, error) { return dir, nil })
+			jupyter(c, s)
+			requireFindings(t, c, model.RiskHigh, "最近更新的 Notebook 包含可疑代码")
+			if len(c.items) != 1 || c.items[0].Location != path {
+				t.Fatalf("expected scan of %q, got %+v", path, c.items)
+			}
+		})
+	}
+	for _, argv := range [][]string{{"jupyter", "notebook"}, {"jupyter-lab", "--config", "config.py"}, {"jupyter-lab", "--"}} {
+		if got := jupyterPositionalRoot(argv); got != "" {
+			t.Errorf("argument list %q produced root %q", argv, got)
+		}
+	}
+}
+
 func TestKafkaConnectRESTDefault(t *testing.T) {
 	for _, tc := range []struct {
 		name, config string

@@ -78,6 +78,40 @@ func jupyterNotebookPatterns(cfg map[string]string, resolve func(string) string)
 	return joinPatterns(roots, "*.ipynb")
 }
 
+func jupyterPositionalRoot(args []string) string {
+	for i, arg := range args {
+		name := strings.TrimSuffix(strings.ToLower(filepath.Base(arg)), ".exe")
+		switch name {
+		case "jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server", "notebook", "jupyterlab", "jupyter_server":
+			args = args[i+1:]
+			if name == "jupyter" && len(args) > 0 {
+				switch args[0] {
+				case "notebook", "lab", "server":
+					args = args[1:]
+				}
+			}
+			for i := 0; i < len(args); i++ {
+				arg := args[i]
+				switch {
+				case arg == "--":
+					if i+1 < len(args) {
+						return args[i+1]
+					}
+				case arg == "--no-browser", arg == "--allow-root", arg == "--debug", arg == "--generate-config", arg == "-y":
+				case strings.HasPrefix(arg, "-"):
+					if !strings.Contains(arg, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+						i++
+					}
+				default:
+					return arg
+				}
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 func jupyterArgs(args []string) map[string]string {
 	cfg := make(map[string]string)
 	for i, arg := range args {

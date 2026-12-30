@@ -334,7 +334,7 @@ func (c *check) processConfig(id int, s *service, args []string, env map[string]
 		}
 		s.extras = append(s.extras, joinPatterns([]string{env["JUPYTER_RUNTIME_DIR"], filepath.Join(env["HOME"], ".local", "share", "jupyter", "runtime")}, "nbserver-*.json", "jpserver-*.json")...)
 		cli := jupyterArgs(args)
-		s.extras = append(s.extras, joinPatterns([]string{workDir()}, "*.ipynb")...)
+		s.extras = append(s.extras, joinPatterns([]string{workDir(), resolve(jupyterPositionalRoot(args))}, "*.ipynb")...)
 		s.extras = append(s.extras, jupyterNotebookPatterns(cli, resolve)...)
 		passwords := make(map[string]string)
 		c.configs(service{configs: processConfigs}, func(path string, b []byte) {
