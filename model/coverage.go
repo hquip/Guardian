@@ -116,6 +116,7 @@ var coverageDims = []coverageDim{
 		note:  "Windows 采集 Prefetch/UserAssist 等；Linux 采集 auditd、临时目录可执行文件、运行进程、journal 与进程记账",
 	},
 	{name: "网络现场快照", plats: []string{"windows", "linux"}},
+	{name: DimIndustrial, plats: []string{platAll}, note: "只读检查本机进程、套接字及已知或指定的 OT 路径；不探测 PLC 或 SCADA 设备"},
 	{name: "攻击时间线", plats: []string{platAll}},
 }
 
@@ -170,6 +171,9 @@ func buildCoverage(goos string, r *ScanResult, dimensions map[string]bool, persi
 	timedOut := timedOutDims(r.Timeouts)
 	gaps := unsupportedByDim(r.Unsupported)
 	srcs := sourcesByDim(r.Sources)
+	if r.Industrial != nil {
+		count[DimIndustrial] = len(r.Industrial.Findings)
+	}
 
 	out := make([]CoverageItem, 0, len(coverageDims))
 	for _, d := range coverageDims {

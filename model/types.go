@@ -270,6 +270,7 @@ type MemoryAnomaly struct {
 
 // Summary 一次扫描的统计概览。
 type Summary struct {
+	OTFindingCount     int `json:"otFindingCount,omitempty"`
 	ProcessCount       int `json:"processCount"`
 	ConnectionCount    int `json:"connectionCount"`
 	PersistenceCount   int `json:"persistenceCount"`
@@ -339,8 +340,9 @@ type NetReconItem struct {
 
 // ScanResult 一次全量扫描的完整结果。
 type ScanResult struct {
-	Host     HostInfo `json:"host"`
-	ScanTime string   `json:"scanTime"`
+	Industrial *IndustrialInfo `json:"industrial,omitempty"`
+	Host       HostInfo        `json:"host"`
+	ScanTime   string          `json:"scanTime"`
 	// ToolVersion 采集用的工具版本。取证产出必须能自证来源：同一台主机两次扫描结论不同时，
 	// 没有版本号就分不清是主机变了还是工具的判据变了；对外交付的报告也需要这一项才站得住。
 	ToolVersion     string              `json:"toolVersion"`

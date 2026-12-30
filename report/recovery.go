@@ -95,8 +95,22 @@ func BuildRecoveryReport(res model.ScanResult) RecoveryReport {
 	r.PriorityAssets = priorityAssets(res)
 	r.Actions = recoveryActions(signals)
 	r.Phases = recoveryPhases(signals)
+	if res.Industrial != nil && res.Industrial.Detected {
+		r.Summary = fmt.Sprintf("本次发现高危 %d 项、可疑 %d 项。工业主机只读保护已启用；请保全证据并通知 OT 运维。", res.Summary.HighCount, res.Summary.MediumCount)
+		r.Actions = []RecoveryAction{
+			{"立即", "固定日志、项目哈希和网络现场", "只读采集", "保全证据，不改变设备状态"},
+			{"立即", "通知 OT 运维并由现场人员核查 PLC 实体钥匙开关位置", "人工核查", "禁止通过 Guardian 隔离网络或结束进程"},
+		}
+		r.Phases = []RecoveryPhase{
+			{"1. 证据固定", "保留现场", []string{"导出 Guardian HTML/JSON 报告；保全 OT 日志和项目哈希。"}},
+			{"2. 现场核查", "由 OT 运维决定后续处置", []string{"仅核查实体钥匙开关位置，不切换 PLC 模式。"}},
+		}
+		r.RestoreMode = "请由 OT 运维按现场安全流程评估恢复"
+	}
 	r.Evidence = recoveryEvidence(res)
-	r.RestoreMode = restoreMode(signals)
+	if r.RestoreMode == "" {
+		r.RestoreMode = restoreMode(signals)
+	}
 	r.Verification = verificationChecklist(signals)
 	r.ResidualRisk = residualRisks(signals)
 	r.IOCPreview = iocPreview(res)
@@ -270,11 +284,15 @@ func recoverySummary(res model.ScanResult, s recoverySignals, level string) stri
 }
 
 func recoveryImpact(res model.ScanResult) []RecoveryMetric {
+	highNote, networkNote := "需优先隔离、确认或恢复", "建议先封禁或隔离网络"
+	if res.Industrial != nil && res.Industrial.Detected {
+		highNote, networkNote = "保全证据并由 OT 运维核查", "保留连接记录，不主动隔离"
+	}
 	return []RecoveryMetric{
-		{"高危项", res.Summary.HighCount, "需优先隔离、确认或恢复"},
+		{"高危项", res.Summary.HighCount, highNote},
 		{"可疑项", res.Summary.MediumCount, "需人工复核"},
 		{"可疑进程", countRiskProcesses(res), "可能仍在运行"},
-		{"可疑外联", countRiskConnections(res), "建议先封禁或隔离网络"},
+		{"可疑外联", countRiskConnections(res), networkNote},
 		{"持久化项", countRiskPersistence(res), "恢复前必须清理或重建"},
 		{"可疑账号", countRiskAccounts(res), "建议重置口令/密钥"},
 		{"文件落地", countRiskFiles(res), "用于确定恢复点和样本留存"},
@@ -292,7 +310,11 @@ func rootCauseCandidates(res model.ScanResult, s recoverySignals) []RecoveryFind
 		add("远程登录/账号失陷", "日志或账号维度出现爆破、RDP/SSH 登录、异常管理员/authorized_keys 等迹象。优先重置相关口令和密钥。", "中-高")
 	}
 	if s.c2 {
-		add("外联控制通道", "检测到可疑远端连接或 IOC 命中 IP。建议封禁远端并在边界设备追踪同源连接。", "中")
+		detail := "检测到可疑远端连接或 IOC 命中 IP。建议封禁远端并在边界设备追踪同源连接。"
+		if res.Industrial != nil && res.Industrial.Detected {
+			detail = "检测到可疑远端连接或 IOC 命中 IP。保留连接记录并通知 OT 运维。"
+		}
+		add("外联控制通道", detail, "中")
 	}
 	if s.persist {
 		add("持久化残留", "发现自启、服务、计划任务、注册表、cron/systemd 或其它持久化项。恢复前必须清除或重建系统。", "高")
@@ -404,6 +426,13 @@ func recoveryEvidence(res model.ScanResult) []RecoveryEvidence {
 	for _, e := range res.EventLogs {
 		if isRisk(e.RiskLevel) {
 			add("日志", fmt.Sprintf("%s/%d", e.Channel, e.EventID), e.Category+" "+e.Detail, e.RiskLevel)
+		}
+	}
+	if res.Industrial != nil {
+		for _, finding := range res.Industrial.Findings {
+			if isRisk(finding.RiskLevel) {
+				add(model.DimIndustrial, finding.Target, finding.Category+" "+finding.Detail, finding.RiskLevel)
+			}
 		}
 	}
 	return out

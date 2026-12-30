@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"guardian/action"
 	"guardian/ai"
 	"guardian/assets"
 	"guardian/buildinfo"
@@ -40,6 +41,7 @@ import (
 	"guardian/collector/forensics"
 	"guardian/collector/host"
 	"guardian/collector/memshell"
+	"guardian/collector/ot"
 	"guardian/collector/shared"
 	"guardian/feed"
 	"guardian/ioc"
@@ -64,6 +66,10 @@ func main() {
 	noOpen := flag.Bool("no-open", false, "启动 Web 端时不自动打开浏览器")
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
+	otGuard := flag.Bool("ot-guard", false, "强制启用工业主机只读保护（禁止网络隔离和结束进程）")
+	otDirs := flag.String("ot-dir", "", "额外本地 OT 项目及日志目录（逗号分隔）")
+	otBaseline := flag.String("ot-baseline", "", "与可信的 OT 项目 SHA-256 JSON 基线对比")
+	otSaveBaseline := flag.String("ot-save-baseline", "", "将已读取的 OT 项目哈希导出至新的 JSON 文件")
 	cloudAudit := flag.String("cloud-audit", "", "离线导入云控制面审计日志或配置快照（.json/.jsonl/.json.gz 文件或目录）")
 	logDirs := flag.String("log-dir", "", "额外扫描的日志目录（逗号分隔，例如 /data/logs,/opt/app/logs）")
 	perimeterLog := flag.String("perimeter-log", "", "离线导入 VPN / 防火墙 / 堡垒机 / WAF 日志（.log/.txt/.json/.jsonl/.csv/.gz 文件或目录）")
@@ -138,6 +144,9 @@ func main() {
 	showVersion := flag.Bool("version", false, "打印版本号、构建信息与运行平台后退出")
 	offline := registerOfflineFlags(flag.CommandLine)
 	flag.Parse()
+	if *otGuard {
+		action.SetOTGuard(true, "CLI -ot-guard")
+	}
 
 	// -version 先于一切副作用返回：查版本不该顺带改全局状态或碰文件系统。
 	if *showVersion {
@@ -232,6 +241,9 @@ func main() {
 	scanOptions := func() scan.ScanOptions {
 		opt := parseSkip(*skip)
 		opt.ImportedRules = &imported
+		opt.OTGuard = *otGuard
+		opt.OTDirs = strings.Split(*otDirs, ",")
+		opt.OTBaselinePath = *otBaseline
 		opt.CloudAuditPath = *cloudAudit
 		for dir := range strings.SplitSeq(*logDirs, ",") {
 			if dir = strings.TrimSpace(dir); dir != "" {
@@ -256,7 +268,15 @@ func main() {
 		return opt
 	}
 	runScan := func() model.ScanResult {
-		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
+		res := scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
+		if *otSaveBaseline != "" {
+			if err := saveOTBaseline(*otSaveBaseline, res, scan.ScanAborted()); err != nil {
+				fmt.Fprintln(os.Stderr, "保存 OT 基线失败:", err)
+				os.Exit(1)
+			}
+			fmt.Fprintln(os.Stderr, "已导出 OT 基线（请核实采集范围和项目可信性）:", *otSaveBaseline)
+		}
+		return res
 	}
 
 	// 取证动作 / 数据 / 终端模式（一次性，不启动服务）。
@@ -416,6 +436,9 @@ func main() {
 	case *cli:
 		printSummary(os.Stdout, runScan())
 		return
+	case *otSaveBaseline != "":
+		runScan()
+		return
 	}
 
 	// 默认：启动纯 Go Web 端。
@@ -543,6 +566,30 @@ func printBaselineUncompared(gaps []scan.BaselineInventoryGap) {
 }
 
 // scanWithIOC 执行一次扫描（按 skip 跳过维度），用合并后的 IOC 命中标注，并应用白名单降级。
+func saveOTBaseline(path string, res model.ScanResult, aborted bool) error {
+	if aborted {
+		return fmt.Errorf("本次扫描已中断，拒绝导出 OT 基线")
+	}
+	for _, part := range res.Timeouts {
+		if part.Aborted {
+			return fmt.Errorf("本次扫描已中断，拒绝导出 OT 基线")
+		}
+		if part.Dimension == model.DimIndustrial {
+			return fmt.Errorf("OT 采集未完成（%s 超时），拒绝导出基线", part.Part)
+		}
+	}
+	for _, source := range res.SourcesByDimension(model.DimIndustrial) {
+		if source.Incomplete() || source.Status == model.SourceNotFound {
+			return fmt.Errorf("OT 采集源 %q 未完整读取（%s），拒绝导出基线", source.Source, source.Status)
+		}
+	}
+	var files []model.OTProjectFile
+	if res.Industrial != nil {
+		files = res.Industrial.ProjectFiles
+	}
+	return ot.SaveBaseline(path, files)
+}
+
 func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions) model.ScanResult {
 	restore := installAbortOnInterrupt()
 	defer restore()
@@ -721,6 +768,15 @@ func printSummary(w io.Writer, r model.ScanResult) {
 		r.Summary.ProcessCount, r.Summary.ConnectionCount, r.Summary.PersistenceCount,
 		r.Summary.AccountCount, r.Summary.EventLogCount,
 		r.Summary.HighCount, r.Summary.MediumCount, r.Summary.LowCount)
+	if ot := r.Industrial; ot != nil && ot.Detected {
+		fmt.Fprintf(w, "[ OT/ICS 只读检查 ] %s｜产品：%s｜禁止网络隔离和结束进程\n",
+			safeField(ot.HostRole), safeField(strings.Join(ot.Products, "、")))
+		fmt.Fprintf(w, "  协议会话 %d | 项目文件 %d | 日志告警 %d | 风险发现 %d\n",
+			len(ot.ProtocolSessions), len(ot.ProjectFiles), len(ot.LogAlerts), len(ot.Findings))
+		for _, finding := range ot.Findings {
+			fmt.Fprintf(w, "  (%s) %s: %s\n", safeField(string(finding.RiskLevel)), safeField(finding.Target), safeField(finding.Detail))
+		}
+	}
 	if r.Summary.SilverFoxCount > 0 {
 		fmt.Fprintf(w, "🦊 检测到疑似银狐木马(ValleyRAT/Winos) %d 处！请重点排查标记项。\n\n", r.Summary.SilverFoxCount)
 	}

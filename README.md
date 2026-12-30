@@ -45,6 +45,18 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 
 风险分级：高危 / 可疑 / 关注 / 正常，按启发式分数着色。
 
+### 工业主机只读检查（OT/ICS）
+
+Guardian 根据本机进程、连接表及已知安装路径识别 SCADA/HMI 和 PLC 工程站，不向工业设备发送探测请求。检查工业协议暴露、PLC 项目 SHA-256 基线及本地日志中的可疑事件；端口和日志规则是线索，不代表已确认攻击。日志和项目读取有上限，权限不足或截断会在采集源明细中显示。
+
+```sh
+guardian -cli -ot-guard -ot-dir /path/to/projects,/path/to/logs
+guardian -ot-dir /path/to/projects -ot-save-baseline /evidence/ot-baseline.json
+guardian -json -ot-dir /path/to/projects -ot-baseline /evidence/ot-baseline.json
+```
+
+请仅指定本机磁盘上的目录，并在已知可信的状态下将基线导出到 OT 项目目录以外的新文件。自动识别工业主机后，或设置 `-ot-guard` / `GUARDIAN_OT_HOST=1` 后，Guardian 拒绝网络隔离和结束进程。自动识别不是安全保证；在已知工业场景中应始终显式开启保护，遏制操作交由 OT 运维按现场安全流程处理。
+
 ## 构建
 
 需要内置可选的 .NET 内存检查（`-clr-scan`）时，先按下文运行 `make build-clr-agent`，再编译 Go 二进制。仅用 Go 可构建不带 CLR 辅助程序的版本。

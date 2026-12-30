@@ -9,6 +9,7 @@ package recovery
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -40,6 +41,7 @@ type Options struct {
 }
 
 type Plan struct {
+	OTGuard       bool            `json:"otGuard,omitempty"`
 	Generated     string          `json:"generated"`
 	Host          model.HostInfo  `json:"host"`
 	OS            string          `json:"os"`
@@ -110,6 +112,7 @@ func BuildPlan(res model.ScanResult, opt Options) Plan {
 	}
 	rr := report.BuildRecoveryReport(res)
 	plan := Plan{
+		OTGuard:       res.Industrial != nil && res.Industrial.Detected,
 		Generated:     time.Now().Format(time.RFC3339),
 		Host:          res.Host,
 		OS:            strings.ToLower(opt.OS),
@@ -274,6 +277,14 @@ func ExecuteStage(plan Plan, stage, confirm string) ExecutionResult {
 	}
 	switch stage {
 	case "contain":
+		if plan.OTGuard {
+			res.Errors = append(res.Errors, "工业主机只读保护（read-only OT guardrail）：禁止网络隔离和结束进程")
+			return res
+		}
+		if guarded, reason := action.IsOTGuardEnabled(); guarded {
+			res.Errors = append(res.Errors, "工业主机只读保护（read-only OT guardrail）：禁止网络隔离和结束进程: "+reason)
+			return res
+		}
 		runContainment(plan, &res)
 	default:
 		res.Errors = append(res.Errors, "当前仅支持执行 contain 阶段；restore/reinstall/batch 已生成脚本和运行表，需在备份/装机平台确认后执行")
@@ -288,12 +299,16 @@ func plannedActions(scan model.ScanResult, plan Plan) []PlannedAction {
 	}
 	add("preserve", "导出 Guardian 证据包", "automatic", plan.GuardianPath+" -evidence auto", "low", "恢复前固定日志、配置和哈希清单", true)
 	add("preserve", "导出完整扫描 JSON", "automatic", plan.GuardianPath+" -json > guardian-scan.json", "low", "用于复盘、审计和二次分析", true)
-	add("contain", "隔离主机网络", "confirmed", "guardian web /action/isolate 或 recovery execute contain", "high", "阻断 C2、横向移动和外传", true)
-	for _, ip := range riskIPs(scan) {
-		add("contain", "封禁 IP "+ip, "confirmed", "ban "+ip, "medium", "来自高危外联或 Web 攻击来源", true)
-	}
-	for _, user := range riskUsers(scan) {
-		add("contain", "禁用可疑账号 "+user, "confirmed", "disable-user "+user, "medium", "防止凭据继续被使用", true)
+	if plan.OTGuard {
+		add("contain", "通知 OT 运维、保全证据并由现场人员核查 PLC 实体钥匙开关位置", "manual", "", "low", "工业主机只读保护：不执行网络隔离或结束进程，不改变 PLC 状态", true)
+	} else {
+		add("contain", "隔离主机网络", "confirmed", "guardian web /action/isolate 或 recovery execute contain", "high", "阻断 C2、横向移动和外传", true)
+		for _, ip := range riskIPs(scan) {
+			add("contain", "封禁 IP "+ip, "confirmed", "ban "+ip, "medium", "来自高危外联或 Web 攻击来源", true)
+		}
+		for _, user := range riskUsers(scan) {
+			add("contain", "禁用可疑账号 "+user, "confirmed", "disable-user "+user, "medium", "防止凭据继续被使用", true)
+		}
 	}
 	add("clean", "清理持久化和可疑落地文件", "manual-review", "see Guardian risk tables", "high", "清理前必须保留样本和原始配置", true)
 	switch strings.ToLower(plan.OS) {
@@ -327,6 +342,9 @@ func runContainment(plan Plan, res *ExecutionResult) {
 	const origin = "recovery-contain"
 	if err := action.Do("网络隔离", "本机", origin, action.IsolateHost); err != nil {
 		res.Errors = append(res.Errors, "网络隔离失败: "+err.Error())
+		if errors.Is(err, action.ErrOTGuard) {
+			return
+		}
 	} else {
 		res.Actions = append(res.Actions, "已执行网络隔离")
 	}
@@ -556,6 +574,10 @@ func batchRunbook(plan Plan) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Guardian 批量恢复运行表\n\n生成时间: %s\n\n", plan.Generated)
 	b.WriteString("|优先级|主机|地址|系统|角色|备份/快照|建议动作|\n|---:|---|---|---|---|---|---|\n")
+	next := "隔离 -> 恢复到隔离网 -> Guardian 复扫 -> 放回生产"
+	if plan.OTGuard {
+		next = "通知 OT 运维 -> 保全证据 -> 核查 PLC 实体钥匙开关位置"
+	}
 	for _, h := range plan.Hosts {
 		provider := h.Provider
 		if provider == "" {
@@ -565,8 +587,8 @@ func batchRunbook(plan Plan) string {
 		if backup == "" {
 			backup = "待确认"
 		}
-		fmt.Fprintf(&b, "|%d|%s|%s|%s|%s|%s:%s|隔离 -> 恢复到隔离网 -> Guardian 复扫 -> 放回生产|\n",
-			h.Priority, h.Name, h.Address, h.OS, h.Role, provider, backup)
+		fmt.Fprintf(&b, "|%d|%s|%s|%s|%s|%s:%s|%s|\n",
+			h.Priority, h.Name, h.Address, h.OS, h.Role, provider, backup, next)
 	}
 	b.WriteString("\n所有破坏性动作必须由授权人员在备份/虚拟化/装机平台二次确认。\n")
 	return b.String()

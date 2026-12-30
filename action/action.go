@@ -55,6 +55,9 @@ var criticalLinuxProcs = map[string]bool{
 
 // KillProcess 结束指定 PID 的进程。
 func KillProcess(pid int32) error {
+	if err := otGuardError("结束进程"); err != nil {
+		return err
+	}
 	if pid <= 4 {
 		return fmt.Errorf("拒绝结束系统关键进程 PID=%d", pid)
 	}
@@ -369,6 +372,9 @@ func firewallBackup() string { return filepath.Join(stateDir(), "firewall-before
 // 可重复执行：Linux 每次重建独立链，Windows 隔离前先导出原策略，
 // 因此不会像逐条 -A 追加那样越点越多，UnisolateHost 也能还原到隔离前的状态。
 func IsolateHost() error {
+	if err := otGuardError("网络隔离"); err != nil {
+		return err
+	}
 	if runtime.GOOS == "windows" {
 		if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 			return err
