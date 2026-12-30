@@ -1,6 +1,7 @@
 package host
 
 import (
+	"path"
 	"strconv"
 	"strings"
 
@@ -115,7 +116,7 @@ func cgroupLooksLikeHost(content string) (isHost, conclusive bool) {
 	return true, true
 }
 
-// rootFSType 从 /proc/self/mountinfo 取根挂载点 "/" 的文件系统类型。
+// rootFSType 从 /proc/self/mountinfo 取根挂载点 "/" 的文件系统类型和超级块选项。
 //
 // cgroup 判据在 cgroup v2 下失效之后，这是最可靠的替补：容器的 rootfs 几乎总是
 // overlay（Docker/containerd/K8s 默认的 overlay2 存储驱动），而宿主机的根是
@@ -124,7 +125,7 @@ func cgroupLooksLikeHost(content string) (isHost, conclusive bool) {
 // mountinfo 的行格式是「... - fstype source superOptions」，可选字段的个数不固定，
 // 所以必须以那个独立的 "-" 为界来切，按固定下标取字段会在带 shared/master 标记的
 // 行上错位。
-func rootFSType(mountinfo string) string {
+func rootFSType(mountinfo string) (fs, options string) {
 	for _, ln := range strings.Split(mountinfo, "\n") {
 		fields := strings.Fields(strings.TrimSpace(ln))
 		sep := -1
@@ -142,9 +143,28 @@ func rootFSType(mountinfo string) string {
 		if fields[4] != "/" {
 			continue
 		}
-		return fields[sep+1]
+		if sep+3 < len(fields) {
+			options = fields[sep+3]
+		}
+		return fields[sep+1], options
 	}
-	return ""
+	return "", ""
+}
+
+func liveMediaLowerDir(options string) bool {
+	for _, option := range strings.Split(options, ",") {
+		lower, ok := strings.CutPrefix(option, "lowerdir=")
+		if !ok {
+			continue
+		}
+		for _, dir := range strings.Split(lower, ":") {
+			if !strings.HasPrefix(path.Clean(dir), "/run/live/") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // containerRootFSTypes rootfs 是这些类型时基本可以断定在容器里。
@@ -224,8 +244,10 @@ func detectContainer(in containerInputs) (inContainer bool, platform string, evi
 		add("环境变量 KUBERNETES_SERVICE_HOST=" + in.K8sEnvHost + "（由 kubelet 注入）")
 	}
 
-	fs := rootFSType(in.SelfMountinfo)
-	if containerRootFSTypes[fs] {
+	fs, options := rootFSType(in.SelfMountinfo)
+	if (fs == "overlay" || fs == "overlayfs") && liveMediaLowerDir(options) {
+		add("根文件系统是由 /run/live/ 提供的 Live 系统 overlay，不作为容器证据")
+	} else if containerRootFSTypes[fs] {
 		inContainer = true
 		if platform == "" {
 			platform = "未识别的容器运行时"
