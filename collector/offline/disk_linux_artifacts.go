@@ -275,7 +275,7 @@ func (a *linuxArtifacts) analyze(cutoff time.Time, out *DiskAnalysisResult) {
 	}
 	out.Accounts = append(out.Accounts, accounts...)
 
-	files := []string{"/var/log/auth.log", "/var/log/auth.log.1", "/var/log/secure", "/var/log/secure.1"}
+	files := []string{"/var/log/auth.log.1", "/var/log/secure.1", "/var/log/auth.log", "/var/log/secure"}
 	out.EventLogs = append(out.EventLogs, forensics.AnalyzeTextAuthLogs(files, cutoff, func(filename string) ([]string, error) {
 		lines, _, err := a.lines(model.DimLogAudit, filename)
 		return lines, err

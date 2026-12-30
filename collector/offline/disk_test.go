@@ -207,9 +207,13 @@ func TestLinuxArtifactsRotatedAuthLogs(t *testing.T) {
 		readFile: func(name string) ([]byte, int64, error) {
 			switch name {
 			case "/var/log/auth.log.1":
-				return []byte(now.Format(time.RFC3339) + " host sshd[1]: Accepted password for auth-rotated from 192.0.2.5 port 42 ssh2\n"), 0, nil
+				return []byte(now.Format(time.RFC3339) + " host sshd[1]: Accepted password for auth-rotated from 192.0.2.5 port 42 ssh2\n" +
+					now.Format(time.RFC3339) + " host sshd[1]: Failed password for old-auth from 192.0.2.5 port 42 ssh2\n"), 0, nil
 			case "/var/log/secure.1":
-				return []byte(now.Format(time.RFC3339) + " host sshd[1]: Accepted password for secure-rotated from 192.0.2.6 port 42 ssh2\n"), 0, nil
+				return []byte(now.Format(time.RFC3339) + " host sshd[1]: Accepted password for secure-rotated from 192.0.2.6 port 42 ssh2\n" +
+					now.Format(time.RFC3339) + " host sshd[1]: Failed password for old-secure from 192.0.2.6 port 42 ssh2\n"), 0, nil
+			case "/var/log/auth.log":
+				return []byte(now.Add(time.Minute).Format(time.RFC3339) + " host sshd[1]: Failed password for current-auth from 192.0.2.5 port 42 ssh2\n"), 0, nil
 			default:
 				return nil, 0, os.ErrNotExist
 			}
@@ -229,6 +233,11 @@ func TestLinuxArtifactsRotatedAuthLogs(t *testing.T) {
 		if !slices.ContainsFunc(result.EventLogs, func(e model.EventLogItem) bool { return strings.Contains(e.Detail, user) }) {
 			t.Errorf("missing rotated log event for %s: %+v", user, result.EventLogs)
 		}
+	}
+	if !slices.ContainsFunc(result.EventLogs, func(e model.EventLogItem) bool {
+		return e.Time == now.Add(time.Minute).Format(time.RFC3339) && strings.Contains(e.Detail, "current-auth")
+	}) {
+		t.Errorf("latest failure sample missing: %+v", result.EventLogs)
 	}
 }
 
