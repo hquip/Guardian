@@ -19,6 +19,8 @@ func writeLinuxGapFixture(t *testing.T, root, path, text string) {
 	}
 }
 
+func unknownFixturePackage(string, SourceScope) pkgFileStatus { return pkgUnknown }
+
 func TestAuditKernelModules(t *testing.T) {
 	root := t.TempDir()
 	for path, text := range map[string]string{
@@ -38,7 +40,7 @@ func TestAuditKernelModules(t *testing.T) {
 	}
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimPersistence, "内核模块")
-	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), src, nil)
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), src, nil, unknownFixturePackage)
 	got := make(map[string]string)
 	for _, v := range items {
 		got[v.Name] = strings.Join(v.RiskReasons, "; ")
@@ -51,7 +53,7 @@ func TestAuditKernelModules(t *testing.T) {
 	if len(got) != 6 || !strings.Contains(got["unsigned"], "强制加载") {
 		t.Fatalf("findings: %+v", got)
 	}
-	if got := auditKernelModules(filepath.Join(root, "absent"), filepath.Join(root, "sys"), filepath.Join(root, "no-tree"), src, nil); len(got) != 1 || got[0].Name != "unsigned" {
+	if got := auditKernelModules(filepath.Join(root, "absent"), filepath.Join(root, "sys"), filepath.Join(root, "no-tree"), src, nil, unknownFixturePackage); len(got) != 1 || got[0].Name != "unsigned" {
 		t.Fatalf("missing inventories must not create mismatch findings: %+v", got)
 	}
 }
@@ -87,8 +89,8 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 		}
 		return "7: kprobe name odd tag abcd gpl\n  pids demo(36)\n8: xdp name cilium_ingress tag foo", SourceRead, ""
 	}
-	items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), src)
-	if len(items) != 2 || !strings.Contains(items[0].Command, "pids=36(demo)") || !strings.HasSuffix(items[1].Location, "nested/object") {
+	items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), src, unknownFixturePackage)
+	if len(items) != 3 || !strings.Contains(items[0].Command, "pids=36(demo)") || items[1].RiskScore != 50 || !strings.HasSuffix(items[2].Location, "nested/object") {
 		t.Fatalf("findings: %+v", items)
 	}
 	if len(inventory) != 3 || inventory[0] != "EBPF|kprobe|odd|abcd" ||
@@ -102,7 +104,7 @@ func TestCollectEbpfSnapshot(t *testing.T) {
 			}
 			return "", want, "fixture"
 		}
-		if got, inventory := collectEbpfSnapshot(run, filepath.Join(root, "absent"), filepath.Join(root, "proc"), src); len(got)+len(inventory) != 0 {
+		if got, inventory := collectEbpfSnapshot(run, filepath.Join(root, "absent"), filepath.Join(root, "proc"), src, unknownFixturePackage); len(got)+len(inventory) != 0 {
 			t.Fatalf("unexpected findings: %+v, inventory: %v", got, inventory)
 		}
 		if got := tracker.List(); got[len(got)-2].Status != want || got[len(got)-1].Status != SourceNotFound {
@@ -126,14 +128,14 @@ func TestEbpfOwnerEvidenceOverridesNameBaseline(t *testing.T) {
 		return `[{"id":1,"type":"xdp","name":"cilium_normal","pids":[{"pid":1},{"pid":99}]},{"id":2,"type":"xdp","name":"cilium_other","pids":[{"pid":2},{"pid":3},{"pid":4}]}]`, SourceRead, ""
 	}
 	tracker := NewSourceTracker()
-	got, inventory := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, tracker.Scope(DimPersistence, "eBPF"))
+	got, inventory := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, tracker.Scope(DimPersistence, "eBPF"), unknownFixturePackage)
 	if len(got) != 1 || got[0].Name != "程序 2" || len(got[0].RiskReasons) != 3 {
 		t.Fatalf("findings: %+v", got)
 	}
 	if len(inventory) != 2 {
 		t.Fatalf("inventory: %v", inventory)
 	}
-	if statuses := tracker.List(); len(statuses) != 3 || statuses[1].Status != SourceRead || statuses[1].Count != 4 {
+	if statuses := tracker.List(); len(statuses) < 3 || statuses[len(statuses)-2].Status != SourceRead || statuses[len(statuses)-2].Count != 4 {
 		t.Fatalf("statuses: %+v", statuses)
 	}
 }
@@ -151,7 +153,7 @@ func TestEbpfBenignOwnerRestartDoesNotDrift(t *testing.T) {
 		run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
 			return `[{"id":` + id + `,"type":"xdp","name":"cilium_normal","tag":"a1","pids":[{"pid":` + pid + ` }]}]`, SourceRead, ""
 		}
-		items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, SourceScope{})
+		items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "no-pins"), root, SourceScope{}, unknownFixturePackage)
 		if len(items) != 0 || len(inventory) != 1 || inventory[0] != "EBPF|xdp|cilium_normal|a1" {
 			t.Fatalf("findings: %+v, inventory: %v", items, inventory)
 		}
@@ -192,14 +194,81 @@ func TestAuditKernelModuleSignerEvidence(t *testing.T) {
 				t.Fatalf("unexpected probe: %s", file)
 			}
 			return tc.diskSigner, tc.ok
-		})
+		}, unknownFixturePackage)
 		if len(items) != tc.want || (tc.want > 0 && (items[0].Name != "disk" || !strings.Contains(strings.Join(items[0].RiskReasons, " "), "磁盘模块没有签名者"))) {
 			t.Fatalf("%+v: %+v", tc, items)
 		}
 	}
 	writeLinuxGapFixture(t, root, "sys/disk/taint", "E\n")
-	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), SourceScope{}, func(string) (string, bool) { return "", true })
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), SourceScope{}, func(string) (string, bool) { return "", true }, unknownFixturePackage)
 	if len(items) != 1 || items[0].Name != "disk" || len(items[0].RiskReasons) != 1 || !strings.Contains(items[0].RiskReasons[0], "未签名 (E)") {
 		t.Fatalf("taint evidence: %+v", items)
+	}
+}
+
+func TestAuditKernelModuleTrustedComparison(t *testing.T) {
+	root := t.TempDir()
+	var proc, dep string
+	states := map[string]pkgFileStatus{"stock": pkgVerified, "changed": pkgModified, "local": pkgUnowned, "unknown": pkgUnknown}
+	for _, name := range []string{"stock", "changed", "local", "unknown"} {
+		proc += name + " 1 0 - Live 0x0\n"
+		dep += name + ".ko:\n"
+		writeLinuxGapFixture(t, root, "sys/"+name+"/initstate", "live\n")
+		writeLinuxGapFixture(t, root, "tree/"+name+".ko", "")
+	}
+	writeLinuxGapFixture(t, root, "proc/modules", proc)
+	writeLinuxGapFixture(t, root, "tree/modules.dep", dep)
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), SourceScope{},
+		func(path string) (string, bool) {
+			if filepath.Base(path) == "stock.ko" {
+				return "Vendor", true
+			}
+			return "Different signer", true
+		},
+		func(path string, _ SourceScope) pkgFileStatus {
+			return states[strings.TrimSuffix(filepath.Base(path), ".ko")]
+		})
+	if len(items) != 3 {
+		t.Fatalf("unexpected findings: %+v", items)
+	}
+	for _, item := range items {
+		reason := map[string]string{"changed": "软件包校验和不符", "local": "未归属任何系统软件包", "unknown": "签名者未匹配"}[item.Name]
+		if reason == "" || item.RiskScore < 60 || !strings.Contains(strings.Join(item.RiskReasons, " "), reason) {
+			t.Errorf("missing package or signer evidence: %+v", item)
+		}
+	}
+}
+
+func TestEbpfPackageVerificationIgnoresProgramName(t *testing.T) {
+	root := t.TempDir()
+	writeLinuxGapFixture(t, root, "stock", "")
+	writeLinuxGapFixture(t, root, "not-stock", "")
+	for pid, exe := range map[string]string{"1": "stock", "2": "not-stock"} {
+		dir := filepath.Join(root, "proc", pid)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, exe), filepath.Join(dir, "exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLinuxGapFixture(t, root, "proc/2/fdinfo/3", "prog_tag:\ta2\nprog_id:\t2\n")
+	writeLinuxGapFixture(t, root, "proc/2/fdinfo/4", "prog_tag:\twrong-tag\nprog_id:\t3\n")
+	run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
+		return `[{"id":1,"type":"lsm","name":"systemd_stock","tag":"a1","pids":[{"pid":1}]},{"id":2,"type":"lsm","name":"systemd_stock","tag":"a2"},{"id":3,"type":"socket_filter","tag":"a3"}]`, SourceRead, ""
+	}
+	for _, status := range []pkgFileStatus{pkgUnowned, pkgModified} {
+		items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), SourceScope{},
+			func(path string, _ SourceScope) pkgFileStatus {
+				if filepath.Base(path) == "stock" {
+					return pkgVerified
+				}
+				return status
+			})
+		if len(inventory) != 3 || len(items) != 3 || items[0].RiskScore >= 60 || items[1].RiskScore < 65 || items[2].RiskScore != 30 ||
+			!strings.Contains(items[1].Command, "tag=\"a2\"") ||
+			!strings.Contains(strings.Join(items[1].RiskReasons, " "), filepath.Join(root, "not-stock")) {
+			t.Fatalf("package status %v: %+v, %v", status, items, inventory)
+		}
 	}
 }

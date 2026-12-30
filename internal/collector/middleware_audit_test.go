@@ -167,10 +167,11 @@ func TestMiddlewareAuditPHPExtensionResolution(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		module = "php_custom.dll"
 	}
-	resolved := middlewareFixture(t, dir, "php/ext/"+module, "")
+	binary := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	resolved := middlewareFixture(t, dir, "php/ext/"+module, binary)
 	d := discoverMiddleware([]middlewareConfig{{kind: "php", path: cfg}, {kind: "php", path: bare}}, SourceScope{})
 	want := map[string]string{resolved: "文件近 30 天有修改", filepath.Join(dir, "php", "ext", "missing.so"): "不在标准目录", "memshell": "后门特征"}
-	for _, it := range auditMiddleware(d) {
+	for _, it := range auditMiddlewareWithIntegrity(d, SourceScope{}, func(string, SourceScope) pkgFileStatus { return pkgUnknown }) {
 		if reason := want[it.Command]; reason == "" || !strings.Contains(strings.Join(it.RiskReasons, " "), reason) {
 			t.Errorf("unexpected PHP finding: %+v", it)
 		}
@@ -265,4 +266,35 @@ func TestMiddlewareAuditStandardModules(t *testing.T) {
 	if withinMiddlewareDirs(filepath.Join(t.TempDir(), "mods-other", "x.so"), []string{filepath.Join(t.TempDir(), "mods")}) {
 		t.Error("module path outside allowed root accepted")
 	}
+}
+
+func TestPHPExtensionPackageIntegrity(t *testing.T) {
+	root := t.TempDir()
+	file := middlewareFixture(t, root, "extension.so", "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	d := middlewareDiscovery{directives: []middlewareDirective{{kind: "php", name: "zend_extension", value: file, path: "php.ini", base: root}}}
+	for _, tc := range []struct {
+		status pkgFileStatus
+		score  int
+	}{
+		{pkgVerified, 0}, {pkgUnowned, 65}, {pkgModified, 75}, {pkgUnknown, 65},
+	} {
+		got := auditMiddlewareWithIntegrity(d, SourceScope{}, func(path string, _ SourceScope) pkgFileStatus {
+			if path != file {
+				t.Fatalf("incorrect resolved path %s", path)
+			}
+			return tc.status
+		})
+		if tc.score == 0 {
+			if len(got) != 0 {
+				t.Errorf("stock package extension: %+v", got)
+			}
+		} else if len(got) != 1 || got[0].RiskScore != tc.score || !strings.Contains(strings.Join(got[0].RiskReasons, " "), "SHA256=") {
+			t.Errorf("package status %v: %+v", tc.status, got)
+		}
+	}
+	tracker := NewSourceTracker()
+	src := tracker.Scope(DimPersistence, partMiddlewareAudit)
+	d.directives[0].value = filepath.Join(root, "missing.so")
+	auditMiddlewareWithIntegrity(d, src, func(string, SourceScope) pkgFileStatus { return pkgUnknown })
+	dbAssertState(t, tracker.List(), d.directives[0].value, SourceNotFound)
 }

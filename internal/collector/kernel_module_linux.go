@@ -42,7 +42,7 @@ func kernelModuleTree() string {
 	return filepath.Join("/lib/modules", string(release))
 }
 
-func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer func(string) (string, bool)) []PersistenceItem {
+func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer func(string) (string, bool), verify pkgFileVerifier) []PersistenceItem {
 	const limit = 4 << 20
 	procPath := filepath.Join(proc, "modules")
 	txt, procState, detail := readLinuxSnapshot(procPath, limit)
@@ -127,9 +127,11 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 		name, path, detail string
 		risk               riskAccumulator
 		signerMissing      bool
+		signer             string
 	}
 	var findingsToEmit []moduleFinding
 	signerFieldAvailable := false
+	trustedSigners := make(map[string]bool)
 	for _, name := range names {
 		if !filepath.IsLocal(name) || filepath.Base(name) != name {
 			continue
@@ -147,6 +149,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 		var findings []string
 		unsignedTaint := false
 		signerMissing := false
+		var diskSigner string
 		if inProc || inSys {
 			body, state, _ := readLinuxSnapshot(filepath.Join(path, "taint"), 256)
 			taintDenied = taintDenied || (state != SourceRead && state != SourceNotFound)
@@ -175,9 +178,21 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 					switch {
 					case err == nil && info.Mode().IsRegular():
 						filesRead++
+						modulePath := filepath.Join(tree, file)
+						status := verify(modulePath, src)
+						switch status {
+						case pkgUnowned:
+							r.add(60, "运行中的内核模块文件未归属任何系统软件包")
+						case pkgModified:
+							r.add(65, "运行中的内核模块文件与软件包校验和不符，疑似被篡改")
+						}
 						if signer != nil {
-							if name, ok := signer(filepath.Join(tree, file)); ok {
+							if name, ok := signer(modulePath); ok {
 								if name != "" {
+									diskSigner = name
+									if status == pkgVerified {
+										trustedSigners[name] = true
+									}
 									signerFieldAvailable = true
 									findings = append(findings, "磁盘签名者="+name)
 								} else if !unsignedTaint {
@@ -198,13 +213,16 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 				}
 			}
 		}
-		if len(r.reasons) > 0 || signerMissing {
-			findingsToEmit = append(findingsToEmit, moduleFinding{name, path, strings.Join(findings, "; "), r, signerMissing})
+		if len(r.reasons) > 0 || signerMissing || diskSigner != "" {
+			findingsToEmit = append(findingsToEmit, moduleFinding{name, path, strings.Join(findings, "; "), r, signerMissing, diskSigner})
 		}
 	}
 	for _, finding := range findingsToEmit {
 		if finding.signerMissing && signerFieldAvailable {
 			finding.risk.add(20, "磁盘模块没有签名者元数据；不代表运行中的映像未经签名")
+		}
+		if finding.signer != "" && len(trustedSigners) != 0 && !trustedSigners[finding.signer] {
+			finding.risk.add(max(0, 60-finding.risk.score), "磁盘模块签名者未匹配软件包校验通过的内核模块签名者")
 		}
 		if len(finding.risk.reasons) > 0 {
 			out = append(out, newPersist("内核模块", finding.name, finding.detail, finding.path, finding.risk))
@@ -215,6 +233,9 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 	}
 	if root != nil {
 		recordLinuxSnapshot(src, filepath.Join(tree, "**/*.ko*"), filesRead, false, filesDenied)
+		if filesRead > 0 && len(trustedSigners) == 0 {
+			src.MissingDep("内核模块签名者参考", "未取得软件包校验通过的签名者元数据")
+		}
 	}
 	return out
 }

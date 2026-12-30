@@ -17,7 +17,7 @@ const partMiddlewareAudit = "中间件配置与模块审计"
 func CollectMiddlewareAudit() []PersistenceItem {
 	scope := SourceFor(DimPersistence, partMiddlewareAudit)
 	d := discoverMiddleware(defaultMiddlewareConfigs(), scope)
-	return auditMiddleware(d)
+	return auditMiddlewareWithIntegrity(d, scope, newPackageVerifier())
 }
 
 func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) {
@@ -258,6 +258,10 @@ func hexString(s string) bool {
 }
 
 func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
+	return auditMiddlewareWithIntegrity(d, SourceScope{}, newPackageVerifier())
+}
+
+func auditMiddlewareWithIntegrity(d middlewareDiscovery, src SourceScope, verify pkgFileVerifier) []PersistenceItem {
 	phpExtDirs := map[string]string{}
 	for _, x := range d.directives {
 		if x.kind == "php" && x.name == "extension_dir" {
@@ -288,10 +292,26 @@ func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
 			case "extension", "zend_extension":
 				dir := phpExtDirs[x.base]
 				resolved := phpExtensionPath(x, dir)
+				status := pkgUnknown
+				var detail, format string
+				if filepath.IsAbs(resolved) && !dbNonlocalPath(resolved) {
+					status = verify(resolved, src)
+					if data, ok := readIntegrityLibrary(resolved, src); ok {
+						format, detail = describeIntegrityLibrary(data)
+					}
+				} else {
+					src.NoPermission("PHP 扩展: "+x.path+": "+value, "无法在本机解析扩展文件")
+				}
 				switch {
+				case status == pkgModified:
+					score, reason = 75, "PHP 扩展与软件包校验和不符，疑似被篡改"
+				case status == pkgUnowned:
+					score, reason = 65, "PHP 扩展未归属任何系统软件包，需核验来源"
 				case suspiciousMiddlewareName(filepath.Base(value)):
 					score, reason = 65, "PHP 扩展名称命中已知后门特征"
-				case resolved != "" && !standardMiddlewareModule("php", resolved):
+				case detail != "" && format == "":
+					score, reason = 65, "PHP 扩展缺少有效的 ELF/PE 标识"
+				case status != pkgVerified && resolved != "" && !standardMiddlewareModule("php", resolved):
 					score, reason = 65, "PHP 扩展路径不在标准目录或指向用户/临时目录"
 					if fi, err := os.Stat(resolved); err == nil && fi.Mode().IsRegular() &&
 						fi.ModTime().After(time.Now().AddDate(0, 0, -30)) {
@@ -299,6 +319,9 @@ func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
 					}
 				case resolved == "" && (dir != "" || strings.ContainsAny(value, "/\\:$%")):
 					score, reason = 65, "PHP 扩展路径无法静态解析，需核实来源"
+				}
+				if score > 0 && detail != "" {
+					reason += "；" + detail
 				}
 				if resolved != "" {
 					value = resolved

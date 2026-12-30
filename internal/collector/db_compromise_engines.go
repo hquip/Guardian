@@ -216,14 +216,12 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			d.finding(sourceFor("listen_addresses"), "监听全部地址", "listen_addresses 允许监听全部网络接口", 30)
 		}
 		unknownPreload := false
-		for _, library := range strings.Split(cfg["shared_preload_libraries"], ",") {
-			name := strings.Trim(strings.TrimSpace(library), `"'`)
+		pkglibdir := pgConfiguredLibDir(configDir)
+		for _, name := range pgPreloadNames(cfg["shared_preload_libraries"]) {
 			if name != "" && !containsDBValue(strings.Fields("auto_explain pg_stat_statements pg_cron pg_hint_plan pg_prewarm pgaudit timescaledb citus"), name) {
 				unknownPreload = true
 			}
-			if filepath.IsAbs(name) {
-				d.pgLibrary(sourceFor("shared_preload_libraries"), name, "", "预加载库")
-			}
+			d.pgLibrary(sourceFor("shared_preload_libraries"), name, pkglibdir, "预加载库")
 		}
 		if unknownPreload {
 			d.finding(sourceFor("shared_preload_libraries"), "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
@@ -409,6 +407,21 @@ func (d *dbCheck) pgRuntime() {
 			}
 		}
 	}
+	const preloads = "psql: shared_preload_libraries"
+	if value, ok := d.psql(preloads, maintenance, "SELECT encode(convert_to(current_setting('shared_preload_libraries'),'UTF8'),'hex')"); ok {
+		if raw, valid := dbHexText(strings.TrimSpace(value)); valid {
+			names := pgPreloadNames(raw)
+			d.src.Read(preloads, len(names), "")
+			for _, name := range names {
+				if !filepath.IsAbs(name) {
+					loadLibdir(maintenance)
+				}
+				d.pgLibrary(preloads, name, pkglibdir, "预加载库")
+			}
+		} else {
+			d.src.NoPermission(preloads, "客户端未返回可读取的 shared_preload_libraries")
+		}
+	}
 	const knownExtensions = "('plpgsql','pg_stat_statements','pgaudit','pgcrypto','uuid-ossp','hstore','postgis','citext','btree_gin','btree_gist','pg_trgm','unaccent','pg_cron')"
 	for _, db := range databases {
 		prefix := "psql: db:" + dbDisplay(db)
@@ -486,7 +499,7 @@ func (d *dbCheck) pgKnownExtensionLibraries(prefix, db, knownExtensions, limit s
 				d.finding(source, "异常扩展库", dbDisplay(extension+": "+path)+"：不读取网络或设备路径", 65)
 				return true
 			}
-			detail, suspicious := d.inspectLibrary(path, false)
+			evidence := d.inspectLibrary(path, false)
 			resolved, err := filepath.EvalSymlinks(path)
 			reason := ""
 			switch {
@@ -494,12 +507,14 @@ func (d *dbCheck) pgKnownExtensionLibraries(prefix, db, knownExtensions, limit s
 				reason = "库路径位于 PKGLIBDIR 外"
 			case os.IsNotExist(err):
 				reason = "未找到扩展库文件"
-			case suspicious:
+			case evidence.status.suspicious():
+				reason = "扩展库软件包完整性异常"
+			case evidence.suspicious:
 				reason = "库格式或内容命中可疑特征"
 			}
 			if reason != "" {
-				if detail != "" {
-					reason += "；" + detail
+				if evidence.detail != "" {
+					reason += "；" + evidence.detail
 				}
 				d.finding(source, "异常扩展库", dbDisplay(extension+": "+path)+"："+reason, 65)
 			}
@@ -556,21 +571,56 @@ func pgLibraryPath(library, pkglibdir string) string {
 	return path
 }
 
+func pgPreloadNames(value string) []string {
+	var names []string
+	for entry := range strings.SplitSeq(value, ",") {
+		if name := strings.Trim(strings.TrimSpace(entry), `"'`); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func pgConfiguredLibDir(configDir string) string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	parent := filepath.Dir(configDir)
+	version := filepath.Base(parent)
+	if strings.Trim(version, "0123456789.") != "" || version == "." {
+		return ""
+	}
+	switch filepath.Dir(parent) {
+	case "/etc/postgresql", "/var/lib/postgresql":
+		return filepath.Join("/usr/lib/postgresql", version, "lib")
+	case "/var/lib/pgsql":
+		return filepath.Join("/usr/pgsql-"+version, "lib")
+	}
+	return ""
+}
+
 func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
-	path := pgLibraryPath(library, pkglibdir)
-	if path == "" {
+	if library == "" {
 		return
 	}
-	detail, suspicious := d.inspectLibrary(path, false)
+	path := pgLibraryPath(library, pkglibdir)
+	if path == "" {
+		d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(library), "无法安全解析库文件路径或未取得 PKGLIBDIR")
+		return
+	}
+	evidence := d.inspectLibrary(path, false)
 	score := 25
-	if suspicious || dbSuspiciousLibraryPath(path) {
+	if evidence.suspicious || dbSuspiciousLibraryPath(path) {
 		score = 65
-	} else if detail == "" {
+		if evidence.status.suspicious() && name == "预加载库" {
+			name = "预加载库完整性异常"
+		}
+	} else if evidence.detail == "" || evidence.status == pkgVerified {
 		return
 	}
 	reason := dbDisplay(path)
-	if detail != "" {
-		reason += "；" + detail
+	if evidence.detail != "" {
+		reason += "；" + evidence.detail
 	}
 	d.finding(source, name, reason, score)
 }

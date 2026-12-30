@@ -99,6 +99,30 @@ func baselineEbpfName(name string) bool {
 	return false
 }
 
+func (p ebpfProgram) highRiskHook() bool {
+	switch p.Type {
+	case "kprobe", "kretprobe", "fentry", "fexit", "tracepoint", "raw_tracepoint", "raw_tracepoint_writable", "lsm", "xdp", "tracing":
+		return true
+	}
+	return false
+}
+
+func ebpfFDIdentity(body string) (id int, tag string) {
+	for line := range strings.SplitSeq(body, "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "prog_id":
+			id, _ = strconv.Atoi(strings.TrimSpace(value))
+		case "prog_tag":
+			tag = strings.TrimSpace(value)
+		}
+	}
+	return id, tag
+}
+
 func ebpfOwnerRisk(exe string) string {
 	if strings.HasSuffix(exe, " (deleted)") {
 		return "可执行文件已删除"
