@@ -53,6 +53,13 @@ func TestNodeInspectorPort(t *testing.T) {
 		{[]string{"node", "--inspect=[::1]:0"}, nil, 0},
 		{[]string{"node", "--inspect-port=4321"}, []string{"NODE_OPTIONS=--inspect=1234"}, 4321},
 		{nil, []string{"NODE_OPTIONS=--inspect=1234"}, 1234},
+		{[]string{"node", "--inspect-port", "9230", "server.js"}, nil, 9230},
+		{[]string{"node", "--inspect", "127.0.0.1:9230", "server.js"}, nil, 9230},
+		{[]string{"node", "--require", "preload.js", "--inspect", "[::1]:9231", "server.js"}, nil, 9231},
+		{[]string{"node", "-r", "preload.js", "--inspect-port", "9232"}, nil, 9232},
+		{[]string{"node", "--inspect", "--inspect-port", "9233"}, nil, 9233},
+		{[]string{"node", "--inspect", "server.js", "--inspect-port", "9234"}, nil, 9229},
+		{[]string{"node", "--", "--inspect-port", "9234"}, nil, 9229},
 	} {
 		if got := nodeInspectorPort(tc.args, tc.env); got != tc.port {
 			t.Errorf("args=%v env=%v got %d, want %d", tc.args, tc.env, got, tc.port)

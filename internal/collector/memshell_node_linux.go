@@ -87,17 +87,29 @@ func nodeInspectorPort(args, env []string) uint32 {
 }
 
 func nodeConfiguredPort(flags []string, port uint32) uint32 {
-	for _, arg := range flags {
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
 		if arg == "--" || !strings.HasPrefix(arg, "-") {
 			break
 		}
-		key, val, ok := strings.Cut(arg, "=")
+		key, val, inline := strings.Cut(arg, "=")
 		switch key {
+		case "-r", "--require":
+			if !inline && i+1 < len(flags) {
+				i++
+			}
 		case "--inspect", "--inspect-brk", "--inspect-wait", "--inspect-port":
-			if ok {
-				parts := strings.Split(strings.Trim(val, "\"'"), ":")
-				if n, err := strconv.ParseUint(parts[len(parts)-1], 10, 16); err == nil {
-					port = uint32(n)
+			if !inline && i+1 < len(flags) && !strings.HasPrefix(flags[i+1], "-") {
+				val = flags[i+1]
+			}
+			val = strings.Trim(val, "\"'")
+			if at := strings.LastIndexByte(val, ':'); at >= 0 {
+				val = val[at+1:]
+			}
+			if n, err := strconv.ParseUint(val, 10, 16); err == nil {
+				port = uint32(n)
+				if !inline {
+					i++
 				}
 			}
 		}
