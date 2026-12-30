@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -109,6 +110,7 @@ func LoadScanFiles(paths []string) ([]LoadedScan, []model.CaseLoadIssue) {
 			issues = append(issues, model.CaseLoadIssue{Path: p, Reason: "读取失败：" + err.Error()})
 			continue
 		}
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 		var res model.ScanResult
 		if err := json.Unmarshal(data, &res); err != nil {
 			issues = append(issues, model.CaseLoadIssue{Path: p, Reason: "JSON 解析失败：" + err.Error()})
@@ -593,7 +595,7 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 	// 2b. 入站事件日志与 Web 访问日志（Host A -> Host B 或 EXT -> Host B）。
 	for _, dst := range ctxs {
 		for _, e := range dst.res.EventLogs {
-			if e.Channel == "correlation" {
+			if e.Channel == "correlation" || isOutboundOnlyEvent(e) {
 				continue
 			}
 			account, srcIP := extractEventSource(e)
@@ -726,16 +728,22 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			refs = append(refs, cmdRef{source: model.DimPersistence, text: p.Command, account: p.User, risk: p.RiskLevel, unix: unix, tstr: tstr})
 		}
 		for _, e := range src.res.EventLogs {
-			// 仅 4648（显式凭据出站登录）属于源端出站事件；4624/4625/5140/7045 等属于入站事件，已在 2b 处理。
-			if e.EventID != 4648 && !strings.Contains(e.Category, "显式凭据") {
+			// 仅 4648（显式凭据出站登录）与 WinRM Operational Event 6 属于源端出站事件；4624/4625/5140/7045/91/169 等在 2b/2d 处理。
+			isWinRMOut := isWinRMChannel(e.Channel) && e.EventID == 6
+			isExplicitCred := e.EventID == 4648 || strings.Contains(e.Category, "显式凭据")
+			if !isExplicitCred && !isWinRMOut {
 				continue
 			}
-			if !isCaseRisk(e.RiskLevel) {
+			if !isCaseRisk(e.RiskLevel) && !isWinRMOut {
 				continue
 			}
 			unix, tstr := parseEventUnixInLoc(e.Time, src.loc)
 			acct, _ := extractEventSource(e)
-			refs = append(refs, cmdRef{source: model.DimLogAudit, text: e.Detail, account: acct, risk: e.RiskLevel, unix: unix, tstr: tstr})
+			risk := e.RiskLevel
+			if isWinRMOut && !isCaseRisk(risk) {
+				risk = model.RiskMedium
+			}
+			refs = append(refs, cmdRef{source: model.DimLogAudit, text: e.Detail, account: acct, risk: risk, unix: unix, tstr: tstr})
 		}
 
 		for _, ref := range refs {
@@ -743,6 +751,9 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 			matchedAnyHost := false
 			for _, dst := range ctxs {
 				if dst.idx == src.idx {
+					continue
+				}
+				if !src.hasRisk && !dst.hasRisk && tech == "WinRM" {
 					continue
 				}
 				matchedTarget := matchHostTarget(ref.text, dst, unambiguousIP)
@@ -769,6 +780,77 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 						fmt.Sprintf("%s(%s) 的 %s 中引用了未扫描内网主机 %s", src.host.ID, src.host.Hostname, ref.source, ipStr))
 				}
 			}
+		}
+	}
+
+	// 2d. 无源 IP 的目标端横向执行事件关联（Windows 7045/4697 远程服务创建 & WinRM 91/169 入站会话）。
+	corrWin := opt.Window
+	if corrWin <= 0 || corrWin > 30*time.Minute {
+		corrWin = 30 * time.Minute
+	}
+	for _, dst := range ctxs {
+		for _, e := range dst.res.EventLogs {
+			if e.Channel == "correlation" {
+				continue
+			}
+			isSvcExec := (e.EventID == 7045 || e.EventID == 4697) && isSuspiciousRemoteServiceEvent(e)
+			isWinRMIn := isWinRMChannel(e.Channel) && (e.EventID == 91 || e.EventID == 169)
+			if !isSvcExec && !isWinRMIn {
+				continue
+			}
+			acct, srcIP := extractEventSource(e)
+			if srcIP.IsValid() {
+				continue // 已在 2b 按源 IP 精确归因
+			}
+			unix, tstr := parseEventUnixInLoc(e.Time, dst.loc)
+			var best *edgeAccum
+			bestDelta := int64(1<<62 - 1)
+			for _, acc := range edges {
+				if acc.edge.ToID != dst.host.ID || acc.edge.FromExternal {
+					continue
+				}
+				if isSvcExec && (!acc.hasInbound || !edgeHasAnyTech(acc, "SMB", "SMB/PsExec", "PsExec/远程服务", "远程登录")) {
+					continue
+				}
+				if isWinRMIn && !edgeHasAnyTech(acc, "WinRM", "远程登录") {
+					continue
+				}
+				refUnix := acc.inboundUnix
+				if refUnix == 0 {
+					refUnix = acc.outboundUnix
+				}
+				if refUnix == 0 {
+					refUnix = acc.edge.FirstUnix
+				}
+				if unix > 0 && refUnix > 0 {
+					diff := unix - refUnix
+					if diff < -int64(clockSkewAlertThreshold.Seconds()) || diff > int64(corrWin.Seconds()) {
+						continue
+					}
+					absDiff := diff
+					if absDiff < 0 {
+						absDiff = -absDiff
+					}
+					if absDiff < bestDelta {
+						bestDelta = absDiff
+						best = acc
+					}
+				} else if best == nil {
+					best = acc
+				}
+			}
+			if best == nil {
+				continue
+			}
+			tech := "WinRM"
+			if isSvcExec {
+				tech = "PsExec/远程服务"
+			}
+			edgeRisk := maxRisk(e.RiskLevel, model.RiskMedium)
+			detail := fmt.Sprintf("[%s EventID=%d] %s：%s", e.Channel, e.EventID, e.Category, e.Detail)
+			addEdgeEvidence(best, tech, edgeRisk, acct, best.edge.SourceIP, firstIP(dst.host.LocalIPs), 0, unix, tstr,
+				model.CaseEvidence{HostID: dst.host.ID, Hostname: dst.host.Hostname, Source: model.DimLogAudit, Detail: detail, Time: tstr},
+				false, true)
 		}
 	}
 
@@ -838,6 +920,27 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 
 	// 3. 跨主机共享指标与密码喷洒聚合。
 	out.SharedIndicators = collectSharedIndicators(ctxs, ipToHosts)
+
+	// 将跨主机密码喷洒中未纳入扫描的内网攻击源补录进 UnscannedPeers（即使单机失败次数较少仅标为 low）。
+	hostByID := make(map[string]*hostContext, len(ctxs))
+	for _, c := range ctxs {
+		hostByID[c.host.ID] = c
+	}
+	for _, ind := range out.SharedIndicators {
+		if ind.Kind != model.IndicatorPasswordSpray {
+			continue
+		}
+		ip, ok := parseValidNonLoopbackIP(ind.Value)
+		if !ok || !isInternalIP(ip) || len(ipToHosts[ip.String()]) > 0 {
+			continue
+		}
+		for _, hid := range ind.HostIDs {
+			if hc, exists := hostByID[hid]; exists {
+				recordUnscannedPeer(ip.String(), 0, "密码喷洒", hc, false, ind.RiskLevel,
+					fmt.Sprintf("未扫描内网主机 %s 对 %s(%s) 等 %d 台主机发起跨主机密码喷洒", ip.String(), hc.host.ID, hc.host.Hostname, len(ind.HostIDs)))
+			}
+		}
+	}
 
 	// 4. 整理未扫描内网对端。
 	for _, ip := range sortedMapKeys(peers) {
@@ -1045,20 +1148,38 @@ func riskRank(l model.RiskLevel) int {
 }
 
 // isCorrelatableFileHash 判断 FileTimeline 条目的 SHA256 是否适合作为跨主机共享恶意哈希指标。
-// 同镜像/同发行版主机的包管理解包或 /etc/skel 复制会产生大量完全相同的系统配置哈希（仅因 ctime>mtime 标为 medium），
-// 仅保留高危文件，或非系统包目录且非纯时间戳倒挂的可疑落地文件（如 /tmp/implant.sh）。
+// 同镜像/同发行版主机的包管理解包、/etc/skel 复制或 Windows 内置系统任务/AppRepository 会产生完全相同的系统文件哈希，
+// 仅保留高危文件（内置系统目录需具备明确恶意信号），或非系统目录且非纯时间戳倒挂的可疑落地文件（如 /tmp/implant.sh）。
 func isCorrelatableFileHash(f model.FileTimelineItem) bool {
+	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(f.Path), `\`, `/`))
+	for _, builtinPrefix := range []string{
+		"c:/windows/system32/tasks/microsoft/windows/",
+		"c:/windows/winsxs/",
+		"c:/windows/servicing/",
+		"c:/programdata/microsoft/windows/apprepository/",
+	} {
+		if strings.HasPrefix(p, builtinPrefix) {
+			return hasSuspiciousFileReason(f.RiskReasons)
+		}
+	}
 	if f.RiskLevel == model.RiskHigh {
 		return true
 	}
 	if f.RiskLevel != model.RiskMedium || f.Timestomp {
 		return false
 	}
-	p := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(f.Path), `\`, `/`))
 	if strings.HasPrefix(p, "/usr/local/") {
 		return hasSuspiciousFileReason(f.RiskReasons)
 	}
-	for _, prefix := range []string{"/etc/", "/usr/", "/lib/", "/lib64/", "/var/lib/", "/boot/", "c:/windows/"} {
+	for _, prefix := range []string{
+		"/etc/", "/usr/", "/lib/", "/lib64/", "/var/lib/", "/boot/",
+		"c:/windows/",
+		"c:/programdata/microsoft/windows/",
+		"c:/program files/windowsapps/",
+		"c:/program files/windows defender/",
+		"c:/program files/common files/microsoft shared/",
+		"c:/program files (x86)/common files/microsoft shared/",
+	} {
 		if strings.HasPrefix(p, prefix) {
 			return false
 		}
@@ -1121,9 +1242,10 @@ func lateralPortTech(port uint32) (string, bool) {
 }
 
 var (
-	reEventIPField = regexp.MustCompile(`(?i)(?:来源IP|IpAddress|WorkstationIP|src|rhost|addr|from)\s*[:=]\s*([0-9a-fA-F:.]+)`)
-	reIPv4Token    = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	reSHA256       = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+	reEventIPField      = regexp.MustCompile(`(?i)(?:来源IP|IpAddress|SourceAddress|ClientAddress|WorkstationIP|Address|Param3|src|rhost|addr|from)\s*[:=]\s*([0-9a-fA-F:.]+)`)
+	reEventAccountField = regexp.MustCompile(`(?i)(?:TargetUserName|AccountName|User|Param1|登录账号|账号)\s*[:=]\s*([^\s;,；，]+)`)
+	reIPv4Token         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reSHA256            = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 )
 
 func extractEventSource(e model.EventLogItem) (account string, ip netip.Addr) {
@@ -1147,6 +1269,14 @@ func extractEventSource(e model.EventLogItem) (account string, ip netip.Addr) {
 			}
 		}
 	}
+	if account == "" {
+		for _, m := range reEventAccountField.FindAllStringSubmatch(e.Detail, -1) {
+			if cand := normalizeAccount(m[1]); cand != "" {
+				account = cand
+				break
+			}
+		}
+	}
 	if !ip.IsValid() {
 		for _, m := range reEventIPField.FindAllStringSubmatch(e.Detail, -1) {
 			if valid, ok := parseValidNonLoopbackIP(m[1]); ok {
@@ -1158,9 +1288,45 @@ func extractEventSource(e model.EventLogItem) (account string, ip netip.Addr) {
 	return normalizeAccount(account), ip
 }
 
+func isWinRMChannel(ch string) bool {
+	return strings.Contains(strings.ToLower(ch), "winrm")
+}
+
+func isOutboundOnlyEvent(e model.EventLogItem) bool {
+	if e.EventID == 4648 || strings.Contains(e.Category, "显式凭据") {
+		return true
+	}
+	return isWinRMChannel(e.Channel) && e.EventID == 6
+}
+
+func isSuspiciousRemoteServiceEvent(e model.EventLogItem) bool {
+	if isCaseRisk(e.RiskLevel) {
+		return true
+	}
+	low := strings.ToLower(e.Detail + " " + e.Category)
+	for _, kw := range []string{"cmd.exe", "powershell", "pwsh", "admin$", "ipc$", "c$", "psexesvc", "paexec", "remcom", "%comspec%"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func edgeHasAnyTech(acc *edgeAccum, techs ...string) bool {
+	for _, t := range techs {
+		if acc.techniques[t] {
+			return true
+		}
+	}
+	return false
+}
+
 func isLateralEvent(e model.EventLogItem) bool {
 	switch e.EventID {
-	case 4624, 4625, 4648, 4768, 4769, 4776, 5140, 5145, 7045, 4697, 4698:
+	case 4624, 4625, 4768, 4769, 4776, 5140, 5145, 7045, 4697, 4698, 21, 22, 24, 25, 1149:
+		return true
+	}
+	if isWinRMChannel(e.Channel) && (e.EventID == 91 || e.EventID == 169) {
 		return true
 	}
 	cat := strings.ToLower(e.Category)
@@ -1202,7 +1368,9 @@ func inferEventTechnique(e model.EventLogItem) string {
 	switch {
 	case strings.Contains(text, "psexec") || e.EventID == 7045 || e.EventID == 4697:
 		return "PsExec/远程服务"
-	case strings.Contains(text, "rdp") || strings.Contains(text, "logontype=10") || strings.Contains(text, "远程桌面"):
+	case strings.Contains(text, "rdp") || strings.Contains(text, "terminalservices") ||
+		strings.Contains(text, "logontype=10") || strings.Contains(text, "类型=10") || strings.Contains(text, "type 10") || strings.Contains(text, "type=10") ||
+		strings.Contains(text, "远程桌面") || e.EventID == 1149:
 		return "RDP"
 	case strings.Contains(text, "smb") || e.EventID == 5140 || e.EventID == 5145 || strings.Contains(text, "admin$") || strings.Contains(text, "ipc$"):
 		return "SMB"
@@ -1230,7 +1398,7 @@ func inferCommandTechnique(cmd string) string {
 		return "SMB/PsExec"
 	case strings.Contains(low, "wmic") || strings.Contains(low, "wmiexec"):
 		return "WMI/RPC"
-	case strings.Contains(low, "winrs") || strings.Contains(low, "evil-winrm") || strings.Contains(low, "enter-pssession") || strings.Contains(low, "invoke-command"):
+	case strings.Contains(low, "winrs") || strings.Contains(low, "evil-winrm") || strings.Contains(low, "enter-pssession") || strings.Contains(low, "invoke-command") || strings.Contains(low, "/wsman") || strings.Contains(low, "winrm"):
 		return "WinRM"
 	case strings.Contains(low, "mstsc") || strings.Contains(low, "xfreerdp") || strings.Contains(low, "rdesktop"):
 		return "RDP"
@@ -1504,11 +1672,13 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 			acct, srcIP := extractEventSource(e)
 			unix, tstr := parseEventUnixInLoc(e.Time, c.loc)
 
+			addedFromFailures := false
 			if isFailedLoginEvent(e) && len(e.LoginFailures) > 0 {
 				for _, lf := range e.LoginFailures {
 					if !lf.Identity.IP.IsValid() || lf.Identity.IP.IsLoopback() || lf.Identity.IP.IsUnspecified() {
 						continue
 					}
+					addedFromFailures = true
 					ipStr := lf.Identity.IP.Unmap().String()
 					lfUnix, lfTime := unix, tstr
 					if !lf.Last.IsZero() {
@@ -1523,7 +1693,8 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 					add(model.IndicatorPasswordSpray, "跨主机密码喷洒/撞库", ipStr, c, lfRisk, lfUnix, lfTime,
 						model.DimLogAudit, fmt.Sprintf("%s（账号=%s）", e.Category, firstNonEmptyStr(lfAcct, "未知")))
 				}
-			} else if srcIP.IsValid() {
+			}
+			if !addedFromFailures && srcIP.IsValid() {
 				ipStr := srcIP.String()
 				if isFailedLoginEvent(e) {
 					sprayRisk := maxRisk(e.RiskLevel, model.RiskMedium)

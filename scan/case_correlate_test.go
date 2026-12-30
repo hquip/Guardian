@@ -708,3 +708,214 @@ func TestCorrelateCase_IISW3CWebLogStaysUTCOnNonUTCHost(t *testing.T) {
 		t.Errorf("IIS W3C edge FirstTime = %q, want UTC 2026-12-30 10:02:00 (not shifted by host +08:00)", res.LateralEdges[0].FirstTime)
 	}
 }
+
+func TestLoadScanFiles_StripsUTF8BOM(t *testing.T) {
+	dir := t.TempDir()
+	bomPath := filepath.Join(dir, "win-bom.json")
+	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"host":{"hostname":"WIN-BOM-01","os":"windows"},"scanTime":"2026-12-30 10:00:00"}`)...)
+	if err := os.WriteFile(bomPath, raw, 0600); err != nil {
+		t.Fatalf("write bom file: %v", err)
+	}
+	scans, issues := LoadScanFiles([]string{bomPath})
+	if len(issues) != 0 || len(scans) != 1 || scans[0].Result.Host.Hostname != "WIN-BOM-01" {
+		t.Fatalf("LoadScanFiles BOM = (%d scans, %v issues), want 1 scan WIN-BOM-01 and 0 issues", len(scans), issues)
+	}
+}
+
+func TestCorrelateCase_WindowsLateralMovementSprayAndCleanHashes(t *testing.T) {
+	taskHash := strings.Repeat("1", 64)
+	appRepoHash := strings.Repeat("2", 64)
+	cleanWin := func(name, ip string) LoadedScan {
+		return LoadedScan{
+			SourceFile: name + ".json",
+			Result: model.ScanResult{
+				Host:     model.HostInfo{Hostname: name, OS: "windows"},
+				ScanTime: "2026-12-30 10:00:00",
+				Connections: []model.Connection{
+					{LocalAddr: ip, LocalPort: 445, Status: "LISTEN"},
+				},
+				FileTimeline: []model.FileTimelineItem{
+					{Path: `C:\Windows\System32\Tasks\Microsoft\Windows\UpdateOrchestrator\Schedule Scan`, SHA256: taskHash, RiskLevel: model.RiskHigh},
+					{Path: `C:\ProgramData\Microsoft\Windows\AppRepository\Microsoft.Windows.ShellExperienceHost_10.0.xml`, SHA256: appRepoHash, RiskLevel: model.RiskMedium},
+				},
+				Summary: model.Summary{HighCount: 1, MediumCount: 1},
+			},
+		}
+	}
+	cleanRes := CorrelateCase([]LoadedScan{cleanWin("WIN-CLEAN-01", "10.220.20.11"), cleanWin("WIN-CLEAN-02", "10.220.20.12")}, nil, CaseOptions{Window: 24 * time.Hour})
+	for _, ind := range cleanRes.SharedIndicators {
+		if ind.Kind == model.IndicatorFileHash {
+			t.Fatalf("clean Windows hosts should not report built-in system file_hash, got %+v", ind)
+		}
+	}
+
+	// Real 3-host Windows lateral movement scenario:
+	// WIN-WEB-01 -> WIN-APP-01 (4648 outbound + 5140 SMB + 7045 PsExec service)
+	// WIN-APP-01 -> WIN-DB-01 (WinRM Event 6 outbound + Event 91 inbound + RDP 21/1149/4624 Type 10)
+	// Unscanned 10.220.10.1 -> 4625 password spray (low risk, 3 failures) on WIN-WEB-01 & WIN-APP-01
+	winWeb := LoadedScan{
+		SourceFile: "win-web-01.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "WIN-WEB-01", OS: "windows"},
+			ScanTime: "2026-12-30 10:15:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.220.10.11", LocalPort: 445, Status: "LISTEN"},
+			},
+			EventLogs: []model.EventLogItem{
+				{
+					Channel:   "Security",
+					EventID:   4625,
+					Category:  "登录失败",
+					Time:      "2026-12-30 10:01:00",
+					Detail:    "登录账号=；来源IP=10.220.10.1；来源 10.220.10.1 共 3 次登录失败",
+					RiskLevel: model.RiskLow,
+				},
+				{
+					Channel:   "Security",
+					EventID:   4648,
+					Category:  "显式凭据登录",
+					Time:      "2026-12-30 10:05:00",
+					Detail:    "TargetUserName=ops_admin TargetServerName=10.220.10.12 IpAddress=10.220.10.12",
+					RiskLevel: model.RiskMedium,
+				},
+			},
+			Summary: model.Summary{MediumCount: 1},
+		},
+	}
+	winApp := LoadedScan{
+		SourceFile: "win-app-01.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "WIN-APP-01", OS: "windows"},
+			ScanTime: "2026-12-30 10:15:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.220.10.12", LocalPort: 445, Status: "LISTEN"},
+			},
+			EventLogs: []model.EventLogItem{
+				{
+					Channel:   "Security",
+					EventID:   4625,
+					Category:  "登录失败",
+					Time:      "2026-12-30 10:01:30",
+					Detail:    "登录账号=；来源IP=10.220.10.1；来源 10.220.10.1 共 3 次登录失败",
+					RiskLevel: model.RiskLow,
+				},
+				{
+					Channel:   "Security",
+					EventID:   5140,
+					Category:  "SMB共享访问",
+					Time:      "2026-12-30 10:05:05",
+					Detail:    "SubjectUserName=ops_admin IpAddress=10.220.10.11 ShareName=\\\\*\\ADMIN$",
+					RiskLevel: model.RiskHigh,
+				},
+				{
+					Channel:   "System",
+					EventID:   7045,
+					Category:  "新增系统服务",
+					Time:      "2026-12-30 10:05:20",
+					Detail:    "ServiceName=PSEXESVC ImagePath=cmd.exe /c whoami",
+					RiskLevel: model.RiskHigh,
+				},
+				{
+					Channel:   "Microsoft-Windows-WinRM/Operational",
+					EventID:   6,
+					Category:  "WinRM出站连接",
+					Time:      "2026-12-30 10:08:00",
+					Detail:    "connection=http://10.220.10.13:5985/wsman",
+					RiskLevel: model.RiskLow,
+				},
+			},
+			Summary: model.Summary{HighCount: 2},
+		},
+	}
+	winDB := LoadedScan{
+		SourceFile: "win-db-01.json",
+		Result: model.ScanResult{
+			Host:     model.HostInfo{Hostname: "WIN-DB-01", OS: "windows"},
+			ScanTime: "2026-12-30 10:15:00",
+			Connections: []model.Connection{
+				{LocalAddr: "10.220.10.13", LocalPort: 3389, Status: "LISTEN"},
+			},
+			EventLogs: []model.EventLogItem{
+				{
+					Channel:   "Microsoft-Windows-WinRM/Operational",
+					EventID:   91,
+					Category:  "WinRM入站会话",
+					Time:      "2026-12-30 10:08:05",
+					Detail:    "Creating WSMan shell on server with ResourceUri=http://schemas.microsoft.com/powershell",
+					RiskLevel: model.RiskMedium,
+				},
+				{
+					Channel:   "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
+					EventID:   21,
+					Category:  "RDP会话登录",
+					Time:      "2026-12-30 10:09:00",
+					Detail:    "User=ops_admin Address=10.220.10.12",
+					RiskLevel: model.RiskMedium,
+				},
+				{
+					Channel:   "Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational",
+					EventID:   1149,
+					Category:  "RDP认证成功",
+					Time:      "2026-12-30 10:09:01",
+					Detail:    "Param1=ops_admin Param3=10.220.10.12",
+					RiskLevel: model.RiskMedium,
+				},
+				{
+					Channel:   "Security",
+					EventID:   4624,
+					Category:  "远程登录",
+					Time:      "2026-12-30 10:09:02",
+					Detail:    "TargetUserName=ops_admin LogonType=10 IpAddress=10.220.10.12",
+					RiskLevel: model.RiskMedium,
+				},
+			},
+			Summary: model.Summary{MediumCount: 4},
+		},
+	}
+
+	res := CorrelateCase([]LoadedScan{winWeb, winApp, winDB}, nil, CaseOptions{Window: 24 * time.Hour})
+
+	// Verify 4625 password spray + UnscannedPeer 10.220.10.1
+	foundSpray := false
+	for _, ind := range res.SharedIndicators {
+		if ind.Kind == model.IndicatorPasswordSpray && ind.Value == "10.220.10.1" && len(ind.HostIDs) == 2 {
+			foundSpray = true
+		}
+	}
+	if !foundSpray {
+		t.Fatalf("expected password_spray for 10.220.10.1 across 2 hosts, got %+v", res.SharedIndicators)
+	}
+	foundUnscanned := false
+	for _, u := range res.UnscannedPeers {
+		if u.IP == "10.220.10.1" {
+			foundUnscanned = true
+		}
+	}
+	if !foundUnscanned {
+		t.Fatalf("expected 10.220.10.1 in UnscannedPeers, got %+v", res.UnscannedPeers)
+	}
+
+	// Verify edges: WIN-WEB-01 -> WIN-APP-01 (no reversed 4648 edge; has 7045 PsExec evidence) and WIN-APP-01 -> WIN-DB-01 (WinRM + RDP)
+	var webToApp, appToDB *model.LateralEdge
+	for i := range res.LateralEdges {
+		e := &res.LateralEdges[i]
+		if e.FromLabel == "WIN-APP-01" && e.ToLabel == "WIN-WEB-01" {
+			t.Fatalf("4648 must not create reversed inbound edge WIN-APP-01 -> WIN-WEB-01: %+v", e)
+		}
+		if e.FromLabel == "WIN-WEB-01" && e.ToLabel == "WIN-APP-01" {
+			webToApp = e
+		}
+		if e.FromLabel == "WIN-APP-01" && e.ToLabel == "WIN-DB-01" {
+			appToDB = e
+		}
+	}
+	if webToApp == nil || webToApp.Confidence != model.PathEvidenced || !strings.Contains(webToApp.Technique, "PsExec/远程服务") || !strings.Contains(webToApp.Technique, "SMB") {
+		t.Fatalf("WIN-WEB-01 -> WIN-APP-01 edge = %+v, want evidenced with SMB + PsExec/远程服务", webToApp)
+	}
+	if appToDB == nil || appToDB.Confidence != model.PathEvidenced || !strings.Contains(appToDB.Technique, "WinRM") || !strings.Contains(appToDB.Technique, "RDP") {
+		t.Fatalf("WIN-APP-01 -> WIN-DB-01 edge = %+v, want evidenced with WinRM + RDP", appToDB)
+	}
+	if len(appToDB.Evidence) < 5 {
+		t.Errorf("WIN-APP-01 -> WIN-DB-01 evidence count = %d, want >= 5 (WinRM 6+91, RDP 21+1149+4624 Type 10)", len(appToDB.Evidence))
+	}
+}
