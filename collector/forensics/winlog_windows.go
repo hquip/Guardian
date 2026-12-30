@@ -57,7 +57,7 @@ func CollectEventLogs(days int) []model.EventLogItem {
 }
 
 func CollectEventLogsObserved(days int, observe rules.SigmaObserver) []model.EventLogItem {
-	raw := runWinEventQuery(days)
+	raw := runWinEventQuery(days, observe != nil)
 	if observe != nil {
 		for _, e := range raw {
 			observe(sigmaWindowsEvent(e.Channel, e.Time, e.Msg, e.Provider, e.ID, e.Data))
@@ -269,7 +269,7 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 // 除渲染消息外，还从事件 XML 提取 EventData 命名字段（data），供语言无关的高级检测使用：
 //   - 高量、模板稳定的 4624 用位置化 Properties 快速过滤网络/RDP 登录（免逐条 XML 开销）；
 //   - 其余高级事件（4662/4663/5145/5136/4738… 多需高级审计策略，通常事件量很少）走 XML 命名字段。
-func runWinEventQuery(days int) []rawWinEvent {
+func runWinEventQuery(days int, includeSigmaFields bool) []rawWinEvent {
 	// fallback 传 0：事件日志默认不按时间限制，改用「最近 N 条」控制量。命令行 -days
 	// 设了全局口径时才加 StartTime——把默认改成有窗口会砍掉覆盖面，那是在丢证据。
 	days = shared.EffectiveDays(days, 0)
@@ -292,10 +292,10 @@ function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Le
 		psLevelWarning, psMaxWarningEvents, psLevelWarning,
 		psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
 
-	body := gstart + `
+	body := gstart + fmt.Sprintf("$includeSigmaFields=$%t\n", includeSigmaFields) + `
 $out = New-Object System.Collections.ArrayList
 $coverage=@{}
-function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.Event.EventData.Data){ if($n.Name){ $d[[string]$n.Name]=[string]$n.'#text' } } }catch{}; return $d }
+function _nd($e){ $d=@{}; try{ $x=[xml]$e.ToXml(); foreach($n in $x.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data'][@Name]")){ $d[$n.GetAttribute('Name')]=$n.InnerText } }catch{}; return $d }
 function _emit($e,$d){ $m=''; try{ if($e.Message){ $m=$e.Message.Substring(0,[Math]::Min(300,$e.Message.Length)) } }catch{}; [void]$out.Add([pscustomobject]@{ time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; provider=$e.ProviderName; data=$d }) }
 function _query($filter,$max){
     $name=$filter.LogName
@@ -324,7 +324,7 @@ function _query($filter,$max){
 }
 function _q($log,$ids,$max){ _query @{LogName=$log; Id=$ids} $max }
 ` + psFns + psQueries + `_q 'Security' @(1102,4720,4722,4723,4724,4725,4726,4728,4756,4698,4699,4702,4719) 800 | %{
-    if($_.Id -in @(4720,4728,4756)){ _emit $_ (_nd $_) } else { _emit $_ @{} }
+    if($includeSigmaFields -or $_.Id -in @(4720,4728,4756)){ _emit $_ (_nd $_) } else { _emit $_ @{} }
 }
 _q 'Security' @(4732) 300 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4738,4742) 300 | %{ _emit $_ (_nd $_) }
@@ -335,7 +335,14 @@ _q 'Security' @(4663,4656) 400 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5145,5140) 500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4765,4766) 200 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(5136) 400 | %{ _emit $_ (_nd $_) }
-_q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 18 -and ([string]$_.Properties[8].Value) -in '3','10' } | %{ $lt=[string]$_.Properties[8].Value; $ip=[string]$_.Properties[18].Value; $tu=[string]$_.Properties[5].Value; _emit $_ @{ LogonType=$lt; TargetUserName=$tu; IpAddress=$ip } }
+_q 'Security' @(4624) 2000 | ?{ $_.Properties.Count -gt 18 -and ([string]$_.Properties[8].Value) -in '3','10' } | %{
+    $d=@{}
+    if($includeSigmaFields){ $d=_nd $_ }
+    $d['LogonType']=[string]$_.Properties[8].Value
+    $d['TargetUserName']=[string]$_.Properties[5].Value
+    $d['IpAddress']=[string]$_.Properties[18].Value
+    _emit $_ $d
+}
 _q 'Security' @(4625) 1500 | %{ _emit $_ (_nd $_) }
 _q 'Security' @(4688) 500 | %{ _emit $_ (_nd $_) }
 _q 'System' @(7045,104) 300 | %{ _emit $_ (_nd $_) }

@@ -1,10 +1,36 @@
 package forensics
 
 import (
+	"encoding/json"
 	"testing"
 
 	"guardian/rules"
 )
+
+func TestSigmaWindowsScheduledTaskFields(t *testing.T) {
+	const row = `{"id":4698,"channel":"Security","data":{"TaskName":"\\FixtureTask","TaskContent":"<Task><Command>fixture.exe</Command></Task>"}}`
+	var eventJSON struct {
+		ID      int
+		Channel string
+		Data    map[string]string
+	}
+	if err := json.Unmarshal([]byte(row), &eventJSON); err != nil {
+		t.Fatal(err)
+	}
+	list, skipped := rules.ParseSigma("task.yml", []byte(`title: Task fixture
+logsource: {product: windows, service: security}
+detection:
+  selection: {EventID: 4698, TaskName: '\FixtureTask', TaskContent|contains: 'fixture.exe'}
+  condition: selection
+`))
+	if len(list) != 1 || len(skipped) != 0 {
+		t.Fatalf("rules=%v skipped=%v", list, skipped)
+	}
+	e := sigmaWindowsEvent(eventJSON.Channel, "", "", "", eventJSON.ID, eventJSON.Data)
+	if !list[0].Matches(e) {
+		t.Fatalf("task rule did not match: %+v", e)
+	}
+}
 
 func TestSigmaWindowsProcessAliases(t *testing.T) {
 	doc := `title: Windows process from Security
