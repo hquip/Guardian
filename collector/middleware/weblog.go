@@ -358,6 +358,10 @@ func (a *webLogAgg) addRequestRisk(r *shared.RiskAccumulator) {
 	}
 }
 
+func addWebDiskRisk(r *shared.RiskAccumulator, uri string) {
+	r.Add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
+}
+
 func (a *webLogAgg) finding(ip, source string, risk shared.RiskAccumulator) model.WebLogItem {
 	item := model.WebLogItem{
 		Source: source, ClientIP: ip, Hits: a.hits, Bad4xx: a.bad4xx, Paths: len(a.paths), UserAgent: a.ua,
@@ -399,12 +403,26 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	source := map[string]string{}
 	anonymous := map[int][]model.WebLogItem{}
 	anonymousLimit := false
+	recordAnonymous := func(a webLogAgg, source string, risk shared.RiskAccumulator) {
+		if risk.Score == 0 {
+			return
+		}
+		if len(anonymous[risk.Score]) < weblogMaxItems {
+			anonymous[risk.Score] = append(anonymous[risk.Score], a.finding("", source, risk))
+		} else {
+			anonymousLimit = true
+		}
+	}
 	type route struct{ log, host, uri string }
 	type request struct {
 		ip string
 		route
 	}
-	requests := map[request]string{}
+	type requestStats struct {
+		time  string
+		count int
+	}
+	requests := map[request]requestStats{}
 	hits := map[route]int{}
 	fileRoots := map[string][]middlewareRoot{}
 	hostRoots := map[string]map[string][]middlewareRoot{}
@@ -462,18 +480,28 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 					observe(h.sigmaEvent(fp, line))
 				}
 			}
-			if ip == "" || ip == "-" {
+			if ip == "-" {
+				ip = ""
+			}
+			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
+				if uri := webDiskURI(path); uri != "" {
+					k := request{ip, route{fp, h.host, uri}}
+					if stats, seen := requests[k]; seen || len(requests) < webURIMaxClients {
+						requests[k] = requestStats{tm, stats.count + 1}
+						if hits[k.route] < 3 {
+							hits[k.route]++
+						}
+					} else {
+						uriLimit = true
+					}
+				}
+			}
+			if ip == "" {
 				a := webLogAgg{hits: 1, lastTime: tm, sampleTime: tm, sampleSource: fp}
 				a.observeRequest(h, fp)
 				var risk shared.RiskAccumulator
 				a.addRequestRisk(&risk)
-				if risk.Score > 0 {
-					if len(anonymous[risk.Score]) < weblogMaxItems {
-						anonymous[risk.Score] = append(anonymous[risk.Score], a.finding("", fp, risk))
-					} else {
-						anonymousLimit = true
-					}
-				}
+				recordAnonymous(a, fp, risk)
 				continue
 			}
 			a := aggs[ip]
@@ -486,19 +514,6 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 			a.lastTime = tm
 			a.observeRequest(h, fp)
 			a.paths[path] = true
-			if status == "200" && (len(fileRoots[fp]) > 0 || len(hostRoots[fp]) > 0) {
-				if uri := webDiskURI(path); uri != "" {
-					k := request{ip, route{fp, h.host, uri}}
-					if _, seen := requests[k]; seen || len(requests) < webURIMaxClients {
-						requests[k] = tm
-						if hits[k.route] < 3 {
-							hits[k.route]++
-						}
-					} else {
-						uriLimit = true
-					}
-				}
-			}
 			if len(status) == 3 && status[0] == '4' {
 				a.bad4xx++
 			}
@@ -527,11 +542,21 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		}
 	}
 	samples := map[string]route{}
-	for req, tm := range requests {
+	for req, stats := range requests {
+		if !missing[req.route] {
+			continue
+		}
+		tm := stats.time
+		if req.ip == "" {
+			var risk shared.RiskAccumulator
+			addWebDiskRisk(&risk, req.uri)
+			recordAnonymous(webLogAgg{hits: stats.count, suspPath: req.uri, lastTime: tm, sampleTime: tm, sampleSource: req.log}, req.log, risk)
+			continue
+		}
 		picked := samples[req.ip]
-		if missing[req.route] && (picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
+		if picked.uri == "" || webDiskRisk(req.uri) > webDiskRisk(picked.uri) ||
 			(webDiskRisk(req.uri) == webDiskRisk(picked.uri) && (req.uri < picked.uri || req.uri == picked.uri &&
-				(req.log < picked.log || req.log == picked.log && req.host < picked.host)))) {
+				(req.log < picked.log || req.log == picked.log && req.host < picked.host))) {
 			samples[req.ip] = req.route
 			a := aggs[req.ip]
 			a.suspPath, a.lastTime, source[req.ip] = req.uri, tm, req.log
@@ -546,7 +571,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	for ip, a := range aggs {
 		var r shared.RiskAccumulator
 		if uri := samples[ip].uri; uri != "" {
-			r.Add(webDiskRisk(uri), "日志-磁盘交叉比对：URI 持续返回 200 但磁盘 Web 根目录无对应文件，疑似内存马（也可能是动态路由）")
+			addWebDiskRisk(&r, uri)
 		}
 		a.addRequestRisk(&r)
 		switch {

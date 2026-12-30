@@ -108,3 +108,27 @@ func TestCloudMetadataWebLogChecksUpstreamBehindFrontend(t *testing.T) {
 		t.Fatal("raw upstream value leaked")
 	}
 }
+
+func TestWebAccessLogIncludesAnonymousRequestsInRouteThreshold(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(t.TempDir(), "access.log")
+	lines := []string{
+		`{"uri":"/missing.jsp","status":200}`,
+		`{"remote_addr":"-","uri":"/missing.jsp","status":200}`,
+		`{"remote_addr":"192.0.2.7","uri":"/missing.jsp","status":200}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectWebAccessLog(0, []string{path}, []middlewareRoot{{directory: root}}, model.SourceScope{}, nil, nil)
+	want := map[string]int{"192.0.2.7": 1, "": 2}
+	for _, item := range items {
+		if item.SamplePath != "/missing.jsp" || item.Hits != want[item.ClientIP] {
+			t.Fatalf("unexpected route finding: %+v", item)
+		}
+		delete(want, item.ClientIP)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing route findings: %+v", want)
+	}
+}
