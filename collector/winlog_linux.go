@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/forensics"
+	"guardian/collector/shared"
 )
 
 // CollectEventLogs 在 Linux 上做「日志/痕迹审计」：解析 auth.log/secure 的登录与提权记录、
@@ -19,10 +22,10 @@ func CollectEventLogs(days int) []EventLogItem {
 	out = append(out, collectAuthLog(days)...)
 	out = append(out, collectBashHistory()...)
 	out = append(out, CollectLoginSessions(days)...)
-	out = append(out, CollectAuditLog(days)...)
+	out = append(out, forensics.CollectAuditLog(days)...)
 	out = append(out, CollectJournalAuth(days)...)
 	sortLinuxEventLogs(out)
-	out = applyEventLogCap(out, eventLogMaxLinux)
+	out = forensics.ApplyEventLogCap(out, forensics.EventLogMaxLinux)
 
 	// 以下两项在上面的条数上限之外追加，与 Windows 侧 CollectEventLogs 的处理一致。
 	//
@@ -34,7 +37,7 @@ func CollectEventLogs(days int) []EventLogItem {
 	// USB 接入历史同样不传 days。它还多一层：这一维度必定带一条「采集范围」声明，
 	// 说明 Linux 的内核日志会轮转、「查不到」不等于「没插过」。那条声明是 0 分的，
 	// 放进上面的排序里必然垫底、必然被截掉——而它正是读懂这个维度所需的第一句话。
-	out = append(out, CollectUSBHistoryLinux()...)
+	out = append(out, forensics.CollectUSBHistoryLinux()...)
 
 	if out == nil {
 		return []EventLogItem{}
@@ -63,7 +66,7 @@ func collectAuthLog(days int) []EventLogItem {
 		"/var/log/auth.log", "/var/log/auth.log.1",
 		"/var/log/secure", "/var/log/secure.1",
 	}
-	return collectTextAuth(files, time.Now().AddDate(0, 0, -normDays(days)), SourceFor(DimLogAudit, partSysLog), scanTextLines)
+	return collectTextAuth(files, time.Now().AddDate(0, 0, -normDays(days)), SourceFor(DimLogAudit, shared.PartSysLog), scanTextLines)
 }
 
 func collectTextAuth(files []string, cutoff time.Time, src SourceScope, read func(string) ([]string, error)) []EventLogItem {
@@ -258,8 +261,4 @@ func parseAuthTime(line string) (string, time.Time) {
 		return disp, time.Time{}
 	}
 	return line, time.Time{}
-}
-
-func cleanLine(s string) string {
-	return strings.TrimSpace(strings.ReplaceAll(s, "\t", " "))
 }

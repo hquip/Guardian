@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 // CollectSSHExtra 是 SSH 取证的进阶补强（并入「自启/持久化」维度），覆盖红队常用但易被忽略的 SSH 后门点：
@@ -87,7 +89,7 @@ func collectSSHRC(days int) []PersistenceItem {
 		if hit, ok := matchAny(strings.ToLower(body), suspiciousCmd); ok {
 			r.add(30, "内容含高危特征: "+strings.TrimSpace(hit))
 		}
-		if mt, _, ok := fileTimes(path); ok && withinDays(mt, days) {
+		if mt, _, ok := shared.FileTimes(path); ok && withinDays(mt, days) {
 			r.add(15, "近期修改("+fmtTime(mt)+")")
 		}
 		out = append(out, newPersist("SSH登录脚本", filepath.Base(path), firstLine(body), path, r))
@@ -103,7 +105,7 @@ func collectSSHRC(days int) []PersistenceItem {
 func sshdBinaryForensics(days int) []PersistenceItem {
 	var out []PersistenceItem
 	for _, p := range []string{"/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"} {
-		mt, ct, ok := fileTimes(p)
+		mt, ct, ok := shared.FileTimes(p)
 		if !ok {
 			continue
 		}

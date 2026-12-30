@@ -4,14 +4,14 @@ import (
 	"fmt"
 	"os"
 
-	"guardian/collector"
+	"guardian/collector/forensics"
 )
 
 // runMFTExport 处理 -mft-export / -mft-csv。两者同时给出时，清单取自刚导出的原始表，
 // 使两份产物对应同一时刻的内容。
 func runMFTExport(source, rawOut, csvOut string) bool {
 	if rawOut != "" {
-		result, err := collector.ExportMFT(source, rawOut)
+		result, err := forensics.ExportMFT(source, rawOut)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "$MFT 导出失败:", err)
 			return false
@@ -21,7 +21,7 @@ func runMFTExport(source, rawOut, csvOut string) bool {
 		source = rawOut
 	}
 	if csvOut != "" {
-		result, err := collector.ExportMFTInventory(source, csvOut)
+		result, err := forensics.ExportMFTInventory(source, csvOut)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "$MFT 清单生成失败:", err)
 			return false

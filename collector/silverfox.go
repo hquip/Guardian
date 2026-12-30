@@ -107,16 +107,3 @@ func AnnotateSilverFox(res *ScanResult) int {
 
 	return hits
 }
-
-func riskRank(l RiskLevel) int {
-	switch l {
-	case RiskHigh:
-		return 3
-	case RiskMedium:
-		return 2
-	case RiskLow:
-		return 1
-	default:
-		return 0
-	}
-}

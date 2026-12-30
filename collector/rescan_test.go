@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 func TestRescanTimelineDimsDoesNotRunSkippedCollectors(t *testing.T) {
@@ -43,8 +45,8 @@ func TestRescanDimsAreKnownToCoverage(t *testing.T) {
 // 常量改名时上一条测试会跟着一起改、一起绿，而真正的行为已经没了。
 func TestRescanTimeoutShowsAsTimedOutDim(t *testing.T) {
 	cases := []struct{ dim, part string }{
-		{dimFileTimeline, partFileWalk},
-		{dimLogAudit, partSysLog},
+		{dimFileTimeline, shared.PartFileWalk},
+		{dimLogAudit, shared.PartSysLog},
 		{dimLogAudit, partWebSrvLog},
 		{dimLogAudit, partBrowserHist},
 		{dimWebLog, partAccessLog},
@@ -76,8 +78,8 @@ func TestMergeRescanTimeoutsKeepsUnrescannedDims(t *testing.T) {
 	// 只放一两个的话，漏列的那个在这份数据里根本没有对应记录，改坏了也照样绿。
 	old := []TimedOutPart{
 		{Dimension: "进程", Part: "进程列表", LimitMs: 180000},
-		{Dimension: dimFileTimeline, Part: partFileWalk, LimitMs: 540000},
-		{Dimension: dimLogAudit, Part: partSysLog, LimitMs: 540000},
+		{Dimension: dimFileTimeline, Part: shared.PartFileWalk, LimitMs: 540000},
+		{Dimension: dimLogAudit, Part: shared.PartSysLog, LimitMs: 540000},
 		{Dimension: dimWebLog, Part: partAccessLog, LimitMs: 540000},
 	}
 	fresh := []TimedOutPart{{Dimension: dimLogAudit, Part: partBrowserHist, LimitMs: 180000}}
@@ -117,7 +119,7 @@ func TestMergeRescanTimeoutsKeepsUnrescannedDims(t *testing.T) {
 // 「超时中止」，他会去排查一个不存在的挂载点故障。
 func TestMergeRescanTimeoutsClearsStaleWhenNothingTimedOut(t *testing.T) {
 	old := []TimedOutPart{
-		{Dimension: dimFileTimeline, Part: partFileWalk, LimitMs: 540000},
+		{Dimension: dimFileTimeline, Part: shared.PartFileWalk, LimitMs: 540000},
 		{Dimension: dimWebLog, Part: partAccessLog, LimitMs: 540000},
 	}
 	if got := mergeRescanTimeouts(old, nil, rescanDims); len(got) != 0 {
@@ -312,11 +314,11 @@ func rescanStubs(t *testing.T, delay time.Duration) (called *[]string, days *[]i
 	}
 	rescanSrc = rescanFuncs{
 		fileTimeline: func(d int) []FileTimelineItem {
-			mark(partFileWalk, d)
+			mark(shared.PartFileWalk, d)
 			return []FileTimelineItem{{Path: "/tmp/ft"}}
 		},
 		eventLogs: func(d int) []EventLogItem {
-			mark(partSysLog, d)
+			mark(shared.PartSysLog, d)
 			return []EventLogItem{{Channel: "auth.log", Detail: "sys"}}
 		},
 		webSrvLogs: func(d int) []EventLogItem {
@@ -346,7 +348,7 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 14})
 
-	want := []string{partFileWalk, partSysLog, partWebSrvLog, partBrowserHist, partAccessLog}
+	want := []string{shared.PartFileWalk, shared.PartSysLog, partWebSrvLog, partBrowserHist, partAccessLog}
 	for _, w := range want {
 		found := false
 		for _, c := range *called {
@@ -419,11 +421,11 @@ func TestRescanTimelineDimsPartsAreTimeboxed(t *testing.T) {
 		t.Fatalf("超时记录 = %d 条，应为 5 条（五个片段全部卡住）：%+v", len(got.Timeouts), got.Timeouts)
 	}
 	want := map[string]string{
-		partFileWalk:    dimFileTimeline,
-		partSysLog:      dimLogAudit,
-		partWebSrvLog:   dimLogAudit,
-		partBrowserHist: dimLogAudit,
-		partAccessLog:   dimWebLog,
+		shared.PartFileWalk: dimFileTimeline,
+		shared.PartSysLog:   dimLogAudit,
+		partWebSrvLog:       dimLogAudit,
+		partBrowserHist:     dimLogAudit,
+		partAccessLog:       dimWebLog,
 	}
 	for _, p := range got.Timeouts {
 		if want[p.Part] != p.Dimension {

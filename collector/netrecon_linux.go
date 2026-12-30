@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 // CollectNetRecon 采集网络现场快照：DNS、ARP、监听端口、路由、防火墙和进程打开文件。
@@ -30,7 +32,7 @@ func CollectNetRecon() []NetReconItem {
 	// 1. DNS 配置。命中已知 C2 域名的检测由 CollectHostsTamper 覆盖 hosts 侧，
 	// 这里补的是「域名交给谁解析」。
 	const dnsPath = "/etc/resolv.conf"
-	body, state, detail := readLinuxSnapshot(dnsPath, 64*1024)
+	body, state, detail := shared.ReadLinuxSnapshot(dnsPath, 64*1024)
 	dns := parseResolvConf(body)
 	src.Record(dnsPath, state, len(dns), detail)
 	for _, ns := range dns {
@@ -49,7 +51,7 @@ func CollectNetRecon() []NetReconItem {
 
 	// 2. ARP 邻居。
 	const arpPath = "/proc/net/arp"
-	body, state, detail = readLinuxSnapshot(arpPath, 512*1024)
+	body, state, detail = shared.ReadLinuxSnapshot(arpPath, 512*1024)
 	arp := parseProcNetARP(body)
 	src.Record(arpPath, state, len(arp), detail)
 	addSection("ARP", arpNetItems(arp), arpLimit)
@@ -60,7 +62,7 @@ func CollectNetRecon() []NetReconItem {
 		{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"},
 		{"/proc/net/udp", "udp"}, {"/proc/net/udp6", "udp6"},
 	} {
-		body, state, detail := readLinuxSnapshot(s.path, 4*1024*1024)
+		body, state, detail := shared.ReadLinuxSnapshot(s.path, 4*1024*1024)
 		parsed := parseProcNetSock(body, s.proto)
 		src.Record(s.path, state, len(parsed), detail)
 		socks = append(socks, parsed...)
@@ -70,7 +72,7 @@ func CollectNetRecon() []NetReconItem {
 	if fdState.rootErr != nil {
 		src.RecordFileErr(fdPath, fdState.rootErr, "")
 	} else {
-		recordLinuxSnapshot(src, fdPath, len(files), fdState.limited || fdState.filesLimited, fdState.denied)
+		shared.RecordLinuxSnapshot(src, fdPath, len(files), fdState.limited || fdState.filesLimited, fdState.denied)
 	}
 	// resolved 用来区分「反查不到是因为权限不足」还是「这个套接字真的没有对应进程」。
 	// 不加这个判断的话，非 root 运行时每一行都会反查失败，满屏「进程未知」告警——
@@ -107,7 +109,7 @@ func CollectNetRecon() []NetReconItem {
 		path  string
 		parse func(string) []routeEntry
 	}{{"/proc/net/route", parseProcNetRoute}, {"/proc/net/ipv6_route", parseProcNetIPv6Route}} {
-		body, state, detail := readLinuxSnapshot(s.path, 4*1024*1024)
+		body, state, detail := shared.ReadLinuxSnapshot(s.path, 4*1024*1024)
 		routes := s.parse(body)
 		src.Record(s.path, state, len(routes), detail)
 		for _, route := range routes {
@@ -115,7 +117,7 @@ func CollectNetRecon() []NetReconItem {
 		}
 	}
 	addSection("Route", items, routeLimit)
-	addSection("Firewall", firewallNetItems(collectFirewallSnapshots(runLinuxSnapshotCommand, src)), firewallLimit)
+	addSection("Firewall", firewallNetItems(collectFirewallSnapshots(shared.RunLinuxSnapshotCommand, src)), firewallLimit)
 	out = append(out, files...)
 	return out
 }

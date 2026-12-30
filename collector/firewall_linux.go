@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 type firewallSnapshot struct {
@@ -14,7 +16,7 @@ type firewallSnapshot struct {
 
 func CollectFirewallRules() []PersistenceItem {
 	var out []PersistenceItem
-	for _, snapshot := range collectFirewallSnapshots(runLinuxSnapshotCommand, SourceFor(DimPersistence, "防火墙规则")) {
+	for _, snapshot := range collectFirewallSnapshots(shared.RunLinuxSnapshotCommand, SourceFor(DimPersistence, "防火墙规则")) {
 		for _, chain := range snapshot.chains {
 			name := chain.label()
 			out = append(out, newPersist("防火墙规则", name, chain.summary(), snapshot.source, riskAccumulator{}))

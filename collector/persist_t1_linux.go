@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 // CollectPersistT1 第一梯队持久化盲区取证：MOTD 登录后门、udev 规则后门、APT 钩子后门、systemd 进阶。
@@ -36,7 +38,7 @@ func collectMotdBackdoor() []PersistenceItem {
 		low := strings.ToLower(body)
 		std := stdMotd[base]
 		recent := false
-		if mt, _, ok := fileTimes(p); ok && withinDays(mt, forensicRecentDays) {
+		if mt, _, ok := shared.FileTimes(p); ok && withinDays(mt, forensicRecentDays) {
 			recent = true
 		}
 		if std && !recent {
@@ -163,7 +165,7 @@ func collectSystemdAdvanced() []PersistenceItem {
 			}
 			var r riskAccumulator
 			r.add(45, "非标准 systemd generator（开机/daemon-reload 时以 root 执行，隐蔽持久化点）")
-			if mt, _, ok := fileTimes(p); ok && withinDays(mt, forensicRecentDays) {
+			if mt, _, ok := shared.FileTimes(p); ok && withinDays(mt, forensicRecentDays) {
 				r.add(15, "近期创建("+fmtTime(mt)+")")
 			}
 			out = append(out, newPersist("systemd generator", base, p, p, r))

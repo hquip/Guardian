@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"guardian/collector/shared"
 )
 
 func TestMiddlewareAuditTomcatPackedDescriptors(t *testing.T) {
@@ -171,7 +173,7 @@ func TestMiddlewareAuditPHPExtensionResolution(t *testing.T) {
 	resolved := middlewareFixture(t, dir, "php/ext/"+module, binary)
 	d := discoverMiddleware([]middlewareConfig{{kind: "php", path: cfg}, {kind: "php", path: bare}}, SourceScope{})
 	want := map[string]string{resolved: "文件近 30 天有修改", filepath.Join(dir, "php", "ext", "missing.so"): "不在标准目录", "memshell": "后门特征"}
-	for _, it := range auditMiddlewareWithIntegrity(d, SourceScope{}, func(string, SourceScope) pkgFileStatus { return pkgUnknown }) {
+	for _, it := range auditMiddlewareWithIntegrity(d, SourceScope{}, func(string, SourceScope) shared.PkgFileStatus { return shared.PkgUnknown }) {
 		if reason := want[it.Command]; reason == "" || !strings.Contains(strings.Join(it.RiskReasons, " "), reason) {
 			t.Errorf("unexpected PHP finding: %+v", it)
 		}
@@ -289,12 +291,12 @@ func TestPHPExtensionVersionResolution(t *testing.T) {
 			path := filepath.Join(root, tc.config)
 			d := middlewareDiscovery{directives: []middlewareDirective{{kind: "php", name: "extension", value: "example", path: path, base: filepath.Dir(path)}}}
 			var verified []string
-			items := auditMiddlewareWithPHPPaths(d, SourceScope{}, func(path string, _ SourceScope) pkgFileStatus {
+			items := auditMiddlewareWithPHPPaths(d, SourceScope{}, func(path string, _ SourceScope) shared.PkgFileStatus {
 				verified = append(verified, path)
 				if path == modified {
-					return pkgModified
+					return shared.PkgModified
 				}
-				return pkgVerified
+				return shared.PkgVerified
 			}, []string{filepath.Join(root, "lib", "*")})
 			if strings.Join(verified, "\n") != strings.Join(tc.want, "\n") {
 				t.Fatalf("verified %q, want %q", verified, tc.want)
@@ -317,12 +319,12 @@ func TestPHPExtensionPackageIntegrity(t *testing.T) {
 	file := middlewareFixture(t, root, "extension.so", "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 	d := middlewareDiscovery{directives: []middlewareDirective{{kind: "php", name: "zend_extension", value: file, path: "php.ini", base: root}}}
 	for _, tc := range []struct {
-		status pkgFileStatus
+		status shared.PkgFileStatus
 		score  int
 	}{
-		{pkgVerified, 0}, {pkgUnowned, 65}, {pkgModified, 75}, {pkgUnknown, 65},
+		{shared.PkgVerified, 0}, {shared.PkgUnowned, 65}, {shared.PkgModified, 75}, {shared.PkgUnknown, 65},
 	} {
-		got := auditMiddlewareWithIntegrity(d, SourceScope{}, func(path string, _ SourceScope) pkgFileStatus {
+		got := auditMiddlewareWithIntegrity(d, SourceScope{}, func(path string, _ SourceScope) shared.PkgFileStatus {
 			if path != file {
 				t.Fatalf("incorrect resolved path %s", path)
 			}
@@ -339,6 +341,6 @@ func TestPHPExtensionPackageIntegrity(t *testing.T) {
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimPersistence, partMiddlewareAudit)
 	d.directives[0].value = filepath.Join(root, "missing.so")
-	auditMiddlewareWithIntegrity(d, src, func(string, SourceScope) pkgFileStatus { return pkgUnknown })
+	auditMiddlewareWithIntegrity(d, src, func(string, SourceScope) shared.PkgFileStatus { return shared.PkgUnknown })
 	dbAssertState(t, tracker.List(), d.directives[0].value, SourceNotFound)
 }

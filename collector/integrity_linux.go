@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 // integrityTargets 重点校验的关键系统命令（Rootkit 常替换这些以隐藏进程/连接/文件/登录）。
@@ -25,7 +27,7 @@ var integrityTargets = []string{
 func CollectIntegrity() []IntegrityItem {
 	src := SourceFor(DimIntegrity, "包管理器校验")
 	if _, err := exec.LookPath("rpm"); err == nil {
-		return integrityRPM(integrityTargets, src, runPackageCommand)
+		return integrityRPM(integrityTargets, src, shared.RunPackageCommand)
 	}
 	if _, err := exec.LookPath("dpkg"); err == nil {
 		items, timedOut := integrityDpkg()
@@ -68,19 +70,19 @@ func newIntegrityItem(path, tool, flags string) IntegrityItem {
 	return item
 }
 
-func integrityRPM(targets []string, src SourceScope, run pkgRun) []IntegrityItem {
+func integrityRPM(targets []string, src SourceScope, run func(string, ...string) (string, SourceState, string)) []IntegrityItem {
 	var out []IntegrityItem
 	seen := map[string]bool{}
 	summary, detail := SourceRead, ""
 	for _, path := range targets {
-		path = rpmParentCanonicalPath(path)
+		path = shared.RPMParentCanonicalPath(path)
 		if seen[path] {
 			continue
 		}
 		seen[path] = true
 		res, state, note := run("rpm", "-Vf", "--noscripts", "--nodeps", "--", path)
 		trimmed := strings.TrimSpace(res)
-		if state == SourceNoPermission && (rpmUnowned(path, res) ||
+		if state == SourceNoPermission && (shared.RPMUnowned(path, res) ||
 			(trimmed == "error: file "+path+": No such file or directory" && rpmTargetAbsent(path))) {
 			src.NotFound("rpm -V: "+path, "没有已安装的 RPM 软件包提供该目标")
 			continue
@@ -91,12 +93,12 @@ func integrityRPM(targets []string, src SourceScope, run pkgRun) []IntegrityItem
 				if line == "" {
 					continue
 				}
-				flags, recorded, ok := rpmVerificationLine(line)
+				flags, recorded, ok := shared.RPMVerificationLine(line)
 				if !ok {
 					valid = false
 					continue
 				}
-				if !rpmPathMatches(path, recorded) {
+				if !shared.RPMPathMatches(path, recorded) {
 					continue
 				}
 				unreadable = unreadable || strings.Contains(flags, "?")
@@ -124,18 +126,6 @@ func integrityRPM(targets []string, src SourceScope, run pkgRun) []IntegrityItem
 func rpmTargetAbsent(path string) bool {
 	_, err := os.Lstat(path)
 	return os.IsNotExist(err)
-}
-
-func rpmVerificationLine(line string) (flags, path string, ok bool) {
-	flags, rest, ok := strings.Cut(strings.TrimSpace(line), " ")
-	if !ok || (flags != "missing" && (len(flags) != 9 || strings.Trim(flags, ".SM5DLUGTP?") != "")) {
-		return "", "", false
-	}
-	i := strings.Index(" "+rest, " /")
-	if i < 0 {
-		return "", "", false
-	}
-	return flags, rest[i:], true
 }
 
 func integrityDpkg() ([]IntegrityItem, bool) {

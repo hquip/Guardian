@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"guardian/collector/ad"
+	"guardian/collector/shared"
 	"guardian/model"
 )
 
@@ -20,13 +22,13 @@ import (
 func TestPlatformGapsDeclaredForThisBuild(t *testing.T) {
 	want := map[string][]string{
 		"windows": {partHiddenProcs, partRootkit},
-		"linux":   {partSilverFox, partADTriage},
+		"linux":   {partSilverFox, ad.Part},
 	}[runtime.GOOS]
 	if want == nil {
 		t.Skipf("%s 非主要支持平台", runtime.GOOS)
 	}
 	got := map[string]bool{}
-	for _, p := range unsupportedList() {
+	for _, p := range shared.UnsupportedParts() {
 		got[p.Part] = true
 	}
 	for _, w := range want {
@@ -43,7 +45,7 @@ func TestPlatformGapsDeclaredForThisBuild(t *testing.T) {
 // TestPlatformGapsTargetRealDimensions 声明必须挂在真实维度上，并且带替代手段。
 func TestPlatformGapsTargetRealDimensions(t *testing.T) {
 	cov := buildCoverageFor(runtime.GOOS, ScanOptions{}, &ScanResult{})
-	for _, p := range unsupportedList() {
+	for _, p := range shared.UnsupportedParts() {
 		if _, ok := findCoverage(cov, p.Dimension); !ok {
 			t.Errorf("声明「%s」挂在维度 %q 上，而覆盖清单里没有这个维度——它永远不会被显示出来",
 				p.Part, p.Dimension)
@@ -56,12 +58,12 @@ func TestPlatformGapsTargetRealDimensions(t *testing.T) {
 
 // TestUnsupportedListReturnsCopy 声明表不能被调用方改掉。
 func TestUnsupportedListReturnsCopy(t *testing.T) {
-	got := unsupportedList()
+	got := shared.UnsupportedParts()
 	if len(got) == 0 {
 		t.Skipf("%s 上没有缺口声明", runtime.GOOS)
 	}
 	got[0].Part = "被篡改的片段名"
-	if unsupportedList()[0].Part == "被篡改的片段名" {
+	if shared.UnsupportedParts()[0].Part == "被篡改的片段名" {
 		t.Error("返回的是底层数组本身，任何拿到结果的人都能改掉全局声明")
 	}
 }

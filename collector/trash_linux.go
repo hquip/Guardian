@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"guardian/collector/forensics"
 )
 
 // CollectTrashRecords Linux 回收站删除记录：谁在什么时候删掉了哪个文件。
@@ -30,14 +32,14 @@ import (
 // 要和「工具落地」「日志被清」在同一条时间轴上对齐才构成完整的收尾叙事。
 func CollectTrashRecords() []EventLogItem {
 	var out []EventLogItem
-	uidNames := passwdUIDNames(readLines("/etc/passwd"))
+	uidNames := forensics.PasswdUIDNames(readLines("/etc/passwd"))
 	locs, denied := trashLocations(homeDirs(), uidNames)
 	for _, loc := range locs {
 		items, d := scanTrashLocation(loc)
 		out = append(out, items...)
 		denied = append(denied, d...)
-		if len(out) >= recycleMaxItems {
-			out = out[:recycleMaxItems]
+		if len(out) >= forensics.RecycleMaxItems {
+			out = out[:forensics.RecycleMaxItems]
 			break
 		}
 	}
@@ -294,7 +296,7 @@ func scanTrashLocation(loc trashLocation) (items []EventLogItem, denied []string
 		if it, ok := trashItemFor(filepath.Join(infoDir, name), filesDir, name, loc); ok {
 			items = append(items, it)
 		}
-		if len(items) >= recycleMaxItems {
+		if len(items) >= forensics.RecycleMaxItems {
 			return items, denied
 		}
 	}
@@ -304,14 +306,14 @@ func scanTrashLocation(loc trashLocation) (items []EventLogItem, denied []string
 // trashItemFor 读一条 .trashinfo 并按判定结果决定是否产出条目。
 func trashItemFor(infoPath, filesDir, name string, loc trashLocation) (EventLogItem, bool) {
 	st, err := os.Stat(infoPath)
-	if err != nil || st.Size() > trashInfoMaxSize {
+	if err != nil || st.Size() > forensics.TrashInfoMaxSize {
 		return EventLogItem{}, false
 	}
 	b, err := os.ReadFile(infoPath)
 	if err != nil {
 		return EventLogItem{}, false
 	}
-	e, err := parseTrashInfo(b, loc.topDir)
+	e, err := forensics.ParseTrashInfo(b, loc.topDir)
 	if err != nil {
 		return EventLogItem{}, false
 	}
@@ -329,7 +331,7 @@ func trashItemFor(infoPath, filesDir, name string, loc trashLocation) (EventLogI
 		}
 	}
 
-	score, reasons := trashVerdict(e)
+	score, reasons := forensics.TrashVerdict(e)
 	if score == 0 {
 		// 判定不命中就不产出。一台开发机的回收站里躺着几百个文件，全报上来
 		// 会把这个维度变成噪声源，而使用者对噪声源的处理方式是整个关掉。
@@ -342,7 +344,7 @@ func trashItemFor(infoPath, filesDir, name string, loc trashLocation) (EventLogI
 		Time:        fmtLocalTime(e.Deleted),
 		Channel:     "Trash",
 		Category:    "文件删除痕迹",
-		Detail:      recycleDetail(e),
+		Detail:      forensics.RecycleDetail(e),
 		RiskLevel:   lvl,
 		RiskScore:   sc,
 		RiskReasons: rr,

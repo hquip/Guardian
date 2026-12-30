@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 // CollectSSHForensics 对 SSH 服务做应急取证（红队最爱改 sshd 留后门），结果并入「自启/持久化」维度：
@@ -71,7 +73,7 @@ func auditSSHConfigLines(path string, lines []string) []sshFileFinding {
 func auditSSHEffective(static []sshFileFinding) []PersistenceItem {
 	const source = "sshd -T"
 	src := SourceFor(DimPersistence, "SSH生效配置")
-	body, state, detail := runLinuxSnapshotCommand(5*time.Second, "sshd", "-T")
+	body, state, detail := shared.RunLinuxSnapshotCommand(5*time.Second, "sshd", "-T")
 	settings := parseSSHDEffectiveConfig(body)
 	if state == SourceRead && len(settings) == 0 {
 		state, detail = SourceNotFound, "未返回 SSH 生效配置"
@@ -200,7 +202,7 @@ func sshConfigFileTimes(days int) []PersistenceItem {
 			continue
 		}
 		seen[p] = true
-		mt, ct, ok := fileTimes(p)
+		mt, ct, ok := shared.FileTimes(p)
 		if !ok {
 			continue
 		}
@@ -229,7 +231,7 @@ func sshUserArtifacts(days int) []PersistenceItem {
 
 		for _, ak := range []string{"authorized_keys", "authorized_keys2"} {
 			p := filepath.Join(sshDir, ak)
-			mt, ct, ok := fileTimes(p)
+			mt, ct, ok := shared.FileTimes(p)
 			if !ok {
 				continue
 			}

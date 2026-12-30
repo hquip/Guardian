@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"guardian/collector/forensics"
 )
 
 // interactiveShells 可交互登录 shell（出现在系统/服务账号上通常可疑）。
@@ -26,7 +28,7 @@ func CollectAccounts() []AccountItem {
 	src := SourceFor(DimAccounts, "账号与登录")
 	passwd, err := scanTextLines("/etc/passwd")
 	if err != nil {
-		collectionFileError(src, "/etc/passwd", err)
+		forensics.CollectionFileError(src, "/etc/passwd", err)
 		return []AccountItem{}
 	}
 	src.Read("/etc/passwd", len(passwd), "")

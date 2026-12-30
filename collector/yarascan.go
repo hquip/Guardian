@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"guardian/collector/forensics"
 )
 
 // YaraScanDir 全盘/指定目录 YARA filescan：复用内置规则引擎(allRules + matchRule)递归扫描 root 下文件，
@@ -24,7 +26,7 @@ func YaraScanDir(root string) []RuleHitItem {
 			return nil
 		}
 		if info.IsDir() {
-			if skipAbs[path] || timelineSkipDirNames[strings.ToLower(info.Name())] {
+			if skipAbs[path] || forensics.TimelineSkipDirNames[strings.ToLower(info.Name())] {
 				return filepath.SkipDir
 			}
 			return nil

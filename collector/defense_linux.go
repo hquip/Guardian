@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/forensics"
+	"guardian/collector/shared"
 )
 
 // CollectDefenseEvasion 检测 Linux 上的防御绕过与痕迹清除迹象：强制访问控制被关、
@@ -60,7 +63,7 @@ func CollectDefenseEvasion() []PersistenceItem {
 	}
 	// 审计规则被清空：auditd 在跑但没有任何规则，等于开着录像机没装带子。
 	if auditInstalled && auditRulesEmpty("/etc/audit/audit.rules", "/etc/audit/rules.d",
-		SourceFor(DimPersistence, "防御绕过"), readLinuxSnapshot, os.ReadDir) {
+		SourceFor(DimPersistence, "防御绕过"), shared.ReadLinuxSnapshot, os.ReadDir) {
 		add(45, "auditd 规则为空", "/etc/audit/rules.d",
 			"auditd 已安装但未配置任何审计规则，execve/关键文件改动不会被记录")
 	}
@@ -228,7 +231,7 @@ func auditRulesEmpty(main, dir string, src SourceScope, read func(string, int64)
 	}
 	entries, err := readDir(dir)
 	if err != nil {
-		collectionFileError(src, dir, err)
+		forensics.CollectionFileError(src, dir, err)
 		return readAny && !incomplete && os.IsNotExist(err)
 	}
 	src.Read(dir, len(entries), "目录条目")

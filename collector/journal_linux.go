@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 // CollectJournalAuth 当系统无 auth.log/secure（仅 systemd-journald 二进制日志，现代精简系统/容器常见）时，
@@ -14,7 +16,7 @@ func CollectJournalAuth(days int) []EventLogItem {
 	if len(readLines("/var/log/auth.log")) > 0 || len(readLines("/var/log/secure")) > 0 {
 		return nil // 已有文本认证日志，交给 collectAuthLog，避免重复
 	}
-	src := SourceFor(DimLogAudit, partSysLog)
+	src := SourceFor(DimLogAudit, shared.PartSysLog)
 	if _, err := exec.LookPath("journalctl"); err != nil {
 		src.MissingDep("journalctl", "无文本认证日志且未找到 journalctl，无法读取 systemd 认证日志")
 		return nil

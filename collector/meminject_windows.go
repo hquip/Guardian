@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"guardian/collector/forensics"
 )
 
 // Win32 内存常量（避免依赖 x/sys 版本是否导出）。
@@ -98,12 +100,12 @@ func scanMemAnomaly(pid int32) ([]string, int) {
 					uintptr(unsafe.Pointer(&mappedPath[0])), uintptr(len(mappedPath)))
 				if n > 0 && n < uintptr(len(mappedPath)) {
 					path := windows.UTF16ToString(mappedPath[:n])
-					switch strings.ToLower(winBase(path)) {
+					switch strings.ToLower(forensics.WinBase(path)) {
 					case "clr.dll", "coreclr.dll", "mscorwks.dll", "jvm.dll", "jsc.dll", "chakra.dll", "jscript9.dll",
 						"chrome.dll", "msedge.dll", "libcef.dll", "xul.dll", "mozjs.dll", "node.dll":
 						jit = true
 					}
-					if winSuffix(path) == ".dll" {
+					if forensics.WinSuffix(path) == ".dll" {
 						img = &ModuleStompHit{ModulePath: path, BaseAddr: uint64(mbi.AllocationBase)}
 						imageOrder = append(imageOrder, img)
 					}

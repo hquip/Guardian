@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 const rootCertCategory = "根证书"
@@ -33,21 +35,21 @@ func collectRootCertificates() []PersistenceItem {
 		bundles:        []string{"/etc/ssl/certs/ca-certificates.crt", rpmRootBundle},
 		localDirs:      []string{"/usr/local/share/ca-certificates", "/etc/ca-certificates/trust-source/anchors", "/etc/pki/ca-trust/source/anchors"},
 		hashedDirs:     []string{"/etc/ssl/certs"},
-	}, SourceFor(DimPersistence, rootCertCategory), newPackageVerifier())
+	}, SourceFor(DimPersistence, rootCertCategory), shared.NewPackageVerifier())
 }
 
-func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFileVerifier) []PersistenceItem {
+func auditRootCertificates(paths rootCertSources, src SourceScope, verify shared.PkgFileVerifier) []PersistenceItem {
 	trusted := make(map[[sha256.Size]byte]bool)
 	incomplete := false
 	addReference := func(path string) {
 		switch verify(path, src) {
-		case pkgVerified:
+		case shared.PkgVerified:
 			certs, ok := readRootCerts(path, src, true)
 			incomplete = incomplete || !ok
 			for _, cert := range certs {
 				trusted[cert.fingerprint] = true
 			}
-		case pkgUnknown:
+		case shared.PkgUnknown:
 			incomplete = true
 		}
 	}
@@ -57,7 +59,7 @@ func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFil
 		}
 	}
 	for _, path := range paths.referenceFiles {
-		_, state, detail := readLinuxSnapshot(path, 4<<20)
+		_, state, detail := shared.ReadLinuxSnapshot(path, 4<<20)
 		if state != SourceRead {
 			src.Record("根证书参考: "+path, state, 0, detail)
 			incomplete = incomplete || state != SourceNotFound
@@ -113,7 +115,7 @@ func readRootCerts(path string, src SourceScope, reference bool) ([]rootCert, bo
 	if reference {
 		source = "根证书参考: " + path
 	}
-	body, state, detail := readLinuxSnapshot(path, 4<<20)
+	body, state, detail := shared.ReadLinuxSnapshot(path, 4<<20)
 	if state != SourceRead {
 		src.Record(source, state, 0, detail)
 		return nil, false
@@ -257,7 +259,7 @@ func walkRootCerts(dir string, src SourceScope, hashed bool, visit func(string))
 	missing, denied, limited := false, false, false
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			recordIntegrityError(src, path, err)
+			shared.RecordIntegrityError(src, path, err)
 			if path == dir {
 				missing = os.IsNotExist(err)
 			}
@@ -280,7 +282,7 @@ func walkRootCerts(dir string, src SourceScope, hashed bool, visit func(string))
 		return nil
 	})
 	if !missing {
-		recordLinuxSnapshot(src, dir, count, limited, denied)
+		shared.RecordLinuxSnapshot(src, dir, count, limited, denied)
 	}
 	return !limited && !denied
 }

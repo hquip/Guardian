@@ -4,9 +4,9 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
+
+	"guardian/collector/forensics"
 )
 
 // CollectPersistence 采集 Linux 自启/持久化项：
@@ -49,7 +49,7 @@ func scanTextLines(path string) ([]string, error) {
 func persistenceLines(src SourceScope, path string) []string {
 	lines, err := scanTextLines(path)
 	if err != nil && !os.IsNotExist(err) {
-		collectionFileError(src, path, err)
+		forensics.CollectionFileError(src, path, err)
 	}
 	return lines
 }
@@ -57,7 +57,7 @@ func persistenceLines(src SourceScope, path string) []string {
 func persistenceEntries(src SourceScope, dir string) []os.DirEntry {
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
-		collectionFileError(src, dir, err)
+		forensics.CollectionFileError(src, dir, err)
 	}
 	return entries
 }
@@ -234,7 +234,7 @@ func collectSuid() []PersistenceItem {
 		filepath.Walk(d, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				if !os.IsNotExist(err) {
-					collectionFileError(src, path, err)
+					forensics.CollectionFileError(src, path, err)
 				}
 				return nil
 			}
@@ -285,14 +285,4 @@ func collectSuid() []PersistenceItem {
 		})
 	}
 	return out
-}
-
-func suidOwner(info os.FileInfo) string {
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		if st.Uid == 0 {
-			return "root"
-		}
-		return "uid=" + strconv.FormatUint(uint64(st.Uid), 10)
-	}
-	return ""
 }

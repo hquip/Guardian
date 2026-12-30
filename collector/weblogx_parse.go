@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -401,40 +400,4 @@ func expandLogGlobs(pats []string) []string {
 		out = append(out, matches...)
 	}
 	return dedupPaths(out)
-}
-
-// dedupPaths 去重并剔除空串，保持原有顺序。
-//
-// 顺序要稳：固定路径排在发现路径之前，命中上限时先报的是最可能有价值的那几个文件。
-func dedupPaths(groups ...[]string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, g := range groups {
-		for _, p := range g {
-			if p == "" {
-				continue
-			}
-			key := pathKey(p)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pathKey 生成用于路径去重的键。
-//
-// 大小写不能一律 ToLower：Linux 上 error.log 与 Error.log 是磁盘上两个不同的文件，
-// 都可能是真日志，一律小写会静默丢掉其中一条证据线。Windows / macOS 反过来——
-// 同一个文件以不同大小写出现是常态（固定路径清单里的手写字面量 vs. ReadDir 返回的
-// 磁盘真名），区分大小写就会把同一个文件扫两遍、报两条一模一样的证据。
-func pathKey(p string) string {
-	c := filepath.Clean(p)
-	if runtime.GOOS == "linux" {
-		return c
-	}
-	return strings.ToLower(c)
 }

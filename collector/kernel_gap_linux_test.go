@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 func writeLinuxGapFixture(t *testing.T, root, path, text string) {
@@ -19,7 +21,7 @@ func writeLinuxGapFixture(t *testing.T, root, path, text string) {
 	}
 }
 
-func unknownFixturePackage(string, SourceScope) pkgFileStatus { return pkgUnknown }
+func unknownFixturePackage(string, SourceScope) shared.PkgFileStatus { return shared.PkgUnknown }
 
 func TestAuditKernelModules(t *testing.T) {
 	root := t.TempDir()
@@ -237,7 +239,7 @@ func TestAuditKernelModuleSignerEvidence(t *testing.T) {
 func TestAuditKernelModuleTrustedComparison(t *testing.T) {
 	root := t.TempDir()
 	var proc, dep string
-	states := map[string]pkgFileStatus{"stock": pkgVerified, "changed": pkgModified, "local": pkgUnowned, "unknown": pkgUnknown}
+	states := map[string]shared.PkgFileStatus{"stock": shared.PkgVerified, "changed": shared.PkgModified, "local": shared.PkgUnowned, "unknown": shared.PkgUnknown}
 	for _, name := range []string{"stock", "changed", "local", "unknown"} {
 		proc += name + " 1 0 - Live 0x0\n"
 		dep += name + ".ko:\n"
@@ -253,7 +255,7 @@ func TestAuditKernelModuleTrustedComparison(t *testing.T) {
 			}
 			return "Different signer", true
 		},
-		func(path string, _ SourceScope) pkgFileStatus {
+		func(path string, _ SourceScope) shared.PkgFileStatus {
 			return states[strings.TrimSuffix(filepath.Base(path), ".ko")]
 		})
 	if len(items) != 3 {
@@ -285,11 +287,11 @@ func TestEbpfPackageVerificationIgnoresProgramName(t *testing.T) {
 	run := func(_ time.Duration, _ string, _ ...string) (string, SourceState, string) {
 		return `[{"id":1,"type":"lsm","name":"systemd_stock","tag":"a1","pids":[{"pid":1}]},{"id":2,"type":"lsm","name":"systemd_stock","tag":"a2"},{"id":3,"type":"socket_filter","tag":"a3"}]`, SourceRead, ""
 	}
-	for _, status := range []pkgFileStatus{pkgUnowned, pkgModified} {
+	for _, status := range []shared.PkgFileStatus{shared.PkgUnowned, shared.PkgModified} {
 		items, inventory := collectEbpfSnapshot(run, filepath.Join(root, "pins"), filepath.Join(root, "proc"), SourceScope{},
-			func(path string, _ SourceScope) pkgFileStatus {
+			func(path string, _ SourceScope) shared.PkgFileStatus {
 				if filepath.Base(path) == "stock" {
-					return pkgVerified
+					return shared.PkgVerified
 				}
 				return status
 			})

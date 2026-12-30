@@ -5,6 +5,8 @@ package collector
 import (
 	"path/filepath"
 	"strings"
+
+	"guardian/collector/shared"
 )
 
 // CollectSchedAndModules 补全计划任务持久化（并入「自启/持久化」维度）：at 一次性任务。
@@ -29,7 +31,7 @@ func collectAtJobs() []PersistenceItem {
 			if hit, ok := matchAny(strings.ToLower(body), suspiciousCmd); ok {
 				r.add(45, "at 任务含高危特征: "+strings.TrimSpace(hit))
 			}
-			if mt, _, ok := fileTimes(p); ok && withinDays(mt, forensicRecentDays) {
+			if mt, _, ok := shared.FileTimes(p); ok && withinDays(mt, forensicRecentDays) {
 				r.add(15, "at 任务近期创建("+fmtTime(mt)+")")
 			}
 			out = append(out, newPersist("at任务", base, firstLine(body), p, r))

@@ -1,6 +1,10 @@
 package collector
 
-import "testing"
+import (
+	"testing"
+
+	"guardian/collector/forensics"
+)
 
 func TestScoreRemoteTunnelRecords(t *testing.T) {
 	for _, tc := range []struct {
@@ -39,7 +43,7 @@ func TestScoreRemoteTunnelRecords(t *testing.T) {
 	if len(scoreRemoteTunnelRecords(nil)) != 0 {
 		t.Fatal("empty input produced findings")
 	}
-	if matchAttackTool("chisel.exe") != "chisel" {
+	if forensics.MatchAttackTool("chisel.exe") != "chisel" {
 		t.Fatal("chisel missing from execution traces")
 	}
 }

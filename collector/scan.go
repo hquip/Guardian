@@ -6,9 +6,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/shirou/gopsutil/v3/host"
-
 	"guardian/buildinfo"
+	"guardian/collector/ad"
+	"guardian/collector/database"
+	"guardian/collector/forensics"
 	"guardian/collector/shared"
 )
 
@@ -97,22 +98,6 @@ func CurrentProgress() string {
 	return ""
 }
 
-// CollectHost 采集被排查主机的基础信息。
-func CollectHost() HostInfo {
-	info, err := host.Info()
-	if err != nil || info == nil {
-		return HostInfo{}
-	}
-	return HostInfo{
-		Hostname:    info.Hostname,
-		OS:          info.OS,
-		Platform:    info.Platform,
-		PlatformVer: info.PlatformVersion,
-		KernelArch:  info.KernelArch,
-		BootTime:    int64(info.BootTime),
-	}
-}
-
 // ScanAll 执行一次默认全量扫描（启用全部维度）。
 func ScanAll() ScanResult { return ScanAllWith(ScanOptions{}) }
 
@@ -181,7 +166,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		const dim = dimPersist
 		persist = runPart(tr, dim, "自启项", 1, CollectPersistence)
 		persist = append(persist, runPart(tr, dim, partSilverFox, 1, CollectSilverFoxArtifacts)...)
-		persist = append(persist, runPart(tr, dim, partADTriage, slowPartMult, CollectADTriage)...)
+		persist = append(persist, runPart(tr, dim, ad.Part, slowPartMult, ad.CollectADTriage)...)
 		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, CollectWebshell)...)
 		persist = append(persist, runPart(tr, dim, partMiddlewareAudit, 1, CollectMiddlewareAudit)...)
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, CollectHostsTamper)...)
@@ -190,7 +175,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		kernelModules = runPart(tr, dim, kernelBaselinePart, 1, CollectKernelModuleNames)
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, CollectDefenseEvasion)...)
-		persist = append(persist, runPart(tr, dim, dbCompromisePart, slowPartMult, CollectDatabaseCompromise)...)
+		persist = append(persist, runPart(tr, dim, database.Part, slowPartMult, database.CollectDatabaseCompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
@@ -211,11 +196,11 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	if !opt.SkipEventLogs {
 		setProgress("采集日志审计…")
 		const dim = dimLogAudit
-		eventLogs = runPart(tr, dim, partSysLog, slowPartMult,
+		eventLogs = runPart(tr, dim, shared.PartSysLog, slowPartMult,
 			func() []EventLogItem { return CollectEventLogs(opt.TimelineDays) })
 		eventLogs = append(eventLogs, runPart(tr, dim, partWebSrvLog, slowPartMult,
 			func() []EventLogItem { return CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
-		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
+		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, forensics.CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
 		if opt.CloudAuditPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, partCloudAudit, 1,
 				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
@@ -229,8 +214,10 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	if !opt.SkipFileTimeline {
 		setProgress("扫描文件时间线…")
 		// 全盘遍历，本工具里最慢的一项，也是最容易被断连的网络挂载点卡死的一项。
-		fileTimeline = runPart(tr, dimFileTimeline, partFileWalk, slowPartMult,
-			func() []FileTimelineItem { return CollectFileTimeline(opt.TimelineDays) })
+		fileTimeline = runPart(tr, dimFileTimeline, shared.PartFileWalk, slowPartMult,
+			func() []FileTimelineItem {
+				return forensics.CollectFileTimeline(opt.TimelineDays, CollectConfigTimeline)
+			})
 	}
 	var webLogs []WebLogItem
 	if !opt.SkipWebLog {
@@ -241,7 +228,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	var cmdHistory []CmdHistoryItem
 	if !opt.SkipCmdHistory {
 		setProgress("分析命令历史…")
-		cmdHistory = runPart(tr, "命令历史", "命令历史", 1, CollectCmdHistory)
+		cmdHistory = runPart(tr, "命令历史", "命令历史", 1, forensics.CollectCmdHistory)
 	}
 	var integrity []IntegrityItem
 	if !opt.SkipIntegrity {
@@ -260,7 +247,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	}
 
 	setProgress("采集程序执行痕迹…")
-	execArtifacts := runPart(tr, "程序执行痕迹", "执行痕迹", 1, CollectExecArtifacts)
+	execArtifacts := runPart(tr, "程序执行痕迹", "执行痕迹", 1, forensics.CollectExecArtifacts)
 
 	setProgress("采集网络现场快照…")
 	netRecon := runPart(tr, "网络现场快照", "网络现场", 1, CollectNetRecon)
@@ -290,7 +277,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		NetRecon:      netRecon,
 		Runtime:       runtimeEnv,
 		Timeouts:      tr.list(),
-		Unsupported:   unsupportedList(),
+		Unsupported:   shared.UnsupportedParts(),
 		Sources:       st.List(),
 	}
 	AnnotateSilverFox(&res)
@@ -412,3 +399,5 @@ func summarize(r ScanResult) Summary {
 	}
 	return s
 }
+
+func CollectHost() HostInfo { return shared.CollectHost() }

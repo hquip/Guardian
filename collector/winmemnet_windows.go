@@ -12,6 +12,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"guardian/collector/forensics"
 )
 
 func CollectNamedPipesWin() []PersistenceItem {
@@ -20,7 +22,7 @@ func CollectNamedPipesWin() []PersistenceItem {
 	var data windows.Win32finddata
 	h, err := windows.FindFirstFile(windows.StringToUTF16Ptr(source), &data)
 	if err != nil {
-		recordWinArtifactError(src, source, err)
+		forensics.RecordWinArtifactError(src, source, err)
 		return nil
 	}
 	defer windows.FindClose(h)
@@ -33,7 +35,7 @@ func CollectNamedPipesWin() []PersistenceItem {
 			break
 		}
 		if err != nil {
-			recordWinArtifactError(src, source, err)
+			forensics.RecordWinArtifactError(src, source, err)
 			break
 		}
 		if len(pipes) >= 4096 {
@@ -230,7 +232,7 @@ func collectLegacySMBSessions(src SourceScope) []WinSMBSessionRow {
 	case syscall.Errno(2114), windows.ERROR_SERVICE_NOT_ACTIVE:
 		src.NotFound(source, "Windows Server 服务未运行")
 	default:
-		recordWinArtifactError(src, source, err)
+		forensics.RecordWinArtifactError(src, source, err)
 	}
 	return nil
 }

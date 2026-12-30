@@ -3,9 +3,10 @@ package collector
 import (
 	"errors"
 	"os"
-	"strings"
 	"testing"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 func TestCollectTextAuthSourceAndSudo(t *testing.T) {
@@ -33,7 +34,7 @@ func TestCollectTextAuthSourceAndSudo(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tr := NewSourceTracker()
-			got := collectTextAuth([]string{secure}, time.Time{}, tr.Scope(DimLogAudit, partSysLog),
+			got := collectTextAuth([]string{secure}, time.Time{}, tr.Scope(DimLogAudit, shared.PartSysLog),
 				func(string) ([]string, error) { return tt.lines, tt.err })
 			if len(got) != tt.count {
 				t.Fatalf("got %+v, want %d events", got, tt.count)
@@ -41,32 +42,6 @@ func TestCollectTextAuthSourceAndSudo(t *testing.T) {
 			dbAssertState(t, tr.List(), tt.source, tt.state)
 			if tt.err == os.ErrPermission {
 				dbAssertState(t, tr.List(), secure, SourceNoPermission)
-			}
-		})
-	}
-}
-
-func TestUSBLogFileSource(t *testing.T) {
-	const messages = "/var/log/messages"
-	for _, tt := range []struct {
-		name    string
-		err     error
-		limited bool
-		count   int
-		state   SourceState
-	}{
-		{"read", nil, false, 2, SourceRead},
-		{"empty", nil, false, 0, SourceRead},
-		{"limited", nil, true, 2, SourceHitLimit},
-		{"denied", os.ErrPermission, false, 0, SourceNoPermission},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			tr := NewSourceTracker()
-			var r usbLogRead
-			usbRecordLogFile(&r, tr.Scope(DimLogAudit, partSysLog), messages, tt.count, tt.limited, tt.err)
-			dbAssertState(t, tr.List(), messages, tt.state)
-			if tt.err != nil && (len(r.denied) != 1 || !strings.Contains(r.denied[0], messages) || strings.Contains(r.denied[0], "syslog:adm")) {
-				t.Fatalf("unexpected permission detail: %v", r.denied)
 			}
 		})
 	}

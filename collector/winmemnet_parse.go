@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"guardian/collector/forensics"
 )
 
 const (
@@ -65,7 +67,7 @@ type LoadedDLLInfo struct {
 }
 
 func sensitiveDLLProcess(name string) bool {
-	switch strings.TrimSuffix(strings.ToLower(winBase(name)), ".exe") {
+	switch strings.TrimSuffix(strings.ToLower(forensics.WinBase(name)), ".exe") {
 	case "lsass", "svchost", "explorer", "services", "winlogon", "csrss", "smss", "spoolsv", "taskhostw", "dllhost":
 		return true
 	}
@@ -76,7 +78,7 @@ func AnalyzeLoadedDLLs(entries []LoadedDLLInfo) []PersistenceItem {
 	var out []PersistenceItem
 	for _, row := range entries {
 		status := strings.TrimSpace(row.SignatureStatus)
-		if winSuffix(row.DLLPath) != ".dll" || status == "" || strings.EqualFold(status, "Valid") {
+		if forensics.WinSuffix(row.DLLPath) != ".dll" || status == "" || strings.EqualFold(status, "Valid") {
 			continue
 		}
 		// A failed signature check is not evidence of an unsigned DLL.
@@ -87,7 +89,7 @@ func AnalyzeLoadedDLLs(entries []LoadedDLLInfo) []PersistenceItem {
 		if sensitiveDLLProcess(row.ProcessName) {
 			rr.add(45, "敏感系统进程加载了未通过 Authenticode 验证的 DLL")
 		}
-		if amcacheSuspicious(row.DLLPath) {
+		if forensics.AmcacheSuspicious(row.DLLPath) {
 			rr.add(40, "未通过 Authenticode 验证的 DLL 位于可疑目录")
 		}
 		if rr.score == 0 {
@@ -97,7 +99,7 @@ func AnalyzeLoadedDLLs(entries []LoadedDLLInfo) []PersistenceItem {
 		if row.Signer != "" {
 			detail += "；签名者: " + row.Signer
 		}
-		it := PersistenceItem{Category: winDLLCategory, Name: winBase(row.DLLPath), Command: detail, Location: row.DLLPath}
+		it := PersistenceItem{Category: winDLLCategory, Name: forensics.WinBase(row.DLLPath), Command: detail, Location: row.DLLPath}
 		it.RiskLevel, it.RiskScore, it.RiskReasons = rr.result()
 		out = append(out, it)
 	}
@@ -161,7 +163,7 @@ func ParseWinUDPListeners(rows []WinUDPRow) []NetReconItem {
 		}
 		it := NetReconItem{Kind: "UDP", Value: net.JoinHostPort(addr.String(), strconv.Itoa(row.LocalPort)), RiskLevel: RiskInfo,
 			Detail: fmt.Sprintf("PID %d %s %s", row.OwningProcess, row.ProcessName, row.ProcessPath)}
-		if amcacheSuspicious(row.ProcessPath) {
+		if forensics.AmcacheSuspicious(row.ProcessPath) {
 			winNetRisk(&it, RiskMedium, "UDP 端点所属进程来自可疑目录")
 		}
 		switch row.LocalPort {
@@ -262,7 +264,7 @@ func ParseWinSMBSessions(sessions []WinSMBSessionRow, openFiles []WinSMBOpenFile
 		if err == nil && isPublicIP(addr.Unmap().String()) {
 			winNetRisk(&it, RiskMedium, "SMB 客户端使用外部 IP")
 		}
-		account := strings.ToLower(winBase(strings.SplitN(user, "@", 2)[0]))
+		account := strings.ToLower(forensics.WinBase(strings.SplitN(user, "@", 2)[0]))
 		switch account {
 		case "administrator", "system", "管理员":
 			winNetRisk(&it, RiskLow, "SMB 使用内置高权限账户；核实授权")

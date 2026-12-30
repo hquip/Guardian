@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 // CollectReverseShell 实时检测反弹 shell：shell 进程的 stdin/stdout/stderr 指向 socket。
@@ -47,10 +49,10 @@ func CollectReverseShell() []PersistenceItem {
 }
 
 func collectEbpf() ([]PersistenceItem, []string) {
-	return collectEbpfSnapshot(runLinuxSnapshotCommand, "/sys/fs/bpf", "/proc", SourceFor(DimPersistence, "eBPF"), newPackageVerifier())
+	return collectEbpfSnapshot(shared.RunLinuxSnapshotCommand, "/sys/fs/bpf", "/proc", SourceFor(DimPersistence, "eBPF"), shared.NewPackageVerifier())
 }
 
-func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot, proc string, src SourceScope, verify pkgFileVerifier) ([]PersistenceItem, []string) {
+func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, SourceState, string), pinRoot, proc string, src SourceScope, verify shared.PkgFileVerifier) ([]PersistenceItem, []string) {
 	const timeout = 5 * time.Second
 	source := "bpftool -j prog show"
 	body, state, detail := run(timeout, "bpftool", "-j", "prog", "show")
@@ -70,7 +72,7 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 	findEbpfOwnersInProc(progs, proc, src)
 	type ownerEvidence struct {
 		exe    string
-		status pkgFileStatus
+		status shared.PkgFileStatus
 	}
 	owners := make(map[int]ownerEvidence)
 	read, limited, denied := 0, false, false
@@ -112,8 +114,8 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 			if reason := ebpfOwnerRisk(evidence.exe); reason != "" {
 				r.add(max(0, 45-r.score), fmt.Sprintf("持有进程 PID %d：%s (%s)", owner.PID, reason, evidence.exe))
 			}
-			if evidence.status.suspicious() {
-				r.add(max(0, 65-r.score), fmt.Sprintf("eBPF 持有进程可执行文件未通过软件包完整性校验：PID %d，%s (%s)", owner.PID, evidence.status.detail(), evidence.exe))
+			if evidence.status.Suspicious() {
+				r.add(max(0, 65-r.score), fmt.Sprintf("eBPF 持有进程可执行文件未通过软件包完整性校验：PID %d，%s (%s)", owner.PID, evidence.status.Detail(), evidence.exe))
 			}
 		}
 		if len(seen) == 0 {
@@ -132,7 +134,7 @@ func collectEbpfSnapshot(run func(time.Duration, string, ...string) (string, Sou
 		if read == 0 && !limited && !denied {
 			src.NotFound(path, "未读取到持有进程的可执行文件链接")
 		} else {
-			recordLinuxSnapshot(src, path, read, limited, denied)
+			shared.RecordLinuxSnapshot(src, path, read, limited, denied)
 		}
 	}
 	pins := collectEbpfPins(pinRoot, src)
@@ -155,7 +157,7 @@ func findEbpfOwnersInProc(progs []ebpfProgram, proc string, src SourceScope) {
 	source := filepath.Join(proc, "<pid>/fdinfo")
 	entries, err := os.ReadDir(proc)
 	if err != nil {
-		recordIntegrityError(src, source, err)
+		shared.RecordIntegrityError(src, source, err)
 		return
 	}
 	const limit = 16384
@@ -175,11 +177,11 @@ func findEbpfOwnersInProc(progs []ebpfProgram, proc string, src SourceScope) {
 		seen := make(map[int]bool)
 		for _, fd := range fds {
 			if checked >= limit || time.Now().After(deadline) {
-				recordLinuxSnapshot(src, source, matched, true, denied)
+				shared.RecordLinuxSnapshot(src, source, matched, true, denied)
 				return
 			}
 			checked++
-			body, state, _ := readLinuxSnapshot(filepath.Join(dir, fd.Name()), 4096)
+			body, state, _ := shared.ReadLinuxSnapshot(filepath.Join(dir, fd.Name()), 4096)
 			denied = denied || (state != SourceRead && state != SourceNotFound)
 			if state != SourceRead {
 				continue
@@ -192,28 +194,28 @@ func findEbpfOwnersInProc(progs []ebpfProgram, proc string, src SourceScope) {
 			}
 		}
 	}
-	recordLinuxSnapshot(src, source, matched, false, denied)
+	shared.RecordLinuxSnapshot(src, source, matched, false, denied)
 }
 
-func verifyEbpfOwner(exeLink, exe string, src SourceScope, verify pkgFileVerifier) pkgFileStatus {
+func verifyEbpfOwner(exeLink, exe string, src SourceScope, verify shared.PkgFileVerifier) shared.PkgFileStatus {
 	source := "eBPF 持有进程完整性: " + exeLink
 	if !filepath.IsAbs(exe) || strings.HasSuffix(exe, " (deleted)") {
 		src.NoPermission(source, "持有进程的可执行文件已删除或不能映射到本机软件包路径")
-		return pkgUnknown
+		return shared.PkgUnknown
 	}
 	running, err := os.Stat(exeLink)
 	if err != nil {
-		recordIntegrityError(src, source, err)
-		return pkgUnknown
+		shared.RecordIntegrityError(src, source, err)
+		return shared.PkgUnknown
 	}
 	onDisk, err := os.Stat(exe)
 	if err != nil {
-		recordIntegrityError(src, source, err)
-		return pkgUnknown
+		shared.RecordIntegrityError(src, source, err)
+		return shared.PkgUnknown
 	}
 	if !os.SameFile(running, onDisk) {
 		src.NoPermission(source, "持有进程的可执行文件与本机软件包路径不是同一文件")
-		return pkgUnknown
+		return shared.PkgUnknown
 	}
 	return verify(exe, src)
 }
@@ -247,7 +249,7 @@ func collectEbpfPins(root string, src SourceScope) []PersistenceItem {
 	if missing {
 		src.NotFound(root, "未找到 BPF 文件系统路径")
 	} else {
-		recordLinuxSnapshot(src, root, len(out), limited, denied)
+		shared.RecordLinuxSnapshot(src, root, len(out), limited, denied)
 	}
 	return out
 }

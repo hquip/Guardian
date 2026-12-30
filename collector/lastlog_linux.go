@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"time"
+
+	"guardian/collector/forensics"
 )
 
 // utmp 记录解析（Linux x86_64，glibc struct utmp = 384 字节，小端）。
@@ -121,7 +123,7 @@ func CollectLastlog() []EventLogItem {
 	const rec = 292
 	// 解析挪到 trash_parse.go 的 passwdUIDNames：那边同样要把 uid 还原成账号名
 	// （挂载点回收站目录名是 .Trash-<uid>），而两份 /etc/passwd 解析将来只会有一份被改。
-	uidName := passwdUIDNames(readLines("/etc/passwd"))
+	uidName := forensics.PasswdUIDNames(readLines("/etc/passwd"))
 	var out []EventLogItem
 	for uid := 0; (uid+1)*rec <= len(data); uid++ {
 		off := uid * rec

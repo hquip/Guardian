@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 //go:embed memshell_node.js
@@ -29,7 +31,7 @@ func inspectNode(pid int32, args, env []string) runtimeEvidence {
 	if state != SourceRead {
 		return runtimeEvidence{state: state, detail: detail}
 	}
-	status, _, _ := readLinuxSnapshot(fmt.Sprintf("/proc/%d/status", pid), 64*1024)
+	status, _, _ := shared.ReadLinuxSnapshot(fmt.Sprintf("/proc/%d/status", pid), 64*1024)
 	pids := nodeNamespacePIDs(pid, status)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -194,7 +196,7 @@ func nodeInspectorAddresses(pid int32, port uint32) ([]string, SourceState, stri
 	}
 	var addrs []string
 	for _, proto := range []string{"tcp", "tcp6"} {
-		table, state, detail := readLinuxSnapshot(base+"/net/"+proto, 4*1024*1024)
+		table, state, detail := shared.ReadLinuxSnapshot(base+"/net/"+proto, 4*1024*1024)
 		if state != SourceRead {
 			if proto == "tcp6" && state == SourceNotFound {
 				continue

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"guardian/collector/forensics"
 )
 
 // winEventMeta 关键安全事件 ID -> 中文含义 / 基础风险分 / 命中原因。
@@ -50,7 +52,7 @@ type rawWinEvent struct {
 func CollectEventLogs(days int) []EventLogItem {
 	return collectEventLogs(runWinEventQuery(days), func() []EventLogItem {
 		return CollectExtendedWinEventLogs(days)
-	}, CollectUSBHistory, CollectRecycleBin, psLoggingNotice)
+	}, forensics.CollectUSBHistory, forensics.CollectRecycleBin, psLoggingNotice)
 }
 
 func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func() []EventLogItem, loggingNotice func(int) (EventLogItem, bool)) []EventLogItem {
@@ -230,7 +232,7 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 		}
 		return out[i].Time > out[j].Time
 	})
-	out = applyEventLogCap(out, eventLogMaxWindows)
+	out = forensics.ApplyEventLogCap(out, forensics.EventLogMaxWindows)
 	out = append(out, relatedWindowsLogons(out, logonCandidates)...)
 	// 注册表取证产物在上面的条数上限之外追加。
 	// 这类证据条目数量有限（不像事件日志能有几万条），混进去参与排序截断会被

@@ -99,8 +99,8 @@ docker run --rm guardian -version
   rm -rf "$classes"
   ```
 
-- `collector/testdata/` 的两个 SQLite 数据库是浏览器历史解析测试夹具，不嵌入发布二进制。
-  可用 `python3 collector/testdata/gen_browser_fixtures.py` 重建。
+- `collector/forensics/testdata/` 的两个 SQLite 数据库是浏览器历史解析测试夹具，不嵌入发布二进制。
+  可用 `python3 collector/forensics/testdata/gen_browser_fixtures.py` 重建。
 
 ### 打版本号
 

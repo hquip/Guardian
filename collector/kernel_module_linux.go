@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 func CollectKernelModuleNames() []string {
@@ -21,7 +23,7 @@ func CollectKernelModuleNames() []string {
 }
 
 func collectKernelModuleNames(path string, src SourceScope) []string {
-	body, state, detail := readLinuxSnapshot(path, 4<<20)
+	body, state, detail := shared.ReadLinuxSnapshot(path, 4<<20)
 	names := slices.Sorted(maps.Keys(parseProcModules(body)))
 	src.Record(path, state, len(names), detail)
 	return names
@@ -42,10 +44,10 @@ func kernelModuleTree() string {
 	return filepath.Join("/lib/modules", string(release))
 }
 
-func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer func(string) (string, bool), verify pkgFileVerifier) []PersistenceItem {
+func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer func(string) (string, bool), verify shared.PkgFileVerifier) []PersistenceItem {
 	const limit = 4 << 20
 	procPath := filepath.Join(proc, "modules")
-	txt, procState, detail := readLinuxSnapshot(procPath, limit)
+	txt, procState, detail := shared.ReadLinuxSnapshot(procPath, limit)
 	modules := parseProcModules(txt)
 	src.Record(procPath, procState, len(modules), detail)
 
@@ -58,7 +60,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 				continue
 			}
 			p := filepath.Join(sysModules, entry.Name(), "initstate")
-			body, state, _ := readLinuxSnapshot(p, 256)
+			body, state, _ := shared.ReadLinuxSnapshot(p, 256)
 			switch state {
 			case SourceRead:
 				sys[entry.Name()] = strings.TrimSpace(body)
@@ -68,7 +70,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 				sysOK = false
 			}
 		}
-		recordLinuxSnapshot(src, sysModules, len(sys), false, !sysOK)
+		shared.RecordLinuxSnapshot(src, sysModules, len(sys), false, !sysOK)
 	} else {
 		src.RecordFileErr(sysModules, sysErr, "")
 	}
@@ -79,7 +81,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 	if tree == "" {
 		src.MissingDep("/lib/modules/<release>/modules.dep", "无法取得运行内核版本")
 	} else {
-		body, state, detail := readLinuxSnapshot(depPath, limit)
+		body, state, detail := shared.ReadLinuxSnapshot(depPath, limit)
 		dep = parseModulesDep(body)
 		src.Record(depPath, state, len(dep), detail)
 		depOK = state == SourceRead
@@ -97,7 +99,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 
 	var out []PersistenceItem
 	taintPath := filepath.Join(proc, "sys/kernel/tainted")
-	taintBody, taintState, detail := readLinuxSnapshot(taintPath, 256)
+	taintBody, taintState, detail := shared.ReadLinuxSnapshot(taintPath, 256)
 	globalTaint, taintErr := strconv.ParseUint(strings.TrimSpace(taintBody), 10, 64)
 	if taintState == SourceRead && taintErr != nil {
 		taintState, detail = SourceNoPermission, "无法读取有效的内核污染位掩码"
@@ -151,7 +153,7 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 		signerMissing := false
 		var diskSigner string
 		if inProc || inSys {
-			body, state, _ := readLinuxSnapshot(filepath.Join(path, "taint"), 256)
+			body, state, _ := shared.ReadLinuxSnapshot(filepath.Join(path, "taint"), 256)
 			taintDenied = taintDenied || (state != SourceRead && state != SourceNotFound)
 			if state == SourceRead {
 				taintRead++
@@ -181,16 +183,16 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 						modulePath := filepath.Join(tree, file)
 						status := verify(modulePath, src)
 						switch status {
-						case pkgUnowned:
+						case shared.PkgUnowned:
 							r.add(60, "运行中的内核模块文件未归属任何系统软件包")
-						case pkgModified:
+						case shared.PkgModified:
 							r.add(65, "运行中的内核模块文件与软件包校验和不符，疑似被篡改")
 						}
 						if signer != nil {
 							if name, ok := signer(modulePath); ok {
 								if name != "" {
 									diskSigner = name
-									if status == pkgVerified {
+									if status == shared.PkgVerified {
 										trustedSigners[name] = true
 									}
 									signerFieldAvailable = true
@@ -229,10 +231,10 @@ func auditKernelModules(proc, sysModules, tree string, src SourceScope, signer f
 		}
 	}
 	if sysErr == nil || procState == SourceRead {
-		recordLinuxSnapshot(src, filepath.Join(sysModules, "*/taint"), taintRead, false, taintDenied)
+		shared.RecordLinuxSnapshot(src, filepath.Join(sysModules, "*/taint"), taintRead, false, taintDenied)
 	}
 	if root != nil {
-		recordLinuxSnapshot(src, filepath.Join(tree, "**/*.ko*"), filesRead, false, filesDenied)
+		shared.RecordLinuxSnapshot(src, filepath.Join(tree, "**/*.ko*"), filesRead, false, filesDenied)
 		if filesRead > 0 && len(trustedSigners) == 0 {
 			src.MissingDep("内核模块签名者参考", "未取得软件包校验通过的签名者元数据")
 		}
@@ -244,8 +246,8 @@ func moduleSignerProbe(tree string, src SourceScope) func(string) (string, bool)
 	if tree == "" {
 		return nil
 	}
-	config, _, _ := readLinuxSnapshot(filepath.Join("/boot", "config-"+filepath.Base(tree)), 1<<20)
-	param, state, _ := readLinuxSnapshot("/sys/module/module/parameters/sig_enforce", 32)
+	config, _, _ := shared.ReadLinuxSnapshot(filepath.Join("/boot", "config-"+filepath.Base(tree)), 1<<20)
+	param, state, _ := shared.ReadLinuxSnapshot("/sys/module/module/parameters/sig_enforce", 32)
 	signingSupported := moduleSigningSupported(config, state == SourceRead, param)
 	const source = "modinfo -F signer"
 	bin, err := exec.LookPath("modinfo")
@@ -254,7 +256,7 @@ func moduleSignerProbe(tree string, src SourceScope) func(string) (string, bool)
 		return nil
 	}
 	return budgetedModuleSigner(src, 5*time.Second, signingSupported, func(timeout time.Duration, file string) (string, SourceState, string) {
-		return runLinuxSnapshotCommand(timeout, bin, "-F", "signer", file)
+		return shared.RunLinuxSnapshotCommand(timeout, bin, "-F", "signer", file)
 	}, time.Now)
 }
 
