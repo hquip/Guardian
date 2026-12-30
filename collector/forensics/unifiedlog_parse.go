@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -166,12 +167,19 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 			}
 		}
 	}
-	qualified := map[model.LoginIdentity]model.LoginFailure{}
+	type countedBurst struct {
+		model.LoginFailure
+		count int
+	}
+	qualified := map[model.LoginIdentity]countedBurst{}
 	for _, times := range []shared.FailureTimes{failedLogins, invalidUsers} {
 		for _, burst := range times.Bursts() {
 			current := qualified[burst.Identity]
 			if burst.Last.After(current.Last) || burst.Last.Equal(current.Last) && burst.First.Before(current.First) {
-				qualified[burst.Identity] = burst
+				stamps := times[burst.Identity]
+				first := sort.Search(len(stamps), func(i int) bool { return !stamps[i].Before(burst.First) })
+				end := sort.Search(len(stamps), func(i int) bool { return stamps[i].After(burst.Last) })
+				qualified[burst.Identity] = countedBurst{burst, end - first}
 			}
 		}
 	}
@@ -183,7 +191,7 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 		if burst, ok := qualified[identity]; ok {
 			category, score = "SSH 疑似爆破", 75
 			stamp = burst.Last.Local().Format("2006-01-02 15:04:05")
-			detail = fmt.Sprintf("%s / %s：%d 次失败（最近一轮爆破：%s 至 %s）", identity.IP, identity.User, n,
+			detail = fmt.Sprintf("%s / %s：%d 次失败（最近一轮爆破：%s 至 %s）", identity.IP, identity.User, burst.count,
 				burst.First.Local().Format("2006-01-02 15:04:05"), stamp)
 		}
 		out = append(out, macEvent(channel, stamp, category, detail, score, "按来源 IP 和账号聚合 SSH 认证失败"))

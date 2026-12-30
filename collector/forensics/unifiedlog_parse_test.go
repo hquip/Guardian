@@ -48,6 +48,9 @@ func TestUnifiedLogSSHAlertUsesBurstTime(t *testing.T) {
 	if err != nil || len(out) != 1 || out[0].Category != "SSH 疑似爆破" || out[0].Time != want {
 		t.Fatalf("want burst at %s; out=%+v err=%v", want, out, err)
 	}
+	if !strings.Contains(out[0].Detail, "：5 次失败（最近一轮爆破：") {
+		t.Fatalf("want five failures within the burst, excluding the two isolated failures: %s", out[0].Detail)
+	}
 }
 
 func TestUnifiedLogParse(t *testing.T) {
