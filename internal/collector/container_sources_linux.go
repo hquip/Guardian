@@ -148,6 +148,10 @@ func (o *runtimeOutput) Write(data []byte) (int, error) {
 }
 
 func (s runtimeSources) command(ctx context.Context, source, binary string, args []string, parse func([]byte, bool) (int, bool, error)) {
+	s.commandEnv(ctx, source, binary, args, nil, parse)
+}
+
+func (s runtimeSources) commandEnv(ctx context.Context, source, binary string, args, env []string, parse func([]byte, bool) (int, bool, error)) {
 	exe, err := exec.LookPath(binary)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
@@ -160,6 +164,7 @@ func (s runtimeSources) command(ctx context.Context, source, binary string, args
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Env = env
 	cmd.WaitDelay = time.Second
 	stdout, stderr := runtimeOutput{limit: runtimeOutputLimit}, runtimeOutput{limit: 16 << 10}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

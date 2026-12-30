@@ -4,6 +4,7 @@ package collector
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -89,14 +91,41 @@ func (s runtimeSources) dockerListenerOwners(targets map[string]bool) map[string
 	return owners
 }
 
-func probeDockerPing(ctx context.Context, address string) bool {
+type dockerPingResult string
+
+const (
+	dockerPingNone dockerPingResult = "none"
+	dockerPingHTTP dockerPingResult = "http_unauth"
+	dockerPingTLS  dockerPingResult = "tls_unauth"
+	dockerPingMTLS dockerPingResult = "tls_mtls"
+)
+
+func dockerPingRisk(address string, result dockerPingResult) (r riskAccumulator) {
+	var reason string
+	switch result {
+	case dockerPingHTTP:
+		reason = "Docker API 无需认证即可响应 HTTP /_ping"
+	case dockerPingTLS:
+		reason = "Docker API 通过 HTTPS 响应 /_ping，但无需 TLS 客户端证书（未强制 --tlsverify）"
+	default:
+		return r
+	}
+	if loopbackDockerEndpoint(address) {
+		r.add(30, reason+"（仅回环）")
+	} else {
+		r.add(80, reason+"（非回环）")
+	}
+	return r
+}
+
+func probeDockerPing(ctx context.Context, address string) dockerPingResult {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
-		return false
+		return dockerPingNone
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		return false
+		return dockerPingNone
 	}
 	if ip.IsUnspecified() {
 		if ip.To4() == nil {
@@ -104,12 +133,45 @@ func probeDockerPing(ctx context.Context, address string) bool {
 		} else {
 			host = "127.0.0.1"
 		}
+	} else if !ip.IsLoopback() {
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			return dockerPingNone
+		}
+		local := false
+		for _, addr := range addrs {
+			if assigned, ok := addr.(*net.IPNet); ok && assigned.IP.Equal(ip) {
+				local = true
+				break
+			}
+		}
+		if !local {
+			return dockerPingNone
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+"/_ping", nil)
+	address = net.JoinHostPort(host, port)
+	if result := dockerPing(ctx, address, "https", dockerPingTLS); result != dockerPingNone {
+		return result
+	}
+	return dockerPing(ctx, address, "http", dockerPingHTTP)
+}
+
+func dockerPing(ctx context.Context, address, scheme string, success dockerPingResult) dockerPingResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+address+"/_ping", nil)
 	if err != nil {
-		return false
+		return dockerPingNone
 	}
-	transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 8192}
+	// The server identity is not part of this local authentication check.
+	transport := &http.Transport{
+		DisableKeepAlives: true, MaxResponseHeaderBytes: 8192,
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	var certRequested atomic.Bool
+	transport.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		certRequested.Store(true)
+		return &tls.Certificate{}, nil
+	}
+	defer transport.CloseIdleConnections()
 	client := http.Client{
 		Transport: transport,
 		Timeout:   1500 * time.Millisecond,
@@ -119,10 +181,19 @@ func probeDockerPing(ctx context.Context, address string) bool {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		if scheme == "https" && certRequested.Load() &&
+			(strings.Contains(err.Error(), "remote error: tls: certificate required") ||
+				strings.Contains(err.Error(), "remote error: tls: bad certificate") ||
+				strings.Contains(err.Error(), "remote error: tls: handshake failure")) {
+			return dockerPingMTLS
+		}
+		return dockerPingNone
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 17))
-	return err == nil && resp.StatusCode == http.StatusOK &&
-		strings.TrimSpace(string(body)) == "OK" && resp.Header.Get("API-Version") != ""
+	if err == nil && resp.StatusCode == http.StatusOK &&
+		strings.TrimSpace(string(body)) == "OK" && resp.Header.Get("API-Version") != "" {
+		return success
+	}
+	return dockerPingNone
 }

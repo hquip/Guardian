@@ -100,8 +100,9 @@ type dockerArtifact struct {
 		Cmd, Entrypoint []string
 	}
 	HostConfig  dockerHostConfig
-	Mounts      []runtimeMount
+	Mounts      []dockerMountPoint
 	MountPoints map[string]dockerMountPoint
+	GraphDriver struct{ Data struct{ UpperDir string } }
 }
 
 func (c dockerArtifact) state() string {
@@ -121,7 +122,9 @@ func (c dockerArtifact) workload() runtimeWorkload {
 	if c.Path != "" {
 		w.command += " " + c.Path + " " + strings.Join(c.Args, " ")
 	}
-	w.mounts = append(w.mounts, c.Mounts...)
+	for _, m := range c.Mounts {
+		w.mounts = append(w.mounts, runtimeMount{m.Source, m.Destination})
+	}
 	for _, mount := range c.MountPoints {
 		w.mounts = append(w.mounts, runtimeMount{mount.Source, mount.Destination})
 	}
@@ -146,8 +149,12 @@ type ociRuntimeSpec struct {
 		Args         []string
 		Capabilities struct{ Bounding []string }
 	}
-	Mounts []runtimeMount
-	Linux  *struct {
+	Mounts []struct {
+		runtimeMount
+		Type    string
+		Options []string
+	}
+	Linux *struct {
 		Namespaces []struct{ Type, Path string }
 		Resources  struct {
 			Devices []struct {
@@ -164,7 +171,10 @@ type criArtifact struct {
 		Metadata struct{ Name string }
 		State    string
 		Image    struct{ Image string }
-		Mounts   []struct{ HostPath, ContainerPath string }
+		Mounts   []struct {
+			HostPath, ContainerPath string
+			Readonly                *bool
+		}
 	}
 	Info struct {
 		RuntimeSpec *ociRuntimeSpec
@@ -218,7 +228,7 @@ func (s ociRuntimeSpec) apply(w *runtimeWorkload) {
 	w.command += " " + strings.Join(s.Process.Args, " ")
 	for _, m := range s.Mounts {
 		if !generatedRuntimeMount(m.Source) {
-			w.mounts = append(w.mounts, m)
+			w.mounts = append(w.mounts, m.runtimeMount)
 		}
 	}
 	if s.Linux == nil {
@@ -382,7 +392,7 @@ func dockerEndpointRisk(addr string, observed bool) (r riskAccumulator) {
 
 type dockerListener struct{ address, inode string }
 
-func parseDockerListeners(data string, littleEndian bool) (out []dockerListener) {
+func parseDockerListeners(data string, littleEndian bool, ports map[uint64]bool) (out []dockerListener) {
 	for _, line := range strings.Split(data, "\n") {
 		f := strings.Fields(line)
 		if len(f) < 10 || f[3] != "0A" {
@@ -393,7 +403,7 @@ func parseDockerListeners(data string, littleEndian bool) (out []dockerListener)
 			continue
 		}
 		p, err := strconv.ParseUint(port, 16, 16)
-		if err != nil || (p != 2375 && p != 2376) {
+		if err != nil || (p != 2375 && p != 2376 && !ports[p]) {
 			continue
 		}
 		ip, err := hex.DecodeString(addr)
@@ -473,6 +483,65 @@ func overlayArtifactRisk(rel string, mode os.FileMode) (r riskAccumulator) {
 
 var runtimeCgroupPath = regexp.MustCompile("(?i)(^|/)(docker(/|-[[:xdigit:]]+\\.scope)|cri-containerd([/-]|$)|crio([/-]|$)|containerd(/|-[[:xdigit:]]+\\.scope)|kubepods([/.-]|$))")
 
+var runtimeCgroupID = regexp.MustCompile(`(?i)/(?:docker[-/]|cri-containerd[-/]|crio[-/]|containerd[-/])([a-f0-9]{12,64})(?:\.scope)?(?:/|$)`)
+var runtimeKubeCgroupID = regexp.MustCompile(`(?i)/([a-f0-9]{64})(?:/|$)`)
+
+func cgroupPathContainerID(group string) string {
+	if m := runtimeCgroupID.FindStringSubmatch(group); m != nil {
+		return strings.ToLower(m[1])
+	}
+	if runtimeCgroupPath.MatchString(group) && strings.Contains(group, "/kubepods") {
+		if matches := runtimeKubeCgroupID.FindAllStringSubmatch(group, -1); len(matches) != 0 {
+			return strings.ToLower(matches[len(matches)-1][1])
+		}
+	}
+	return ""
+}
+
+func processContainerID(data string) string {
+	for _, line := range strings.Split(data, "\n") {
+		fields := strings.SplitN(line, ":", 3)
+		if len(fields) == 3 {
+			if id := cgroupPathContainerID(fields[2]); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func overlayLayerUpperDir(upper string) string {
+	if !path.IsAbs(upper) || path.Clean(upper) != upper || path.Base(upper) != "diff" {
+		return ""
+	}
+	layer := path.Dir(upper)
+	if path.Base(path.Dir(layer)) != "overlay2" || path.Base(layer) == "l" {
+		return ""
+	}
+	return layer
+}
+
+var mountInfoPathEscapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
+func mountInfoOverlayLayer(data string) string {
+	for _, line := range strings.Split(data, "\n") {
+		left, right, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+		fields, fs := strings.Fields(left), strings.Fields(right)
+		if len(fields) < 6 || fields[3] != "/" || fields[4] != "/" || len(fs) != 3 || (fs[0] != "overlay" && fs[0] != "fuse-overlayfs" && fs[0] != "fuse.fuse-overlayfs") {
+			continue
+		}
+		for _, option := range strings.Split(fs[2], ",") {
+			if upper, ok := strings.CutPrefix(option, "upperdir="); ok {
+				return overlayLayerUpperDir(mountInfoPathEscapes.Replace(upper))
+			}
+		}
+	}
+	return ""
+}
+
 func containerCgroup(data string) bool {
 	for _, line := range strings.Split(data, "\n") {
 		_, rest, ok := strings.Cut(line, ":")
@@ -521,11 +590,13 @@ func releaseAgentRisk(enabled bool) (r riskAccumulator) {
 
 func releaseAgentRuntime(name string, layers map[string]string) string {
 	name = path.Clean(name)
-	if rel, ok := strings.CutPrefix(name, "/var/lib/docker/overlay2/"); ok {
-		layer, _, _ := strings.Cut(rel, "/")
-		if id := layers[layer]; id != "" {
+	for dir := path.Dir(name); dir != "/" && dir != "."; dir = path.Dir(dir) {
+		if id := layers[dir]; id != "" {
 			return "Docker 容器: " + id
 		}
+	}
+	if rel, ok := strings.CutPrefix(name, "/var/lib/docker/overlay2/"); ok {
+		layer, _, _ := strings.Cut(rel, "/")
 		return "Docker overlay2 层: " + layer
 	}
 	if rel, ok := strings.CutPrefix(name, "/var/lib/containers/storage/overlay-containers/"); ok {
@@ -540,6 +611,8 @@ func releaseAgentRuntime(name string, layers map[string]string) string {
 	}
 	return ""
 }
+
+var runtimeReferenceToken = regexp.MustCompile(`[[:alnum:]_-]+`)
 
 func hostContainerPersistenceRisk(line string) (r riskAccumulator) {
 	line = strings.TrimSpace(line)

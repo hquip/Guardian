@@ -4,11 +4,15 @@ package collector
 
 import (
 	"context"
+	"crypto/tls"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -105,6 +109,12 @@ func TestContainerRuntimeSourceStatuses(t *testing.T) {
 func TestCollectDockerRuntimeArtifacts(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	runtimeTestFile(t, s.root, "bin/docker", `#!/bin/sh
+if [ "$1" = "context" ]; then
+  printf '%s\n' unix:///run/docker.sock
+  exit
+fi
+[ "$1:$2" = "--host:unix:///run/docker.sock" ] || exit 1
+shift 2
 case "$1" in
   ps)
     [ "$2" = "-a" ] && [ "$3" = "-q" ] || exit 1
@@ -121,7 +131,7 @@ esac
 	runtimeTestFile(t, s.root, "/var/lib/docker/containers/c1/config.v2.json", "{}", 0o644)
 	runtimeTestFile(t, s.root, "/var/lib/docker/containers/c2/config.v2.json", `{"ID":"c2","Name":"/offline","State":{"Running":false},"Config":{"Image":"app"}}`, 0o644)
 	runtimeTestFile(t, s.root, "/var/lib/docker/containers/c2/hostconfig.json", `{"PidMode":"host","Binds":["/var/run/docker.sock:/docker.sock"]}`, 0o644)
-	out := s.collectDocker()
+	out := s.collectDockerRuntime(nil, true)
 	if len(out) != 4 || out[0].Name != "stopped" || !strings.Contains(out[0].Command, "exited") ||
 		out[1].Name != "offline" || out[1].RiskScore != 75 || out[2].Name != "Docker create" || out[3].Name != "Docker exec_start" {
 		t.Fatalf("findings=%+v", out)
@@ -135,7 +145,7 @@ func TestCollectDockerOfflineWithoutCLI(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	const config = "/var/lib/docker/containers/offline/hostconfig.json"
 	runtimeTestFile(t, s.root, config, `{"PidMode":"host"}`, 0o644)
-	out := s.collectDocker()
+	out := s.collectDockerRuntime(nil, true)
 	if len(out) != 1 || out[0].Location != config || out[0].RiskScore != 30 {
 		t.Fatalf("offline findings=%+v", out)
 	}
@@ -165,7 +175,13 @@ func TestCollectDockerUsesConfiguredEndpoint(t *testing.T) {
 			}
 			defer l.Close()
 			runtimeTestFile(t, s.root, "bin/docker", `#!/bin/sh
-[ "$`+env+`" = "`+endpoint+`" ] || exit 1
+if [ "$1" = "context" ]; then
+  [ "$`+env+`" = "`+endpoint+`" ] || exit 1
+  printf '%s\n' unix:///run/user/1000/docker.sock
+  exit
+fi
+[ "$1:$2" = "--host:unix:///run/user/1000/docker.sock" ] || exit 1
+shift 2
 case "$1" in
   ps) printf '%s\n' rootless-id ;;
   inspect) printf '%s\n' '[{"Id":"rootless-id","Name":"/rootless-container","HostConfig":{"Privileged":true}}]' ;;
@@ -173,12 +189,39 @@ case "$1" in
   *) exit 1 ;;
 esac
 `, 0o755)
-			out := s.collectDocker()
+			out := s.collectDockerRuntime(nil, true)
 			if len(out) != 2 || out[1].Name != "rootless-container" {
 				t.Fatalf("findings=%+v", out)
 			}
 			checkRuntimeStatus(t, tr, "docker ps -a -q", SourceRead)
 		})
+	}
+}
+
+func TestDockerLocalEndpointSelection(t *testing.T) {
+	s, _ := runtimeTestScope(t)
+	for _, endpoint := range []string{"ssh://remote", "tcp://127.0.0.1:2376", "unix://remote/socket", ""} {
+		if localUnixEndpoint(endpoint) {
+			t.Errorf("unsafe endpoint accepted: %q", endpoint)
+		}
+	}
+	runtimeTestFile(t, s.root, "bin/docker", "#!/bin/sh\nprintf '%s\\n' unix:///run/docker.sock\n", 0o755)
+	rootless := filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "docker.sock")
+	path := s.path(rootless)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	socket, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	if got := s.localDockerHost(context.Background()); got != "unix://"+rootless {
+		t.Fatalf("local rootless endpoint=%q", got)
+	}
+	t.Setenv("DOCKER_HOST", "ssh://unreachable.invalid")
+	if got := s.localDockerHost(context.Background()); got != "" {
+		t.Fatalf("remote endpoint selected: %q", got)
 	}
 }
 
@@ -218,7 +261,7 @@ if [ "$4" = "k8s.io" ]; then
   esac
 fi
 `, 0o755)
-	got := s.collectCRI()
+	got := s.collectCRI(nil)
 	if len(got) != 3 || got[0].RiskScore != 63 || got[1].Name != "cri-example" || got[2].Name != "ctr-example" {
 		t.Fatalf("CRI findings=%+v", got)
 	}
@@ -247,7 +290,9 @@ func TestCollectHostContainerArtifacts(t *testing.T) {
 	runtimeTestFile(t, s.root, "/sys/fs/cgroup/cpu/docker/example/notify_on_release", "1\n", 0o644)
 	runtimeTestFile(t, s.root, "/var/spool/cron/crontabs/root", "0 * * * * /usr/bin/nsenter\n", 0o600)
 	runtimeTestFile(t, s.root, "/root/.ssh/authorized_keys", "command=\"chroot /host\" ssh-ed25519 example\n", 0o600)
-	got := append(s.collectHostContainerArtifacts(map[string]string{"writable": "container-id"}), s.collectHostContainerPersistence()...)
+	inv := newRuntimeAttribution()
+	inv.layers["/var/lib/docker/overlay2/writable"] = "container-id"
+	got := append(s.collectHostContainerArtifacts(inv), s.collectHostContainerPersistence(inv)...)
 	if len(got) != 7 {
 		t.Fatalf("host findings=%+v", got)
 	}
@@ -270,7 +315,10 @@ func TestHostPersistenceMountCorrelation(t *testing.T) {
 	runtimeTestFile(t, s.root, "/run/systemd/system/local.service.d/extra.conf", "[Service]\n", 0o644)
 	runtimeTestFile(t, s.root, "/usr/local/lib/systemd/system/local.service", "ExecStart=/usr/bin/docker ps\n", 0o644)
 	runtimeTestFile(t, s.root, "/etc/cron.d/other-job", "0 * * * * /bin/true\n", 0o644)
-	got := s.collectHostContainerPersistence()
+	inv := newRuntimeAttribution()
+	inv.addOfflineDockerMounts(s)
+	inv.finalizeMounts(s.src)
+	got := s.collectHostContainerPersistence(inv)
 	if len(got) != 3 {
 		t.Fatalf("persistence=%+v", got)
 	}
@@ -340,12 +388,12 @@ func TestProbeDockerPing(t *testing.T) {
 	for _, tt := range []struct {
 		name, version string
 		status        int
-		want          bool
+		want          dockerPingResult
 	}{
-		{"Docker", "1.49", 200, true},
-		{"unrelated HTTP", "", 200, false},
-		{"requires authentication", "1.49", 401, false},
-		{"redirect", "1.49", 302, false},
+		{"Docker", "1.49", 200, dockerPingHTTP},
+		{"unrelated HTTP", "", 200, dockerPingNone},
+		{"requires authentication", "1.49", 401, dockerPingNone},
+		{"redirect", "1.49", 302, dockerPingNone},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -366,6 +414,69 @@ func TestProbeDockerPing(t *testing.T) {
 	}
 }
 
+func TestProbeDockerTLS(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		clients    tls.ClientAuthType
+		maxVersion uint16
+		want       dockerPingResult
+	}{
+		{"TLS with no client verification", tls.NoClientCert, 0, dockerPingTLS},
+		{"TLS with optional client certificates", tls.RequestClientCert, 0, dockerPingTLS},
+		{"TLS 1.3 mTLS", tls.RequireAnyClientCert, tls.VersionTLS13, dockerPingMTLS},
+		{"TLS 1.2 mTLS", tls.RequireAnyClientCert, tls.VersionTLS12, dockerPingMTLS},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("API-Version", "1.49")
+				_, _ = io.WriteString(w, "OK")
+			}))
+			server.Config.ErrorLog = log.New(io.Discard, "", 0)
+			server.TLS = &tls.Config{ClientAuth: tt.clients, MaxVersion: tt.maxVersion}
+			server.StartTLS()
+			defer server.Close()
+			if got := probeDockerPing(context.Background(), server.Listener.Addr().String()); got != tt.want {
+				t.Fatalf("probe=%v want %v", got, tt.want)
+			}
+		})
+	}
+	for _, address := range []string{"example.invalid:1234", "192.0.2.1:1234", "invalid"} {
+		if got := probeDockerPing(context.Background(), address); got != dockerPingNone {
+			t.Errorf("nonlocal probe %q = %s", address, got)
+		}
+	}
+	for address, want := range map[string]int{"127.0.0.1:32376": 30, "0.0.0.0:32376": 80, "[::]:32376": 80} {
+		r := dockerPingRisk(address, dockerPingTLS)
+		if r.score != want || !strings.Contains(strings.Join(r.reasons, " "), "无需 TLS 客户端证书") {
+			t.Errorf("TLS risk for %q: %+v", address, r)
+		}
+		if r := dockerPingRisk(address, dockerPingMTLS); r.score != 0 || len(r.reasons) != 0 {
+			t.Errorf("mTLS risk for %q: %+v", address, r)
+		}
+	}
+}
+
+func TestDockerCustomListenerOwnership(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	runtimeTestFile(t, s.root, "/custom/daemon.json", `{"hosts":["tcp://127.0.0.1:32376"]}`, 0o600)
+	runtimeTestFile(t, s.root, "/proc/net/tcp", "0: 0100007F:7E78 0:0 0A 0:0 0:0 0 0 0 13\n1: 0100007F:7E79 0:0 0A 0:0 0:0 0 0 0 14\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/5/comm", "dockerd\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/5/cmdline", "/usr/bin/dockerd\x00", 0o644)
+	fd := s.path("/proc/5/fd")
+	if err := os.Mkdir(fd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[13]", filepath.Join(fd, "1")); err != nil {
+		t.Fatal(err)
+	}
+	procs := []dockerDaemonProcess{{source: "/proc/5/cmdline", config: dockerAPIFlags([]string{"--config-file=/custom/daemon.json"})}}
+	got := s.collectDockerAPI(procs)
+	if len(got) != 1 || got[0].Command != "127.0.0.1:32376" || !strings.Contains(strings.Join(got[0].RiskReasons, " "), "dockerd，PID 5") {
+		t.Fatalf("custom listener findings: %+v", got)
+	}
+	checkRuntimeStatus(t, tr, "/custom/daemon.json", SourceRead)
+}
+
 func TestCollectDockerOverlay(t *testing.T) {
 	s, tr := runtimeTestScope(t)
 	runtimeTestFile(t, s.root, "/var/lib/docker/overlay2/layer/diff/root/.ssh/authorized_keys", "", 0o644)
@@ -375,13 +486,17 @@ func TestCollectDockerOverlay(t *testing.T) {
 	runtimeTestFile(t, s.root, "/var/lib/docker/overlay2/layer/work/.keep", "", 0o644)
 	runtimeTestFile(t, s.root, "/var/lib/docker/overlay2/other/diff/tmp/other.sh", "", 0o755)
 	runtimeTestFile(t, s.root, "/var/lib/docker/overlay2/other/work/.keep", "", 0o644)
-	got := s.collectDockerOverlay(s.dockerOverlayMounts())
+	inv := newRuntimeAttribution()
+	s.completeDockerAttribution(inv)
+	got := s.collectDockerOverlay(inv.layers)
 	if len(got) != 3 {
 		t.Fatalf("overlay fallback findings=%+v", got)
 	}
 	runtimeTestFile(t, s.root, dockerOverlayMountsDir+"/container-id/mount-id", "layer\n", 0o644)
 	runtimeTestFile(t, s.root, dockerOverlayMountsDir+"/invalid/mount-id", "../image\n", 0o644)
-	got = s.collectDockerOverlay(s.dockerOverlayMounts())
+	inv = newRuntimeAttribution()
+	s.completeDockerAttribution(inv)
+	got = s.collectDockerOverlay(inv.layers)
 	if len(got) != 2 {
 		t.Fatalf("overlay findings=%+v", got)
 	}
@@ -395,5 +510,103 @@ func TestCollectDockerOverlay(t *testing.T) {
 	s.walkRuntimeDir("/var/lib/docker/overlay2/layer/diff", 8, &remaining, &limited, func(string, os.DirEntry) bool { return true })
 	if remaining != 0 || !limited {
 		t.Fatalf("remaining=%d, capped=%v", remaining, limited)
+	}
+}
+
+func TestOverlayAttributionSources(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	const root = "/home/fixture/.local/share/docker"
+	const id = "0123456789abcdef"
+	const offline = "222222222222abcdef"
+	const process = "333333333333abcdef"
+	t.Setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
+	runtimeTestFile(t, s.root, "bin/docker", `#!/bin/sh
+[ "$1:$2" = "--host:unix:///run/user/1000/docker.sock" ] || exit 1
+shift 2
+case "$1" in
+  info) printf '%s\n' '`+root+`' ;;
+  ps) printf '%s\n' '`+id+`' ;;
+  inspect) printf '%s\n' '[{"Id":"`+id+`","Name":"/inspect-name","GraphDriver":{"Data":{"UpperDir":"`+root+`/overlay2/inspect-layer/diff"}}}]' ;;
+esac
+`, 0o755)
+	const relative = "/diff/tmp/marker.sh"
+	for _, layer := range []string{"inspect-layer", "offline-layer", "proc-layer"} {
+		runtimeTestFile(t, s.root, root+"/overlay2/"+layer+relative, "# marker", 0o700)
+	}
+	runtimeTestFile(t, s.root, root+"/containers/"+offline+"/config.v2.json", `{"Name":"/offline-name"}`, 0o644)
+	runtimeTestFile(t, s.root, root+"/image/overlay2/layerdb/mounts/"+offline+"/mount-id", "offline-layer\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/42/cgroup", "0::/docker/"+process+"\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/42/mountinfo", "11 1 0:4 / / rw - overlay overlay rw,upperdir="+root+"/overlay2/proc-layer/diff\n", 0o644)
+	runtimeTestFile(t, s.root, "/proc/43/cgroup", "0::/docker/"+process+"\n", 0o644)
+	inv := newRuntimeAttribution()
+	s.collectDockerRuntime(inv, false)
+	s.completeDockerAttribution(inv)
+	got := s.collectDockerOverlay(inv.layers)
+	want := map[string]string{"inspect-layer": "inspect-name (0123456789ab)", "offline-layer": "offline-name (222222222222)", "proc-layer": process}
+	if len(got) != len(want) {
+		t.Fatalf("overlay findings: %+v", got)
+	}
+	for _, item := range got {
+		layer := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(item.Location))))
+		if owner := want[layer]; owner == "" || !strings.Contains(strings.Join(item.RiskReasons, " "), owner) {
+			t.Errorf("overlay attribution for %q: %+v", layer, item)
+		}
+	}
+	checkRuntimeStatus(t, tr, "/proc/43/mountinfo", SourceNotFound)
+}
+
+func TestDockerAttributionOmitsAccessKeyShapedName(t *testing.T) {
+	s, _ := runtimeTestScope(t)
+	inv := newRuntimeAttribution()
+	const name = "AKIA0123456789ABCDXY"
+	const id = "0123456789abcdef"
+	c := dockerArtifact{ID: id, Name: "/" + name}
+	c.GraphDriver.Data.UpperDir = "/var/lib/docker/overlay2/online/diff"
+	inv.addDocker(c)
+	if inv.names[id] != "" || inv.layers["/var/lib/docker/overlay2/online"] != id {
+		t.Fatal("inspect attribution exposed the access-key-shaped name")
+	}
+
+	const offline = "abcdef0123456789"
+	runtimeTestFile(t, s.root, dockerOverlayMountsDir+"/"+offline+"/mount-id", "offline\n", 0o644)
+	runtimeTestFile(t, s.root, "/var/lib/docker/containers/"+offline+"/config.v2.json", `{"Name":"/`+name+`"}`, 0o644)
+	s.completeDockerAttribution(inv)
+	if inv.names[offline] != "" || inv.layers["/var/lib/docker/overlay2/offline"] != offline {
+		t.Fatal("offline attribution exposed the access-key-shaped name")
+	}
+}
+
+func TestReleaseAgentAndPersistenceRuntimeEvidence(t *testing.T) {
+	s, _ := runtimeTestScope(t)
+	const docker = "0123456789abcdef"
+	const cri = "abcdef0123456789"
+	inv := newRuntimeAttribution()
+	c := dockerArtifact{ID: docker, Name: "/docker-owner", Mounts: []dockerMountPoint{
+		{Source: "/etc/cron.d", Destination: "/cron", Type: "bind", RW: true},
+		{Source: "/root/.ssh", Destination: "/ssh", Type: "bind", RW: false},
+	}}
+	c.GraphDriver.Data.UpperDir = "/custom/docker/overlay2/marker-layer/diff"
+	inv.addDocker(c)
+	inv.addDockerMounts(c, true)
+	var workload criArtifact
+	if err := decodeRuntimeJSON([]byte(`{"status":{"metadata":{"name":"cri-owner"},"mounts":[{"hostPath":"/srv/test","containerPath":"/test","readonly":false},{"hostPath":"/root/.ssh","containerPath":"/ssh","readonly":true}]}}`), &workload); err != nil {
+		t.Fatal(err)
+	}
+	inv.addCRI(cri, workload)
+	inv.finalizeMounts(s.src)
+	runtimeTestFile(t, s.root, "/sys/fs/cgroup/test/release_agent", "/srv/test/agent\n", 0o600)
+	runtimeTestFile(t, s.root, "/sys/fs/cgroup/test/crio-"+cri+".scope/notify_on_release", "1\n", 0o600)
+	runtimeTestFile(t, s.root, "/sys/fs/cgroup/clean/release_agent", "\n", 0o600)
+	got := s.collectReleaseAgents(inv)
+	if len(got) != 1 || !strings.Contains(strings.Join(got[0].RiskReasons, " "), "cri-owner (abcdef012345)") ||
+		!strings.Contains(strings.Join(got[0].RiskReasons, " "), "不证明该容器写入") {
+		t.Fatalf("release agent evidence: %+v", got)
+	}
+	runtimeTestFile(t, s.root, "/etc/cron.d/marker", "# benign marker-layer reference\n", 0o600)
+	runtimeTestFile(t, s.root, "/root/.ssh/authorized_keys", "# read-only mount is not writer evidence\n", 0o600)
+	got = s.collectHostContainerPersistence(inv)
+	if len(got) != 1 || got[0].RiskScore != 15 || !strings.Contains(strings.Join(got[0].RiskReasons, " "), "docker-owner (0123456789ab)") ||
+		!strings.Contains(strings.Join(got[0].RiskReasons, " "), "文件内容引用") {
+		t.Fatalf("host persistence evidence: %+v", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -65,6 +66,100 @@ func parseCloudProcEnv(raw []byte) []string {
 		cloudEnvMatch(keys, string(entry))
 	}
 	return sortedCloudEnvKeys(keys)
+}
+
+func cloudOverlayFile(rel string) bool {
+	switch path.Base(rel) {
+	case ".env", ".env.local":
+		return true
+	}
+	for _, suffix := range []string{".aws/credentials", ".kube/config", ".docker/config.json"} {
+		if rel == suffix || strings.HasSuffix(rel, "/"+suffix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(rel, "run/secrets/")
+}
+
+func parseCloudOverlayFile(rel string, raw []byte) []string {
+	keys := map[string]bool{}
+	if path.Base(path.Dir(rel)) == ".docker" {
+		var config struct {
+			Auths map[string]struct{ Auth, IdentityToken, RegistryToken string }
+		}
+		if json.Unmarshal(raw, &config) == nil {
+			for _, auth := range config.Auths {
+				for key, value := range map[string]string{"auth": auth.Auth, "identitytoken": auth.IdentityToken, "registrytoken": auth.RegistryToken} {
+					if !isPlaceholderSecret(value) {
+						keys[key] = true
+					}
+				}
+			}
+		}
+		return sortedCloudEnvKeys(keys)
+	}
+	if strings.HasPrefix(rel, "run/secrets/") {
+		cloudEnvMatch(keys, strings.ToUpper(path.Base(rel))+"="+strings.TrimSpace(string(raw)))
+		var account struct {
+			Type       string
+			PrivateKey string `json:"private_key"`
+		}
+		if json.Unmarshal(raw, &account) == nil && account.Type == "service_account" && !isPlaceholderSecret(account.PrivateKey) {
+			keys["private_key"] = true
+		}
+	}
+	kubeConfig := path.Base(path.Dir(rel)) == ".kube"
+	if kubeConfig {
+		var config any
+		if json.Unmarshal(raw, &config) == nil {
+			matchKubeJSONCredentials(keys, config)
+			return sortedCloudEnvKeys(keys)
+		}
+	}
+	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+		entry := strings.TrimSpace(string(line))
+		if strings.HasPrefix(entry, "#") || strings.HasPrefix(entry, ";") {
+			continue
+		}
+		entry = strings.TrimSpace(strings.TrimPrefix(entry, "export "))
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			value, _, _ = strings.Cut(value, " #")
+			value, _, _ = strings.Cut(value, " ;")
+			cloudEnvMatch(keys, strings.TrimSpace(key)+"="+strings.TrimSpace(value))
+		}
+		if kubeConfig {
+			if key, value, ok := kubeYAMLPair(kubeYAMLComment(entry), false); ok {
+				matchKubeCredential(keys, strings.Trim(key, `"'`), value)
+			}
+		}
+	}
+	return sortedCloudEnvKeys(keys)
+}
+
+func matchKubeCredential(keys map[string]bool, key, value string) {
+	switch key {
+	case "token", "client-key-data", "password":
+		if !isPlaceholderSecret(value) {
+			keys[key] = true
+		}
+	}
+}
+
+func matchKubeJSONCredentials(keys map[string]bool, node any) {
+	switch node := node.(type) {
+	case map[string]any:
+		for key, child := range node {
+			if value, ok := child.(string); ok {
+				matchKubeCredential(keys, key, value)
+			} else {
+				matchKubeJSONCredentials(keys, child)
+			}
+		}
+	case []any:
+		for _, child := range node {
+			matchKubeJSONCredentials(keys, child)
+		}
+	}
 }
 
 func parseCloudContainerEnv(runtime string, raw []byte) (string, []string, error) {
