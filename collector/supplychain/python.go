@@ -86,7 +86,14 @@ func (a *audit) pipConfig(path string, kind artifactKind, text string, depth int
 		if kind == requirements {
 			if include := pipInclude.FindStringSubmatch(value); include != nil {
 				target := strings.Join(include[1:], "")
-				if !strings.Contains(target, "://") {
+				scheme, _, isURL := strings.Cut(target, "://")
+				if isURL {
+					if strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https") {
+						if err := check("", target); err != nil {
+							return err
+						}
+					}
+				} else {
 					if !filepath.IsAbs(target) {
 						target = filepath.Join(filepath.Dir(path), target)
 					}

@@ -303,6 +303,36 @@ func TestSupplyChainPipIncludeBudget(t *testing.T) {
 	}
 }
 
+func TestSupplyChainPipRemoteIncludes(t *testing.T) {
+	root := t.TempDir()
+	writeArtifacts(t, root, map[string]string{
+		"requirements-plain.txt": "-r http://repo.example/requirements.in\n",
+		"requirements-ip.txt":    "--constraint='https://203.0.113.42/constraints.in'\n",
+		"requirements-clean.txt": "--requirement https://repo.example/requirements.in\n-c http://localhost/constraints.in\n",
+	})
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		items = CollectSupplyChainInRoots([]string{root})
+	})
+	got := make(map[string]bool)
+	for _, item := range items {
+		got[filepath.Base(item.Location)] = item.RiskLevel == model.RiskHigh && item.Name == "pip 依赖来源"
+	}
+	if len(items) != 2 || !got["requirements-plain.txt"] || !got["requirements-ip.txt"] {
+		t.Fatalf("unexpected remote include findings: %+v", items)
+	}
+	if sources := tracker.List(); len(sources) != 3 {
+		t.Errorf("expected only local requirements sources: %+v", sources)
+	} else {
+		for _, source := range sources {
+			if source.Status != model.SourceRead {
+				t.Errorf("remote include prevented reading its source: %+v", source)
+			}
+		}
+	}
+}
+
 func TestSupplyChainTemplatedEndpoints(t *testing.T) {
 	root := t.TempDir()
 	writeArtifacts(t, root, map[string]string{
