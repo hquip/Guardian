@@ -10,6 +10,7 @@ import (
 
 	"guardian/collector/host"
 	"guardian/collector/memshell"
+	"guardian/collector/perimeter"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -351,7 +352,99 @@ chain:
 	if corrWindows(r) {
 		collectWindowsCorrelations(r, Add)
 	}
+	return append(out, collectPerimeterCorrelations(r)...)
+}
+
+var (
+	perimeterHostIP  = regexp.MustCompile("[a-zA-Z0-9_.:%-]+")
+	perimeterAccount = regexp.MustCompile("(?i)(?:^|[\\s,;；])(?:TargetUserName|SubjectUserName|actor|acct|user|name|登录账号|账号|账户)\\s*[=:：]\\s*(\"[^\"]*\"|[^\\s,;；]+)")
+)
+
+func collectPerimeterCorrelations(r *model.ScanResult) []model.EventLogItem {
+	ips := map[netip.Addr]model.EventLogItem{}
+	users := map[string]model.EventLogItem{}
+	for _, event := range r.EventLogs {
+		src, dst, user := perimeter.EventIdentity(event)
+		for _, ip := range []netip.Addr{src, dst} {
+			if perimeter.IsExternal(ip) {
+				ips[ip] = event
+			}
+		}
+		if (event.Channel == perimeter.VPN || event.Channel == perimeter.Bastion) && usablePerimeterUser(user) {
+			users[user] = event
+		}
+	}
+	if len(ips) == 0 && len(users) == 0 {
+		return nil
+	}
+
+	var out []model.EventLogItem
+	emit := func(event model.EventLogItem, category, detail, reason string) {
+		out = append(out, model.EventLogItem{Time: event.Time, Channel: "correlation", Category: category,
+			Detail: detail, RiskLevel: model.RiskHigh, RiskScore: 80, RiskReasons: []string{reason}})
+	}
+	matchIP := func(ip netip.Addr, hostSource string) {
+		if event, ok := ips[ip]; ok {
+			delete(ips, ip)
+			emit(event, "边界入口与主机活动关联", fmt.Sprintf("IP %s 同时出现在 %s 和 %s", ip, event.Channel, hostSource),
+				"边界日志与主机侧记录包含同一个外部 IP；核实两条活动是否相关")
+		}
+	}
+	matchUser := func(user, hostSource string) {
+		if event, ok := users[user]; ok {
+			delete(users, user)
+			emit(event, "边界账号与主机行为关联", fmt.Sprintf("账号 %q 同时出现在 %s 和 %s", user, event.Channel, hostSource),
+				"边界认证或审计记录与主机登录、提权或建号记录包含同名账号；核实是否为同一主体")
+		}
+	}
+	for _, event := range r.EventLogs {
+		switch event.Channel {
+		case "correlation", "AWS CloudTrail", "Aliyun ActionTrail", "Tencent CloudAudit", "Huawei CTS":
+			continue
+		}
+		if perimeter.IsChannel(event.Channel) {
+			continue
+		}
+		hostSource := "主机日志 " + event.Channel
+		if len(ips) > 0 {
+			for _, token := range perimeterHostIP.FindAllString(event.Detail, -1) {
+				ip := shared.CorrelationIP(strings.TrimSuffix(token, "."))
+				if !ip.IsValid() {
+					if addr, err := netip.ParseAddrPort(token); err == nil {
+						ip = addr.Addr().Unmap().WithZone("")
+					}
+				}
+				matchIP(ip, hostSource)
+			}
+		}
+		if len(users) == 0 || !hostAccountActivity(event) {
+			continue
+		}
+		matchUser(shared.EventLoginIdentity(event.Detail).User, hostSource)
+		matchUser(accountCreator(event.Detail).actor, hostSource)
+		for _, field := range perimeterAccount.FindAllStringSubmatch(event.Detail, -1) {
+			matchUser(strings.Trim(field[1], "\"'"), hostSource)
+		}
+	}
+	for _, w := range r.WebLogs {
+		matchIP(shared.CorrelationIP(w.ClientIP), "主机 Web 访问日志")
+	}
+	for _, conn := range r.Connections {
+		matchIP(shared.CorrelationIP(conn.RemoteAddr), "主机网络连接")
+	}
 	return out
+}
+
+func usablePerimeterUser(user string) bool {
+	return user != "" && user != "-" && user != "?" && user != "(null)"
+}
+
+func hostAccountActivity(event model.EventLogItem) bool {
+	switch event.EventID {
+	case 4624, 4625, 4672, 4720:
+		return corrWindowsChannel(event.Channel)
+	}
+	return shared.EventCategoryContains(event.Category, "登录", "提权", "新建用户", "创建用户", "login", "logon", "sudo", "account creation")
 }
 
 func corrWindows(r *model.ScanResult) bool {

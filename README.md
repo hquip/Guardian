@@ -135,6 +135,7 @@ guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快�
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
 guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
+guardian -out report.json -perimeter-log ./perimeter-logs  # 离线分析 VPN / 防火墙 / 堡垒机 / WAF 日志
 guardian -cli -cloud-live -cloud-provider aws -cloud-region us-east-1  # 实时只读检查 EC2 / S3
 guardian -cli -cloud-imds     # 同时检查云元数据 IMDSv1（默认关闭）
 guardian -cli -k8s-api        # 同时用 kubectl 查询 Kubernetes API（默认关闭，仅 Linux）

@@ -22,7 +22,7 @@ func TestWebScansApplyConfiguredOptions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := NewServer()
-			options := scan.ScanOptions{SkipProcess: true, SkipWebLog: true, CloudAuditPath: "audit.json"}
+			options := scan.ScanOptions{SkipProcess: true, SkipWebLog: true, CloudAuditPath: "audit.json", PerimeterLogPath: "vpn.log"}
 			s.SetScanOptions(options)
 			s.hasLast = tc.cached
 			calls := make(chan scan.ScanOptions, 1)
