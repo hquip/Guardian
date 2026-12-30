@@ -51,6 +51,8 @@ func TestAuditRules(t *testing.T) {
 		{"shell.log", "esxcli software vib install --no-sig-check", "绕过签名"},
 		{"shell.log", "esxcli software vib install -d bundle.zip --force", "绕过签名"},
 		{"esxupdate.log", `esxupdate: root: INFO: Options = {'force': True, 'viburl': ['/var/tmp/bundle.vib']}`, "强制标志"},
+		{"esxupdate.log", `esxupdate: root: INFO: Options = {'viburl': ['/var/tmp/bundle.vib'], 'force': True}`, "强制标志"},
+		{"esxupdate.log", `esxupdate: root: INFO: Options = {'viburl': ['/var/tmp/bundle.vib'], 'nosigcheck': True}`, "强制标志"},
 		{"shell.log", "esxcli software acceptance set --level=CommunitySupported", "CommunitySupported"},
 		{"shell.log", "esxcli network firewall set --enabled false", "防火墙被禁用"},
 		{"shell.log", "esxcli system account add -i localuser", "添加账户"},

@@ -23,7 +23,6 @@ var esxiRules = []rule{
 	signature("ESXi 虚拟机强制关机命令", 55, `\b(?:vim-cmd\s+vmsvc/power\.off|esxcli\s+vm\s+process\s+kill)\b`),
 	signature("安装 VIB 时绕过签名或兼容性检查", 85, `\besxcli\s+software\s+vib\s+install\b.*\s(?:--no-sig-check|--force|-f)(?:\s|$|[;"'])`),
 	signature("ESXi 镜像安装未验证", 75, `(?:esximage\.install\.novalidation|install an image profile with validation disabled)`),
-	signature("ESXi VIB 安装日志显示强制标志或关闭验证", 75, `\besxupdate:\s+root:\s+info:\s+options\s*=\s*\{.*["'](?:force|nosigcheck)["']\s*:\s*true\b.*["']viburl["']\s*:\s*\[\s*["']`),
 	signature("更改 ESXi 软件接受级别", 50, `\besxcli\s+software\s+acceptance\s+set\b`),
 	signature("ESXi 防火墙被禁用", 75, `\besxcli\s+network\s+firewall\s+set\b.*(?:--enabled|-e)(?:[ =]+)false\b`),
 	signature("通过 ESXi Shell 添加账户", 55, `\besxcli\s+system\s+account\s+add\b`),
@@ -67,6 +66,9 @@ var vmxRules = []rule{
 }
 
 var (
+	vibOptions  = regexp.MustCompile(`(?i)\besxupdate:\s+root:\s+info:\s+options\s*=\s*\{(.*)\}`)
+	vibURL      = regexp.MustCompile(`(?i)["']viburl["']\s*:\s*\[\s*["']`)
+	vibForced   = regexp.MustCompile(`(?i)["'](?:force|nosigcheck)["']\s*:\s*true\b`)
 	sshdFailure = regexp.MustCompile(`(?i)\bsshd(?:\[[0-9]+\])?:.*\bfailed (?:password|publickey|keyboard-interactive(?:/pam)?|none) for (?:invalid user )?([^\s]+) from ([^\s]+)`)
 	sshdRoot    = regexp.MustCompile(`(?i)\bsshd(?:\[[0-9]+\])?:.*\baccepted \S+ for root from \S+`)
 	isoStamp    = regexp.MustCompile(`\b[0-9]{4}[-/][0-9]{2}[-/][0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?`)
@@ -179,6 +181,9 @@ func (a *audit) inspect(e evidence, name, text string) {
 		a.match(e, text, configRules)
 	}
 	a.match(e, text, esxiRules)
+	if m := vibOptions.FindStringSubmatch(text); m != nil && vibURL.MatchString(m[1]) && vibForced.MatchString(m[1]) {
+		a.add(e, "ESXi VIB 安装日志显示强制标志或关闭验证", 75)
+	}
 	a.match(e, text, vcenterRules)
 	if sshdRoot.MatchString(text) {
 		a.add(e, "SSH root 登录成功", 55)
