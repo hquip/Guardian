@@ -103,7 +103,7 @@ func kafka(c *check, s service) {
 		connect := strings.HasPrefix(filepath.Base(path), "connect-") || cfg["bootstrap.servers"] != "" && cfg["key.converter"] != ""
 		if connect {
 			host := cfg["rest.host.name"]
-			if (kafkaConnectOpen.MatchString(cfg["listeners"]) || cfg["listeners"] == "" && wildcard(host)) && cfg["rest.extension.classes"] == "" {
+			if (kafkaConnectOpen.MatchString(cfg["listeners"]) || cfg["listeners"] == "" && (host == "" || wildcard(host))) && cfg["rest.extension.classes"] == "" {
 				c.finding(path, "Connect REST 未配置认证扩展", "Connect REST 在通配地址监听且未配置 REST 扩展", high)
 			}
 		} else {
