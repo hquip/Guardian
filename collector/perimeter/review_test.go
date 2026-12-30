@@ -68,3 +68,21 @@ func TestFirewallExpiredSessions(t *testing.T) {
 		}
 	}
 }
+
+func TestTeleportRemoteEndpoint(t *testing.T) {
+	for field, want := range map[string]string{
+		"\"addr.remote\":\"203.0.113.2:44300\"":         "203.0.113.2",
+		"\"addr\":{\"remote\":\"[2001:db8::9]:44300\"}": "2001:db8::9",
+		"\"addr.remote\":\"203.0.113.3\"":               "203.0.113.3",
+	} {
+		path := writeLog(t, t.TempDir(), "teleport.json", "{\"event\":\"session.start\",\"user\":\"operator\","+field+"}")
+		out := CollectPerimeter(path, 0)
+		if len(out) != 1 {
+			t.Fatalf("got %+v", out)
+		}
+		ip, _, _ := EventIdentity(out[0])
+		if ip.String() != want {
+			t.Errorf("%s: client IP = %v, want %s", field, ip, want)
+		}
+	}
+}

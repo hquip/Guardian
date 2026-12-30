@@ -350,7 +350,7 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 	}
 	r.at = at
 	r.src = ipAddress(f.get("sourceip", "srcip", "src", "sourceaddress", "clientip", "clientaddr", "remoteip", "remoteaddr", "remip", "rhost",
-		"peerip", "httpclientip", "httprequestclientip", "transactionclientip", "ipaddress", "realip", "source.ip", "ip"))
+		"addr.remote", "addrremote", "peerip", "httpclientip", "httprequestclientip", "transactionclientip", "ipaddress", "realip", "source.ip", "ip"))
 	r.dst = ipAddress(f.get("destinationip", "dstip", "dst", "dstaddr", "destinationaddress", "targetip"))
 	r.user = f.get("username", "user", "account", "srcuser", "suser", "duser", "commonname", "operator", "principal", "login", "sourceuser")
 	r.target = f.get("target", "targethost", "hostname", "asset", "serverid", "server", "serveraddr", "dsthost", "destinationhostname")
