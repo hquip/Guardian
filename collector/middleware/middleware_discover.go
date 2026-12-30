@@ -673,11 +673,15 @@ func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]b
 					ctxStart := len(r.roots)
 					doc := tomcatPath(c.base, ctx.Doc)
 					if domestic {
-						ctxConfig := c
-						if base != "" {
-							ctxConfig.base = base
+						relativeTo := base
+						if relativeTo == "" {
+							relativeTo = c.base
 						}
-						r.domesticWebRoot(ctxConfig, doc, ctx.Path, false, false)
+						if resolved := domesticRelativePath(c.base, relativeTo, doc); resolved != "" {
+							r.domesticWebRoot(c, resolved, ctx.Path, false, false)
+						} else if doc != "" {
+							r.scope.Unavailable(c.path+" (应用路径)", "无法安全解析中间件应用路径")
+						}
 					} else if base != "" || filepath.IsAbs(doc) {
 						r.root(base, doc, ctx.Path)
 						if p := middlewarePath(base, doc); strings.EqualFold(filepath.Ext(p), ".war") {

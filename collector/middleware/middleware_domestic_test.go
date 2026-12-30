@@ -164,6 +164,7 @@ func TestBESMiddlewareEvidence(t *testing.T) {
 	root := t.TempDir()
 	server := middlewareFixture(t, root, "conf/server.xml", `<Server><Service><Engine><Host name="app.test" appBase="bes serving">
 		<Context path="/custom" docBase="customapp"/>
+		<Context path="/instance" docBase="${com.bes.instanceRoot}/instance-app"/>
 		<Valve className="org.apache.catalina.valves.AccessLogValve" directory="other logs" prefix="trace." suffix=".log"/>
 	</Host></Engine></Service></Server>`)
 	native := middlewareFixture(t, root, "conf/server.config", `<bes-server>
@@ -172,6 +173,8 @@ func TestBESMiddlewareEvidence(t *testing.T) {
 	</bes-server>`)
 	app := middlewareFixture(t, root, "bes serving/customapp/WEB-INF/web.xml", `<web-app><servlet>
 		<servlet-class>fixture.CmdServlet</servlet-class></servlet></web-app>`)
+	instanceApp := middlewareFixture(t, root, "instance-app/WEB-INF/web.xml", `<web-app><filter>
+		<filter-class>fixture.ShellFilter</filter-class></filter></web-app>`)
 	war := middlewareFixture(t, root, "live/webshell.war", "")
 	writeWebshellZip(t, war, webshellZipEntry{"WEB-INF/web.xml", `<web-app><listener><listener-class>fixture.ShellListener</listener-class></listener></web-app>`})
 	users := middlewareFixture(t, root, "conf/admin-users.xml", `<admin-users><user name="admin" password="B#2008_2108#bes"/></admin-users>`)
@@ -183,12 +186,17 @@ func TestBESMiddlewareEvidence(t *testing.T) {
 	d := discoverMiddleware(defaultDomesticMiddlewareConfigs(), tracker.Scope(model.DimPersistence, PartAudit))
 	items := auditMiddleware(d)
 	domesticAssertFinding(t, items, app, "WEB-INF servlet-class", model.RiskHigh)
+	domesticAssertFinding(t, items, instanceApp, "WEB-INF filter-class", model.RiskHigh)
 	domesticAssertFinding(t, items, war+"!/WEB-INF/web.xml", "WEB-INF listener-class", model.RiskHigh)
 	domesticAssertFinding(t, items, war, "可疑自动部署 WAR", model.RiskHigh)
 	domesticAssertFinding(t, items, users, "弱口令管理账号", model.RiskHigh)
 	domesticAssertFinding(t, items, native, "可疑 JVM 代理", model.RiskHigh)
 	domesticAssertFinding(t, items, start, "可疑 JVM 代理", model.RiskHigh)
 	appRoot := middlewareRoot{filepath.Join(root, "bes serving", "customapp"), "/custom"}
+	instanceRoot := middlewareRoot{filepath.Join(root, "instance-app"), "/instance"}
+	if !slices.Contains(d.AccessLogRoots[webLogPathKey(access)], instanceRoot) {
+		t.Errorf("missing BES instance-relative Context: %v", d.roots)
+	}
 	if !slices.Contains(d.roots, appRoot) || !slices.Contains(d.AccessLogRoots[webLogPathKey(access)], appRoot) ||
 		!slices.Contains(d.accessLogs, access) || !slices.Contains(d.tomcatLogs, serverLog) {
 		t.Errorf("missing BES routing or logs: roots %v, access %v, server %v", d.roots, d.accessLogs, d.tomcatLogs)
