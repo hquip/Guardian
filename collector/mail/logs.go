@@ -179,8 +179,15 @@ func (s *mailSignals) add(row logRow, key, kind string, count int) {
 }
 
 type burstState struct {
-	start time.Time
+	rows  []signal
 	count int
+}
+
+func (b *burstState) expire(at time.Time) {
+	for len(b.rows) > 0 && at.Sub(b.rows[0].at) > burstDuration {
+		b.count -= b.rows[0].count
+		b.rows = b.rows[1:]
+	}
 }
 
 func (s *mailSignals) report() {
@@ -192,7 +199,8 @@ func (s *mailSignals) report() {
 		if sig.kind == "success" {
 			key := [2]string{"auth", sig.key}
 			state := states[key]
-			if state.count >= authThreshold && sig.at.Sub(state.start) <= burstDuration {
+			state.expire(sig.at)
+			if state.count >= authThreshold {
 				s.check.event(sig.logRow, "疑似爆破后认证成功", fmt.Sprintf("来源 %s：%d 次认证失败后出现成功", sig.key, state.count), 80)
 			}
 			delete(states, key)
@@ -200,9 +208,7 @@ func (s *mailSignals) report() {
 		}
 		key := [2]string{sig.kind, sig.key}
 		state := states[key]
-		if state.start.IsZero() || sig.at.Sub(state.start) > burstDuration {
-			state = burstState{start: sig.at}
-		}
+		state.expire(sig.at)
 		threshold, label := authThreshold, "认证失败突增"
 		switch sig.kind {
 		case "relay":
@@ -214,6 +220,7 @@ func (s *mailSignals) report() {
 			s.check.event(sig.logRow, label, fmt.Sprintf("%s：一小时内至少 %d 次", sig.key, threshold), 45)
 		}
 		state.count += sig.count
+		state.rows = append(state.rows, sig)
 		states[key] = state
 	}
 }

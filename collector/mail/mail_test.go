@@ -36,6 +36,49 @@ func mailFixtures(t *testing.T) mailRoots {
 
 var mailTestNow = time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
 
+func TestMailSlidingBurst(t *testing.T) {
+	for _, tc := range []struct {
+		kind, category string
+		count          int
+	}{
+		{"auth", "认证失败突增", authThreshold},
+		{"relay", "中继拒绝突增", authThreshold},
+		{"sent", "发信突增", sendThreshold},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			for _, recent := range []int{tc.count - 1, tc.count} {
+				c := mailCheck{product: "Postfix"}
+				s := mailSignals{check: &c}
+				key := "192.0.2.1"
+				s.add(logRow{at: mailTestNow.Add(-2 * time.Hour)}, key, tc.kind, 1)
+				s.add(logRow{at: mailTestNow.Add(-61 * time.Minute)}, key, tc.kind, recent-2)
+				s.add(logRow{at: mailTestNow.Add(-59 * time.Minute)}, key, tc.kind, 1)
+				s.add(logRow{at: mailTestNow.Add(-58 * time.Minute)}, key, tc.kind, 1)
+				if tc.kind == "auth" {
+					s.add(logRow{at: mailTestNow.Add(-time.Minute)}, key, "success", 1)
+				}
+				s.report()
+				want := 0
+				if recent == tc.count {
+					want = 1
+					if tc.kind == "auth" {
+						want++
+					}
+				}
+				if len(c.events) != want {
+					t.Fatalf("%d recent events: want %d findings, got %+v", recent, want, c.events)
+				}
+				if want > 0 && c.events[0].Category != "Postfix "+tc.category {
+					t.Errorf("unexpected burst finding: %+v", c.events[0])
+				}
+				if want == 2 && c.events[1].Category != "Postfix 疑似爆破后认证成功" {
+					t.Errorf("unexpected auth finding: %+v", c.events[1])
+				}
+			}
+		})
+	}
+}
+
 func agentXML(assembly, factory, enabled string) string {
 	return fmt.Sprintf(`<configuration><mexRuntime><agentList><agent name="Test" enabled="%s" assemblyPath="%s" classFactory="%s"/></agentList></mexRuntime></configuration>`, enabled, assembly, factory)
 }
