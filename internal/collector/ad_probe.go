@@ -125,6 +125,7 @@ func adAuthenticate(client *http.Client, target, scheme, spn string, binding []b
 	}
 	defer handshake.Close()
 	var challenge []byte
+	challenged := false
 	for range 3 {
 		token, err := handshake.Next(challenge)
 		if err != nil {
@@ -135,7 +136,8 @@ func adAuthenticate(client *http.Client, target, scheme, spn string, binding []b
 			return false, err
 		}
 		if resp.StatusCode != http.StatusUnauthorized {
-			if resp.StatusCode >= 500 {
+			// 没收到质询前的放行状态（重定向、403 等）不能说明认证成功。
+			if resp.StatusCode >= 500 || !challenged {
 				return false, fmt.Errorf("HTTP %d", resp.StatusCode)
 			}
 			return true, nil
@@ -152,6 +154,7 @@ func adAuthenticate(client *http.Client, target, scheme, spn string, binding []b
 		if challenge == nil {
 			return false, nil
 		}
+		challenged = true
 	}
 	return false, errors.New("认证握手未结束")
 }

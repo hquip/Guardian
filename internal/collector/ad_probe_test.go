@@ -66,6 +66,17 @@ func TestADProbeExtendedProtection(t *testing.T) {
 	}
 }
 
+func TestADAuthenticateRequiresChallenge(t *testing.T) {
+	factory := func(_ string, binding []byte) (adHandshake, error) { return fakeHandshake{binding}, nil }
+	for _, status := range []int{http.StatusFound, http.StatusForbidden, http.StatusOK} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		if ok, err := adAuthenticate(adProbeClient(true), server.URL, "NTLM", "HTTP/x", nil, factory); ok || err == nil {
+			t.Errorf("%d: %t %v", status, ok, err)
+		}
+		server.Close()
+	}
+}
+
 func TestADAuthChallenges(t *testing.T) {
 	header := http.Header{}
 	header.Add("Www-Authenticate", "negotiate, ntlm")
