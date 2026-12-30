@@ -5,6 +5,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,31 @@ type highlight struct {
 	Level  string
 }
 
+func (h highlight) Tab() string {
+	switch h.Kind {
+	case "进程":
+		return "process"
+	case "网络":
+		return "network"
+	case "自启":
+		return "persistence"
+	case "账号":
+		return "accounts"
+	case "日志":
+		return "eventlog"
+	case "文件":
+		return "filetimeline"
+	case "Web日志":
+		return "weblog"
+	case "命令历史":
+		return "cmdhist"
+	case "完整性":
+		return "integrity"
+	default:
+		return "overview"
+	}
+}
+
 type pageData struct {
 	AIReportHTML string
 	AIReportJSON string
@@ -94,7 +120,14 @@ type pageData struct {
 	AuditPath string
 	// UnrunDims 本次未执行的采集维度数（平台不支持 + 被跳过）。在标签上挂个数字，
 	// 是为了让人在读某个空标签页之前就先看到「有维度没跑」，而不是读完得出错误结论再回头发现。
-	UnrunDims int
+	UnrunDims     int
+	RunDims       int
+	UnreadSources int
+}
+
+func (p pageData) CoverageIncomplete() bool {
+	return p.RunDims == 0 || p.UnrunDims > 0 || p.UnreadSources > 0 ||
+		len(p.Res.Timeouts) > 0 || len(p.Res.Unsupported) > 0
 }
 
 // auditDisplayLimit 首页展示的处置记录条数上限。完整记录始终在日志文件里，
@@ -107,10 +140,13 @@ func buildPage(res model.ScanResult, stats ioc.Stats) pageData {
 	// 读不出来就不展示：审计日志缺失不该让整个仪表盘打不开。
 	p.Audit, _ = action.ReadAudit(auditDisplayLimit)
 	for _, c := range res.Coverage {
-		if !c.Ran() {
+		if c.Ran() {
+			p.RunDims++
+		} else {
 			p.UnrunDims++
 		}
 	}
+	p.UnreadSources = len(res.IncompleteSources())
 	risk := func(l model.RiskLevel) bool { return l == model.RiskHigh || l == model.RiskMedium }
 	for _, x := range res.Processes {
 		if risk(x.RiskLevel) {
@@ -164,6 +200,9 @@ func buildPage(res model.ScanResult, stats ioc.Stats) pageData {
 			p.Highs = append(p.Highs, highlight{"完整性", x.Path, firstReason(x.RiskReasons), string(x.RiskLevel)})
 		}
 	}
+	sort.SliceStable(p.Highs, func(i, j int) bool {
+		return p.Highs[i].Level == "high" && p.Highs[j].Level != "high"
+	})
 	return p
 }
 
