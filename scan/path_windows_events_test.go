@@ -15,7 +15,7 @@ func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
 		EventLogs: []model.EventLogItem{{
 			Channel: "Security", EventID: 4624, Category: "RDP 远程登录",
 			Time: "2026-01-02T10:00:00Z", Detail: "登录账号=operator；来源IP=192.0.2.7",
-			RiskLevel: model.RiskMedium, WindowsEvidence: &model.WindowsEventEvidence{User: "operator"},
+			RiskLevel: model.RiskMedium, WindowsEvidence: &model.WindowsEventEvidence{User: "operator", Domain: "CORP", SID: "S-1-5-21-1-2-3-1002"},
 		}},
 		Processes:   []model.ProcessInfo{{PID: 42, Name: "runner.exe", RiskLevel: model.RiskHigh}},
 		Connections: []model.Connection{{PID: 42, RemoteAddr: "192.0.2.7", RemotePort: 443}},
@@ -30,6 +30,21 @@ func TestIntrusionPathWindowsRDPWithLiveProcess(t *testing.T) {
 		if g := BuildIntrusionPath(&r); len(g.Edges) != 0 || len(g.Chains) != 0 {
 			t.Fatalf("unscored logon produced a live link: %+v", g)
 		}
+	}
+}
+
+func TestIntrusionPathWindowsRDPDoesNotMatchLocalNamesake(t *testing.T) {
+	r := model.ScanResult{
+		Host: model.HostInfo{OS: "windows", Hostname: "LAB"},
+		EventLogs: []model.EventLogItem{{
+			Channel: "Security", EventID: 4624, Category: "RDP 远程登录",
+			Detail: "登录账号=operator；来源IP=192.0.2.7", RiskLevel: model.RiskMedium,
+			WindowsEvidence: &model.WindowsEventEvidence{User: "operator", Domain: "CORP", SID: "S-1-5-21-1-2-3-1002"},
+		}},
+		Accounts: []model.AccountItem{{Username: "operator", RiskLevel: model.RiskHigh}},
+	}
+	if g := BuildIntrusionPath(&r); len(g.Edges) != 0 || len(g.Chains) != 0 {
+		t.Fatalf("matched a local account by unqualified name: %+v", g)
 	}
 }
 

@@ -380,7 +380,7 @@ func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows b
 
 func directPathLink(a, b pathFinding, ips []string, windows bool) (string, string) {
 	if windows && (a.win != nil || b.win != nil) {
-		if a.Kind == "WindowsLogon" && pathRisk(a.RiskLevel) && b.win == nil {
+		if a.Kind == "WindowsLogon" && pathRisk(a.RiskLevel) && b.Kind == "Process" {
 			return pathEventLink(a.event, b, ips, windows)
 		}
 		return windowsPathLink(a, b)
@@ -834,9 +834,7 @@ func pathDirectTargets(f pathFinding) []int {
 		return []int{pathPayload}
 	case "EventLog":
 		return []int{pathExecution, pathPersistence}
-	case "WindowsLogon":
-		return []int{pathExecution, pathPersistence}
-	case "WindowsAccount":
+	case "WindowsLogon", "WindowsAccount":
 		return []int{pathExecution}
 	case "FileTimeline", "RuleHit":
 		return []int{pathExecution, pathPersistence}
