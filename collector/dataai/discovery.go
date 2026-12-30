@@ -315,17 +315,40 @@ func (c *check) processConfig(id int, s *service, args []string, env map[string]
 		s.configs = append(s.configs, joinPatterns(roots, "core-site.xml", "yarn-site.xml")...)
 		s.logs = append(s.logs, joinPatterns([]string{env["HADOOP_LOG_DIR"]}, "*.log")...)
 	case jupyterID:
+		homeConfig := filepath.Join(env["HOME"], ".jupyter")
+		userConfig := resolve(env["JUPYTER_CONFIG_DIR"])
+		if userConfig == "" {
+			userConfig = homeConfig
+		}
+		patterns := joinPatterns([]string{userConfig}, "jupyter*_config.py", "jupyter*_config.json")
+		var explicit []string
 		for _, path := range kv("--config") {
 			if localPath(path) {
-				s.configs = append(s.configs, path)
+				explicit = append(explicit, path)
 			}
 		}
-		s.configs = append(s.configs, joinPatterns([]string{env["JUPYTER_CONFIG_DIR"], filepath.Join(env["HOME"], ".jupyter")}, "jupyter*_config.py", "jupyter*_config.json")...)
+		s.configs = append(s.configs, append(patterns, explicit...)...)
 		s.extras = append(s.extras, joinPatterns([]string{env["JUPYTER_RUNTIME_DIR"], filepath.Join(env["HOME"], ".local", "share", "jupyter", "runtime")}, "nbserver-*.json", "jpserver-*.json")...)
-		cfg := jupyterArgs(args)
+		cli := jupyterArgs(args)
 		s.extras = append(s.extras, joinPatterns([]string{workDir()}, "*.ipynb")...)
-		s.extras = append(s.extras, jupyterNotebookPatterns(cfg, resolve)...)
-		c.jupyterSettings(source, cfg)
+		s.extras = append(s.extras, jupyterNotebookPatterns(cli, resolve)...)
+		processConfigs := append(joinPatterns([]string{"/etc/jupyter"}, "jupyter*_config.py", "jupyter*_config.json"), patterns...)
+		passwords := make(map[string]string)
+		c.configs(service{configs: append(processConfigs, explicit...)}, func(path string, b []byte) {
+			cfg := c.jupyterConfig(path, b)
+			s.extras = append(s.extras, jupyterNotebookPatterns(cfg, resolve)...)
+			for _, key := range []string{"password", "hashed_password"} {
+				if value, present := cfg[key]; present {
+					passwords[key] = value
+				}
+			}
+		})
+		for key, value := range passwords {
+			if _, set := cli[key]; !set {
+				cli[key] = value
+			}
+		}
+		c.jupyterSettings(source, cli)
 	case ollamaID:
 		s.logs = append(s.logs, joinPatterns([]string{env["HOME"]}, ".ollama/logs/server.log")...)
 		if c.ollamaSettings(source, env) {

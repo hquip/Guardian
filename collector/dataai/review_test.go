@@ -30,15 +30,48 @@ func TestJupyterNotebookRoots(t *testing.T) {
 			}
 			jupyter(c, s)
 			if mode == "cwd unavailable" {
-				got := c.src.RecordedSources()
-				if len(c.items) != 0 || len(got) != 1 || got[0].Status != model.SourceNoPermission {
-					t.Fatalf("findings: %+v; sources: %+v", c.items, got)
+				found := false
+				for _, status := range c.src.RecordedSources() {
+					found = found || status.Source == "PID 1 工作目录" && status.Status == model.SourceNoPermission
+				}
+				if len(c.items) != 0 || !found {
+					t.Fatalf("findings: %+v; sources: %+v", c.items, c.src.RecordedSources())
 				}
 				return
 			}
 			requireFindings(t, c, model.RiskHigh, "最近更新的 Notebook 包含可疑代码")
 			if len(c.items) != 1 || c.items[0].Location != path {
 				t.Fatalf("expected scan of %q, got %+v", path, c.items)
+			}
+		})
+	}
+}
+
+func TestJupyterCLITokenWithConfiguredPassword(t *testing.T) {
+	for _, tc := range []struct {
+		name, filename, config string
+		explicit, exposed      bool
+	}{
+		{"server Python", "custom.py", "c.ServerApp.password = 'argon2:example'\n", true, false},
+		{"notebook Python", "jupyter_notebook_config.py", "c.NotebookApp.password = 'sha1:example'\n", false, false},
+		{"identity provider Python", "jupyter_server_config.py", "c.PasswordIdentityProvider.hashed_password = 'argon2:example'\n", false, false},
+		{"server JSON", "jupyter_server_config.json", `{"ServerApp":{"password":"argon2:example"}}`, false, false},
+		{"empty password", "jupyter_notebook_config.py", "c.NotebookApp.password = ''\n", false, true},
+		{"malformed JSON", "jupyter_server_config.json", "{broken", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := fixture(t, dir, tc.filename, tc.config)
+			args := []string{"jupyter-lab", "--IdentityProvider.token="}
+			if tc.explicit {
+				args = append(args, "--config="+path)
+			}
+			c := testCheck("Jupyter")
+			c.processConfig(jupyterID, &service{}, args, map[string]string{"JUPYTER_CONFIG_DIR": dir}, "PID 1", nil)
+			if tc.exposed {
+				requireFindings(t, c, model.RiskHigh, "认证令牌为空")
+			} else if len(c.items) != 0 {
+				t.Fatalf("unexpected findings: %+v", c.items)
 			}
 		})
 	}

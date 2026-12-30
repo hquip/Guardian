@@ -21,29 +21,7 @@ var jupyterAuth = regexp.MustCompile(`(?i)invalid (?:token|credentials)|\b(?:401
 func jupyter(c *check, s service) {
 	extras := s.extras
 	c.configs(s, func(path string, b []byte) {
-		cfg := make(map[string]string)
-		switch filepath.Ext(path) {
-		case ".py":
-			for _, match := range jupyterPy.FindAllSubmatch(b, -1) {
-				cfg[string(match[1])] = setting(string(match[2]))
-			}
-		case ".json":
-			var sections map[string]map[string]json.RawMessage
-			if json.Unmarshal(b, &sections) != nil {
-				c.src.Unavailable(path, "无法解析 Jupyter JSON 配置")
-				return
-			}
-			for _, name := range []string{"NotebookApp", "ServerApp", "JupyterHub", "IdentityProvider", "PasswordIdentityProvider"} {
-				for key, raw := range sections[name] {
-					var value string
-					if json.Unmarshal(raw, &value) == nil {
-						cfg[key] = value
-					} else if string(raw) == "true" || string(raw) == "false" {
-						cfg[key] = string(raw)
-					}
-				}
-			}
-		}
+		cfg := c.jupyterConfig(path, b)
 		c.jupyterSettings(path, cfg)
 		extras = append(extras, jupyterNotebookPatterns(cfg, func(root string) string {
 			if filepath.IsAbs(root) {
@@ -61,6 +39,33 @@ func jupyter(c *check, s service) {
 		}
 	}
 	c.logs(s.logs, jupyterSignals, jupyterAuth)
+}
+
+func (c *check) jupyterConfig(path string, b []byte) map[string]string {
+	cfg := make(map[string]string)
+	switch filepath.Ext(path) {
+	case ".py":
+		for _, match := range jupyterPy.FindAllSubmatch(b, -1) {
+			cfg[string(match[1])] = setting(string(match[2]))
+		}
+	case ".json":
+		var sections map[string]map[string]json.RawMessage
+		if json.Unmarshal(b, &sections) != nil {
+			c.src.Unavailable(path, "无法解析 Jupyter JSON 配置")
+			return nil
+		}
+		for _, name := range []string{"NotebookApp", "ServerApp", "JupyterHub", "IdentityProvider", "PasswordIdentityProvider"} {
+			for key, raw := range sections[name] {
+				var value string
+				if json.Unmarshal(raw, &value) == nil {
+					cfg[key] = value
+				} else if (key != "password" && key != "hashed_password") && (string(raw) == "true" || string(raw) == "false") {
+					cfg[key] = string(raw)
+				}
+			}
+		}
+	}
+	return cfg
 }
 
 func jupyterNotebookPatterns(cfg map[string]string, resolve func(string) string) []string {
