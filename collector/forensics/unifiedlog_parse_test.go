@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUnifiedLogSudoDenialPrefix(t *testing.T) {
@@ -33,6 +34,19 @@ func TestUnifiedLogSSHFailuresOutsideBurstWindow(t *testing.T) {
 		if item.Category != "SSH 登录失败" || !strings.Contains(item.Detail, "5 次失败") {
 			t.Errorf("%+v", item)
 		}
+	}
+}
+
+func TestUnifiedLogSSHAlertUsesBurstTime(t *testing.T) {
+	var log strings.Builder
+	for _, stamp := range []string{"2026-03-01T01:00:00Z", "2026-03-05T05:00:00Z", "2026-03-05T05:01:00Z",
+		"2026-03-05T05:02:00Z", "2026-03-05T05:03:00Z", "2026-03-05T05:04:00Z", "2026-03-09T09:00:00Z"} {
+		log.WriteString(`{"timestamp":"` + stamp + `","processImagePath":"/usr/sbin/sshd","eventMessage":"Failed password for test from 192.0.2.2 port 12345 ssh2"}` + "\n")
+	}
+	out, _, err := parseUnifiedLog(strings.NewReader(log.String()), 20)
+	want := time.Date(2026, 3, 5, 5, 4, 0, 0, time.UTC).Local().Format("2006-01-02 15:04:05")
+	if err != nil || len(out) != 1 || out[0].Category != "SSH 疑似爆破" || out[0].Time != want {
+		t.Fatalf("want burst at %s; out=%+v err=%v", want, out, err)
 	}
 }
 

@@ -166,20 +166,27 @@ func parseUnifiedLog(r io.Reader, limit int) ([]model.EventLogItem, int, error) 
 			}
 		}
 	}
-	qualified := map[model.LoginIdentity]bool{}
+	qualified := map[model.LoginIdentity]model.LoginFailure{}
 	for _, times := range []shared.FailureTimes{failedLogins, invalidUsers} {
 		for _, burst := range times.Bursts() {
-			qualified[burst.Identity] = true
+			current := qualified[burst.Identity]
+			if burst.Last.After(current.Last) || burst.Last.Equal(current.Last) && burst.First.Before(current.First) {
+				qualified[burst.Identity] = burst
+			}
 		}
 	}
 	for identity, b := range bursts {
 		category, score := "SSH 登录失败", 30
 		n := max(b.count, b.invalid)
-		if qualified[identity] {
+		stamp := b.last
+		detail := fmt.Sprintf("%s / %s：%d 次失败（首次 %s）", identity.IP, identity.User, n, b.first)
+		if burst, ok := qualified[identity]; ok {
 			category, score = "SSH 疑似爆破", 75
+			stamp = burst.Last.Local().Format("2006-01-02 15:04:05")
+			detail = fmt.Sprintf("%s / %s：%d 次失败（最近一轮爆破：%s 至 %s）", identity.IP, identity.User, n,
+				burst.First.Local().Format("2006-01-02 15:04:05"), stamp)
 		}
-		out = append(out, macEvent(channel, b.last, category,
-			fmt.Sprintf("%s / %s：%d 次失败（首次 %s）", identity.IP, identity.User, n, b.first), score, "按来源 IP 和账号聚合 SSH 认证失败"))
+		out = append(out, macEvent(channel, stamp, category, detail, score, "按来源 IP 和账号聚合 SSH 认证失败"))
 	}
 	if bad != 0 {
 		failure = errors.Join(failure, fmt.Errorf("%d 条 NDJSON 记录无法解析", bad))
