@@ -983,4 +983,58 @@ func TestCorrelateCase_WindowsMojibake4625SprayAndDesktopIniFilter(t *testing.T)
 			t.Fatalf("cloud audit event must not create inbound host edge: %+v", e)
 		}
 	}
+
+	// Clean Windows built-in files (ShellExperienceHost, ExploitGuard) and system/Hyper-V accounts
+	// (LocalSystem, ?<PSDirectVMLegacy>) must not produce shared indicators.
+	shellHash := strings.Repeat("e", 64)
+	exploitHash := strings.Repeat("f", 64)
+	makeClean := func(name, ip string) LoadedScan {
+		return LoadedScan{
+			SourceFile: name + ".json",
+			Result: model.ScanResult{
+				Host:     model.HostInfo{Hostname: name, OS: "windows"},
+				ScanTime: "2026-12-30 15:00:00",
+				Connections: []model.Connection{
+					{LocalAddr: ip, LocalPort: 445, Status: "LISTEN"},
+				},
+				EventLogs: []model.EventLogItem{
+					{
+						Channel:   "Security",
+						EventID:   4625,
+						Category:  "被爆破账号",
+						Time:      "2026-12-30 14:53:56",
+						Detail:    "登录账号=?<psdirectvmlegacy>；来源IP=；账号 ?<psdirectvmlegacy> 被尝试 9 次",
+						RiskLevel: model.RiskMedium,
+					},
+					{
+						Channel:   "System",
+						EventID:   7045,
+						Category:  "服务安装",
+						Time:      "2026-12-30 14:50:00",
+						Detail:    `服务名=Printer Extensions；路径=%SystemRoot%\system32\svchost.exe；账号=LocalSystem`,
+						RiskLevel: model.RiskMedium,
+					},
+				},
+				FileTimeline: []model.FileTimelineItem{
+					{
+						Path:        `C:\ProgramData\Microsoft\Windows\AppRepository\Microsoft.Windows.ShellExperienceHost_10.0.20348.1_neutral_neutral_cw5n1h2txyewy.xml`,
+						SHA256:      shellHash,
+						RiskLevel:   model.RiskMedium,
+						RiskReasons: []string{"文件名含可疑关键词: shell", "24 小时内创建/修改"},
+					},
+					{
+						Path:        `C:\Windows\System32\Tasks\Microsoft\Windows\ExploitGuard\ExploitGuard MDM policy Refresh`,
+						SHA256:      exploitHash,
+						RiskLevel:   model.RiskMedium,
+						RiskReasons: []string{"文件名含可疑关键词: exploit"},
+					},
+				},
+				Summary: model.Summary{MediumCount: 4},
+			},
+		}
+	}
+	cleanRes := CorrelateCase([]LoadedScan{makeClean("WIN-CLEAN-01", "10.220.10.21"), makeClean("WIN-CLEAN-02", "10.220.10.22")}, nil, CaseOptions{Window: 24 * time.Hour})
+	if len(cleanRes.SharedIndicators) != 0 {
+		t.Fatalf("clean Windows hosts must have 0 shared indicators, got %+v", cleanRes.SharedIndicators)
+	}
 }

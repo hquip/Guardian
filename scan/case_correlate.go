@@ -1171,7 +1171,7 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 		"c:/programdata/microsoft/windows/apprepository/",
 	} {
 		if strings.HasPrefix(p, builtinPrefix) {
-			return hasSuspiciousFileReason(f.RiskReasons)
+			return f.RiskLevel == model.RiskHigh && hasStrongMaliciousFileReason(f.RiskReasons)
 		}
 	}
 	if f.RiskLevel == model.RiskHigh {
@@ -1202,6 +1202,19 @@ func isCorrelatableFileHash(f model.FileTimelineItem) bool {
 func hasSuspiciousFileReason(reasons []string) bool {
 	for _, r := range reasons {
 		for _, kw := range []string{"可疑关键词", "伪装", "恶意", "挖矿", "高熵", "Webshell", "隐藏", "隐蔽"} {
+			if strings.Contains(r, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasStrongMaliciousFileReason 用于 Windows 内置系统目录（Tasks\Microsoft\Windows、AppRepository 等），
+// 排除仅因内置文件名（如 ShellExperienceHost、ExploitGuard）触发的「文件名含可疑关键词」误报。
+func hasStrongMaliciousFileReason(reasons []string) bool {
+	for _, r := range reasons {
+		for _, kw := range []string{"伪装", "恶意", "挖矿", "高熵", "Webshell", "后门", "IOC"} {
 			if strings.Contains(r, kw) {
 				return true
 			}
@@ -1591,39 +1604,45 @@ func parseEventUnixInLoc(stamp string, loc *time.Location) (int64, string) {
 func normalizeAccount(raw string) string {
 	s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), `"'`))
 	s = strings.TrimPrefix(s, `.\`)
-	if s == "" || s == "-" || s == "?" || s == "(null)" || s == "n/a" || s == "unknown" || s == "unset" {
+	if s == "" || s == "-" || s == "?" || s == "(null)" || s == "n/a" || s == "unknown" || s == "unset" || strings.HasPrefix(s, "?<") {
 		return ""
 	}
 	return s
 }
 
 var builtinAccounts = map[string]bool{
-	"root":                true,
-	"system":              true,
-	`nt authority\system`: true,
-	"local service":       true,
-	"network service":     true,
-	"anonymous logon":     true,
-	"administrator":       true,
-	"admin":               true,
-	"nobody":              true,
-	"www-data":            true,
-	"nginx":               true,
-	"apache":              true,
-	"daemon":              true,
-	"sshd":                true,
-	"dbus":                true,
-	"systemd-network":     true,
-	"systemd-resolve":     true,
-	"polkitd":             true,
-	"postfix":             true,
-	"mysql":               true,
-	"postgres":            true,
-	"redis":               true,
-	"docker":              true,
-	"ubuntu":              true,
-	"ec2-user":            true,
-	"centos":              true,
+	"root":                         true,
+	"system":                       true,
+	"localsystem":                  true,
+	"localservice":                 true,
+	"networkservice":               true,
+	`nt authority\system`:          true,
+	`nt authority\localservice`:    true,
+	`nt authority\networkservice`:  true,
+	`nt authority\anonymous logon`: true,
+	"local service":                true,
+	"network service":              true,
+	"anonymous logon":              true,
+	"administrator":                true,
+	"admin":                        true,
+	"nobody":                       true,
+	"www-data":                     true,
+	"nginx":                        true,
+	"apache":                       true,
+	"daemon":                       true,
+	"sshd":                         true,
+	"dbus":                         true,
+	"systemd-network":              true,
+	"systemd-resolve":              true,
+	"polkitd":                      true,
+	"postfix":                      true,
+	"mysql":                        true,
+	"postgres":                     true,
+	"redis":                        true,
+	"docker":                       true,
+	"ubuntu":                       true,
+	"ec2-user":                     true,
+	"centos":                       true,
 }
 
 func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []model.SharedIndicator {
