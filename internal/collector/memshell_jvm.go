@@ -2,7 +2,6 @@ package collector
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,13 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-)
 
-// jvmAgentJar 内置的 JVM 内存马检测 agent（编译自 jvmagent/）。
-// agent 在目标 JVM 内检查框架组件的来源与关键类的字节码。
-//
-//go:embed jvmagent/agent.jar
-var jvmAgentJar []byte
+	"guardian/agents/jvm"
+)
 
 var jvmAttachOn atomic.Bool
 var jvmRetransformOn atomic.Bool
@@ -78,7 +73,7 @@ func prepareJVMScanFiles() (jar, output string, err error) {
 	if err != nil {
 		return "", "", err
 	}
-	jar, err = createMemShellTempFile(dir, "agent-*.jar", jvmAgentJar)
+	jar, err = createMemShellTempFile(dir, "agent-*.jar", jvm.AgentJar)
 	if err == nil {
 		output, err = createMemShellTempFile(dir, "result-*.json", nil)
 	}
@@ -123,7 +118,7 @@ func jvmAttachScan(src SourceScope, pid int32) (hits []string, note string) {
 	}
 	detail := func(reason string) string { return reason + "；" + note }
 	source := fmt.Sprintf("JVM PID %d", pid)
-	if len(jvmAgentJar) == 0 {
+	if len(jvm.AgentJar) == 0 {
 		src.MissingDep(source, detail("内置检测 agent 缺失"))
 		return nil, note
 	}
