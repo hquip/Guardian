@@ -3,6 +3,7 @@ package email
 import (
 	"archive/zip"
 	"bytes"
+	"html"
 	"io"
 	"path/filepath"
 	"regexp"
@@ -102,7 +103,7 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 				if len(tm) != 2 {
 					continue
 				}
-				target := strings.TrimSpace(tm[1])
+				target := html.UnescapeString(strings.TrimSpace(tm[1]))
 				lowTarget := strings.ToLower(target)
 				relType := ""
 				if rtm := reRelType.FindStringSubmatch(tag); len(rtm) == 2 {
