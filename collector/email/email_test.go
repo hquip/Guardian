@@ -434,8 +434,8 @@ func TestCollectPhishingSourceStatusAndMbox(t *testing.T) {
 		items = CollectPhishing(dir, 0)
 	})
 
-	if len(items) != 1 || items[0].RiskLevel != model.RiskHigh {
-		t.Fatalf("expected 1 High finding from mbox, got %+v", items)
+	if len(items) != 2 || items[0].RiskLevel != model.RiskHigh || items[1].RiskLevel != model.RiskInfo {
+		t.Fatalf("expected 1 High + 1 Info finding from mbox, got %+v", items)
 	}
 	var sawRead, sawBroken bool
 	for _, s := range tracker.List() {
@@ -457,5 +457,54 @@ func TestCollectPhishingSourceStatusAndMbox(t *testing.T) {
 	})
 	if len(t2.List()) != 1 || t2.List()[0].Status != model.SourceNotFound {
 		t.Fatalf("expected SourceNotFound for missing path, got %+v", t2.List())
+	}
+}
+
+func TestARCAuthResultsAndStandaloneExeAndMboxIncomplete(t *testing.T) {
+	// ARC-Authentication-Results canonical key lookup.
+	arcEML := []byte("From: CEO <ceo@corp.com>\r\n" +
+		"To: user@corp.com\r\n" +
+		"Subject: ARC test\r\n" +
+		"ARC-Authentication-Results: i=1; mx.corp.com; spf=fail; dkim=fail; dmarc=fail\r\n" +
+		"\r\nHello\r\n")
+	res, err := AnalyzeEML("arc.eml", arcEML)
+	if err != nil {
+		t.Fatalf("AnalyzeEML failed: %v", err)
+	}
+	if res.Headers.SPF != "fail" || res.Headers.DKIM != "fail" || res.Headers.DMARC != "fail" {
+		t.Fatalf("expected ARC auth results parsed, got spf=%q dkim=%q dmarc=%q", res.Headers.SPF, res.Headers.DKIM, res.Headers.DMARC)
+	}
+
+	// Standalone .exe in directory must be scanned; partial mbox must report HitLimit.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dropper.exe"), []byte("MZ\x90\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badMbox := "From a@b Mon Jan 1 00:00:00 2026\nFrom: a@b.com\nSubject: ok\n\nhi\n" +
+		"From bad Mon Jan 1 00:00:00 2026\nnot-a-valid-header\n"
+	if err := os.WriteFile(filepath.Join(dir, "partial.mbox"), []byte(badMbox), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	analyses, statuses, err := AnalyzePath(dir)
+	if err != nil {
+		t.Fatalf("AnalyzePath failed: %v", err)
+	}
+	var sawExe bool
+	for _, a := range analyses {
+		if strings.HasSuffix(a.SourcePath, "dropper.exe") && a.RiskScore > 0 {
+			sawExe = true
+		}
+	}
+	if !sawExe {
+		t.Fatalf("expected standalone dropper.exe to be scanned in directory, analyses=%d", len(analyses))
+	}
+	var sawHitLimit bool
+	for _, s := range statuses {
+		if strings.HasSuffix(s.Source, "partial.mbox") && s.Status == model.SourceHitLimit {
+			sawHitLimit = true
+		}
+	}
+	if !sawHitLimit {
+		t.Fatalf("expected HitLimit status for partial.mbox, got %+v", statuses)
 	}
 }

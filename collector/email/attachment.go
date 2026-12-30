@@ -100,7 +100,9 @@ func AnalyzeAttachment(name, contentType string, data []byte, depth int, nestedI
 		}
 
 	case ooxmlExts[ext]:
-		att.ExtractedURLs = append(att.ExtractedURLs, AnalyzeOOXML(name, data, depth, &acc)...)
+		u, trunc := AnalyzeOOXML(name, data, depth, &acc)
+		att.ExtractedURLs = append(att.ExtractedURLs, u...)
+		att.Truncated = att.Truncated || trunc
 
 	case legacyOfficeExts[ext]:
 		if IsOLE2(data) {
@@ -110,7 +112,9 @@ func AnalyzeAttachment(name, contentType string, data []byte, depth int, nestedI
 			acc.Add(30, name+" 扩展名为 "+ext+" 但实际内容为 RTF 文档（常见漏洞利用伪装手法）")
 			att.ExtractedURLs = append(att.ExtractedURLs, AnalyzeRTF(name, data, &acc)...)
 		} else if isZipMagic(data) {
-			att.ExtractedURLs = append(att.ExtractedURLs, AnalyzeOOXML(name, data, depth, &acc)...)
+			u, trunc := AnalyzeOOXML(name, data, depth, &acc)
+			att.ExtractedURLs = append(att.ExtractedURLs, u...)
+			att.Truncated = att.Truncated || trunc
 		}
 
 	case ext == ".rtf" || bytes.HasPrefix(bytes.TrimSpace(data), []byte("{\\rtf")):
@@ -121,7 +125,11 @@ func AnalyzeAttachment(name, contentType string, data []byte, depth int, nestedI
 
 	case ext == ".zip" || (isZipMagic(data) && !ooxmlExts[ext]):
 		if depth < maxMIMEDepth {
-			att.ExtractedURLs = append(att.ExtractedURLs, analyzeZipAttachment(name, data, depth, nestedIn, &acc)...)
+			u, trunc := analyzeZipAttachment(name, data, depth, nestedIn, &acc)
+			att.ExtractedURLs = append(att.ExtractedURLs, u...)
+			att.Truncated = att.Truncated || trunc
+		} else {
+			att.Truncated = true
 		}
 	}
 
@@ -129,10 +137,10 @@ func AnalyzeAttachment(name, contentType string, data []byte, depth int, nestedI
 	return att
 }
 
-func analyzeZipAttachment(name string, data []byte, depth int, nestedIn string, acc *shared.RiskAccumulator) (urls []string) {
+func analyzeZipAttachment(name string, data []byte, depth int, nestedIn string, acc *shared.RiskAccumulator) (urls []string, truncated bool) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var encryptedFiles []string
 	var checked int
@@ -141,6 +149,7 @@ func analyzeZipAttachment(name string, data []byte, depth int, nestedIn string, 
 			continue
 		}
 		if checked >= maxZipEntries {
+			truncated = true
 			break
 		}
 		checked++
@@ -153,11 +162,17 @@ func analyzeZipAttachment(name string, data []byte, depth int, nestedIn string, 
 			}
 			continue
 		}
-		b, err := readZipLimited(f, maxZipEntrySize)
+		b, trunc, err := readZipLimited(f, maxZipEntrySize)
+		if trunc {
+			truncated = true
+		}
 		if err != nil {
 			continue
 		}
 		sub := AnalyzeAttachment(innerName, "", b, depth+1, joinNest(nestedIn, name))
+		if sub.Truncated {
+			truncated = true
+		}
 		if sub.RiskScore > 0 {
 			acc.Merge(sub.RiskScore, prefixReasons("压缩包("+name+")内文件 "+innerName, sub.RiskReasons))
 			urls = append(urls, sub.ExtractedURLs...)
@@ -166,7 +181,7 @@ func analyzeZipAttachment(name string, data []byte, depth int, nestedIn string, 
 	if len(encryptedFiles) > 0 {
 		acc.Add(35, "附件 "+name+" 为密码保护加密压缩包（常用于绕过邮件网关查杀，含 "+strings.Join(encryptedFiles[:min(len(encryptedFiles), 3)], ", ")+"）")
 	}
-	return urls
+	return urls, truncated
 }
 
 func checkMagicMismatch(name, ext string, data []byte, acc *shared.RiskAccumulator) {

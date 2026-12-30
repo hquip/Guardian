@@ -42,14 +42,15 @@ var lnkMagic = []byte{0x4C, 0x00, 0x00, 0x00, 0x01, 0x14, 0x02, 0x00, 0x00, 0x00
 // AnalyzeOOXML inspects an Office Open XML document (.docx/.docm/.xlsx/.xlsm/.pptx/.pptm)
 // for VBA macros, Excel 4.0 XLM macro sheets, remote template injection, Follina (ms-msdt),
 // DDE/DDEAUTO, and embedded OLE objects.
-func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulator) (urls []string) {
+func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulator) (urls []string, truncated bool) {
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var checked int
 	for _, f := range zr.File {
 		if checked >= maxOOXMLEntries {
+			truncated = true
 			break
 		}
 		checked++
@@ -57,7 +58,10 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 
 		switch {
 		case strings.HasSuffix(low, "vbaproject.bin"):
-			b, err := readZipLimited(f, maxOOXMLEntrySize)
+			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
+			if trunc {
+				truncated = true
+			}
 			if err != nil {
 				continue
 			}
@@ -71,7 +75,10 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 			}
 
 		case strings.Contains(low, "/macrosheets/") && strings.HasSuffix(low, ".xml"):
-			b, err := readZipLimited(f, maxOOXMLEntrySize)
+			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
+			if trunc {
+				truncated = true
+			}
 			if err != nil {
 				continue
 			}
@@ -80,7 +87,10 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 			urls = append(urls, vba.ExtractedURLs...)
 
 		case strings.HasSuffix(low, ".rels"):
-			b, err := readZipLimited(f, maxOOXMLEntrySize)
+			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
+			if trunc {
+				truncated = true
+			}
 			if err != nil {
 				continue
 			}
@@ -116,7 +126,10 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 			}
 
 		case low == "word/document.xml" || strings.HasPrefix(low, "xl/worksheets/"):
-			b, err := readZipLimited(f, maxOOXMLEntrySize)
+			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
+			if trunc {
+				truncated = true
+			}
 			if err != nil {
 				continue
 			}
@@ -125,19 +138,25 @@ func AnalyzeOOXML(name string, data []byte, depth int, acc *shared.RiskAccumulat
 			}
 
 		case strings.Contains(low, "/embeddings/") && depth < maxMIMEDepth:
-			b, err := readZipLimited(f, maxOOXMLEntrySize)
+			b, trunc, err := readZipLimited(f, maxOOXMLEntrySize)
+			if trunc {
+				truncated = true
+			}
 			if err != nil || len(b) == 0 {
 				continue
 			}
 			embName := filepath.Base(f.Name)
 			sub := AnalyzeAttachment(embName, "", b, depth+1, name)
+			if sub.Truncated {
+				truncated = true
+			}
 			if sub.RiskScore > 0 {
 				acc.Merge(sub.RiskScore, prefixReasons("嵌入对象("+embName+")", sub.RiskReasons))
 				urls = append(urls, sub.ExtractedURLs...)
 			}
 		}
 	}
-	return urls
+	return urls, truncated
 }
 
 // AnalyzeLegacyOLE2Doc inspects legacy Office .doc/.xls/.ppt files.
@@ -267,11 +286,18 @@ func extractUTF16Strings(data []byte) string {
 	return out.String()
 }
 
-func readZipLimited(f *zip.File, limit int64) ([]byte, error) {
+func readZipLimited(f *zip.File, limit int64) ([]byte, bool, error) {
 	rc, err := f.Open()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rc.Close()
-	return io.ReadAll(io.LimitReader(rc, limit))
+	buf, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(buf)) > limit {
+		return buf[:limit], true, nil
+	}
+	return buf, false, nil
 }

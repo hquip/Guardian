@@ -30,6 +30,7 @@ type EmailAnalysis struct {
 	Headers     HeaderSummary       `json:"headers,omitempty"`
 	Body        BodyAnalysis        `json:"body,omitempty"`
 	Attachments []AttachmentFinding `json:"attachments,omitempty"`
+	Truncated   bool                `json:"truncated,omitempty"`
 	RiskLevel   model.RiskLevel     `json:"riskLevel"`
 	RiskScore   int                 `json:"riskScore"`
 	RiskReasons []string            `json:"riskReasons"`
@@ -42,6 +43,7 @@ type AttachmentFinding struct {
 	Size          int             `json:"size"`
 	SHA256        string          `json:"sha256"`
 	NestedIn      string          `json:"nestedIn,omitempty"`
+	Truncated     bool            `json:"truncated,omitempty"`
 	RiskLevel     model.RiskLevel `json:"riskLevel"`
 	RiskScore     int             `json:"riskScore"`
 	RiskReasons   []string        `json:"riskReasons"`
@@ -77,39 +79,52 @@ func analyzeEMLDepth(sourcePath string, raw []byte, depth int, nestedIn string) 
 	ct := msg.Header.Get("Content-Type")
 	cte := msg.Header.Get("Content-Transfer-Encoding")
 	cd := msg.Header.Get("Content-Disposition")
-	bodyBytes, _ := io.ReadAll(io.LimitReader(msg.Body, maxAttachmentBytes))
+	bodyBytes, bodyTrunc := readAllLimited(msg.Body, phishMaxFileBytes)
+	truncated := bodyTrunc
 
-	walkMIMEPart(ct, cte, cd, bodyBytes, depth, nestedIn, &plainBuf, &htmlBuf, &out.Attachments)
+	walkMIMEPart(ct, cte, cd, bodyBytes, depth, nestedIn, &plainBuf, &htmlBuf, &out.Attachments, &truncated)
 
 	out.Body = AnalyzeBody(plainBuf.String(), htmlBuf.String(), &acc)
 
-	// Roll up attachment risks into the parent email score.
+	// Roll up attachment risks and truncation flags into the parent email.
 	for _, att := range out.Attachments {
+		if att.Truncated {
+			truncated = true
+		}
 		if att.RiskScore > 0 {
 			acc.Merge(att.RiskScore, att.RiskReasons)
 		}
 	}
+	out.Truncated = truncated
 
 	out.RiskLevel, out.RiskScore, out.RiskReasons = acc.Result()
 	return out, nil
 }
 
 // AnalyzeMbox splits an mbox file on "From " envelope lines and analyzes each message.
-func AnalyzeMbox(sourcePath string, raw []byte) ([]*EmailAnalysis, error) {
-	var results []*EmailAnalysis
+// incompleteReason is non-empty when messages were capped, failed to parse, or scanner errored.
+func AnalyzeMbox(sourcePath string, raw []byte) (results []*EmailAnalysis, incompleteReason string, err error) {
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var cur bytes.Buffer
-	msgIdx := 0
+	var msgIdx, parseErrs int
+	var capped bool
 	flush := func() {
-		if cur.Len() == 0 || len(results) >= maxMboxMessages {
+		if cur.Len() == 0 {
+			return
+		}
+		if len(results) >= maxMboxMessages {
+			capped = true
 			cur.Reset()
 			return
 		}
 		msgIdx++
 		label := fmt.Sprintf("%s#%d", sourcePath, msgIdx)
-		if res, err := AnalyzeEML(label, cur.Bytes()); err == nil {
+		res, perr := AnalyzeEML(label, cur.Bytes())
+		if perr != nil {
+			parseErrs++
+		} else {
 			res.Format = "mbox"
 			results = append(results, res)
 		}
@@ -129,14 +144,37 @@ func AnalyzeMbox(sourcePath string, raw []byte) ([]*EmailAnalysis, error) {
 		cur.WriteByte('\n')
 	}
 	flush()
+	scanErr := scanner.Err()
 	if len(results) == 0 {
-		return nil, fmt.Errorf("no valid messages found in mbox")
+		if scanErr != nil {
+			return nil, "", scanErr
+		}
+		return nil, "", fmt.Errorf("no valid messages found in mbox")
 	}
-	return results, nil
+	var notes []string
+	if capped {
+		notes = append(notes, fmt.Sprintf("邮件数超过 %d 封上限", maxMboxMessages))
+	}
+	if parseErrs > 0 {
+		notes = append(notes, fmt.Sprintf("%d 封邮件解析失败", parseErrs))
+	}
+	if scanErr != nil {
+		notes = append(notes, "读取中断: "+scanErr.Error())
+	}
+	return results, strings.Join(notes, "；"), nil
 }
 
-func walkMIMEPart(contentType, transferEnc, contentDisp string, body []byte, depth int, nestedIn string, plainBuf, htmlBuf *strings.Builder, attachments *[]AttachmentFinding) {
+func readAllLimited(r io.Reader, limit int64) ([]byte, bool) {
+	b, _ := io.ReadAll(io.LimitReader(r, limit+1))
+	if int64(len(b)) > limit {
+		return b[:limit], true
+	}
+	return b, false
+}
+
+func walkMIMEPart(contentType, transferEnc, contentDisp string, body []byte, depth int, nestedIn string, plainBuf, htmlBuf *strings.Builder, attachments *[]AttachmentFinding, truncated *bool) {
 	if depth > maxMIMEDepth {
+		*truncated = true
 		return
 	}
 	mediaType, params, err := mime.ParseMediaType(contentType)
@@ -157,7 +195,10 @@ func walkMIMEPart(contentType, transferEnc, contentDisp string, body []byte, dep
 			if err != nil {
 				break
 			}
-			pBody, _ := io.ReadAll(io.LimitReader(part, maxAttachmentBytes))
+			pBody, pTrunc := readAllLimited(part, maxAttachmentBytes)
+			if pTrunc {
+				*truncated = true
+			}
 			walkMIMEPart(
 				part.Header.Get("Content-Type"),
 				part.Header.Get("Content-Transfer-Encoding"),
@@ -168,6 +209,7 @@ func walkMIMEPart(contentType, transferEnc, contentDisp string, body []byte, dep
 				plainBuf,
 				htmlBuf,
 				attachments,
+				truncated,
 			)
 			part.Close()
 		}
@@ -187,6 +229,9 @@ func walkMIMEPart(contentType, transferEnc, contentDisp string, body []byte, dep
 				subLabel = "embedded.eml"
 			}
 			if sub, err := analyzeEMLDepth(subLabel, decoded, depth+1, joinNest(nestedIn, subLabel)); err == nil {
+				if sub.Truncated {
+					*truncated = true
+				}
 				if sub.RiskScore > 0 {
 					*attachments = append(*attachments, AttachmentFinding{
 						Name:        subLabel,
@@ -194,6 +239,7 @@ func walkMIMEPart(contentType, transferEnc, contentDisp string, body []byte, dep
 						Size:        len(decoded),
 						SHA256:      sha256Hex(decoded),
 						NestedIn:    nestedIn,
+						Truncated:   sub.Truncated,
 						RiskLevel:   sub.RiskLevel,
 						RiskScore:   sub.RiskScore,
 						RiskReasons: prefixReasons("内嵌邮件("+subLabel+")", sub.RiskReasons),

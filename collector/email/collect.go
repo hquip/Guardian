@@ -37,6 +37,8 @@ var supportedStandaloneExts = map[string]bool{
 
 // CollectPhishing scans a file or directory of emails (.eml/.msg/.mbox) and suspicious documents
 // (Office macros, RTF, PDF, LNK, HTML, ZIP) and returns EventLogItems for Guardian's scan pipeline.
+// Clean emails are retained as RiskInfo with attachment SHA-256 hashes so downstream IOC annotation
+// can still alert on known-bad hashes, domains, or IPs.
 func CollectPhishing(path string, days int) []model.EventLogItem {
 	if path == "" {
 		return nil
@@ -45,9 +47,6 @@ func CollectPhishing(path string, days int) []model.EventLogItem {
 	analyses := collectAnalyses(scope, path, days)
 	var out []model.EventLogItem
 	for _, a := range analyses {
-		if a.RiskScore <= 0 {
-			continue
-		}
 		if len(out) >= phishMaxFindings {
 			break
 		}
@@ -166,6 +165,7 @@ func analyzeSingleFile(scope model.SourceScope, path string, modTime, cutoff tim
 
 	ext := strings.ToLower(filepath.Ext(path))
 	var results []*EmailAnalysis
+	var incompleteReason string
 	var parseErr error
 
 	switch {
@@ -176,7 +176,7 @@ func analyzeSingleFile(scope model.SourceScope, path string, modTime, cutoff tim
 			results = []*EmailAnalysis{a}
 		}
 	case ext == ".mbox":
-		results, parseErr = AnalyzeMbox(path, raw)
+		results, incompleteReason, parseErr = AnalyzeMbox(path, raw)
 	case ext == ".msg":
 		var a *EmailAnalysis
 		a, parseErr = AnalyzeMSG(path, raw)
@@ -190,6 +190,7 @@ func analyzeSingleFile(scope model.SourceScope, path string, modTime, cutoff tim
 			Format:      "document",
 			Headers:     HeaderSummary{Date: modTime.Local().Format("2006-01-02 15:04:05"), DateTime: modTime},
 			Attachments: []AttachmentFinding{att},
+			Truncated:   att.Truncated,
 			RiskLevel:   att.RiskLevel,
 			RiskScore:   att.RiskScore,
 			RiskReasons: att.RiskReasons,
@@ -203,7 +204,11 @@ func analyzeSingleFile(scope model.SourceScope, path string, modTime, cutoff tim
 	}
 
 	var kept []*EmailAnalysis
+	var truncated bool
 	for _, r := range results {
+		if r.Truncated {
+			truncated = true
+		}
 		if r.Headers.DateTime.IsZero() && !modTime.IsZero() {
 			r.Headers.DateTime = modTime
 			if r.Headers.Date == "" {
@@ -221,7 +226,14 @@ func analyzeSingleFile(scope model.SourceScope, path string, modTime, cutoff tim
 			hits++
 		}
 	}
-	scope.Read(path, hits, "已分析邮件/文档钓鱼样本")
+	switch {
+	case incompleteReason != "":
+		scope.HitLimit(path, hits, "邮箱解析不完整: "+incompleteReason)
+	case truncated:
+		scope.HitLimit(path, hits, "样本包含超限的正文/附件/压缩包条目，结果可能不完整")
+	default:
+		scope.Read(path, hits, "已分析邮件/文档钓鱼样本")
+	}
 	return kept
 }
 
@@ -259,9 +271,7 @@ func analysisToEventLog(a *EmailAnalysis) model.EventLogItem {
 		parts = append(parts, "origin_ip="+strings.Join(a.Headers.OriginIPs[:min(len(a.Headers.OriginIPs), 3)], ","))
 	}
 	for _, att := range a.Attachments {
-		if att.RiskScore > 0 || a.Format == "document" {
-			parts = append(parts, fmt.Sprintf("attach=%s(sha256:%s)", att.Name, att.SHA256))
-		}
+		parts = append(parts, fmt.Sprintf("attach=%s(sha256:%s)", att.Name, att.SHA256))
 		for _, u := range att.ExtractedURLs {
 			parts = append(parts, "url="+u)
 		}
@@ -282,7 +292,8 @@ func analysisToEventLog(a *EmailAnalysis) model.EventLogItem {
 }
 
 func isSupportedPhishFile(path string) bool {
-	return supportedStandaloneExts[strings.ToLower(filepath.Ext(path))]
+	ext := strings.ToLower(filepath.Ext(path))
+	return supportedStandaloneExts[ext] || highRiskExts[ext]
 }
 
 func nonEmpty(s, fallback string) string {

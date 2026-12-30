@@ -105,6 +105,9 @@ func AnalyzeMSG(sourcePath string, raw []byte) (*EmailAnalysis, error) {
 		}
 		att := AnalyzeAttachment(name, mimeType, data, 1, "")
 		out.Attachments = append(out.Attachments, att)
+		if att.Truncated {
+			out.Truncated = true
+		}
 		if att.RiskScore > 0 {
 			acc.Merge(att.RiskScore, att.RiskReasons)
 		}
