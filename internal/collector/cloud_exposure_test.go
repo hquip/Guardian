@@ -133,3 +133,17 @@ func TestCloudStorageExposure(t *testing.T) {
 		}
 	}
 }
+
+func TestCloudObjectExposurePolicyDeny(t *testing.T) {
+	policy, err := cloudLivePolicy([]byte(`{"Statement":{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::fixture-bucket/private/*"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bucket := cloudBucketExposure{name: "fixture-bucket", awsPartition: "aws", policy: policy,
+		account: cloudPAB{Known: true}, bucket: cloudPAB{Known: true}, ownershipKnown: true,
+		publicObjects: []string{"private/test.txt", "public/test.txt"}}
+	got := bucket.evaluate()
+	if len(got) != 1 || !strings.Contains(got[0].Detail, "public/test.txt") {
+		t.Fatalf("expected only the object not covered by the deny, got %+v", got)
+	}
+}

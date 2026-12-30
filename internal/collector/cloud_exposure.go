@@ -262,6 +262,7 @@ type cloudBucketExposure struct {
 	ownershipKnown, aclsDisabled bool
 	publicACL                    bool
 	policy                       []cloudBucketStatement
+	awsPartition                 string
 	publicObjects                []string
 }
 
@@ -302,6 +303,12 @@ func (b cloudBucketExposure) evaluate() []EventLogItem {
 			add("存储桶 ACL 授权给公开主体", effective.Known && b.ownershipKnown)
 		}
 		for _, object := range b.publicObjects {
+			if b.awsPartition != "" {
+				resource, _ := json.Marshal("arn:" + b.awsPartition + ":s3:::" + b.name + "/" + object)
+				if cloudBucketDenyCovers(cloudBucketStatement{Action: json.RawMessage(`"s3:GetObject"`), Resource: resource}, b.policy) {
+					continue
+				}
+			}
 			add(fmt.Sprintf("样本对象 %q 的 ACL 授权给公开主体", object), effective.Known && b.ownershipKnown)
 		}
 	}

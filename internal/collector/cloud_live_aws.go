@@ -432,7 +432,14 @@ func (b *cloudAWSBucketAPI) get(path string, q url.Values) ([]byte, error) {
 
 func (c cloudLiveClient) awsBucket(name, region string, account cloudPAB) []EventLogItem {
 	api := cloudAWSBucketAPI{cloudLiveClient: c, bucket: name, region: region}
-	b := cloudBucketExposure{provider: "AWS S3", name: name, account: account}
+	partition := "aws"
+	switch {
+	case strings.HasPrefix(region, "cn-"):
+		partition = "aws-cn"
+	case strings.HasPrefix(region, "us-gov-"):
+		partition = "aws-us-gov"
+	}
+	b := cloudBucketExposure{provider: "AWS S3", name: name, account: account, awsPartition: partition}
 	base := "aws s3 " + name + " "
 	doXML := func(operation, key, absent string, result any) bool {
 		data, err := api.get("", url.Values{key: {""}})
