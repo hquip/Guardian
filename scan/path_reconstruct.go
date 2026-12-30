@@ -211,6 +211,10 @@ func pathNormalize(s string, windows bool) string {
 }
 
 func pathToken(context, value string, windows bool) bool {
+	return pathTokenWithSlash(context, value, windows, true)
+}
+
+func pathTokenWithSlash(context, value string, windows, allowLeadingSlash bool) bool {
 	if value == "" {
 		return false
 	}
@@ -227,12 +231,28 @@ func pathToken(context, value string, windows bool) bool {
 		end := i + len(value)
 		before, _ := utf8.DecodeLastRuneInString(context[:i])
 		after, _ := utf8.DecodeRuneInString(context[end:])
-		if !word(before) && !word(after) && after != '/' && (before != '/' || !strings.Contains(value, "/")) {
+		if !word(before) && !word(after) && after != '/' && (before != '/' || (allowLeadingSlash && !strings.Contains(value, "/"))) {
 			return true
 		}
 		offset = i + 1
 	}
 	return false
+}
+
+func pathReference(context, file string, windows bool) string {
+	if pathToken(context, file, windows) {
+		return file
+	}
+	if file == "" {
+		return ""
+	}
+	normalized := pathNormalize(file, windows)
+	absolute := path.IsAbs(normalized) || (windows && corrWindowsDrivePath(normalized))
+	base := path.Base(normalized)
+	if pathTokenWithSlash(context, base, windows, !absolute) {
+		return base
+	}
+	return ""
 }
 
 func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows bool) (string, string) {
@@ -292,11 +312,9 @@ func directPathLink(a, b pathFinding, ips []string, windows bool) (string, strin
 		if a.Kind == "MemShell" && a.pid > 0 && a.pid == b.pid {
 			return "payload-process", fmt.Sprintf("内存马与进程的 PID 相同：%d", a.pid)
 		}
-		if a.file != "" {
-			for _, name := range []string{a.file, path.Base(pathNormalize(a.file, windows))} {
-				if pathToken(b.command, name, windows) || pathToken(b.file, name, windows) {
-					return "payload-process", "进程命令行或可执行文件引用载荷：" + name
-				}
+		for _, context := range []string{b.file, b.command} {
+			if name := pathReference(context, a.file, windows); name != "" {
+				return "payload-process", "进程命令行或可执行文件引用载荷：" + name
 			}
 		}
 	case (a.Kind == "Process" || a.Kind == "CmdHistory") && b.stage == pathPersistence:

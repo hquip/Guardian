@@ -148,3 +148,29 @@ func TestIntrusionPathRebuiltAfterRescanAndRiskChanges(t *testing.T) {
 		t.Fatalf("risk downgrade retained old evidence: %+v", res.IntrusionPath)
 	}
 }
+
+func TestIntrusionPathRejectsConflictingAbsolutePayloadReferences(t *testing.T) {
+	for _, tc := range []struct {
+		os, payload, executable, command string
+		want                             bool
+	}{
+		{"linux", "/srv/agent.php", "/opt/agent.php", "/opt/agent.php", false},
+		{"linux", "/srv/agent.php", "/bin/php", "php /opt/agent.php", false},
+		{"linux", "/srv/agent.php", "/bin/php", "php /srv/agent.php", true},
+		{"linux", "/srv/agent.php", "/bin/php", "php agent.php", true},
+		{"windows", "C:\\inetpub\\agent.exe", "D:\\tools\\agent.exe", "", false},
+		{"windows", "C:\\inetpub\\agent.exe", "c:\\INETPUB\\AGENT.EXE", "", true},
+	} {
+		t.Run(tc.os+"/"+tc.executable+"/"+tc.command, func(t *testing.T) {
+			res := model.ScanResult{
+				Host:         model.HostInfo{OS: tc.os},
+				FileTimeline: []model.FileTimelineItem{{Path: tc.payload, RiskLevel: model.RiskHigh}},
+				Processes:    []model.ProcessInfo{{Exe: tc.executable, Cmdline: tc.command, PID: 42, RiskLevel: model.RiskHigh}},
+			}
+			g := BuildIntrusionPath(&res)
+			if (len(g.Edges) == 1) != tc.want {
+				t.Fatalf("unexpected edges: %+v", g.Edges)
+			}
+		})
+	}
+}
