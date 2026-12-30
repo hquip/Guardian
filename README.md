@@ -156,7 +156,7 @@ guardian -version             # 打印版本号、构建信息与运行平台
 
 `-skip` 同样适用于 Web 端的首次扫描和重扫。可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules`。
 
-`$MFT` 导出：`-mft-export MFT.bin` 写出原始 `$MFT`（保留磁盘上的 update sequence 修复值，供外部取证工具解析），`-mft-csv records.csv` 写出全部记录清单，可单独或同时使用；`-mft-source` 指定卷（默认系统盘）、卷影副本设备路径、NTFS 卷镜像，清单还接受已导出的 `$MFT` 文件。读取卷需要管理员权限，输出文件不能已存在，失败时保留为 `.partial`。输出应放在被调查卷之外，避免覆盖已删除数据。
+`$MFT` 导出：`-mft-export MFT.bin` 写出原始 `$MFT`（保留磁盘上的 update sequence 修复值，供外部取证工具解析），`-mft-csv records.csv` 写出全部记录清单，可单独或同时使用；`-mft-source` 指定卷（默认系统盘）、卷影副本设备路径、NTFS 卷镜像，清单还接受已导出的 `$MFT` 文件。读取卷需要管理员权限，清单中以 `=` `+` `-` `@` 开头的名称前加单引号，避免被电子表格当公式执行；输出文件不能已存在，失败时保留为 `.partial`。输出应放在被调查卷之外，避免覆盖已删除数据。
 
 域控检查（在域控上运行）默认只读取本机与本地目录服务（含林根域查询）。`-ad-remote` 额外读取跨域 GPO 链接目标及其 SYSVOL、远程 CA 的 `EditFlags`（经远程注册表，需 Remote Registry 服务）、远程注册主机经管理共享的 `applicationHost.config` / `web.config`，并对注册端点发送匿名 GET；`-ad-auth-probe` 再用当前账户做 NTLM 握手实测 EPA。**后者会把当前账户的认证凭证发给目录中登记的主机（HTTP 端点上可被中继），仅在确认这些主机可信时使用；** 握手只能发现扩展保护未启用，对 Windows 客户端 IIS 的 `Allow` 与 `Require` 表现相同，需看 IIS 配置项；HTTPS 证书未通过验证时不发送凭证，本机端点不做回环实测。未开启或读取失败的项目在来源状态中列出，不代表无风险。GPO 有效访问按目录 DACL 与 SYSVOL 目录 ACL 计算，不含 SMB 共享权限、GPT 内单个文件的独立 ACL 和条件 ACE。
 

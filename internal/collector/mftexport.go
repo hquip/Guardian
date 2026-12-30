@@ -485,6 +485,14 @@ var mftInventoryHeader = []string{
 	"other_paths", "data_streams",
 }
 
+// csvText 让电子表格把来自磁盘的名称当作文本而不是公式。
+func csvText(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
+}
+
 // writeMFTInventory 为每个非空记录槽位输出一行。扩展记录单独成行，其属性同时并入基础记录。
 func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTInventoryResult, error) {
 	var result MFTInventoryResult
@@ -582,7 +590,7 @@ func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTI
 				result.Orphaned++
 			}
 			row[6], row[7] = number(name.parent&mftFileIndexMask), number(name.parent>>48)
-			row[8], row[9] = name.name, path
+			row[8], row[9] = csvText(name.name), path
 			for i, v := range name.times {
 				row[16+i] = mftTime(v)
 			}
@@ -605,7 +613,7 @@ func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTI
 				row[12+i] = mftTime(v)
 			}
 		}
-		row[21] = strings.Join(e.streams, "|")
+		row[21] = csvText(strings.Join(e.streams, "|"))
 		_ = w.Write(row)
 	})
 	if err != nil {

@@ -179,7 +179,7 @@ func TestMFTExportAndInventory(t *testing.T) {
 		for record, want := range map[string]map[string]string{
 			"2": {"path": `\tmp\payload.exe`, "other_paths": `\link.exe`, "data_streams": "Zone.Identifier", "size": "2",
 				"in_use": "true", "file_attributes": "0x00000020", "si_created_utc": mftTime(winTestTime), "fn_created_utc": mftTime(winTestTime)},
-			"11": {"path": `\gone\=old.ps1`, "in_use": "false"},
+			"11": {"name": "'=old.ps1", "path": `\gone\=old.ps1`, "in_use": "false"},
 			"12": {"path": `$Orphan\orphan.dll`},
 			"13": {"path": `\tmp\extended.sys`},
 			"14": {"base_record": "13"},
@@ -223,6 +223,17 @@ func TestMFTExportRejectsIncompleteMapping(t *testing.T) {
 		}
 		if _, err := os.Stat(out); !os.IsNotExist(err) {
 			t.Errorf("%s: incomplete export left under the final name", name)
+		}
+	}
+}
+
+func TestMFTInventoryFormulaCells(t *testing.T) {
+	for in, want := range map[string]string{
+		"=cmd|' /c calc'!A1": "'=cmd|' /c calc'!A1", "+1": "'+1", "-1": "'-1", "@SUM(A1)": "'@SUM(A1)",
+		"\tx": "'\tx", "\rx": "'\rx", "a=b": "a=b", "": "",
+	} {
+		if got := csvText(in); got != want {
+			t.Errorf("csvText(%q) = %q; want %q", in, got, want)
 		}
 	}
 }
