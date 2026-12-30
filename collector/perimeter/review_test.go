@@ -139,6 +139,32 @@ func TestVPNSyslogHeaderIP(t *testing.T) {
 	}
 }
 
+func TestOpenVPNNativePeer(t *testing.T) {
+	for endpoint, want := range map[string]string{
+		"203.0.113.2:12000 ":   "203.0.113.2",
+		"[2001:db8::9]:12000 ": "2001:db8::9",
+		"":                     "",
+	} {
+		line := "2026-01-02 15:04:05 " + endpoint + "TLS: Auth Username/Password verification failed for peer"
+		path := writeLog(t, t.TempDir(), "openvpn.log", strings.Repeat(line+"\n", 15))
+		var found bool
+		for _, e := range CollectPerimeter(path, 0) {
+			ip, _, _ := EventIdentity(e)
+			if want == "" {
+				if ip.IsValid() {
+					t.Errorf("unexpected IP without a peer: %v", ip)
+				}
+			} else if ip.String() != want {
+				t.Errorf("peer IP = %v, want %s", ip, want)
+			}
+			found = found || e.Category == "认证爆破" && e.RiskLevel == model.RiskHigh
+		}
+		if want != "" && !found {
+			t.Errorf("missing High brute-force finding for %s", endpoint)
+		}
+	}
+}
+
 func TestFirewallExpiredSessions(t *testing.T) {
 	for _, action := range []string{"close", "timeout"} {
 		path := writeLog(t, t.TempDir(), "fortigate.log",

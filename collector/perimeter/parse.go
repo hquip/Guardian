@@ -392,7 +392,10 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 		var tail = raw
 		if h := sysTime.FindString(raw); h != "" {
 			tail = raw[len(h):]
-			if header := sysTag.FindString(tail); header != "" {
+			peer, _, _ := strings.Cut(tail, " ")
+			if endpoint, err := netip.ParseAddrPort(peer); r.channel == VPN && err == nil {
+				r.src = endpoint.Addr().Unmap().WithZone("")
+			} else if header := sysTag.FindString(tail); header != "" {
 				tail = tail[len(header):]
 			}
 		} else if h := openTime.FindString(raw); h != "" {
@@ -404,7 +407,7 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 			f["srczone"], f["dstzone"] = m[1], m[4]
 		} else if m := modsecIP.FindStringSubmatch(tail); r.channel == WAF && m != nil {
 			r.src = ipAddress(m[1])
-		} else if r.channel == VPN || r.channel == Bastion || r.channel == WAF {
+		} else if !r.src.IsValid() && (r.channel == VPN || r.channel == Bastion || r.channel == WAF) {
 			for _, m := range ipText.FindAllString(tail, -1) {
 				if r.src = ipAddress(m); r.src.IsValid() {
 					break
