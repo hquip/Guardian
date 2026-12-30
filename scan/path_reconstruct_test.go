@@ -144,8 +144,26 @@ func TestIntrusionPathRebuiltAfterRescanAndRiskChanges(t *testing.T) {
 	}
 	res.WebLogs[0].RiskLevel = model.RiskInfo
 	Resummarize(&res)
-	if len(res.IntrusionPath.Edges) != 0 || len(res.IntrusionPath.Nodes) != 1 {
+	if len(res.IntrusionPath.Edges) != 0 || len(res.IntrusionPath.Nodes) != 1 ||
+		len(res.IntrusionPath.Chains) != 0 || res.Summary.IntrusionPathCount != 0 {
 		t.Fatalf("risk downgrade retained old evidence: %+v", res.IntrusionPath)
+	}
+}
+
+func TestIntrusionPathStandaloneFindingsAreNotChains(t *testing.T) {
+	r := model.ScanResult{
+		WebLogs:      []model.WebLogItem{{SamplePath: "/linked.php", RiskLevel: model.RiskMedium}},
+		FileTimeline: []model.FileTimelineItem{{Path: "/srv/linked.php", RiskLevel: model.RiskHigh}},
+		Processes:    []model.ProcessInfo{{PID: 42, Exe: "/tmp/unrelated", RiskLevel: model.RiskMedium}},
+	}
+	g := BuildIntrusionPath(&r)
+	if len(g.Nodes) != 3 || len(g.Chains) != 1 || !slices.Equal(g.Chains[0].NodeIDs, []string{g.Nodes[0].ID, g.Nodes[1].ID}) {
+		t.Fatalf("standalone finding is included in a chain: %+v", g)
+	}
+	if !slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool {
+		return gap.Stage == model.PathEntry && gap.Between == "链起点 → 执行"
+	}) {
+		t.Fatalf("standalone finding lost its upstream gap: %+v", g.Gaps)
 	}
 }
 

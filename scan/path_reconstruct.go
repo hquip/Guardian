@@ -55,7 +55,7 @@ func BuildIntrusionPath(res *model.ScanResult) *model.IntrusionPathGraph {
 		g.Nodes = append(g.Nodes, f.PathNode)
 	}
 	chains := linkPathFindings(g, findings, res.Connections, corrWindows(res))
-	g.Gaps = pathGaps(res, findings, chains)
+	g.Gaps = pathGaps(res, findings, chains, g.Edges)
 	for _, chain := range chains {
 		ids := make([]string, 0, len(chain))
 		for _, i := range chain {
@@ -509,7 +509,7 @@ func extractPathChains(g *model.IntrusionPathGraph, in, out [][]int) [][]int {
 	}
 	var chains [][]int
 	for i := range out {
-		if len(out[i]) != 0 {
+		if len(out[i]) != 0 || routes[i].previous < 0 {
 			continue
 		}
 		var chain []int
@@ -546,7 +546,17 @@ func pathSourceStages(dim, part string) []int {
 	return nil
 }
 
-func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.PathGap {
+func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int, edges []model.PathEdge) []model.PathGap {
+	linked := make(map[string]bool)
+	for _, edge := range edges {
+		linked[edge.From], linked[edge.To] = true, true
+	}
+	paths := slices.Clone(chains)
+	for i, f := range fs {
+		if !linked[f.ID] {
+			paths = append(paths, []int{i})
+		}
+	}
 	issues := make([]map[string]string, len(pathStages))
 	known := make(map[string]bool)
 	record := func(dim, part, source, reason string) {
@@ -593,7 +603,7 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 			reasons = append(reasons, source+"："+strings.TrimSpace(issues[stage][source]))
 		}
 		locations := make(map[string]bool)
-		for _, chain := range chains {
+		for _, chain := range paths {
 			before, after, present := "链起点", "链终点", false
 			for _, i := range chain {
 				switch {
