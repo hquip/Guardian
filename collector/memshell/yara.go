@@ -301,7 +301,7 @@ func collectRuleHits(rules []ScanRule, roots []string, maxFiles int, src model.S
 				return filepath.SkipAll
 			}
 			cnt++
-			if (!info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0) || info.Size() <= 0 || info.Size() > ruleScanMaxFileSize {
+			if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > ruleScanMaxFileSize {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(path))
