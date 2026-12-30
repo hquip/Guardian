@@ -422,12 +422,19 @@ func TestVerifyWindowsBaseline(t *testing.T) {
 		if got := VerifyBaseline(snapshot, cur); !got.Passed || got.AddedCount+got.RemovedCount != 0 {
 			t.Fatalf("same owner after port rotation: %+v", got)
 		}
+		extra := cur
+		extra.Connections = append(slices.Clone(cur.Connections),
+			model.Connection{LocalPort: 50138, Status: "LISTEN", ProcessName: "SVCHOST.EXE", PID: 108},
+		)
+		if got := VerifyBaseline(snapshot, extra); got.Passed || !slices.Equal(got.Added.ListeningPorts, []string{"LISTEN|ephemeral|svchost.exe#2"}) || got.RemovedCount != 0 {
+			t.Fatalf("additional listener for the same process: %+v", got)
+		}
 		cur.Connections = append(cur.Connections,
 			model.Connection{LocalPort: 55555, Status: "LISTEN", ProcessName: "backdoor.exe"},
 			model.Connection{LocalPort: 55556, Status: "LISTEN"},
 			model.Connection{LocalPort: 8080, Status: "LISTEN", ProcessName: "server.exe"},
 		)
-		want := []string{"LISTEN|55556", "LISTEN|8080", "LISTEN|ephemeral|backdoor.exe"}
+		want := []string{"LISTEN|55556", "LISTEN|8080", "LISTEN|ephemeral|backdoor.exe#1"}
 		if got := VerifyBaseline(snapshot, cur); got.Passed || !slices.Equal(got.Added.ListeningPorts, want) || got.RemovedCount != 0 {
 			t.Fatalf("new listeners: %+v", got)
 		}

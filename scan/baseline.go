@@ -68,13 +68,23 @@ func BaselineFingerprints(r *model.ScanResult) []string {
 			set[stableBaselineFingerprint(prefix+p.Name+"|"+p.Command)] = true
 		}
 	}
+	dynamicPorts := make(map[string]map[uint32]struct{})
 	for _, c := range r.Connections {
 		if strings.Contains(strings.ToUpper(c.Status), "LISTEN") {
 			if name := strings.ToLower(strings.TrimSpace(c.ProcessName)); windows && windowsDynamicListener(c.LocalPort) && name != "" {
-				set["LISTEN|ephemeral|"+shared.BaselineField.Replace(name)] = true
+				if dynamicPorts[name] == nil {
+					dynamicPorts[name] = make(map[uint32]struct{})
+				}
+				dynamicPorts[name][c.LocalPort] = struct{}{}
 				continue
 			}
 			set["LISTEN|"+strconv.FormatUint(uint64(c.LocalPort), 10)] = true
+		}
+	}
+	for name, ports := range dynamicPorts {
+		prefix := "LISTEN|ephemeral|" + shared.BaselineField.Replace(name) + "#"
+		for i := 1; i <= len(ports); i++ {
+			set[prefix+strconv.Itoa(i)] = true
 		}
 	}
 	out := make([]string, 0, len(set))

@@ -53,6 +53,23 @@ func TestWindowsBaselineFingerprints(t *testing.T) {
 	}
 }
 
+func TestWindowsDynamicListenerFingerprints(t *testing.T) {
+	r := model.ScanResult{
+		Host: model.HostInfo{OS: "Windows"},
+		Connections: []model.Connection{
+			{LocalAddr: "0.0.0.0", LocalPort: 54321, Status: "LISTEN", ProcessName: "Example.EXE", PID: 123},
+			{LocalAddr: "::", LocalPort: 54321, Status: "LISTEN", ProcessName: " example.exe ", PID: 123},
+			{LocalPort: 54322, Status: "LISTEN", ProcessName: "example.exe", PID: 124},
+			{LocalPort: 54323, Status: "ESTABLISHED", ProcessName: "example.exe", PID: 124},
+			{LocalPort: 54324, Status: "LISTEN"},
+		},
+	}
+	want := []string{"LISTEN|54324", "LISTEN|ephemeral|example.exe#1", "LISTEN|ephemeral|example.exe#2"}
+	if got := BaselineFingerprints(&r); !slices.Equal(got, want) {
+		t.Fatalf("fingerprints = %q, want %q", got, want)
+	}
+}
+
 func TestBaselineIgnoresJavaDeploymentRecency(t *testing.T) {
 	const reason = "近 7 天新增或变更的部署项，需核实来源"
 	recent := model.PersistenceItem{Category: middleware.PartAudit, Name: "Oracle WebLogic " + reason, Command: reason}
