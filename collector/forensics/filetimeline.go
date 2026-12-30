@@ -98,6 +98,7 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 	now := time.Now()
 	seen := map[string]bool{}
 	hashCache := map[string]string{}
+	pkgOwnedEtc := shared.LoadPkgOwnedEtc()
 	var out []model.FileTimelineItem
 	foundDir := false
 
@@ -147,7 +148,7 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 			if seen[path] {
 				return nil
 			}
-			item, ok := ScoreTimelineFile(path, info, now, cutoff, hashCache)
+			item, ok := scoreTimelineFile(path, info, now, cutoff, hashCache, pkgOwnedEtc)
 			if !ok {
 				return nil
 			}
@@ -256,6 +257,10 @@ func timelineTruncNotice(dropped, kept, days int) model.FileTimelineItem {
 // 时间戳篡改迹象分才收录：包管理器解包普遍造成 mtime << ctime，不设门槛的话每次系统更新
 // 后整个 /usr/bin 都会涌进时间线，把真信号淹掉。
 func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string) (model.FileTimelineItem, bool) {
+	return scoreTimelineFile(path, info, now, cutoff, hashCache, nil)
+}
+
+func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string, pkgOwnedEtc map[string]bool) (model.FileTimelineItem, bool) {
 	mode := info.Mode()
 	if !mode.IsRegular() {
 		return model.FileTimelineItem{}, false
@@ -265,7 +270,7 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	ext := strings.ToLower(filepath.Ext(name))
 	lpath := strings.ToLower(path)
 	stdBinPath := isSystemBinPath(lpath)
-	pkgManaged := stdBinPath || isPkgManagedConfigPath(lpath)
+	pkgManaged := stdBinPath || (pkgOwnedEtc != nil && pkgOwnedEtc[filepath.Clean(path)])
 
 	// 时间戳判据先跑：它只读已缓存的 stat 结果，不产生 IO，却能让 mtime 造假的文件在做
 	// 熵计算和哈希这些重活之前就被筛掉。
@@ -422,13 +427,6 @@ func isSystemBinPath(lpath string) bool {
 		}
 	}
 	return false
-}
-
-// isPkgManagedConfigPath 判断路径是否位于包管理器接管的系统配置目录（/etc/）。
-// 与 conffiles_linux.go 一致：容器镜像、WSL rootfs 与 dpkg/rpm 解包会保留打包时的旧 mtime，
-// 而 inode ctime 是解包时刻；不视作包管理目录会让整个 /etc 在文件时间线里批量误报 timestomp。
-func isPkgManagedConfigPath(lpath string) bool {
-	return strings.HasPrefix(lpath, "/etc/")
 }
 
 // isWebPath 判断路径是否落在常见 Web 站点目录（用于 Webshell 落地加权）。

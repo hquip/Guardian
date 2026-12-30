@@ -294,16 +294,38 @@ func TestApplyTimestompSignalsPkgManagedTarUnpack(t *testing.T) {
 	}
 }
 
-func TestIsPkgManagedConfigPath(t *testing.T) {
-	if !isPkgManagedConfigPath("/etc/adduser.conf") {
-		t.Error("/etc/adduser.conf 应视为包管理配置路径")
+func TestScoreTimelineFileEtcOwnership(t *testing.T) {
+	dir := t.TempDir()
+	sample := filepath.Join(dir, "backdoor")
+	if err := os.WriteFile(sample, []byte("* * * * * root /bin/true\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !isPkgManagedConfigPath("/etc/pam.d/common-auth") {
-		t.Error("/etc/pam.d/common-auth 应视为包管理配置路径")
+	oldMod := time.Now().AddDate(-2, 0, 0).Truncate(time.Second)
+	if err := os.Chtimes(sample, oldMod, oldMod); err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range []string{"/tmp/payload.sh", "/var/www/html/shell.php", "/root/.bashrc", "/etcetera/foo"} {
-		if isPkgManagedConfigPath(p) {
-			t.Errorf("%s 不应视为包管理配置路径", p)
-		}
+	info, err := os.Stat(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cutoff := now.AddDate(0, 0, -1)
+	owned := map[string]bool{
+		"/etc/adduser.conf": true,
+	}
+
+	// 归属软件包的 /etc 文件在解包后 mtime << ctime 不应误报 timestomp。
+	if _, ok := scoreTimelineFile("/etc/adduser.conf", info, now, cutoff, map[string]string{}, owned); ok {
+		t.Error("归属软件包的 /etc/adduser.conf 解包倒挂不应进入时间线")
+	}
+
+	// 不归属任何软件包的 /etc 持久化文件（如 /etc/cron.d/evil）即使被 touch -r 回写为普通旧时间，
+	// 仍须靠 ctime 矛盾被检出。
+	item, ok := scoreTimelineFile("/etc/cron.d/evil-backdoor", info, now, cutoff, map[string]string{}, owned)
+	if !ok {
+		t.Fatal("未归属软件包的 /etc/cron.d/evil-backdoor 被回写为普通旧时间后漏检")
+	}
+	if !item.Timestomp || item.RiskScore < shared.RiskMediumMin {
+		t.Errorf("未归属软件包的回写文件应标 Timestomp 且 >=Medium，得到 timestomp=%v score=%d", item.Timestomp, item.RiskScore)
 	}
 }
