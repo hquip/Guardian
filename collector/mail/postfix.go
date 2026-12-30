@@ -51,13 +51,20 @@ func settings(b []byte, continuation bool) map[string]string {
 var suspiciousCommand = regexp.MustCompile(`(?i)(?:/tmp/|/var/tmp/|/dev/shm/|(?:^|[/\s|=])(?:sh|bash|curl|wget|nc|ncat|python[23]?|perl)(?:\s|$))`)
 
 func relayDecision(s string) (permits, rejects bool) {
+	warn := false
 	for _, word := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
 		switch word {
+		case "warn_if_reject":
+			warn = true
+			continue
 		case "permit":
 			return true, false
 		case "reject", "reject_unauth_destination", "defer_unauth_destination", "defer":
-			return false, true
+			if !warn {
+				return false, true
+			}
 		}
+		warn = false
 	}
 	return false, false
 }

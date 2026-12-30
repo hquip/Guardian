@@ -305,6 +305,9 @@ func TestPostfixOpenRelayRestrictions(t *testing.T) {
 		{"relay defers", "permit_sasl_authenticated, defer_unauth_destination", "permit", "", false},
 		{"both permit", "permit", "permit", "", true},
 		{"recipient permit short-circuits", "permit", "permit, reject_unauth_destination", "", true},
+		{"recipient only warns", "permit", "warn_if_reject reject_unauth_destination", "", true},
+		{"relay only warns then permits", "warn_if_reject reject_unauth_destination, permit", "", "", true},
+		{"recipient enforces later rejection", "permit", "warn_if_reject reject_unauth_destination, reject_unauth_destination", "", false},
 		{"no explicit permit", "", "", "", false},
 		{"unrestricted trusted network", "permit_mynetworks, reject_unauth_destination", "permit_mynetworks, reject_unauth_destination", "0.0.0.0/0", true},
 	} {
