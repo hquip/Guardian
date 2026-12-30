@@ -29,7 +29,7 @@ type devopsCheck struct {
 	src      model.SourceScope
 	platform string
 	items    []model.PersistenceItem
-	found    map[[2]string]bool
+	found    map[[2]string]int
 }
 
 func CollectDevOpsCompromise() []model.PersistenceItem {
@@ -46,16 +46,22 @@ func CollectDevOpsCompromise() []model.PersistenceItem {
 
 func (d *devopsCheck) finding(path, name, reason string, score int) {
 	key := [2]string{path, name}
-	if d.found[key] {
+	index, exists := d.found[key]
+	if exists && d.items[index].RiskScore >= score {
 		return
 	}
-	if d.found == nil {
-		d.found = make(map[[2]string]bool)
-	}
-	d.found[key] = true
 	var risk shared.RiskAccumulator
 	risk.Add(score, reason)
 	level, score, reasons := risk.Result()
+	if exists {
+		item := &d.items[index]
+		item.RiskLevel, item.RiskScore, item.RiskReasons = level, score, reasons
+		return
+	}
+	if d.found == nil {
+		d.found = make(map[[2]string]int)
+	}
+	d.found[key] = len(d.items)
 	d.items = append(d.items, model.PersistenceItem{
 		Category: Part, Name: d.platform + " " + name, Location: path,
 		RiskLevel: level, RiskScore: score, RiskReasons: reasons,

@@ -243,6 +243,21 @@ func TestXXLJobReadsNewestLogsAtLimit(t *testing.T) {
 	}
 }
 
+func TestFindingUpgradesHigherRiskDuplicate(t *testing.T) {
+	d := devopsCheck{platform: "XXL-JOB"}
+	d.finding("executor.log", "request", "medium evidence", medium)
+	d.finding("other.log", "request", "different source", medium)
+	d.finding("executor.log", "request", "high evidence", high)
+	d.finding("executor.log", "request", "later medium evidence", medium)
+	if len(d.items) != 2 {
+		t.Fatalf("expected two unique findings, got %+v", d.items)
+	}
+	item := d.items[0]
+	if item.RiskLevel != model.RiskHigh || item.RiskScore != high || len(item.RiskReasons) != 1 || item.RiskReasons[0] != "high evidence" {
+		t.Fatalf("duplicate did not retain highest risk evidence: %+v", item)
+	}
+}
+
 func TestDevOpsUnreadableFile(t *testing.T) {
 	path := putFile(t, t.TempDir(), "grafana.ini", "[security]\nadmin_password = admin\n", 0000)
 	if file, err := os.Open(path); err == nil {
