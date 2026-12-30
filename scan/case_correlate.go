@@ -1633,19 +1633,46 @@ func buildLateralChains(hosts []model.CaseHost, edges []model.LateralEdge) []mod
 	var raw []rawChain
 	seenSig := make(map[string]bool)
 
+	const (
+		maxLateralChainCandidates = 500
+		maxLateralChainDepth      = 16
+	)
+
+	// 按置信度与风险优先排序出边，确保达到候选上限前优先探索高价值路径。
+	for id := range adj {
+		sort.Slice(adj[id], func(i, j int) bool {
+			a, b := edges[adj[id][i]], edges[adj[id][j]]
+			if (a.Confidence == model.PathEvidenced) != (b.Confidence == model.PathEvidenced) {
+				return a.Confidence == model.PathEvidenced
+			}
+			if riskRank(a.RiskLevel) != riskRank(b.RiskLevel) {
+				return riskRank(a.RiskLevel) > riskRank(b.RiskLevel)
+			}
+			return a.ID < b.ID
+		})
+	}
+
 	var dfs func(cur string, visited map[string]bool, pathNodes []string, pathEdges []int)
 	dfs = func(cur string, visited map[string]bool, pathNodes []string, pathEdges []int) {
+		if len(raw) >= maxLateralChainCandidates {
+			return
+		}
 		nexts := adj[cur]
 		extended := false
-		for _, ei := range nexts {
-			e := edges[ei]
-			if visited[e.ToID] {
-				continue
+		if len(pathEdges) < maxLateralChainDepth {
+			for _, ei := range nexts {
+				if len(raw) >= maxLateralChainCandidates {
+					return
+				}
+				e := edges[ei]
+				if visited[e.ToID] {
+					continue
+				}
+				extended = true
+				visited[e.ToID] = true
+				dfs(e.ToID, visited, append(pathNodes, e.ToID), append(pathEdges, ei))
+				delete(visited, e.ToID)
 			}
-			extended = true
-			visited[e.ToID] = true
-			dfs(e.ToID, visited, append(pathNodes, e.ToID), append(pathEdges, ei))
-			delete(visited, e.ToID)
 		}
 		if !extended && len(pathEdges) > 0 {
 			var intHops, evidCnt int

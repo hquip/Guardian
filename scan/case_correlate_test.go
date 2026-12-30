@@ -2,6 +2,7 @@ package scan
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -355,5 +356,40 @@ func TestLoadScanFiles_ErrorsAndDirectory(t *testing.T) {
 	}
 	if len(issues) != 3 {
 		t.Fatalf("issues = %d, want 3 (broken.json, empty.json, missing.json): %+v", len(issues), issues)
+	}
+}
+
+func TestBuildLateralChains_DenseGraphBounded(t *testing.T) {
+	const n = 12
+	hosts := make([]model.CaseHost, 0, n)
+	for i := 0; i < n; i++ {
+		hosts = append(hosts, model.CaseHost{
+			ID:       fmt.Sprintf("H%d", i+1),
+			Hostname: fmt.Sprintf("host-%02d", i+1),
+		})
+	}
+	var edges []model.LateralEdge
+	eid := 1
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			if i == j {
+				continue
+			}
+			edges = append(edges, model.LateralEdge{
+				ID:         fmt.Sprintf("E%d", eid),
+				FromID:     hosts[i].ID,
+				FromLabel:  hosts[i].Hostname,
+				ToID:       hosts[j].ID,
+				ToLabel:    hosts[j].Hostname,
+				Technique:  "SSH",
+				Confidence: model.PathEvidenced,
+				RiskLevel:  model.RiskHigh,
+			})
+			eid++
+		}
+	}
+	chains := buildLateralChains(hosts, edges)
+	if len(chains) == 0 || len(chains) > maxLateralChains {
+		t.Fatalf("chains = %d, want 1..%d", len(chains), maxLateralChains)
 	}
 }
