@@ -107,6 +107,36 @@ func TestExchangeFrontEndTransportAgents(t *testing.T) {
 	}
 }
 
+func TestExchangeAdminAuditDisableParameter(t *testing.T) {
+	for _, tc := range []struct {
+		params string
+		want   bool
+	}{
+		{"-AdminAuditLogEnabled $false", true},
+		{"-AdminAuditLogEnabled false", true},
+		{"-AdminAuditLogEnabled:$False", true},
+		{`"AdminAuditLogEnabled=False"`, true},
+		{"-AdminAuditLogEnabled $true -Confirm:$false", false},
+		{"-AdminAuditLogEnabled true -WhatIf false", false},
+		{"-OtherAdminAuditLogEnabled false", false},
+		{"-AdminAuditLogEnabled false-positive", false},
+		{"-AdminAuditLogEnabled", false},
+		{"", false},
+	} {
+		t.Run(tc.params, func(t *testing.T) {
+			c := mailCheck{product: "Exchange"}
+			c.exchangeAudit(logRow{text: "Set-AdminAuditLogConfig " + tc.params})
+			if tc.want {
+				if len(c.events) != 1 || c.events[0].Category != "Exchange 关闭管理员审计" {
+					t.Fatalf("missing audit disabled finding: %+v", c.events)
+				}
+			} else if len(c.events) != 0 {
+				t.Errorf("unexpected audit disabled finding: %+v", c.events)
+			}
+		})
+	}
+}
+
 func TestMailClean(t *testing.T) {
 	r := mailFixtures(t)
 	putMailFile(t, r.exchange[0], "TransportRoles/Shared/agents.config", agentXML("Bin/Microsoft.Exchange.Test.dll", "Microsoft.Exchange.Test.Factory", "true"))

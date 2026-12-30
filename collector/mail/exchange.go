@@ -99,7 +99,10 @@ func (c *mailCheck) exchangeAgentFile(root, path string) {
 	}
 }
 
-var proxyLogonBackend = regexp.MustCompile(`(?i)(?:^|[;,\s])ServerInfo~[^;,\s]*/(?:ecp|ews|mapi|autodiscover)[/?]`)
+var (
+	proxyLogonBackend = regexp.MustCompile(`(?i)(?:^|[;,\s])ServerInfo~[^;,\s]*/(?:ecp|ews|mapi|autodiscover)[/?]`)
+	disableAdminAudit = regexp.MustCompile(`(?:^|[\s,;"'(])(?:-adminauditlogenabled(?:\s*[:=]\s*|\s+)|adminauditlogenabled\s*=\s*)(?:\$?false|"\$?false"|'\$?false')(?:$|[\s,;"')\]}])`)
+)
 
 func decodedLog(s string) string {
 	if d, err := url.PathUnescape(s); err == nil {
@@ -132,7 +135,7 @@ func (c *mailCheck) exchangeAudit(row logRow) {
 		c.event(row, "ProxyLogon 可疑 OAB 文件写入", "Reset-OabVirtualDirectory 指向 Web 脚本（CVE-2021-27065）", 85)
 	case strings.Contains(s, "new-mailboxexportrequest") && webFile:
 		c.event(row, "ProxyShell 可疑邮箱导出", "邮箱导出目标是 Web 脚本（CVE-2021-31207）", 85)
-	case strings.Contains(s, "set-adminauditlogconfig") && strings.Contains(s, "adminauditlogenabled") && hasAny(s, "false", "disabled"):
+	case strings.Contains(s, "set-adminauditlogconfig") && disableAdminAudit.MatchString(s):
 		c.event(row, "关闭管理员审计", "管理员审计日志被配置为关闭；请核实变更授权", 75)
 	case hasAny(s, "new-inboxrule", "set-inboxrule") && hasAny(s, "forwardto", "forwardasattachmentto", "redirectto", "deletemessage"):
 		c.event(row, "邮箱规则更改", "规则包含转发、重定向或删除操作；请核实变更授权", 45)
