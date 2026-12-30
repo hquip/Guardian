@@ -99,8 +99,10 @@ func nodeNamespacePIDs(hostPID int32, status string) []int32 {
 	return pids
 }
 
+const nodeDefaultInspectorPort = 9229
+
 func nodeInspectorPort(args, env []string) uint32 {
-	port := uint32(9229)
+	port := uint32(nodeDefaultInspectorPort)
 	for _, entry := range env {
 		if name, value, ok := strings.Cut(entry, "="); ok && name == "NODE_OPTIONS" {
 			port = nodeConfiguredPort(strings.Fields(value), port)
@@ -129,14 +131,23 @@ func nodeConfiguredPort(flags []string, port uint32) uint32 {
 				val = flags[i+1]
 			}
 			val = strings.Trim(val, "\"'")
-			if at := strings.LastIndexByte(val, ':'); at >= 0 {
+			bracketedHost := strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]")
+			hasPortSeparator := false
+			if at := strings.LastIndexByte(val, ':'); at >= 0 && !bracketedHost {
 				val = val[at+1:]
+				hasPortSeparator = true
 			}
-			if n, err := strconv.ParseUint(val, 10, 16); err == nil {
+			n, err := strconv.ParseUint(val, 10, 16)
+			switch {
+			case err == nil:
 				port = uint32(n)
-				if !inline {
-					i++
-				}
+			case val != "" && !hasPortSeparator && !errors.Is(err, strconv.ErrRange) && (inline || key == "--inspect-port"):
+				port = nodeDefaultInspectorPort
+			default:
+				continue
+			}
+			if !inline {
+				i++
 			}
 		}
 	}
