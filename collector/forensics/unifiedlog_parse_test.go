@@ -1,0 +1,40 @@
+package forensics
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func TestUnifiedLogParse(t *testing.T) {
+	const ts = `"timestamp":"2026-03-05 12:30:01.000012-0700",`
+	log := strings.Repeat("{"+ts+`"processImagePath":"/usr/libexec/sshd-session","eventMessage":"Failed password for test from 192.0.2.2 port 12345 ssh2"}`+"\n", 5) +
+		`{"processImagePath":"/usr/sbin/sshd","eventMessage":"Accepted publickey for test from 192.0.2.3 port 12345 ssh2"}
+{"processImagePath":"/usr/bin/sudo","eventMessage":"test : PWD=/tmp/foo ; USER=root ; COMMAND=/usr/bin/id"}
+{"processImagePath":"/usr/bin/sudo","eventMessage":"test : 3 incorrect password attempts"}
+{"processImagePath":"/usr/libexec/tccd","eventMessage":"AUTHREQ_RESULT: msgID=25.1, authValue=0, authReason=5,"}
+{"processImagePath":"/usr/libexec/tccd","eventMessage":"AUTHREQ_RESULT: msgID=25.2, authValue=2, authReason=5,"}
+{"processImagePath":"/usr/sbin/syspolicyd","eventMessage":"assessment denied"}
+{"processImagePath":"/usr/sbin/syspolicyd","eventMessage":"Prepare error (21) on query: SELECT 1 FROM blocked_hashes"}
+{"processImagePath":"/sbin/launchd","eventMessage":"COMMAND=/tmp/binary"}
+{"count":12,"finished":1}`
+	out, n, err := parseUnifiedLog(strings.NewReader(log), 100)
+	if err != nil || n != 13 || len(out) != 8 || out[1].RiskScore != 30 {
+		t.Fatalf("n=%d err=%v out=%+v", n, err, out)
+	}
+	if b := out[len(out)-1]; b.Category != "SSH 疑似爆破" || !strings.Contains(b.Detail, "192.0.2.2 / test：5") {
+		t.Fatalf("%+v", b)
+	}
+	if out[6].Category != "macOS 可疑命令" {
+		t.Fatalf("%+v", out[6])
+	}
+	if out, n, err := parseUnifiedLog(strings.NewReader("  \n"), 100); err != nil || n != 0 || len(out) != 0 {
+		t.Fatalf("%v %d %v", out, n, err)
+	}
+	if out, _, err := parseUnifiedLog(strings.NewReader(log+"\n{broken"), 100); err == nil || len(out) != 8 {
+		t.Fatalf("%v %v", out, err)
+	}
+	if _, _, err := parseUnifiedLog(strings.NewReader(log), 2); !errors.Is(err, errMacEventLimit) {
+		t.Fatalf("%v", err)
+	}
+}
