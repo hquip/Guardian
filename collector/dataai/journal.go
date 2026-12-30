@@ -28,7 +28,7 @@ func (b *journalBuffer) Write(p []byte) (int, error) {
 func (c *check) ollamaJournal() ([]byte, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "journalctl", "-u", "ollama", "--no-pager", "-n", "500", "-o", "cat")
+	cmd := exec.CommandContext(ctx, "journalctl", "-u", "ollama", "--no-pager", "-n", "500", "-o", "short-iso")
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C", "SYSTEMD_COLORS=0")
 	cmd.WaitDelay = 250 * time.Millisecond
 	stdout, stderr := &journalBuffer{limit: logLimit}, &journalBuffer{limit: 4096}
@@ -59,7 +59,7 @@ func (c *check) ollamaJournalResult(out []byte, diagnostic string, hit bool, err
 			return out[:i+1], true
 		}
 		return nil, false
-	case len(bytes.TrimSpace(out)) == 0:
+	case len(bytes.TrimSpace(out)) == 0 || bytes.Equal(bytes.TrimSpace(out), []byte("-- No entries --")):
 		c.src.NotFound(source, "Ollama journal 无记录")
 		return nil, false
 	default:

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"guardian/model"
@@ -58,6 +59,7 @@ func TestOllamaJournal(t *testing.T) {
 	}{
 		{"journal only", "[GIN] | 200 | 0.01s | 192.0.2.1 | POST \"/api/create\"\n", "", false, nil, model.SourceRead, true},
 		{"empty", "", "", false, nil, model.SourceNotFound, false},
+		{"no entries", "-- No entries --\n", "", false, nil, model.SourceNotFound, false},
 		{"restricted", "", "You are currently not seeing messages from other users", false, nil, model.SourceNoPermission, false},
 		{"missing command", "", "", false, exec.ErrNotFound, model.SourceMissingDep, false},
 		{"truncated", "[GIN] | 200 | 0.01s | 192.0.2.1 | POST \"/api/create\"\npartial", "", true, nil, model.SourceHitLimit, true},
@@ -79,6 +81,32 @@ func TestOllamaJournal(t *testing.T) {
 				t.Fatalf("unexpected findings: %+v", c.items)
 			}
 		})
+	}
+}
+
+func TestOllamaJournalCommandKeepsPermissionWarnings(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("journalctl runs on Linux")
+	}
+	dir := t.TempDir()
+	path := fixture(t, dir, "journalctl", `#!/bin/sh
+if [ "$*" != "-u ollama --no-pager -n 500 -o short-iso" ]; then
+	exit 2
+fi
+printf '%s\n' 'Hint: You are currently not seeing messages from other users and the system.' >&2
+printf '%s\n' '2025-01-01T10:00:00+00:00 host ollama[1]: [GIN] | 200 | 0.01s | 192.0.2.1 | POST "/api/create"'
+`)
+	if err := os.Chmod(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	c := testCheck("Ollama")
+	c.journal = c.ollamaJournal
+	ollama(c, service{})
+	requireFindings(t, c, model.RiskMedium, "远程模型变更请求")
+	got := c.src.RecordedSources()
+	if len(got) != 1 || got[0].Status != model.SourceNoPermission {
+		t.Fatalf("journal coverage = %+v", got)
 	}
 }
 
