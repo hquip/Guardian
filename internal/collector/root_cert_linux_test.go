@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,10 +39,20 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 	writeLinuxGapFixture(t, root, "local/invalid.crt", "-----BEGIN CERTIFICATE-----\neA==\n-----END CERTIFICATE-----\n")
 	writeLinuxGapFixture(t, root, "bundle.pem", stock+untrusted+untrusted)
 	writeLinuxGapFixture(t, root, "stock.pem", stock)
+	writeLinuxGapFixture(t, root, "hashed/abcdef01.0", untrusted)
+	writeLinuxGapFixture(t, root, "hashed/abcdef02.0", untrusted)
+	writeLinuxGapFixture(t, root, "hashed/ignored.pem", "invalid")
+	if err := os.Symlink("../refs/stock.crt", filepath.Join(root, "hashed", "abcdef03.0")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../refs/missing.crt", filepath.Join(root, "hashed", "abcdef04.0")); err != nil {
+		t.Fatal(err)
+	}
 	paths := rootCertSources{
 		referenceDirs: []string{filepath.Join(root, "refs")},
 		bundles:       []string{filepath.Join(root, "bundle.pem"), filepath.Join(root, "stock.pem")},
 		localDirs:     []string{filepath.Join(root, "local"), filepath.Join(root, "missing")},
+		hashedDirs:    []string{filepath.Join(root, "hashed")},
 	}
 	tracker := NewSourceTracker()
 	src := tracker.Scope(DimPersistence, rootCertCategory)
@@ -52,7 +63,7 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 		return pkgUnowned
 	}
 	items := auditRootCertificates(paths, src, verify)
-	if len(items) != 2 {
+	if len(items) != 3 {
 		t.Fatalf("audit must flag the untrusted fingerprint only once per source: %+v", items)
 	}
 	for _, item := range items {
@@ -63,6 +74,8 @@ func TestAuditRootCertificatesByFingerprint(t *testing.T) {
 	}
 	dbAssertState(t, tracker.List(), filepath.Join(root, "local/invalid.crt"), SourceNoPermission)
 	dbAssertState(t, tracker.List(), filepath.Join(root, "missing"), SourceNotFound)
+	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed", "abcdef03.0"), SourceRead)
+	dbAssertState(t, tracker.List(), filepath.Join(root, "hashed", "abcdef04.0"), SourceNotFound)
 	paths.localDirs = nil
 	tracker = NewSourceTracker()
 	src = tracker.Scope(DimPersistence, rootCertCategory)

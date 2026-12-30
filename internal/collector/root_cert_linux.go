@@ -12,7 +12,7 @@ import (
 const rootCertCategory = "根证书"
 
 type rootCertSources struct {
-	referenceDirs, referenceFiles, bundles, localDirs []string
+	referenceDirs, referenceFiles, bundles, localDirs, hashedDirs []string
 }
 
 func collectRootCertificates() []PersistenceItem {
@@ -21,6 +21,7 @@ func collectRootCertificates() []PersistenceItem {
 		referenceFiles: []string{"/usr/share/pki/ca-trust-source/ca-bundle.trust.crt", "/etc/pki/tls/certs/ca-bundle.crt"},
 		bundles:        []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"},
 		localDirs:      []string{"/usr/local/share/ca-certificates", "/etc/ca-certificates/trust-source/anchors", "/etc/pki/ca-trust/source/anchors"},
+		hashedDirs:     []string{"/etc/ssl/certs"},
 	}, SourceFor(DimPersistence, rootCertCategory), newPackageVerifier())
 }
 
@@ -40,7 +41,7 @@ func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFil
 		}
 	}
 	for _, dir := range paths.referenceDirs {
-		if !walkRootCerts(dir, src, addReference) {
+		if !walkRootCerts(dir, src, "", addReference) {
 			incomplete = true
 		}
 	}
@@ -63,9 +64,8 @@ func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFil
 		src.Read(reference, len(trusted), "")
 	}
 	var out []PersistenceItem
-	check := func(path string, local bool) {
+	check := func(path string, local bool, seen map[[sha256.Size]byte]bool) {
 		certs, _ := readRootCerts(path, src, false)
-		seen := make(map[[sha256.Size]byte]bool)
 		for _, cert := range certs {
 			if seen[cert.fingerprint] {
 				continue
@@ -85,10 +85,14 @@ func auditRootCertificates(paths rootCertSources, src SourceScope, verify pkgFil
 		}
 	}
 	for _, path := range paths.bundles {
-		check(path, false)
+		check(path, false, make(map[[sha256.Size]byte]bool))
 	}
 	for _, dir := range paths.localDirs {
-		walkRootCerts(dir, src, func(path string) { check(path, true) })
+		walkRootCerts(dir, src, "", func(path string) { check(path, true, make(map[[sha256.Size]byte]bool)) })
+	}
+	for _, dir := range paths.hashedDirs {
+		seen := make(map[[sha256.Size]byte]bool)
+		walkRootCerts(dir, src, ".0", func(path string) { check(path, false, seen) })
 	}
 	return out
 }
@@ -112,7 +116,7 @@ func readRootCerts(path string, src SourceScope, reference bool) ([]rootCert, bo
 	return certs, true
 }
 
-func walkRootCerts(dir string, src SourceScope, visit func(string)) bool {
+func walkRootCerts(dir string, src SourceScope, suffix string, visit func(string)) bool {
 	visited, count := 0, 0
 	missing, denied, limited := false, false, false
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -129,12 +133,13 @@ func walkRootCerts(dir string, src SourceScope, visit func(string)) bool {
 			limited = true
 			return filepath.SkipAll
 		}
-		if !d.IsDir() {
-			switch strings.ToLower(filepath.Ext(path)) {
-			case ".crt", ".pem":
-				count++
-				visit(path)
-			}
+		if d.IsDir() && path != dir && suffix != "" {
+			return filepath.SkipDir
+		}
+		ext := strings.ToLower(filepath.Ext(path))
+		if !d.IsDir() && (suffix != "" && ext == suffix || suffix == "" && (ext == ".crt" || ext == ".pem")) {
+			count++
+			visit(path)
 		}
 		return nil
 	})
