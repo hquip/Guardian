@@ -7,6 +7,7 @@ import (
 	"mime"
 	"net/mail"
 	"net/netip"
+	"net/textproto"
 	"regexp"
 	"strings"
 	"time"
@@ -136,8 +137,9 @@ func ParseHeaders(h mail.Header) HeaderSummary {
 	}
 
 	// Parse Authentication-Results and ARC-Authentication-Results (topmost first).
+	mh := textproto.MIMEHeader(h)
 	for _, key := range []string{"Authentication-Results", "ARC-Authentication-Results"} {
-		for _, val := range h[key] {
+		for _, val := range mh.Values(key) {
 			if hs.SPF == "" {
 				if m := reAuthSPF.FindStringSubmatch(val); len(m) == 2 {
 					hs.SPF = strings.ToLower(m[1])
@@ -156,7 +158,7 @@ func ParseHeaders(h mail.Header) HeaderSummary {
 		}
 	}
 	if hs.SPF == "" {
-		for _, val := range h["Received-Spf"] {
+		for _, val := range mh.Values("Received-SPF") {
 			if m := reRecSPF.FindStringSubmatch(val); len(m) == 2 {
 				hs.SPF = strings.ToLower(m[1])
 				break
@@ -165,12 +167,12 @@ func ParseHeaders(h mail.Header) HeaderSummary {
 	}
 
 	// Extract originating external IPs from X-Originating-IP and Received chain.
-	for _, ipVal := range h["X-Originating-Ip"] {
+	for _, ipVal := range mh.Values("X-Originating-IP") {
 		for _, ip := range extractExternalIPs(ipVal) {
 			hs.OriginIPs = appendUnique(hs.OriginIPs, ip)
 		}
 	}
-	received := h["Received"]
+	received := mh.Values("Received")
 	hs.ReceivedHops = len(received)
 	// Walk Received from bottom (earliest hop) to top so originating IP comes first.
 	for i := len(received) - 1; i >= 0; i-- {
