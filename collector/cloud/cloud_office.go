@@ -98,7 +98,7 @@ type officeAudit struct {
 	cutoff   time.Time
 	findings []model.EventLogItem
 	activity []officeEvent
-	seen     map[officeEventID]struct{}
+	seen     map[officeEventID]map[string]int
 	records  int
 	clipped  bool
 }
@@ -117,6 +117,25 @@ func (a *officeAudit) add(item model.EventLogItem) {
 		return
 	}
 	a.findings = append(a.findings, item)
+}
+
+func (a *officeAudit) addForRecord(key officeEventID, item model.EventLogItem) {
+	indices := a.seen[key]
+	if index, exists := indices[item.Category]; exists {
+		if a.findings[index].RiskScore < item.RiskScore {
+			a.findings[index] = item
+		}
+		return
+	}
+	index := len(a.findings)
+	a.add(item)
+	if index < len(a.findings) {
+		if indices == nil {
+			indices = make(map[string]int)
+			a.seen[key] = indices
+		}
+		indices[item.Category] = index
+	}
 }
 
 func (a *officeAudit) readFile(scope model.SourceScope, path string) bool {
@@ -228,7 +247,7 @@ func (a *officeAudit) readValue(raw json.RawMessage, ctx officeExportContext, de
 		if o.field("auditData") != nil || officeEventName(o) != "" || officeGraphSignIn(o) || officeWeComNumeric(o) {
 			return a.readRecord(o, ctx)
 		}
-		if tenant := officeTenant(o); tenant != "" {
+		if tenant := officeTargetTenant(o); tenant != "" {
 			ctx.tenant = tenant
 		}
 		for _, wrapper := range []struct{ key, provider string }{
@@ -364,7 +383,7 @@ func (a *officeAudit) readRecord(o cloudAuditObject, ctx officeExportContext) bo
 		}
 		ctx.provider, o = officeM365, merged
 	}
-	e, ok := parseOfficeEvent(o, ctx.provider)
+	e, ok := parseOfficeEvent(o, ctx)
 	if !ok {
 		return false
 	}
@@ -376,21 +395,20 @@ func (a *officeAudit) readRecord(o cloudAuditObject, ctx officeExportContext) bo
 	if !a.cutoff.IsZero() && !e.at.IsZero() && e.at.Before(a.cutoff) {
 		return true
 	}
+	emit := a.add
+	seen := false
 	if id := officeRecordID(o, e.provider); id != "" {
 		if a.seen == nil {
-			a.seen = make(map[officeEventID]struct{})
+			a.seen = make(map[officeEventID]map[string]int)
 		}
 		key := officeEventID{e.provider, id}
-		if _, seen := a.seen[key]; seen {
-			return true
+		if _, seen = a.seen[key]; !seen {
+			a.seen[key] = nil
 		}
-		a.seen[key] = struct{}{}
+		emit = func(item model.EventLogItem) { a.addForRecord(key, item) }
 	}
-	a.applyRules(o, e)
-	if e.signIn && e.outcome != officeUnknown || e.download {
-		if e.tenant == "" {
-			e.tenant = ctx.tenant
-		}
+	applyOfficeRules(o, e, emit)
+	if !seen && (e.signIn && e.outcome != officeUnknown || e.download) {
 		e.action = ""
 		a.activity = append(a.activity, e)
 	}

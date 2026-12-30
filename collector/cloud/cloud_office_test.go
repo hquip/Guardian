@@ -263,7 +263,7 @@ func TestOfficeAuditPurviewFailedSignIns(t *testing.T) {
 		t.Fatalf("unexpected UAL result: %+v %+v", items, statuses)
 	}
 	record := cloudAuditObject{"action": json.RawMessage(`"login_fail"`), "resultStatus": json.RawMessage(`"Success"`)}
-	event, ok := parseOfficeEvent(record, officeDingTalk)
+	event, ok := parseOfficeEvent(record, officeExportContext{provider: officeDingTalk})
 	if !ok || !event.signIn || event.outcome != officeFailure || !event.passwordFailure {
 		t.Errorf("failure event name must take precedence: %+v", event)
 	}
@@ -395,5 +395,77 @@ func TestOfficeAuditVendorSensitiveOperations(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Errorf("missing vendor-rule hits: %v", want)
+	}
+}
+
+func TestOfficeAuditDuplicateUpdatedRisk(t *testing.T) {
+	const timestamp = "2025-06-10T10:00:00Z"
+	dir := t.TempDir()
+	const prefix = `"userPrincipalName":"same","createdDateTime":"` + timestamp + `","ipAddress":"192.0.2.7","status":{"errorCode":50126}`
+	login := func(id, fields string) string { return `{"id":"` + id + `",` + prefix + fields + `}` }
+	initial := []string{
+		login("became-high", `,"riskLevelDuringSignIn":"medium","clientAppUsed":"IMAP4"`),
+		login("became-risky", ""),
+	}
+	for i := range 7 {
+		initial = append(initial, login(fmt.Sprintf("ordinary-%d", i), ""))
+	}
+	putCloudAuditTestFile(t, dir, "a.jsonl", strings.Join(initial, "\n"))
+	putCloudAuditTestFile(t, dir, "b.jsonl", strings.Join([]string{
+		login("became-high", `,"riskState":"confirmedCompromised"`),
+		login("became-risky", `,"riskLevelDuringSignIn":"medium"`),
+		login("became-high", `,"riskLevelDuringSignIn":"medium"`),
+	}, "\n"))
+	items := CollectOfficeAudit(dir, 0)
+	if len(items) != 3 ||
+		items[0].Category != "风险登录" || items[0].RiskScore != 80 ||
+		items[1].Category != "旧式身份验证" ||
+		items[2].Category != "风险登录" || items[2].RiskScore != 60 {
+		t.Fatalf("risk updates should preserve other findings without duplicating correlation: %+v", items)
+	}
+}
+
+func TestOfficeAuditGuestTenantPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	login := func(user int, ip, fields string) string {
+		return fmt.Sprintf(`{"userPrincipalName":"guest%d","createdDateTime":"2025-06-10T10:00:00Z","ipAddress":%q,"status":{"errorCode":50126},"homeTenantId":"shared-home"%s}`,
+			user, ip, fields)
+	}
+	for batch := range 2 {
+		var rows []string
+		for user := range 3 {
+			rows = append(rows, login(user, "192.0.2.7", ""))
+			rows = append(rows, login(user, "192.0.2.8", fmt.Sprintf(`,"resourceTenantId":"resource-%d"`, batch)))
+			rows = append(rows, login(user, "192.0.2.9", `,"resourceTenantId":"shared-target"`))
+		}
+		putCloudAuditTestFile(t, dir, fmt.Sprintf("export-%d.json", batch),
+			fmt.Sprintf(`{"tenantId":"export-%d","value":[%s]}`, batch, strings.Join(rows, ",")))
+	}
+	items := CollectOfficeAudit(dir, 0)
+	if len(items) != 1 || items[0].Category != "密码喷洒" || !strings.Contains(items[0].Detail, "192.0.2.9") {
+		t.Fatalf("row target tenant should override export tenant, and export tenant should override home tenant: %+v", items)
+	}
+}
+
+func TestOfficeAuditEntraBlocksDoNotCountAsPasswordFailures(t *testing.T) {
+	var rows []string
+	for i := range 12 {
+		rows = append(rows, fmt.Sprintf(`{"userPrincipalName":"acct%d","createdDateTime":"2025-06-10T10:00:00Z","ipAddress":"192.0.2.7","status":{"errorCode":50053}}`, i%3))
+		rows = append(rows, `{"userPrincipalName":"same","createdDateTime":"2025-06-10T10:00:00Z","ipAddress":"192.0.2.8","status":{"errorCode":50053}}`)
+	}
+	rows = append(rows, `{"userPrincipalName":"same","createdDateTime":"2025-06-10T10:10:00Z","ipAddress":"192.0.2.8","status":{"errorCode":0}}`)
+	path := putCloudAuditTestFile(t, t.TempDir(), "blocked.jsonl", strings.Join(rows, "\n"))
+	if items := CollectOfficeAudit(path, 0); len(items) != 0 {
+		t.Fatalf("IP and smart-lockout blocks generated password findings: %+v", items)
+	}
+}
+
+func TestOfficeAuditPurviewCSVActorFallback(t *testing.T) {
+	path := officeCSV(t, t.TempDir(), "actor.csv",
+		[]string{"CreationDate", "Operations", "UserIds", "AuditData"},
+		[]string{"2025-06-10T10:11:12Z", "New-InboxRule", "admin@example.test", ""})
+	items := CollectOfficeAudit(path, 0)
+	if len(items) != 1 || items[0].Category != "New-InboxRule" || !strings.Contains(items[0].Detail, "主体: admin@example.test") {
+		t.Fatalf("Purview CSV actor missing: %+v", items)
 	}
 }

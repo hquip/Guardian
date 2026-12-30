@@ -85,9 +85,19 @@ func officeIdentifier(s string) string {
 	return strings.Clone(s)
 }
 
-func officeTenant(o cloudAuditObject) string {
-	return officeIdentifier(o.text("tenantId", "organizationId", "resourceTenantId", "Resource tenant ID",
-		"homeTenantId", "Home tenant ID", "tenantKey", "operatorTenant", "corpId"))
+func officeTargetTenant(o cloudAuditObject) string {
+	return officeIdentifier(o.text("tenantId", "resourceTenantId", "Resource tenant ID", "organizationId",
+		"tenantKey", "operatorTenant", "corpId"))
+}
+
+func officeTenant(o cloudAuditObject, exportTenant string) string {
+	if tenant := officeTargetTenant(o); tenant != "" {
+		return tenant
+	}
+	if exportTenant != "" {
+		return exportTenant
+	}
+	return officeIdentifier(o.text("homeTenantId", "Home tenant ID"))
 }
 
 func officeWeComNumeric(o cloudAuditObject) bool {
@@ -121,7 +131,8 @@ func officeWeComAction(o cloudAuditObject) string {
 	return "wecomoperation"
 }
 
-func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
+func parseOfficeEvent(o cloudAuditObject, ctx officeExportContext) (officeEvent, bool) {
+	hint := ctx.provider
 	action := officeKey(officeEventName(o))
 	graphSignIn := action == "" && officeGraphSignIn(o)
 	if action == "" && officeWeComNumeric(o) {
@@ -161,7 +172,7 @@ func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
 	if user := actor.object("user"); user != nil {
 		actor = user
 	}
-	account := o.text("userPrincipalName", "account", "userName", "userId", "operatorId", "operatorUserid", "operatorValue",
+	account := o.text("userPrincipalName", "account", "userName", "userId", "userIds", "operatorId", "operatorUserid", "operatorValue",
 		"staffId", "empId", "openId", "wecomUserId", "wwUserId", "userKey", "actorId", "operator", "user", "dingTalkId")
 	if account == "" {
 		account = actor.text("userPrincipalName", "account", "userId", "userName", "openId", "staffId", "id")
@@ -231,7 +242,7 @@ func parseOfficeEvent(o cloudAuditObject, hint string) (officeEvent, bool) {
 		}
 	}
 	return officeEvent{
-		provider: provider, tenant: officeTenant(o),
+		provider: provider, tenant: officeTenant(o, ctx.tenant),
 		account: officeIdentifier(account), country: country, action: action, at: timestamp, ip: ip,
 		signIn: signIn || graphSignIn, outcome: outcome,
 		passwordFailure: outcome == officeFailure && (provider != officeM365 || officePasswordError(code)),
@@ -262,7 +273,7 @@ func officeErrorCode(o cloudAuditObject) string {
 
 func officePasswordError(code string) bool {
 	switch code {
-	case "", "0", "50053", "50056", "50064", "50126":
+	case "", "0", "50056", "50064", "50126":
 		return true
 	default:
 		n, err := strconv.ParseInt(code, 10, 64)
@@ -491,7 +502,7 @@ func (e officeEvent) finding(category string, score int, technique, reason, evid
 	return item
 }
 
-func (a *officeAudit) applyRules(o cloudAuditObject, e officeEvent) {
+func applyOfficeRules(o cloudAuditObject, e officeEvent, emit func(model.EventLogItem)) {
 	if rule := officeRules[e.action]; rule.score != 0 {
 		switch e.action {
 		case "setmailbox":
@@ -524,7 +535,7 @@ func (a *officeAudit) applyRules(o cloudAuditObject, e officeEvent) {
 			score -= 25
 			evidence = "尝试失败或被拒绝"
 		}
-		a.add(e.finding(rule.name, score, rule.technique, reason, evidence))
+		emit(e.finding(rule.name, score, rule.technique, reason, evidence))
 	}
 	if !e.signIn {
 		return
@@ -533,9 +544,9 @@ func (a *officeAudit) applyRules(o cloudAuditObject, e officeEvent) {
 	during, aggregate := officeKey(o.text("riskLevelDuringSignIn")), officeKey(o.text("riskLevelAggregated"))
 	switch {
 	case state == "confirmedcompromised" || during == "high" || aggregate == "high":
-		a.add(e.finding("风险登录", 80, "T1078.004", "身份平台报告高风险或账号已受损", ""))
+		emit(e.finding("风险登录", 80, "T1078.004", "身份平台报告高风险或账号已受损", ""))
 	case state == "atrisk" || during == "medium" || aggregate == "medium":
-		a.add(e.finding("风险登录", 60, "T1078.004", "身份平台报告登录风险", ""))
+		emit(e.finding("风险登录", 60, "T1078.004", "身份平台报告登录风险", ""))
 	}
 	switch officeKey(o.text("clientAppUsed", "clientApp", "authProtocol", "protocol")) {
 	case "pop", "pop3", "imap", "imap4", "smtp", "authenticatedsmtp", "exchangeactivesync":
@@ -543,13 +554,13 @@ func (a *officeAudit) applyRules(o cloudAuditObject, e officeEvent) {
 		if e.outcome == officeFailure {
 			score = 35
 		}
-		a.add(e.finding("旧式身份验证", score, "T1078.004", "登录使用旧式身份验证客户端或协议", ""))
+		emit(e.finding("旧式身份验证", score, "T1078.004", "登录使用旧式身份验证客户端或协议", ""))
 	}
 	switch officeKey(o.text("conditionalAccessStatus", "conditionalAccessResult")) {
 	case "failure", "failed", "blocked":
-		a.add(e.finding("条件访问失败", 45, "T1078.004", "登录未通过条件访问策略", ""))
+		emit(e.finding("条件访问失败", 45, "T1078.004", "登录未通过条件访问策略", ""))
 	case "bypass", "bypassed":
-		a.add(e.finding("条件访问绕过", 75, "T1078.004", "日志报告条件访问被绕过", ""))
+		emit(e.finding("条件访问绕过", 75, "T1078.004", "日志报告条件访问被绕过", ""))
 	}
 }
 
