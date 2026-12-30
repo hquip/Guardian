@@ -199,6 +199,25 @@ func TestMFTExportAndInventory(t *testing.T) {
 	}
 }
 
+func TestMFTInventoryRejectsPartialRaw(t *testing.T) {
+	_, mft := testNTFSVolume(t)
+	dir := t.TempDir()
+	damaged := bytes.Clone(mft)
+	damaged[510] ^= 0xff
+	for name, data := range map[string][]byte{"short": mft[:8*1024], "bad-record-0": damaged} {
+		source, out := filepath.Join(dir, name), filepath.Join(dir, name+".csv")
+		if err := os.WriteFile(source, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ExportMFTInventory(source, out); err == nil {
+			t.Errorf("%s: inventory succeeded", name)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("%s: inventory written", name)
+		}
+	}
+}
+
 func TestMFTExportRejectsIncompleteMapping(t *testing.T) {
 	volume, _ := testNTFSVolume(t)
 	dir := t.TempDir()

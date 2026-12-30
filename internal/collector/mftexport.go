@@ -640,6 +640,24 @@ func writeMFTInventory(mft io.ReaderAt, size, record int64, out io.Writer) (MFTI
 	return result, w.Error()
 }
 
+// declaredMFTSize 返回原始 $MFT 记录 0 声明的数据长度。
+func declaredMFTSize(mft io.ReaderAt, record int64) (int64, error) {
+	buf := make([]byte, record)
+	if _, err := mft.ReadAt(buf, 0); err != nil && err != io.EOF {
+		return 0, err
+	}
+	base, head, used := prepareMFTRecord(buf, true)
+	if base != nil {
+		attrs, _ := ntfsAttributes(base, head, used)
+		for _, a := range attrs {
+			if a.kind == 0x80 && a.name == "" && !a.resident && a.startVCN == 0 {
+				return int64(winLE.Uint64(a.raw[48:])), nil
+			}
+		}
+	}
+	return 0, errors.New("原始 $MFT 记录 0 损坏，无法确认文件是否完整")
+}
+
 // ExportMFTInventory 生成全部 $MFT 记录的 CSV 清单。source 可以是卷、NTFS 卷镜像，
 // 或 ExportMFT 导出的原始 $MFT 文件。
 func ExportMFTInventory(source, outPath string) (MFTInventoryResult, error) {
@@ -663,6 +681,13 @@ func ExportMFTInventory(source, outPath string) (MFTInventoryResult, error) {
 		size, record = info.Size(), int64(winLE.Uint32(head[28:]))
 		if record < 512 || record > 64<<10 || record&(record-1) != 0 || size%record != 0 {
 			return result, errors.New("不是完整的原始 $MFT 文件（记录大小与文件长度不符）")
+		}
+		declared, err := declaredMFTSize(volume, record)
+		if err != nil {
+			return result, err
+		}
+		if size < declared {
+			return result, fmt.Errorf("原始 $MFT 文件不完整：记录 0 声明 %d 字节，文件只有 %d 字节", declared, size)
 		}
 	} else {
 		stream, err := openMFTStream(volume)
