@@ -95,7 +95,7 @@ func (d *devopsCheck) grafana(configs, logs, provisioning []string) {
 			(strings.EqualFold(cfg["alerting"]["enabled"], "false") && !strings.EqualFold(cfg["unified_alerting"]["enabled"], "true")) {
 			d.finding(path, "告警功能关闭", "配置显式关闭告警功能，需核对是否预期", medium)
 		}
-		if worldReadable(mode) && (literalSecret(security["secret_key"]) || literalSecret(security["admin_password"])) {
+		if (literalSecret(security["secret_key"]) || literalSecret(security["admin_password"])) && d.worldReadable(path, mode) {
 			d.finding(path, "明文凭据配置可被其他用户读取", "Grafana 安全配置具有 Unix 其他用户读取权限", medium)
 		}
 		if dir := cfg["paths"]["logs"]; filepath.IsAbs(dir) {
@@ -117,7 +117,7 @@ func literalSecret(value string) bool {
 
 func (d *devopsCheck) grafanaDatasource(path string) {
 	content, mode, ok := d.read(path, configLimit, false)
-	if !ok || !worldReadable(mode) {
+	if !ok || !d.worldReadable(path, mode) {
 		return
 	}
 	var cfg struct {

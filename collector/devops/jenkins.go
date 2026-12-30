@@ -97,7 +97,7 @@ func (d *devopsCheck) jenkins(homes, logs []string) {
 			d.fileError(path, err)
 			continue
 		}
-		if st.Mode().IsRegular() && worldReadable(st.Mode()) && d.secretReachable(resolved) {
+		if st.Mode().IsRegular() && d.worldReadable(path, st.Mode()) {
 			score := high
 			if filepath.Base(path) == "credentials.xml" {
 				score = medium

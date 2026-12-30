@@ -84,7 +84,7 @@ func (d *devopsCheck) zabbix(configs, logs []string) {
 					}
 				}
 			case "DBPassword":
-				if v != "" && worldReadable(mode) {
+				if v != "" && d.worldReadable(path, mode) {
 					d.finding(path, "数据库密码配置可被其他用户读取", "包含 DBPassword 的配置具有 Unix 其他用户读取权限", medium)
 				}
 			case "AlertScriptsPath", "ExternalScripts":

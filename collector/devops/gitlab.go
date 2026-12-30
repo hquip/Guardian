@@ -79,7 +79,7 @@ func (d *devopsCheck) gitlabRunner(path string) {
 				d.finding(path, "Runner 可疑构建钩子", "Runner 源码或构建钩子包含可疑命令", high)
 			}
 		}
-		if r.Token != "" && worldReadable(mode) {
+		if r.Token != "" && d.worldReadable(path, mode) {
 			d.finding(path, "Runner Token 文件可被其他用户读取", "含 Runner Token 的 TOML 具有 Unix 其他用户读取权限", medium)
 		}
 	}

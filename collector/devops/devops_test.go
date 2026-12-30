@@ -305,7 +305,14 @@ func TestDevOpsWorldReadableSecrets(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires Unix permissions")
 	}
-	root := t.TempDir()
+	root, err := os.MkdirTemp("/tmp", "guardian-devops-permissions-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	if err := os.Chmod(root, 0711); err != nil {
+		t.Fatal(err)
+	}
 	d := devopsCheck{platform: "GitLab"}
 	path := putFile(t, root, "config.toml", "[[runners]]\nexecutor = 'shell'\ntoken = 'placeholder'\n", 0644)
 	d.gitlabRunner(path)
@@ -320,5 +327,19 @@ func TestDevOpsWorldReadableSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.jenkins([]string{root}, nil)
+	expectFindings(t, d.items, nil)
+}
+
+func TestDevOpsWorldReadRequiresTraversableAncestors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix permissions")
+	}
+	root := t.TempDir()
+	path := putFile(t, root, "subdir/config.toml", "[[runners]]\nexecutor = 'shell'\ntoken = 'placeholder'\n", 0644)
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	d := devopsCheck{platform: "GitLab"}
+	d.gitlabRunner(path)
 	expectFindings(t, d.items, nil)
 }

@@ -278,20 +278,28 @@ func (d *devopsCheck) logs(patterns []string, inspect func(string, string)) {
 	}
 }
 
-func worldReadable(mode os.FileMode) bool {
-	return runtime.GOOS != "windows" && mode.Perm()&0004 != 0
-}
-
-func (d *devopsCheck) secretReachable(path string) bool {
+func (d *devopsCheck) worldReadable(path string, mode os.FileMode) bool {
+	if runtime.GOOS == "windows" || mode.Perm()&0004 == 0 {
+		return false
+	}
 	resolved, ok := d.resolve(path)
 	if !ok {
 		return false
 	}
-	path, err := filepath.Abs(resolved)
+	path, err := filepath.Abs(path)
 	if err != nil {
-		d.fileError(resolved, err)
+		d.fileError(path, err)
 		return false
 	}
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		d.fileError(path, err)
+		return false
+	}
+	return d.worldTraversable(path) && (path == resolved || d.worldTraversable(resolved))
+}
+
+func (d *devopsCheck) worldTraversable(path string) bool {
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
 		st, err := os.Stat(dir)
 		if err != nil {
