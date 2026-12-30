@@ -132,3 +132,23 @@ func TestWebAccessLogIncludesAnonymousRequestsInRouteThreshold(t *testing.T) {
 		t.Fatalf("missing route findings: %+v", want)
 	}
 }
+
+func TestWebAccessLogMergesAnonymousAlertsByURIAndReason(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	lines := []string{
+		`{"remote_addr":"-","uri":"/.env","status":403}`,
+		`{"uri":"/.env","status":403}`,
+		`{"uri":"/.env","status":403,"host":"metadata.google.internal"}`,
+		`{"uri":"/.git/config","status":403}`,
+		`{"remote_addr":"192.0.2.7","uri":"/.env","status":403}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil)
+	if len(items) != 4 || items[0].SamplePath != "metadata.google.internal" || items[1].ClientIP != "192.0.2.7" ||
+		items[2].ClientIP != "" || items[2].SamplePath != "/.env" || items[2].Hits != 2 ||
+		items[3].ClientIP != "" || items[3].SamplePath != "/.git/config" || items[3].Hits != 1 {
+		t.Fatalf("expected distinct alerts, merging repeats and ranking known clients first at equal scores: %+v", items)
+	}
+}

@@ -401,17 +401,29 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	roots = existingMiddlewareRoots(roots)
 	aggs := map[string]*webLogAgg{}
 	source := map[string]string{}
-	anonymous := map[int][]model.WebLogItem{}
+	type anonymousAlert struct{ uri, reasons string }
+	anonymous := map[anonymousAlert]int{}
+	anonymousByScore := map[int]int{}
+	var out []model.WebLogItem
 	anonymousLimit := false
-	recordAnonymous := func(a webLogAgg, source string, risk shared.RiskAccumulator) {
+	recordAnonymous := func(a webLogAgg, source, uri string, risk shared.RiskAccumulator) {
 		if risk.Score == 0 {
 			return
 		}
-		if len(anonymous[risk.Score]) < weblogMaxItems {
-			anonymous[risk.Score] = append(anonymous[risk.Score], a.finding("", source, risk))
-		} else {
-			anonymousLimit = true
+		key := anonymousAlert{uri, strings.Join(risk.Reasons, "\x00")}
+		if idx, ok := anonymous[key]; ok {
+			item := &out[idx]
+			item.Hits += a.hits
+			item.LastTime = a.lastTime
+			return
 		}
+		if anonymousByScore[risk.Score] >= weblogMaxItems {
+			anonymousLimit = true
+			return
+		}
+		anonymousByScore[risk.Score]++
+		anonymous[key] = len(out)
+		out = append(out, a.finding("", source, risk))
 	}
 	type route struct{ log, host, uri string }
 	type request struct {
@@ -501,7 +513,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 				a.observeRequest(h, fp)
 				var risk shared.RiskAccumulator
 				a.addRequestRisk(&risk)
-				recordAnonymous(a, fp, risk)
+				recordAnonymous(a, fp, path, risk)
 				continue
 			}
 			a := aggs[ip]
@@ -550,7 +562,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if req.ip == "" {
 			var risk shared.RiskAccumulator
 			addWebDiskRisk(&risk, req.uri)
-			recordAnonymous(webLogAgg{hits: stats.count, suspPath: req.uri, lastTime: tm, sampleTime: tm, sampleSource: req.log}, req.log, risk)
+			recordAnonymous(webLogAgg{hits: stats.count, suspPath: req.uri, lastTime: tm, sampleTime: tm, sampleSource: req.log}, req.log, req.uri, risk)
 			continue
 		}
 		picked := samples[req.ip]
@@ -564,10 +576,6 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		}
 	}
 
-	var out []model.WebLogItem
-	for _, items := range anonymous {
-		out = append(out, items...)
-	}
 	for ip, a := range aggs {
 		var r shared.RiskAccumulator
 		if uri := samples[ip].uri; uri != "" {
@@ -595,6 +603,9 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RiskScore != out[j].RiskScore {
 			return out[i].RiskScore > out[j].RiskScore
+		}
+		if (out[i].ClientIP == "") != (out[j].ClientIP == "") {
+			return out[i].ClientIP != ""
 		}
 		return out[i].ClientIP < out[j].ClientIP
 	})
