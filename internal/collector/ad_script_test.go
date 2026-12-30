@@ -105,6 +105,7 @@ function Query-AD($base, $filter, $attributes, $source, $max, $prefix) {
     $script:filters += $filter
     # 字节 0 与 104 的 Base64 只差大小写。
     foreach ($i in 0, 104, 0) { @{samaccountname = @("u$i"); objectsid = @(,[byte[]]@($i)); objectclass = @('user')} }
+    @{samaccountname = @('contact'); objectclass = @('contact')}
 }
 $script:filters = @()
 $members = @(Get-GroupMembers 'DC=corp' 'CN=g(1),DC=corp' 'S-1-5-21-1-2-3-1105' @{} 'LDAP://')
@@ -123,7 +124,7 @@ ConvertTo-Json -InputObject @{Filters = $script:filters; Count = $members.Count}
 	if err := json.Unmarshal(out, &result); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	want := `(|(memberOf:1.2.840.113556.1.4.1941:=CN=g\281\29,DC=corp)(primaryGroupID=1105))`
+	want := `(&(objectSid=*)(|(memberOf:1.2.840.113556.1.4.1941:=CN=g\281\29,DC=corp)(primaryGroupID=1105)))`
 	if len(result.Filters) != 1 || result.Filters[0] != want || result.Count != 2 {
 		t.Fatalf("%s", out)
 	}

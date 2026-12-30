@@ -76,7 +76,8 @@ function Get-ADACL($properties) { Get-SDRules (Get-SD $properties) }
 function Get-GroupMembers($base, $dn, $sid, $source, $prefix) {
     $attributes = @('sAMAccountName','objectSid','objectClass')
     $escaped = $dn.Replace('\','\5c').Replace('(','\28').Replace(')','\29').Replace('*','\2a')
-    $filter = "(|(memberOf:1.2.840.113556.1.4.1941:=$escaped)(primaryGroupID=$($sid.Substring($sid.LastIndexOf('-') + 1))))"
+    # Contacts have no SID; excluding them in the query keeps them out of the result limit.
+    $filter = "(&(objectSid=*)(|(memberOf:1.2.840.113556.1.4.1941:=$escaped)(primaryGroupID=$($sid.Substring($sid.LastIndexOf('-') + 1)))))"
     $members = @(Query-AD $base $filter $attributes $source 26 -prefix $prefix)
     $nested = @(foreach ($member in $members) {
         if ($member['objectclass'] -contains 'group') {
@@ -88,6 +89,7 @@ function Get-GroupMembers($base, $dn, $sid, $source, $prefix) {
     # Base64 is case-sensitive; hashtable keys are not.
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($member in $members) {
+        if (-not $member['objectsid'].Count) { continue }
         if ($seen.Add([Convert]::ToBase64String([byte[]]$member['objectsid'][0]))) { $member }
     }
 }
