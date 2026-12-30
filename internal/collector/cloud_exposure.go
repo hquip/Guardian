@@ -260,7 +260,7 @@ type cloudBucketExposure struct {
 	provider, name               string
 	account, bucket              cloudPAB
 	ownershipKnown, aclsDisabled bool
-	publicACL                    bool
+	publicACL, policyUnreadable  bool
 	policy                       []cloudBucketStatement
 	awsPartition                 string
 	publicObjects                []string
@@ -306,13 +306,18 @@ func (b cloudBucketExposure) evaluate() []EventLogItem {
 		if !rulesKnown {
 			score = 70
 			category = "实时对象存储疑似公开授权"
-			reason += "；部分阻断设置不可读，实际公开状态未核实"
+			if b.policyUnreadable {
+				reason += "；存储桶策略不可读，实际公开状态未核实"
+			} else {
+				reason += "；部分阻断设置不可读，实际公开状态未核实"
+			}
 		}
 		findings = append(findings, cloudLiveFinding(b.provider, category, b.name, reason, score))
 	}
 	if !b.aclsDisabled && !effective.IgnorePublicAcls {
+		rulesKnown := effective.Known && b.ownershipKnown && !b.policyUnreadable
 		if b.publicACL {
-			add("存储桶 ACL 授权给公开主体", effective.Known && b.ownershipKnown)
+			add("存储桶 ACL 授权给公开主体", rulesKnown)
 		}
 		for _, object := range b.publicObjects {
 			if b.awsPartition != "" {
@@ -321,7 +326,7 @@ func (b cloudBucketExposure) evaluate() []EventLogItem {
 					continue
 				}
 			}
-			add(fmt.Sprintf("样本对象 %q 的 ACL 授权给公开主体", object), effective.Known && b.ownershipKnown)
+			add(fmt.Sprintf("样本对象 %q 的 ACL 授权给公开主体", object), rulesKnown)
 		}
 	}
 	if !effective.RestrictPublicBuckets && effectivePolicy {

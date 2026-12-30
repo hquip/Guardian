@@ -61,6 +61,8 @@ func cloudAWSFixture(t *testing.T, mode string) *httptest.Server {
 			switch mode {
 			case "closed":
 				xml("<PublicAccessBlockConfiguration><IgnorePublicAcls>true</IgnorePublicAcls><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>")
+			case "unreadable-policy":
+				xml("<PublicAccessBlockConfiguration><RestrictPublicBuckets>true</RestrictPublicBuckets></PublicAccessBlockConfiguration>")
 			case "unreadable":
 				apiError(403, "AccessDenied")
 			default:
@@ -78,13 +80,13 @@ func cloudAWSFixture(t *testing.T, mode string) *httptest.Server {
 				switch mode {
 				case "closed":
 					xml(`{"Statement":` + cloudFixtureAllow + `}`)
-				case "unreadable":
+				case "unreadable", "unreadable-policy":
 					apiError(403, "AccessDenied")
 				default:
 					apiError(404, "NoSuchBucketPolicy")
 				}
 			case q.Has("acl"):
-				if mode == "closed" || mode == "unreadable" {
+				if mode == "closed" || mode == "unreadable" || mode == "unreadable-policy" {
 					xml(cloudTestPublicACL)
 				} else {
 					xml(cloudTestPrivateACL)
@@ -120,7 +122,7 @@ func cloudTestAWSEnv(t *testing.T) {
 
 func TestCloudLiveAWS(t *testing.T) {
 	cloudTestAWSEnv(t)
-	for _, mode := range []string{"open", "closed", "unreadable"} {
+	for _, mode := range []string{"open", "closed", "unreadable", "unreadable-policy"} {
 		t.Run(mode, func(t *testing.T) {
 			server := cloudAWSFixture(t, mode)
 			defer server.Close()
@@ -161,8 +163,16 @@ func TestCloudLiveAWS(t *testing.T) {
 					status["aws ec2 DescribeRouteTables"] != SourceMissingDep {
 					t.Fatalf("missing read errors: %v", status)
 				}
+			case "unreadable-policy":
+				if len(findings) != 3 || findings[1].RiskScore != 70 || findings[2].RiskScore != 70 {
+					t.Fatalf("expected both storage findings to be unverified: %+v", findings)
+				}
+				if status["aws s3-control GetPublicAccessBlock"] != SourceRead ||
+					status["aws s3 fixture-bucket GetBucketPolicy"] != SourceNoPermission {
+					t.Fatalf("missing known restriction or policy read error: %v", status)
+				}
 			}
-			if binary := os.Getenv("GUARDIAN_CLOUD_TEST_BINARY"); binary != "" && mode != "unreadable" {
+			if binary := os.Getenv("GUARDIAN_CLOUD_TEST_BINARY"); binary != "" && (mode == "open" || mode == "closed") {
 				cmd := exec.Command(binary, "-cli", "-cloud-live", "-cloud-provider", "aws", "-cloud-endpoint", server.URL,
 					"-skip", "process,network,persistence,accounts,filetimeline,weblog,cmdhistory,integrity,rules")
 				raw, err := cmd.CombinedOutput()

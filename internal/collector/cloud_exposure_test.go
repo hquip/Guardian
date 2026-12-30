@@ -160,8 +160,12 @@ func TestCloudS3RestrictedBucketACL(t *testing.T) {
 		t.Fatalf("expected public policy to activate the S3 bucket-wide restriction, got %+v", got)
 	}
 	bucket.policy = nil
-	if got := bucket.evaluate(); len(got) != 2 {
+	if got := bucket.evaluate(); len(got) != 2 || got[0].RiskScore != 90 || got[1].RiskScore != 90 {
 		t.Fatalf("without a public policy, RestrictPublicBuckets alone must not suppress ACL findings: %+v", got)
+	}
+	bucket.policyUnreadable = true
+	if got := bucket.evaluate(); len(got) != 2 || got[0].RiskScore != 70 || got[1].RiskScore != 70 {
+		t.Fatalf("with an unreadable policy, ACL findings must be unverified: %+v", got)
 	}
 }
 

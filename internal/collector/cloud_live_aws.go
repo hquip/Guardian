@@ -481,6 +481,7 @@ func (c cloudLiveClient) awsBucket(name, region string, account cloudPAB) []Even
 			b.policy, err = cloudLivePolicy(data)
 		}
 		if err != nil {
+			b.policyUnreadable = true
 			c.failed(base+"GetBucketPolicy", err)
 		} else {
 			c.scope.Read(base+"GetBucketPolicy", len(b.policy), "")
