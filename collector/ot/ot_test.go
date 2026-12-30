@@ -15,6 +15,25 @@ func collectTest(opt Options, procs []model.ProcessInfo, conns []model.Connectio
 	return collect(context.Background(), opt, procs, conns, nil)
 }
 
+func TestEtherNetIPTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		conn model.Connection
+		want bool
+	}{
+		{"TCP listener on alternate SSH port", model.Connection{Proto: "tcp", LocalPort: 2222, Status: "LISTEN"}, false},
+		{"TCP peer on alternate SSH port", model.Connection{Proto: "tcp", RemotePort: 2222, Status: "ESTABLISHED"}, false},
+		{"UDP EtherNet/IP implicit I/O", model.Connection{Proto: "udp", LocalPort: 2222}, true},
+		{"TCP EtherNet/IP explicit messaging", model.Connection{Proto: "tcp", LocalPort: 44818, Status: "LISTEN"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DetectRuntime(nil, []model.Connection{tc.conn}); got != tc.want {
+				t.Fatalf("DetectRuntime = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func writeOTFile(t *testing.T, path, data string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {

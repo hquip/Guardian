@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net"
 	"testing"
+
+	gopsnet "github.com/shirou/gopsutil/v3/net"
 )
 
 func TestOTGuardBlocksActions(t *testing.T) {
@@ -27,6 +29,30 @@ func TestOTGuardBlocksActions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOTGuardIgnoresLiveTCP2222(t *testing.T) {
+	if detectLiveOTGuard() {
+		t.Skip("host already has live OT indicators")
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:2222")
+	if err != nil {
+		t.Skipf("cannot bind test port: %v", err)
+	}
+	defer listener.Close()
+	sockets, err := gopsnet.Connections("all")
+	if err != nil {
+		t.Skipf("cannot inspect local socket table: %v", err)
+	}
+	for _, socket := range sockets {
+		if socket.Type == 1 && socket.Laddr.Port == 2222 && socket.Status == "LISTEN" {
+			if detectLiveOTGuard() {
+				t.Fatal("TCP port 2222 incorrectly activated live OT protection")
+			}
+			return
+		}
+	}
+	t.Skip("TCP test listener is not visible in the local socket table")
 }
 
 func TestOTGuardDetectsLiveLocalPort(t *testing.T) {

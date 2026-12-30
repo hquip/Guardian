@@ -96,11 +96,18 @@ func connectionProtocol(c model.Connection) (name string, listener, established 
 	if !listener && !established {
 		return "", false, false
 	}
-	name = protocols[c.LocalPort]
+	name = protocolOnPort(c.LocalPort, udp)
 	if name == "" && established {
-		name = protocols[c.RemotePort]
+		name = protocolOnPort(c.RemotePort, udp)
 	}
 	return
+}
+
+func protocolOnPort(port uint32, udp bool) string {
+	if port == 2222 && !udp {
+		return ""
+	}
+	return protocols[port]
 }
 
 func sessions(info *model.IndustrialInfo, procs []model.ProcessInfo, conns []model.Connection, detect func(product)) {
