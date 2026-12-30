@@ -1480,18 +1480,11 @@ func collectSharedIndicators(ctxs []*hostContext, ipToHosts map[string][]int) []
 		}
 	}
 
-	// 预收集「至少在一台主机上具备高危/可疑落地证据」的 SHA256，
-	// 使同一恶意载荷在其他主机被改名/落入 /usr/local/ 等目录（仅标为 medium/low）时仍能跨主机命中。
+	// 预收集「至少在一台主机上具备高危/可疑落地证据」的 FileTimeline SHA256，
+	// 使同一恶意载荷在其他主机被改名/落入 /usr/local/ 等目录时仍能跨主机命中；
+	// 不把 Process.SHA256 纳入此集合，避免 curl/bash/python 等系统解释器因可疑命令行被标高危后污染文件哈希匹配。
 	correlatableHashes := make(map[string]bool)
 	for _, c := range ctxs {
-		for _, p := range c.res.Processes {
-			if !isCaseRisk(p.RiskLevel) {
-				continue
-			}
-			if h := strings.ToLower(strings.TrimSpace(p.SHA256)); reSHA256.MatchString(h) {
-				correlatableHashes[h] = true
-			}
-		}
 		for _, f := range c.res.FileTimeline {
 			if !isCorrelatableFileHash(f) {
 				continue
