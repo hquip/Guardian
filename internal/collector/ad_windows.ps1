@@ -91,6 +91,7 @@ function Get-SDRules($sd, [switch]$IncludeInheritOnly) {
             Rights = ([int64]$ace.AccessMask -band 4294967295L)
             ObjectType = $objectType
             Allow = ($ace.AceQualifier -eq 'AccessAllowed')
+            Flags = [int]$ace.AceFlags
         }
     }
 }

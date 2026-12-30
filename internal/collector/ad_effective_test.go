@@ -32,6 +32,28 @@ func TestADEffectiveRights(t *testing.T) {
 	}
 }
 
+func TestADEffectiveFolderScopes(t *testing.T) {
+	const user, write = "S-1-5-21-1-2-3-1100", 0x2
+	token := map[string]bool{user: true}
+	deny := func(flags uint8) adACE { return adACE{SID: user, Rights: write, Flags: flags} }
+	allow := func(flags uint8) adACE { return adACE{SID: user, Rights: write, Allow: true, Flags: flags} }
+	inherit := uint8(adObjectInherit | adContainerInherit)
+	for name, c := range map[string]struct {
+		acl  []adACE
+		want uint32
+	}{
+		"folder-only deny leaves files":    {[]adACE{deny(0), allow(adObjectInherit | adInheritOnly)}, write},
+		"folder-only deny leaves children": {[]adACE{deny(0), allow(inherit)}, write},
+		"inherited deny covers everything": {[]adACE{deny(inherit), allow(inherit)}, 0},
+		"folder-only deny covers folder":   {[]adACE{deny(0), allow(0)}, 0},
+		"file-only allow":                  {[]adACE{allow(adObjectInherit | adInheritOnly)}, write},
+	} {
+		if got := adFileRights.effectiveFolder(c.acl, "", token); got != c.want {
+			t.Errorf("%s: got %#x want %#x", name, got, c.want)
+		}
+	}
+}
+
 func TestADGPOEffectiveAndCrossDomain(t *testing.T) {
 	const child = "S-1-5-21-9-9-9"
 	const helpdesk, denied, foreign = adTestDomain + "-1200", adTestDomain + "-1201", child + "-1300"

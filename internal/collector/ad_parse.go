@@ -85,6 +85,8 @@ type adACE struct {
 	SID, ObjectType string
 	Rights          uint32
 	Allow           bool
+	// Flags 是 ACE 继承标志。
+	Flags uint8
 }
 
 type adTrust struct {

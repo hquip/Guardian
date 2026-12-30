@@ -18,6 +18,10 @@ const (
 	adGenericWrite = 0x40000000
 	adWriteDACL    = 0x40000
 	adOwnerRights  = "S-1-3-4"
+
+	adObjectInherit    = 0x1
+	adContainerInherit = 0x2
+	adInheritOnly      = 0x8
 )
 
 // 目录对象与 NTFS 目录的通用权限映射不同。
@@ -68,6 +72,23 @@ func (m adRightsModel) effective(acl []adACE, owner string, token map[string]boo
 	return granted
 }
 
+// effectiveFolder 分别计算文件夹本身、子文件夹与子文件继承到的 ACL 后取并集：
+// 只作用于某一类对象的拒绝不能抵消另一类对象上的允许。
+func (m adRightsModel) effectiveFolder(acl []adACE, owner string, token map[string]bool) uint32 {
+	scope := func(applies func(flags uint8) bool) []adACE {
+		var out []adACE
+		for _, ace := range acl {
+			if applies(ace.Flags) {
+				out = append(out, ace)
+			}
+		}
+		return out
+	}
+	return m.effective(scope(func(f uint8) bool { return f&adInheritOnly == 0 }), owner, token) |
+		m.effective(scope(func(f uint8) bool { return f&adContainerInherit != 0 }), "", token) |
+		m.effective(scope(func(f uint8) bool { return f&adObjectInherit != 0 }), "", token)
+}
+
 func adToken(sid string, principals map[string]adPrincipal) map[string]bool {
 	token := map[string]bool{sid: true, "S-1-1-0": true}
 	if sid != "S-1-1-0" && sid != "S-1-5-7" {
@@ -109,7 +130,7 @@ func adEffectiveWriters(gpo adGPO, principals map[string]adPrincipal, domain, fo
 		token := adToken(sid, principals)
 		grant := adGrant{SID: sid,
 			Directory: adDirectoryRights.effective(gpo.ACL, gpo.Owner, token),
-			SYSVOL:    adFileRights.effective(gpo.SYSVOLACL, gpo.SYSVOLOwner, token),
+			SYSVOL:    adFileRights.effectiveFolder(gpo.SYSVOLACL, gpo.SYSVOLOwner, token),
 		}
 		if grant.Directory != 0 || grant.SYSVOL != 0 {
 			grants = append(grants, grant)
