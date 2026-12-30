@@ -27,6 +27,7 @@ func CollectForensicsPersist(days int) []PersistenceItem {
 	out = append(out, CollectNetAuditWin()...)         // D 组：网络面审计
 	out = append(out, CollectIntegrityWin()...)        // E 组：系统完整性
 	out = append(out, CollectHardeningExtraWin()...)   // F 组：加固审计扩展
+	out = append(append(out, CollectPersistExtendedWin()...), CollectRemoteAndTunnelWin()...)
 	return out
 }
 
