@@ -2,6 +2,7 @@ package forensics
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,6 +39,85 @@ func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
 			if !slices.Equal(channels, tt.want) {
 				t.Fatalf("channels = %v, want %v", channels, tt.want)
 			}
+		})
+	}
+}
+
+func TestWindowsEventLimitsReportIncompleteSources(t *testing.T) {
+	events := slices.Repeat([]rawWinEvent{{ID: 7045, Channel: "System"}}, 41)
+	events = append(events, rawWinEvent{ID: psEventScriptBlock, Data: map[string]string{
+		psFieldScriptText: "Write-Output ok",
+		psFieldTextLen:    strconv.Itoa(psScriptTextLimit + 1),
+	}})
+	for i := range 11 {
+		events = append(events, rawWinEvent{ID: 4625, Channel: "Security", Data: map[string]string{
+			"IpAddress":      "192.0.2." + strconv.Itoa(i+1),
+			"TargetUserName": "operator" + strconv.Itoa(i),
+		}})
+	}
+	tracker := model.NewSourceTracker()
+	empty := func() []model.EventLogItem { return nil }
+	shared.WithSourceTracker(tracker, func() {
+		collectEventLogs(events, empty, empty, empty, func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false })
+	})
+	sources := tracker.List()
+	if len(sources) != 4 {
+		t.Fatalf("want four incomplete sources, got %+v", sources)
+	}
+	for _, source := range sources {
+		if source.Status != model.SourceHitLimit {
+			t.Errorf("cap reported without incomplete status: %+v", source)
+		}
+	}
+}
+
+func TestWindowsRDPFindingsLimitReportsPartialCoverage(t *testing.T) {
+	const max = 40
+	events := make([]rawWinEvent, 0, max+2)
+	for i := range max + 1 {
+		events = append(events, rawWinEvent{ID: 4624, Channel: "Security", Data: map[string]string{
+			"LogonType": "10", "TargetUserName": "operator" + strconv.Itoa(i),
+		}})
+	}
+	events = slices.Insert(events, max, events[0])
+	for _, tc := range []struct {
+		name   string
+		events []rawWinEvent
+		status string
+	}{
+		{"exact limit plus duplicate", events[:max+1], model.CoverageDone},
+		{"one finding omitted", events, model.CoveragePartial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracker := model.NewSourceTracker()
+			empty := func() []model.EventLogItem { return nil }
+			res := model.ScanResult{}
+			shared.WithSourceTracker(tracker, func() {
+				res.EventLogs = collectEventLogs(tc.events, empty, empty, empty, func(int) (model.EventLogItem, bool) {
+					return model.EventLogItem{}, false
+				})
+			})
+			if len(res.EventLogs) != max {
+				t.Fatalf("kept %d RDP findings, want %d", len(res.EventLogs), max)
+			}
+			res.Sources = tracker.List()
+			if tc.status == model.CoveragePartial {
+				if len(res.Sources) != 1 || res.Sources[0].Status != model.SourceHitLimit ||
+					res.Sources[0].Source != "RDP 远程登录" || res.Sources[0].Count != max {
+					t.Fatalf("unexpected RDP source limit: %+v", res.Sources)
+				}
+			} else if len(res.Sources) != 0 {
+				t.Fatalf("reported an RDP limit without omitting a finding: %+v", res.Sources)
+			}
+			for _, row := range model.BuildCoverage("windows", &res, nil, nil) {
+				if row.Dimension == model.DimLogAudit {
+					if row.Status != tc.status || row.Count != max {
+						t.Fatalf("unexpected log audit coverage: %+v", row)
+					}
+					return
+				}
+			}
+			t.Fatal("missing log audit coverage")
 		})
 	}
 }

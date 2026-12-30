@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +30,15 @@ func TestParseCLFCombined(t *testing.T) {
 	}
 	if h.ip != "203.0.113.5" || h.path != "/admin/login.php?x=1" || h.status != "404" || h.ua != "sqlmap/1.5" {
 		t.Fatalf("CLF 解析错误: %+v", h)
+	}
+}
+
+func TestParseIISW3CWideHeader(t *testing.T) {
+	fields := "#Fields: " + strings.Repeat("custom ", 32) + "date time c-ip x-forwarded-for cs-uri-stem sc-status"
+	data := strings.Repeat("- ", 32) + "2026-06-18\t13:55:36 - 203.0.113.9 /index.html 200"
+	h, ok := parseW3C(data, parseW3CFields(fields))
+	if !ok || h.ip != "203.0.113.9" || h.path != "/index.html" || h.status != "200" || h.tm != "2026-06-18 13:55:36" {
+		t.Fatalf("wide W3C header not parsed: %+v (%v)", h, ok)
 	}
 }
 

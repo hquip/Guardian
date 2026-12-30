@@ -1,6 +1,7 @@
 package model
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -13,7 +14,7 @@ import (
 // 所以每次扫描都必须自带一份「我查了什么、没查什么、为什么没查」的清单。
 type CoverageItem struct {
 	Dimension    string `json:"dimension"`              // 维度名，与界面标签一致
-	Status       string `json:"status"`                 // 已执行 / 已跳过 / 本平台不支持 / 超时中止
+	Status       string `json:"status"`                 // 已执行 / 未完整采集 / 已跳过 / 本平台不支持 / 超时中止
 	Count        int    `json:"count"`                  // 采集到的条目数
 	SourceIssues int    `json:"sourceIssues,omitempty"` // 本维度中未完整读取的采集源数
 	Note         string `json:"note"`                   // 未执行的原因，或该平台上的替代覆盖途径与盲区说明
@@ -28,6 +29,7 @@ func (c CoverageItem) Ran() bool { return c.Status == CoverageDone }
 
 const (
 	CoverageDone        = "已执行"
+	CoveragePartial     = "未完整采集"
 	CoverageSkipped     = "已跳过"
 	CoverageUnsupported = "本平台不支持"
 	// CoverageTimeout 该维度有采集片段没在时限内返回。
@@ -217,6 +219,8 @@ func buildCoverage(goos string, r *ScanResult, dimensions map[string]bool, persi
 			// 另外几个没采到东西。清零会把已经拿到的证据一起抹掉，而那些是真的。
 			it.Status = CoverageTimeout
 			it.Note = mergeTimeoutNote(it.Note, timedOut[d.name], it.Count)
+		case slices.ContainsFunc(srcs[d.name], func(s SourceStatus) bool { return s.Status == SourceHitLimit }):
+			it.Status = CoveragePartial
 		default:
 			it.Status = CoverageDone
 		}

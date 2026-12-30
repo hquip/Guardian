@@ -412,6 +412,7 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 	}
 
 	out := make([]psScriptBlock, 0, len(order))
+	truncated := 0
 	for _, key := range order {
 		g := groups[key]
 		m := g[0]
@@ -419,8 +420,13 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 			sort.SliceStable(g, func(i, j int) bool { return g[i].MsgNum < g[j].MsgNum })
 			var sb strings.Builder
 			total := 0
+			limited := false
 			for _, f := range g {
+				if f.Script == "" {
+					continue
+				}
 				if total >= psScriptMergedLimit {
+					limited = true
 					break
 				}
 				sb.WriteString(f.Script)
@@ -430,6 +436,10 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 			m.Script = sb.String()
 			if len(m.Script) > psScriptMergedLimit {
 				m.Script = m.Script[:psScriptMergedLimit]
+				limited = true
+			}
+			if limited {
+				truncated++
 			}
 			// Warning 取整组的并集：只要有一片被 Windows 判定可疑，整段脚本就该带上这个信号。
 			for _, f := range g {
@@ -446,6 +456,10 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 			}
 		}
 		out = append(out, m)
+	}
+	if truncated > 0 {
+		shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(
+			"PowerShell 脚本块分片", truncated, "部分合并正文达到读取上限")
 	}
 	return out
 }
@@ -480,6 +494,11 @@ func psScriptBlockEvidenceItems(blocks []psScriptBlock, includeContext bool) []m
 			}
 			continue
 		}
+		if len(out) == psMaxItems {
+			shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(
+				"PowerShell 脚本块上报汇总", len(out), "脚本块风险条目达到上报上限")
+			break
+		}
 
 		// 正文被截断时必须说清，否则「已检查」这个印象会盖过「只检查了前 4000 字符」的事实。
 		if b.TrueLen > len(b.Script) {
@@ -507,9 +526,6 @@ func psScriptBlockEvidenceItems(blocks []psScriptBlock, includeContext bool) []m
 			RiskReasons:     rr,
 			WindowsEvidence: &model.WindowsEventEvidence{ScriptPath: b.Path, Script: b.Script},
 		})
-		if len(out) >= psMaxItems {
-			break
-		}
 	}
 	return append(out, context...)
 }

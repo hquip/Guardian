@@ -115,8 +115,10 @@ type webHit struct {
 
 func normalizeWebHost(value string) string {
 	value = strings.TrimSpace(value)
-	if host, _, err := net.SplitHostPort(value); err == nil {
-		value = host
+	if strings.Contains(value, ":") {
+		if host, _, err := net.SplitHostPort(value); err == nil {
+			value = host
+		}
 	}
 	value = strings.ToLower(strings.TrimSuffix(value, "."))
 	if value == "-" || strings.ContainsAny(value, " /\\\t\r\n") {
@@ -220,7 +222,11 @@ func parseW3C(line string, idx map[string]int) (webHit, bool) {
 	if idx == nil {
 		return webHit{}, false
 	}
-	f := strings.Fields(line)
+	var inline [32]string
+	f := inline[:0]
+	for field := range strings.FieldsSeq(line) {
+		f = append(f, field)
+	}
 	at := func(name string) string {
 		if i, ok := idx[name]; ok && i < len(f) {
 			if v := f[i]; v != "-" {

@@ -174,7 +174,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = runPart(tr, dim, "自启项", 1, persistence.CollectPersistence)
 		persist = append(persist, runPart(tr, dim, host.PartSilverFox, 1, host.CollectSilverFoxArtifacts)...)
 		persist = append(persist, runPart(tr, dim, ad.Part, slowPartMult, ad.CollectADTriage)...)
-		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, middleware.CollectWebshell)...)
+		persist = append(persist, runPart(tr, dim, middleware.PartWebshell, slowPartMult, middleware.CollectWebshell)...)
 		persist = append(persist, runPart(tr, dim, middleware.PartAudit, 1, middleware.CollectMiddlewareAudit)...)
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, host.CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, host.PartHiddenProcs, 1, host.CollectHiddenProcs)...)

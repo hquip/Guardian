@@ -1,10 +1,12 @@
 package forensics
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"guardian/collector/shared"
+	"guardian/model"
 )
 
 func TestPSScheduledTasksCDXMLModuleDefinitions(t *testing.T) {
@@ -620,6 +622,26 @@ $asm.EntryPoint.Invoke($null, @())`
 			t.Errorf("= %d 条, want %d", len(got), psMaxItems)
 		}
 	})
+}
+
+func TestPSScriptBlockCoverageLimits(t *testing.T) {
+	tracker := model.NewSourceTracker()
+	blocks := []psScriptBlock{
+		{BlockID: "wide", MsgNum: 1, Script: strings.Repeat(" ", psScriptMergedLimit)},
+		{BlockID: "wide", MsgNum: 2, Script: "Write-Output ok"},
+	}
+	for i := range psMaxItems + 1 {
+		blocks = append(blocks, psScriptBlock{BlockID: strconv.Itoa(i), Script: "$asm = [System.Reflection.Assembly]::Load($bytes)"})
+	}
+	shared.WithSourceTracker(tracker, func() {
+		if got := len(psScriptBlockItems(blocks)); got != psMaxItems {
+			t.Fatalf("kept %d script findings, want %d", got, psMaxItems)
+		}
+	})
+	got := tracker.List()
+	if len(got) != 2 || got[0].Status != model.SourceHitLimit || got[1].Status != model.SourceHitLimit {
+		t.Fatalf("want incomplete coverage for merged script and result limits, got %+v", got)
+	}
 }
 
 // TestPSScriptSummaryNeverLeaksSecrets 与 cred_parse.go 同一条红线：这份报告会被导出成

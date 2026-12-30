@@ -23,11 +23,15 @@ func CloudMetadataIndicator(raw string, history bool) string {
 		}
 	}
 	raw = strings.ToLower(raw)
-	if match := cloudMetadataHosts.FindStringSubmatch(raw); match != nil {
-		return match[1]
+	if strings.Contains(raw, "169.254.") || strings.Contains(raw, "100.100.") || strings.Contains(raw, "metadata.google.internal") {
+		if match := cloudMetadataHosts.FindStringSubmatch(raw); match != nil {
+			return match[1]
+		}
 	}
-	if match := cloudMetadataPaths.FindStringSubmatch(raw); match != nil {
-		return "/" + match[1]
+	if strings.Contains(raw, "meta-data") || strings.Contains(raw, "metadata/instance") {
+		if match := cloudMetadataPaths.FindStringSubmatch(raw); match != nil {
+			return "/" + match[1]
+		}
 	}
 	if history && cloudMetadataHistoryPath.MatchString(raw) {
 		return "security-credentials"

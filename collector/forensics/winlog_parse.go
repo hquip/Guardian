@@ -91,6 +91,7 @@ func ScoreOfflineWindowsEvents(events []WindowsLogEvent, computer string) []mode
 }
 
 func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []model.EventLogItem, scriptBlockCount int) {
+	scope := shared.SourceFor(model.DimLogAudit, "Windows 事件日志")
 	byID := map[int][]rawWinEvent{}
 	for _, e := range raw {
 		byID[e.ID] = append(byID[e.ID], e)
@@ -102,6 +103,7 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 	for id, meta := range winEventMeta {
 		evts := byID[id]
 		if len(evts) > 40 {
+			scope.HitLimit(fmt.Sprintf("事件 %d", id), 40, "仅呈现最近 40 条同类事件")
 			evts = evts[:40]
 		}
 		for _, e := range evts {
@@ -185,6 +187,12 @@ func scoreWinEvents(raw []rawWinEvent, host string) (out, logonCandidates []mode
 					lastAcct[acct] = e.Time
 				}
 			}
+		}
+		if len(byIP) > 10 {
+			scope.HitLimit("登录失败来源 IP", 10, "仅呈现失败次数最多的 10 个来源")
+		}
+		if len(byAcct) > 10 {
+			scope.HitLimit("登录失败目标账号", 10, "仅呈现失败次数最多的 10 个账号")
 		}
 		for _, kv := range topNCounts(byIP, 10) {
 			times := ipFailures[kv.k]
@@ -396,10 +404,15 @@ func winLogonDetail(account, ip, detail string) string {
 // 的 ps_scriptblock_parse.go，在线查询和离线 EVTX 共用同一套判据。
 func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 	blocks := make([]psScriptBlock, 0, len(evts))
+	truncated := 0
 	for _, e := range evts {
 		script := e.Data[psFieldScriptText]
 		if strings.TrimSpace(script) == "" {
 			continue
+		}
+		trueLen := psAtoi(wlData(e, psFieldTextLen))
+		if trueLen > psScriptTextLimit {
+			truncated++
 		}
 		blocks = append(blocks, psScriptBlock{
 			Time:     e.Time,
@@ -408,12 +421,16 @@ func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 			BlockID:  wlData(e, psFieldBlockID),
 			MsgNum:   psAtoi(wlData(e, psFieldMsgNum)),
 			MsgTotal: psAtoi(wlData(e, psFieldMsgTotal)),
-			TrueLen:  psAtoi(wlData(e, psFieldTextLen)),
+			TrueLen:  trueLen,
 			// 采集侧把 Level 塞进同一个 map（见 runWinEventQuery 的 _emitps）。
 			// Warning 表示这条记录是 Windows 内置的可疑脚本判定写下的——那条通道
 			// 在没开 ScriptBlockLogging 的机器上也有内容。
 			Warning: strings.TrimSpace(wlData(e, psFieldLevel)) == strconv.Itoa(psLevelWarning),
 		})
+	}
+	if truncated > 0 {
+		shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(
+			"PowerShell 脚本块正文", truncated, "部分事件仅检查了正文前 "+strconv.Itoa(psScriptTextLimit)+" 个字符")
 	}
 	return psScriptBlockEvidenceItems(blocks, true)
 }

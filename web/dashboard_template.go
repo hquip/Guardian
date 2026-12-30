@@ -735,7 +735,7 @@ const dashboardHTML = `<!DOCTYPE html>
     {{range .Res.Coverage}}<tr>
       <td>{{.Dimension}}</td>
       <td><span class="badge {{if and .Ran (not .SourceIssues)}}b-low{{else}}b-medium{{end}}">{{.Status}}{{if .SourceIssues}} · 来源未完整读取{{else if not .Ran}} · 未完整采集{{end}}</span></td>
-      <td class="mono">{{if .Ran}}{{if .SourceIssues}}{{if .Count}}{{.Count}}（部分）{{else}}—{{end}}{{else}}{{.Count}}{{end}}{{else}}—{{end}}</td>
+      <td class="mono">{{if or .Ran (eq .Status "未完整采集")}}{{if or .SourceIssues (not .Ran)}}{{if .Count}}{{.Count}}（部分）{{else}}—{{end}}{{else}}{{.Count}}{{end}}{{else}}—{{end}}</td>
       <td class="reasons">{{.Note}}</td>
     </tr>{{end}}
     </tbody></table>
