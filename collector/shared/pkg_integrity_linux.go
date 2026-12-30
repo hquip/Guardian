@@ -3,6 +3,7 @@
 package shared
 
 import (
+	"bufio"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -355,13 +356,39 @@ func LoadPkgOwnedEtc() map[string]bool {
 		return owned
 	}
 	if _, err := exec.LookPath("rpm"); err == nil {
-		if body, state, _ := RunPackageCommand("rpm", "-qal"); state == model.SourceRead {
-			if owned := parseOwnedEtcLines(body); len(owned) > 0 {
-				return owned
-			}
+		if owned := loadRPMOwnedEtc(); len(owned) > 0 {
+			return owned
 		}
 	}
 	return nil
+}
+
+func loadRPMOwnedEtc() map[string]bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "rpm", "-qal")
+	cmd.WaitDelay = time.Second
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	owned := make(map[string]bool)
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		p := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(p, "/etc/") {
+			owned[filepath.Clean(p)] = true
+		}
+	}
+	if err := cmd.Wait(); err != nil || sc.Err() != nil || len(owned) == 0 {
+		return nil
+	}
+	return owned
 }
 
 func loadDpkgOwnedEtc(infoDir string) map[string]bool {
