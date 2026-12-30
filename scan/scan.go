@@ -14,6 +14,7 @@ import (
 	"guardian/collector/host"
 	"guardian/collector/memshell"
 	"guardian/collector/middleware"
+	"guardian/collector/perimeter"
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
 	"guardian/model"
@@ -33,6 +34,7 @@ type ScanOptions struct {
 	SkipRules         bool
 	LogDirs           []string // 额外扫描的日志目录。
 	CloudAuditPath    string   // 离线云控制面审计日志文件或目录；留空不导入。
+	PerimeterLogPath  string   // 离线边界设备日志文件或目录；留空不导入。
 	CloudLive         bool
 	CloudProvider     string
 	CloudRegion       string
@@ -212,6 +214,10 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		if opt.CloudAuditPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartAudit, 1,
 				func() []model.EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
+		}
+		if opt.PerimeterLogPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, perimeter.PartPerimeter, 1,
+				func() []model.EventLogItem { return perimeter.CollectPerimeter(opt.PerimeterLogPath, opt.TimelineDays) })...)
 		}
 		if opt.CloudLive {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartLive, 1,

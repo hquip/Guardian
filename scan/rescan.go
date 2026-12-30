@@ -5,6 +5,7 @@ import (
 	"guardian/collector/forensics"
 	"guardian/collector/host"
 	"guardian/collector/middleware"
+	"guardian/collector/perimeter"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -109,6 +110,10 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 		if opt.CloudAuditPath != "" {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,
 				func() []model.EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, days) })...)
+		}
+		if opt.PerimeterLogPath != "" {
+			el = append(el, runPart(tr, model.DimLogAudit, perimeter.PartPerimeter, 1,
+				func() []model.EventLogItem { return perimeter.CollectPerimeter(opt.PerimeterLogPath, days) })...)
 		}
 		if opt.CloudLive {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartLive, 1,
