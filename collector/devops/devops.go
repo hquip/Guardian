@@ -324,15 +324,29 @@ func configValue(value string) string {
 }
 
 func properties(content string) map[string]string {
+	const whitespace = " \t\f"
 	out := make(map[string]string)
-	for _, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
+	for line := range strings.SplitSeq(content, "\n") {
+		line = strings.TrimLeft(strings.TrimSuffix(line, "\r"), whitespace)
 		if line == "" || strings.ContainsRune("#;!", rune(line[0])) {
 			continue
 		}
-		if key, value, ok := strings.Cut(line, "="); ok {
-			out[strings.TrimSpace(key)] = configValue(value)
+		end, escaped := len(line), false
+		for i, c := range line {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if strings.ContainsRune(whitespace+"=:", c) {
+				end = i
+				break
+			}
 		}
+		value := strings.TrimLeft(line[end:], whitespace)
+		if value != "" && (value[0] == '=' || value[0] == ':') {
+			value = value[1:]
+		}
+		out[line[:end]] = configValue(value)
 	}
 	return out
 }

@@ -2,6 +2,7 @@ package devops
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -275,6 +276,17 @@ func TestZabbixReadsIncludeDirectory(t *testing.T) {
 		if status.Incomplete() {
 			t.Errorf("unexpected source status: %+v", status)
 		}
+	}
+}
+
+func TestJavaPropertiesSeparators(t *testing.T) {
+	got := properties(" # comment\n! comment\r\nequals=one\ncolon:two\nspace three\n\ttab\tfour\nform\ffive\nspaced \t: six\nencoded: abc==\nempty\n")
+	want := map[string]string{
+		"equals": "one", "colon": "two", "space": "three", "tab": "four", "form": "five",
+		"spaced": "six", "encoded": "abc==", "empty": "",
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("properties = %v, want %v", got, want)
 	}
 }
 
