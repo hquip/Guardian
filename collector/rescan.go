@@ -1,14 +1,16 @@
 package collector
 
 import (
+	"guardian/collector/cloud"
 	"guardian/collector/forensics"
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 )
 
 // 「近 N 天」快速路径：只重采按天数过滤的那几个维度，其余沿用上一次完整扫描的结果。
 //
 // 放在 collector 而不是留在 Web 层，是因为它需要的东西全在这个包里且都不导出：runPart
-// 的片段级超时、resetAbort 的中断状态、buildCoverage 的覆盖清单。让调用方自己拼一遍的
+// 的片段级超时、shared.ResetAbort 的中断状态、buildCoverage 的覆盖清单。让调用方自己拼一遍的
 // 代价不是编译错误，而是这几样悄悄少掉——原来的实现就是那样：三个裸调用，没有超时保护，
 // 不重置中断状态，覆盖清单还停在上一次完整扫描的条数上。
 //
@@ -53,14 +55,14 @@ type rescanFuncs struct {
 // 做成可替换的变量而不是把调用直接写死，理由与 usbApplyJournalResult 被抽成纯函数是
 // 同一个：RescanTimelineDims 除了接线什么也不干，而接线恰恰是测试最够不着的地方——
 // 真跑一遍要全盘遍历加解析整个 /var/log，进不了单元测试；不跑的话，「少接了一个片段」
-// 「runPart 被拆掉了」「resetAbort 没了」这三种改动就没有任何东西能拦住，而它们都不会
+// 「runPart 被拆掉了」「shared.ResetAbort 没了」这三种改动就没有任何东西能拦住，而它们都不会
 // 让别的测试变红，也都不是能靠读代码看出来的那种错。
 var rescanSrc = rescanFuncs{
 	fileTimeline: func(days int) []FileTimelineItem { return forensics.CollectFileTimeline(days, CollectConfigTimeline) },
 	eventLogs:    CollectEventLogs,
-	webSrvLogs:   CollectWebServerLogs,
+	webSrvLogs:   middleware.CollectWebServerLogs,
 	browserHist:  forensics.CollectBrowserHistory,
-	webAccessLog: CollectWebAccessLog,
+	webAccessLog: middleware.CollectWebAccessLog,
 }
 
 // RescanTimelineDims 重采「文件时间线」「日志审计」「Web 访问日志」三个按天数过滤的维度。
@@ -77,7 +79,7 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 	// 与 ScanAllWith 开头同一句，理由也一样：中断通道一旦 close 就一直是 close 状态。
 	// 不重置的话，用户中断过一次之后，后面每一次拖动天数滑块都会立刻「全部片段因中断
 	// 未执行」，并产出一份格式完好、三个维度全空的结果覆盖掉原来那份好的。
-	resetAbort()
+	shared.ResetAbort()
 	days := opt.TimelineDays
 
 	src := rescanSrc
@@ -94,23 +96,23 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 		setProgress("采集日志审计…")
 		el = runPart(tr, dimLogAudit, shared.PartSysLog, slowPartMult,
 			func() []EventLogItem { return src.eventLogs(days) })
-		el = append(el, runPart(tr, dimLogAudit, partWebSrvLog, slowPartMult,
+		el = append(el, runPart(tr, dimLogAudit, middleware.PartServerLog, slowPartMult,
 			func() []EventLogItem { return src.webSrvLogs(days) })...)
 		el = append(el, runPart(tr, dimLogAudit, partBrowserHist, 1, src.browserHist)...)
 		if opt.CloudAuditPath != "" {
-			el = append(el, runPart(tr, DimLogAudit, partCloudAudit, 1,
-				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, days) })...)
+			el = append(el, runPart(tr, DimLogAudit, cloud.PartAudit, 1,
+				func() []EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, days) })...)
 		}
 		if opt.CloudLive {
-			el = append(el, runPart(tr, DimLogAudit, partCloudLive, 1,
-				func() []EventLogItem { return CollectCloudLive(opt) })...)
+			el = append(el, runPart(tr, DimLogAudit, cloud.PartLive, 1,
+				func() []EventLogItem { return collectCloudLive(opt) })...)
 		}
 	}
 
 	var wl []WebLogItem
 	if !opt.SkipWebLog {
 		setProgress("分析 Web 访问日志…")
-		wl = runPart(tr, dimWebLog, partAccessLog, slowPartMult,
+		wl = runPart(tr, dimWebLog, middleware.PartAccessLog, slowPartMult,
 			func() []WebLogItem { return src.webAccessLog(days) })
 	}
 

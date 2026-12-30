@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"guardian/collector/forensics"
+	"guardian/collector/shared"
 	"guardian/model"
 )
 
@@ -38,7 +39,7 @@ func TestAuditAccountCreationAttribution(t *testing.T) {
 	if len(got) != 1 || got[0].Category != "新建用户" {
 		t.Fatalf("unexpected findings: %+v", got)
 	}
-	if at, ok := parseFlexTime(got[0].Time); !ok || !at.Equal(time.Unix(1700000000, 125_000_000)) {
+	if at, ok := shared.ParseFlexTime(got[0].Time); !ok || !at.Equal(time.Unix(1700000000, 125_000_000)) {
 		t.Fatalf("audit finding lost its timestamp precision: %q", got[0].Time)
 	}
 	creator := accountCreator(got[0].Detail)

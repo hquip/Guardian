@@ -2,6 +2,10 @@
 
 package collector
 
+import (
+	"guardian/collector/container"
+)
+
 // CollectForensicsPersist 汇总本批新增的 Linux 持久化/后门面取证项（SSH 后门、提权面、
 // 计划任务/内核、无文件/登录劫持），统一并入「自启/持久化」维度。days 控制近期改动时间窗。
 func CollectForensicsPersist(days int) forensicsPersistSnapshot {
@@ -14,7 +18,7 @@ func CollectForensicsPersist(days int) forensicsPersistSnapshot {
 	out = append(out, CollectFilelessPersist()...)
 	out = append(out, CollectPersistT1()...)
 	out = append(out, CollectFirewallRules()...)
-	out = append(out, CollectContainers()...)
+	out = append(out, container.CollectContainers()...)
 	ebpf, inventory := collectEbpf()
 	out = append(out, ebpf...)
 	out = append(out, CollectHiddenImmutable()...)
@@ -36,7 +40,7 @@ func forensicsCats() map[string]bool {
 		"at任务": true, "systemd timer": true, rootCertCategory: true,
 		"防火墙规则": true, "eBPF": true,
 		"无文件进程(deleted)": true, "环境/登录劫持": true,
-		containerCategory: true, kubernetesCategory: true,
+		container.Category: true, container.KubernetesCategory: true,
 	}
 }
 

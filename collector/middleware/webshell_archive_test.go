@@ -1,0 +1,129 @@
+package middleware
+
+import (
+	"archive/zip"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"guardian/collector/shared"
+	"guardian/model"
+)
+
+type webshellZipEntry struct {
+	name string
+	data string
+}
+
+func writeWebshellZip(t *testing.T, file string, entries ...webshellZipEntry) {
+	t.Helper()
+	f, err := os.Create(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	z := zip.NewWriter(f)
+	for _, entry := range entries {
+		header := zip.FileHeader{Name: entry.name, Method: zip.Deflate, Modified: time.Now()}
+		w, err := z.CreateHeader(&header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(entry.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testConstantPool(tokens ...string) []byte {
+	data := []byte{0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52, 0, byte(len(tokens) + 1)}
+	for _, token := range tokens {
+		data = binary.BigEndian.AppendUint16(append(data, 1), uint16(len(token)))
+		data = append(data, token...)
+	}
+	return data
+}
+
+func TestWebshellArchiveFindings(t *testing.T) {
+	dir := t.TempDir()
+	war, jar := filepath.Join(dir, "app.war"), filepath.Join(dir, "classes.jar")
+	writeWebshellZip(t, war, webshellZipEntry{"public/fragment.jspf", "fixture signature: runtime.getruntime"})
+	writeWebshellZip(t, jar, webshellZipEntry{"WEB-INF/classes/Example.class", string(testConstantPool("java/lang/Runtime", "exec"))})
+	writeWebshellZip(t, filepath.Join(dir, "clean.jar"), webshellZipEntry{"WEB-INF/classes/Clean.class", string(testConstantPool("java/lang/String"))})
+	tracker := model.NewSourceTracker()
+	var items []model.PersistenceItem
+	shared.WithSourceTracker(tracker, func() {
+		items = collectWebshell([]string{dir, filepath.Join(dir, "missing")}, webshellMaxFiles, shared.SourceFor(model.DimPersistence, "Webshell 扫描"))
+	})
+	if len(items) != 2 {
+		t.Fatalf("expected two archivable findings, got %+v", items)
+	}
+	found := make(map[string]string)
+	for _, item := range items {
+		if item.Category != "Webshell" {
+			t.Errorf("unexpected category: %q", item.Category)
+		}
+		found[item.Command] = strings.Join(item.RiskReasons, " ")
+	}
+	if !strings.Contains(found[war], "public/fragment.jspf") || !strings.Contains(found[jar], "常量池") {
+		t.Errorf("archive findings missing or not isolating outer paths: %+v", items)
+	}
+	states := make(map[string]model.SourceState)
+	for _, status := range tracker.List() {
+		if status.Dimension != model.DimPersistence || status.Part != "Webshell 扫描" {
+			t.Errorf("invalid status scope: %+v", status)
+		}
+		states[status.Source] = status.Status
+	}
+	if states[war] != model.SourceRead || states[jar] != model.SourceRead || states[filepath.Join(dir, "missing")] != model.SourceNotFound {
+		t.Errorf("unexpected statuses: %v", states)
+	}
+	if _, hit := webshellClassHit(testConstantPool("java/lang/Runtime", "exec"), false); hit != "" {
+		t.Errorf("weak references matched stale class: %q", hit)
+	}
+	if score, _ := webshellClassHit(testConstantPool("BehinderFilter"), false); score != 60 {
+		t.Errorf("known family did not match in stale class, score %d", score)
+	}
+	if _, hit := webshellClassHit(testConstantPool("BehinderFilter")[:14], true); hit != "" {
+		t.Errorf("truncated class matched: %q", hit)
+	}
+}
+
+func TestWebshellArchivesRespectLimits(t *testing.T) {
+	dir := t.TempDir()
+	sizeBomb := filepath.Join(dir, "large-entry.war")
+	countBomb := filepath.Join(dir, "many-entries.jar")
+	bad := filepath.Join(dir, "bad.jar")
+	writeWebshellZip(t, sizeBomb,
+		webshellZipEntry{"large.jsp", "eval(" + strings.Repeat("x", webshellMaxEntry)},
+		webshellZipEntry{"other.jsp", "plain"})
+	entries := make([]webshellZipEntry, webshellMaxEntries+1)
+	for i := range entries {
+		entries[i].name = fmt.Sprintf("entry-%d.txt", i)
+	}
+	entries[len(entries)-1] = webshellZipEntry{"past-limit.jsp", "eval("}
+	writeWebshellZip(t, countBomb, entries...)
+	if err := os.WriteFile(bad, []byte("not a zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tracker := model.NewSourceTracker()
+	src := tracker.Scope(model.DimPersistence, "Webshell 扫描")
+	if items := collectWebshell([]string{dir}, 3, src); len(items) != 0 {
+		t.Fatalf("skipped entries or malformed archive produced findings: %+v", items)
+	}
+	states := make(map[string]model.SourceState)
+	for _, status := range tracker.List() {
+		states[status.Source] = status.Status
+	}
+	if states[dir] != model.SourceHitLimit || states[sizeBomb] != model.SourceHitLimit ||
+		states[countBomb] != model.SourceHitLimit || states[bad] == model.SourceRead || states[bad] == "" {
+		t.Errorf("unexpected limits/error statuses: %v", states)
+	}
+}

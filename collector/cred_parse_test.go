@@ -3,6 +3,8 @@ package collector
 import (
 	"strings"
 	"testing"
+
+	"guardian/collector/shared"
 )
 
 // TestCredSecretHitsNeverLeaksValues 这个包里最重要的一条断言。
@@ -111,7 +113,7 @@ func TestIsPlaceholderSecret(t *testing.T) {
 		"insert_key_here", "enter_password", "PLACEHOLDER_VALUE",
 	}
 	for _, v := range placeholders {
-		if !isPlaceholderSecret(v) {
+		if !shared.IsPlaceholderSecret(v) {
 			t.Errorf("%q 应判为占位符", v)
 		}
 	}
@@ -119,7 +121,7 @@ func TestIsPlaceholderSecret(t *testing.T) {
 	// mysqlRootPw 以 "my" 开头——所以前缀判定必须在归一化后仍然只吃真正的占位符。
 	real := []string{"S3cr3tP@ss", "hunter2xyz", "Xk92mfQ8zLp", "django-insecure-8fj2ks9dl", "Where1sMyKey"}
 	for _, v := range real {
-		if isPlaceholderSecret(v) {
+		if shared.IsPlaceholderSecret(v) {
 			t.Errorf("%q 应判为真实凭据", v)
 		}
 	}
@@ -177,7 +179,7 @@ func TestSSHKeyEncrypted(t *testing.T) {
 
 func TestNormalizeCredKey(t *testing.T) {
 	for _, in := range []string{"DB_PASSWORD", "db-password", "db.password", "dbPassword", "DBPASSWORD"} {
-		if got := normalizeCredKey(in); got != "dbpassword" {
+		if got := shared.NormalizeCredKey(in); got != "dbpassword" {
 			t.Errorf("normalizeCredKey(%q) = %q, want dbpassword", in, got)
 		}
 	}

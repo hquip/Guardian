@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"guardian/collector/cloud"
 )
 
 // BaselineFingerprints 从扫描结果提取稳定指纹集合（账号 / 持久化 / 内核模块 / eBPF / 监听端口），用于基线 drift 对比。
@@ -33,7 +35,7 @@ func BaselineFingerprints(r *ScanResult) []string {
 			continue
 		}
 		prefix := "PERSIST|" + p.Category + "|"
-		if p.Category == partCloudIMDS && p.Location != "" {
+		if p.Category == cloud.PartIMDS && p.Location != "" {
 			prefix += "endpoint=" + baselineField.Replace(p.Location) + "|"
 		}
 		set[stableBaselineFingerprint(prefix+p.Name+"|"+p.Command)] = true
@@ -85,7 +87,7 @@ func stableFirewallBaseline(fingerprint string) string {
 var baselineField = strings.NewReplacer("%", "%25", "|", "%7C", "\r", "%0D", "\n", "%0A")
 
 const ebpfPersistencePrefix = "PERSIST|eBPF|"
-const imdsPersistencePrefix = "PERSIST|" + partCloudIMDS + "|"
+const imdsPersistencePrefix = "PERSIST|" + cloud.PartIMDS + "|"
 
 func imdsFingerprintEndpoint(fp string) (string, bool) {
 	rest, imds := strings.CutPrefix(fp, imdsPersistencePrefix)

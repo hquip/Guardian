@@ -1,0 +1,68 @@
+package middleware
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"guardian/model"
+)
+
+func TestCloudMetadataWebAccessLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	lines := []string{
+		`192.0.2.1 - - [10/Jan/2025:00:00:00 +0000] "GET /test?url=http://169.254.169.254/&value=SyntheticNeverReported HTTP/1.1" 403 5 "-" "SyntheticNeverReported"`,
+		`{"remote_addr":"192.0.2.2","uri":"/","host":"metadata.google.internal","status":200}`,
+		"#Fields: date time c-ip cs-uri-stem cs-host sc-status",
+		"2025-01-10 00:00:00 192.0.2.3 / 169.254.170.2 400",
+		"invalid line",
+		"2025-01-10 00:00:00 192.0.2.4 /index public.example 200",
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{path, path + ".missing"}
+	items := collectWebAccessLog(0, files, nil, model.SourceScope{}, nil, nil)
+	if len(items) != 3 {
+		t.Fatalf("got %d web findings, want 3", len(items))
+	}
+	for _, i := range items {
+		if i.RiskScore < 70 || !strings.Contains(strings.Join(i.RiskReasons, " "), "T1552.005") {
+			t.Fatalf("metadata request not scored: %+v", i)
+		}
+	}
+	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
+		t.Fatal("raw metadata request leaked")
+	}
+	if got := collectWebAccessLog(0, nil, nil, model.SourceScope{}, nil, nil); len(got) != 0 {
+		t.Fatalf("empty input generated findings: %v", got)
+	}
+}
+
+func TestCloudMetadataWebLogChecksUpstreamBehindFrontend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.jsonl")
+	lines := []string{
+		`{"remote_addr":"192.0.2.1","uri":"/proxy","host":"public.example","upstream_addr":"169.254.169.254:80","status":200}`,
+		`{"remote_addr":"192.0.2.2","uri":"/proxy","host":"public.example","upstream_addr":"192.0.2.50:80","upstream":"http://metadata.google.internal/?token=SyntheticNeverReported","status":200}`,
+		`{"remote_addr":"192.0.2.3","uri":"/proxy","host":"public.example","upstream":"backend.example","status":200}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectWebAccessLog(0, []string{path}, nil, model.SourceScope{}, nil, nil)
+	want := map[string]string{"192.0.2.1": "169.254.169.254", "192.0.2.2": "metadata.google.internal"}
+	if len(items) != len(want) {
+		t.Fatalf("expected two metadata upstream findings, got %d", len(items))
+	}
+	for _, item := range items {
+		if marker := want[item.ClientIP]; marker == "" || item.SamplePath != marker || item.RiskScore < 70 {
+			t.Fatalf("wrong metadata upstream finding for %s", item.ClientIP)
+		}
+		delete(want, item.ClientIP)
+	}
+	if data, _ := json.Marshal(items); strings.Contains(string(data), "SyntheticNeverReported") {
+		t.Fatal("raw upstream value leaked")
+	}
+}

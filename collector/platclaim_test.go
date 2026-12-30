@@ -109,7 +109,7 @@ func platOther(p string) string {
 func platParsePackage(t *testing.T) []platSrcFile {
 	t.Helper()
 	var paths []string
-	for _, pattern := range []string{"*.go", "ad/*.go", "database/*.go", "forensics/*.go", "shared/*.go"} {
+	for _, pattern := range []string{"*.go", "ad/*.go", "cloud/*.go", "container/*.go", "middleware/*.go", "database/*.go", "forensics/*.go", "shared/*.go"} {
 		matches, err := filepath.Glob(pattern)
 		if err != nil {
 			t.Fatalf("列不出本包的源码文件：%v", err)

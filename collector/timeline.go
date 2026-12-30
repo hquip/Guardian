@@ -2,36 +2,12 @@ package collector
 
 import (
 	"sort"
-	"strings"
 	"time"
+
+	"guardian/collector/shared"
 )
 
 const timelineEventMaxItems = 500 // 攻击时间线最多保留的事件数（保留最近的）
-
-// flexTimeLayouts 各来源（Web 日志 / 系统日志 / syslog / RFC3339…）可能出现的时间格式。
-var flexTimeLayouts = []string{
-	"2006-01-02 15:04:05", "2006/01/02 15:04:05",
-	"02/Jan/2006:15:04:05 -0700", "02/Jan/2006:15:04:05",
-	time.RFC3339, "2006-01-02T15:04:05",
-	"2006-01-02 15:04", "Jan 2 15:04:05", "Jan  2 15:04:05",
-}
-
-// parseFlexTime 尝试用多种常见格式解析时间字符串；syslog 等无年份格式补为当年。
-func parseFlexTime(s string) (time.Time, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return time.Time{}, false
-	}
-	for _, l := range flexTimeLayouts {
-		if t, err := time.Parse(l, s); err == nil {
-			if t.Year() == 0 {
-				t = t.AddDate(time.Now().Year(), 0, 0)
-			}
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
 
 func firstReasonOf(rs []string) string {
 	if len(rs) > 0 {
@@ -72,7 +48,7 @@ func BuildTimeline(r *ScanResult) []TimelineEvent {
 		add(f.ModUnix, f.ModTime, "文件落地", f.Name, f.Path, f.RiskLevel)
 	}
 	for _, w := range r.WebLogs {
-		if t, ok := parseFlexTime(w.LastTime); ok {
+		if t, ok := shared.ParseFlexTime(w.LastTime); ok {
 			add(t.Unix(), t.Format("2006-01-02 15:04:05"), "Web攻击", w.ClientIP, w.SamplePath, w.RiskLevel)
 		} else {
 			add(0, w.LastTime, "Web攻击", w.ClientIP, w.SamplePath, w.RiskLevel)
@@ -82,7 +58,7 @@ func BuildTimeline(r *ScanResult) []TimelineEvent {
 		if !risk(e.RiskLevel) {
 			continue
 		}
-		if t, ok := parseFlexTime(e.Time); ok {
+		if t, ok := shared.ParseFlexTime(e.Time); ok {
 			add(t.Unix(), t.Format("2006-01-02 15:04:05"), "日志事件", e.Category, e.Detail, e.RiskLevel)
 		}
 	}
@@ -90,7 +66,7 @@ func BuildTimeline(r *ScanResult) []TimelineEvent {
 		if !risk(a.RiskLevel) {
 			continue
 		}
-		if t, ok := parseFlexTime(a.LastChange); ok {
+		if t, ok := shared.ParseFlexTime(a.LastChange); ok {
 			add(t.Unix(), t.Format("2006-01-02 15:04:05"), "账号", a.Username, firstReasonOf(a.RiskReasons), a.RiskLevel)
 		}
 	}

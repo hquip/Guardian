@@ -7,20 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"guardian/collector/shared"
 )
 
-// newPersist 用 riskAccumulator 的累计结果构造 PersistenceItem（把本批取证模块桥接到统一持久化结构）。
 func newPersist(category, name, command, location string, r riskAccumulator) PersistenceItem {
-	lvl, score, reasons := r.result()
-	return PersistenceItem{
-		Category:    category,
-		Name:        name,
-		Command:     command,
-		Location:    location,
-		RiskLevel:   lvl,
-		RiskScore:   score,
-		RiskReasons: reasons,
-	}
+	return shared.ScoredPersistence(category, name, command, location, shared.RiskAccumulator{Score: r.score, Reasons: r.reasons})
 }
 
 // readFileLimit 读取文件前 limit 字节（防止超大文件撑爆内存）。

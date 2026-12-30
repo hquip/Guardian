@@ -8,8 +8,10 @@ import (
 
 	"guardian/buildinfo"
 	"guardian/collector/ad"
+	"guardian/collector/cloud"
 	"guardian/collector/database"
 	"guardian/collector/forensics"
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 )
 
@@ -108,7 +110,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	tr := newTimeoutTracker(opt.partTimeout())
 	st := NewSourceTracker()
 	defer shared.BindSourceTracker(st)()
-	resetAbort() // 同一进程里可以连着扫很多次（Web 端），上一次的中断状态不能带进这一次
+	shared.ResetAbort() // 同一进程里可以连着扫很多次（Web 端），上一次的中断状态不能带进这一次
 
 	// 运行环境自证不受任何 -skip 影响，也不挂在某个维度下：它不是一项可选的检查，
 	// 而是整份结果的适用范围声明。跳过一个维度只是少查一块，而不知道自己跑在哪儿，
@@ -167,8 +169,8 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		persist = runPart(tr, dim, "自启项", 1, CollectPersistence)
 		persist = append(persist, runPart(tr, dim, partSilverFox, 1, CollectSilverFoxArtifacts)...)
 		persist = append(persist, runPart(tr, dim, ad.Part, slowPartMult, ad.CollectADTriage)...)
-		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, CollectWebshell)...)
-		persist = append(persist, runPart(tr, dim, partMiddlewareAudit, 1, CollectMiddlewareAudit)...)
+		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, middleware.CollectWebshell)...)
+		persist = append(persist, runPart(tr, dim, middleware.PartAudit, 1, middleware.CollectMiddlewareAudit)...)
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, partHiddenProcs, 1, CollectHiddenProcs)...)
 		persist = append(persist, runPart(tr, dim, partRootkit, 1, CollectRootkitExtra)...)
@@ -182,8 +184,8 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 			func() forensicsPersistSnapshot { return CollectForensicsPersist(opt.TimelineDays) }) // SSH/提权/计划任务/无文件
 		persist = append(persist, forensics.findings...)
 		ebpfInventory = forensics.ebpfInventory
-		persist = append(persist, runPart(tr, dim, partCloudEnv, 1, collectCloudEnvironment)...)
-		persist = append(persist, runPart(tr, dim, partCloudIMDS, 1, collectCloudIMDS)...)
+		persist = append(persist, runPart(tr, dim, cloud.PartEnvironment, 1, cloud.CollectEnvironment)...)
+		persist = append(persist, runPart(tr, dim, cloud.PartIMDS, 1, cloud.CollectIMDS)...)
 		persist = append(persist, escapeItems...) // 容器逃逸面：仅当本工具正跑在容器内且命中判据时非空
 		persist = sortPersistence(persist)
 	}
@@ -198,16 +200,16 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		const dim = dimLogAudit
 		eventLogs = runPart(tr, dim, shared.PartSysLog, slowPartMult,
 			func() []EventLogItem { return CollectEventLogs(opt.TimelineDays) })
-		eventLogs = append(eventLogs, runPart(tr, dim, partWebSrvLog, slowPartMult,
-			func() []EventLogItem { return CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
+		eventLogs = append(eventLogs, runPart(tr, dim, middleware.PartServerLog, slowPartMult,
+			func() []EventLogItem { return middleware.CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, forensics.CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
 		if opt.CloudAuditPath != "" {
-			eventLogs = append(eventLogs, runPart(tr, dim, partCloudAudit, 1,
-				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
+			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartAudit, 1,
+				func() []EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
 		}
 		if opt.CloudLive {
-			eventLogs = append(eventLogs, runPart(tr, dim, partCloudLive, 1,
-				func() []EventLogItem { return CollectCloudLive(opt) })...)
+			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartLive, 1,
+				func() []EventLogItem { return collectCloudLive(opt) })...)
 		}
 	}
 	var fileTimeline []FileTimelineItem
@@ -222,8 +224,8 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	var webLogs []WebLogItem
 	if !opt.SkipWebLog {
 		setProgress("分析 Web 访问日志…")
-		webLogs = runPart(tr, dimWebLog, partAccessLog, slowPartMult,
-			func() []WebLogItem { return CollectWebAccessLog(opt.TimelineDays) })
+		webLogs = runPart(tr, dimWebLog, middleware.PartAccessLog, slowPartMult,
+			func() []WebLogItem { return middleware.CollectWebAccessLog(opt.TimelineDays) })
 	}
 	var cmdHistory []CmdHistoryItem
 	if !opt.SkipCmdHistory {
@@ -401,3 +403,11 @@ func summarize(r ScanResult) Summary {
 }
 
 func CollectHost() HostInfo { return shared.CollectHost() }
+
+func collectCloudLive(opt ScanOptions) []EventLogItem {
+	return cloud.CollectLive(cloud.LiveOptions{
+		Enabled: opt.CloudLive, Provider: opt.CloudProvider, Region: opt.CloudRegion,
+		Endpoint: opt.CloudEndpoint, Account: opt.CloudAccount, ObjectSample: opt.CloudObjectSample,
+		Timeout: opt.partTimeout(),
+	})
+}

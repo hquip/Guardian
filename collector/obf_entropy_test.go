@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"guardian/collector/forensics"
+	"guardian/collector/shared"
 )
 
 func TestPowerShellObfuscationRule(t *testing.T) {
@@ -30,13 +31,13 @@ func TestPowerShellObfuscationRule(t *testing.T) {
 }
 
 func TestSearchMemShellSigs(t *testing.T) {
-	if len(searchMemShellSigs([]byte("....GodZilla....class...."))) == 0 {
+	if len(shared.SearchMemShellSigs([]byte("....GodZilla....class...."))) == 0 {
 		t.Fatal("未命中 Godzilla 内存马签名")
 	}
-	if len(searchMemShellSigs([]byte("xx class rebeyond.payload yy"))) == 0 {
+	if len(shared.SearchMemShellSigs([]byte("xx class rebeyond.payload yy"))) == 0 {
 		t.Fatal("未命中冰蝎(rebeyond)签名")
 	}
-	if hits := searchMemShellSigs([]byte("a normal java servlet app with filterchain and getRuntime")); len(hits) != 0 {
+	if hits := shared.SearchMemShellSigs([]byte("a normal java servlet app with filterchain and getRuntime")); len(hits) != 0 {
 		t.Fatalf("正常 Web 内容误报: %v", hits)
 	}
 }
