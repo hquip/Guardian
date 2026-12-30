@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"guardian/action"
-	"guardian/collector"
 	"guardian/ioc"
+	"guardian/model"
 )
 
 func TestAIReportRequiresPOSTAndRejectsCrossSite(t *testing.T) {
@@ -167,12 +167,12 @@ func TestAuthMiddlewareDisabled(t *testing.T) {
 // 但字段/方法引用错误要到渲染时才暴露。这里用合成结果真正渲染一遍兜住。
 func TestDashboardRendersDisposalControls(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Host:     collector.HostInfo{Hostname: "test-host", Platform: "windows"},
+	s.last = model.ScanResult{
+		Host:     model.HostInfo{Hostname: "test-host", Platform: "windows"},
 		ScanTime: "2026-08-12 00:00:00",
-		Connections: []collector.Connection{{
+		Connections: []model.Connection{{
 			Proto: "tcp", RemoteAddr: "203.0.113.9", RemotePort: 443,
-			RiskLevel: collector.RiskHigh, RiskReasons: []string{"公网外联"},
+			RiskLevel: model.RiskHigh, RiskReasons: []string{"公网外联"},
 		}},
 	}
 	s.hasLast = true // 置位后 handleDashboard 直接渲染缓存，不会触发后台扫描
@@ -269,10 +269,10 @@ func TestScanRoutesRejectGET(t *testing.T) {
 // 隔离会移走并删除原文件。只允许隔离扫描结果里出现过的路径，否则任意路径都可被破坏。
 func TestQuarantinePathWhitelist(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Processes:    []collector.ProcessInfo{{Exe: "/tmp/evil.elf"}},
-		FileTimeline: []collector.FileTimelineItem{{Path: "/var/www/html/shell.php"}},
-		RuleHits:     []collector.RuleHitItem{{Path: "/dev/shm/miner"}},
+	s.last = model.ScanResult{
+		Processes:    []model.ProcessInfo{{Exe: "/tmp/evil.elf"}},
+		FileTimeline: []model.FileTimelineItem{{Path: "/var/www/html/shell.php"}},
+		RuleHits:     []model.RuleHitItem{{Path: "/dev/shm/miner"}},
 	}
 	s.hasLast = true
 
@@ -335,9 +335,9 @@ func TestIOCFeedMergeDoesNotRaceWithScan(t *testing.T) {
 			s.mu.Lock()
 			set := s.iocSet
 			s.mu.Unlock()
-			res := collector.ScanResult{
-				Connections: []collector.Connection{{RemoteAddr: "1.2.3.4"}},
-				Processes:   []collector.ProcessInfo{{Exe: "/tmp/a", Cmdline: "curl evil.example"}},
+			res := model.ScanResult{
+				Connections: []model.Connection{{RemoteAddr: "1.2.3.4"}},
+				Processes:   []model.ProcessInfo{{Exe: "/tmp/a", Cmdline: "curl evil.example"}},
 			}
 			ioc.Annotate(&res, set)
 		}
@@ -424,7 +424,7 @@ func TestActionLeavesAuditTrailAndRendersIt(t *testing.T) {
 	t.Setenv("HOME", dir)        // 其余平台
 
 	s := NewServer()
-	s.last = collector.ScanResult{Host: collector.HostInfo{Hostname: "test-host"}, ScanTime: "2026-08-12 00:00:00"}
+	s.last = model.ScanResult{Host: model.HostInfo{Hostname: "test-host"}, ScanTime: "2026-08-12 00:00:00"}
 	s.hasLast = true
 
 	// 故意用非法 IP：动作必然失败，但审计要记下「有人尝试过封禁」——失败的尝试同样是证据。

@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"guardian/ai"
-	"guardian/collector"
+	"guardian/model"
 	"guardian/recovery"
 	"guardian/report"
 )
@@ -121,7 +121,7 @@ func recoveryOptionsFromRequest(r *http.Request) recovery.Options {
 	}
 }
 
-func (s *Server) aiReport(r *http.Request, res collector.ScanResult) ai.Report {
+func (s *Server) aiReport(r *http.Request, res model.ScanResult) ai.Report {
 	q := r.URL.Query()
 	cfg := ai.ConfigFromEnv()
 	if v := q.Get("aiModel"); v != "" {

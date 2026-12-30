@@ -33,13 +33,19 @@ import (
 	"guardian/ai"
 	"guardian/assets"
 	"guardian/buildinfo"
-	"guardian/collector"
 	"guardian/collector/ad"
+	"guardian/collector/cloud"
+	"guardian/collector/container"
 	"guardian/collector/forensics"
+	"guardian/collector/host"
+	"guardian/collector/memshell"
+	"guardian/collector/shared"
 	"guardian/feed"
 	"guardian/ioc"
+	"guardian/model"
 	"guardian/recovery"
 	"guardian/report"
+	"guardian/scan"
 	"guardian/web"
 )
 
@@ -66,7 +72,7 @@ func main() {
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
-	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+collector.JVMRetransformWarning)
+	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+memshell.JVMRetransformWarning)
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
 	runtimeAttach := flag.Bool("runtime-attach", false, "开启 Node.js / Python 运行时深度检测（可能暂停服务或在目标中执行检查代码，仅在授权排查时启用）")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
@@ -126,36 +132,36 @@ func main() {
 	}
 	forensics.SetMFTFullScan(*mftFull)
 	ad.SetADRemote(*adRemote, *adAuthProbe)
-	collector.SetMemScanLimitMB(*memScanMB)
-	collector.SetJVMAttach(*jvmAttach)
+	memshell.SetMemScanLimitMB(*memScanMB)
+	memshell.SetJVMAttach(*jvmAttach)
 	if *jvmRetransform {
-		fmt.Fprintln(os.Stderr, "警告 (-jvm-retransform，仅与 -jvm-attach 同用)："+collector.JVMRetransformWarning)
+		fmt.Fprintln(os.Stderr, "警告 (-jvm-retransform，仅与 -jvm-attach 同用)："+memshell.JVMRetransformWarning)
 	}
-	collector.SetJVMRetransform(*jvmRetransform)
-	collector.SetCLRScan(*clrScan)
-	collector.SetRuntimeAttach(*runtimeAttach)
-	collector.SetYaraMem(*yaraMem)
-	collector.SetCloudIMDS(*cloudIMDS)
-	collector.SetK8sAPI(*k8sAPI)
+	memshell.SetJVMRetransform(*jvmRetransform)
+	memshell.SetCLRScan(*clrScan)
+	memshell.SetRuntimeAttach(*runtimeAttach)
+	memshell.SetYaraMem(*yaraMem)
+	cloud.SetCloudIMDS(*cloudIMDS)
+	container.SetK8sAPI(*k8sAPI)
 	// 放在这里而不是在各扫描入口里传参：-timeout 说的是「本次运行怎么跑」，
 	// 而发起扫描的地方有十几处，Web 端那两处还是 HTTP 请求触发的，够不着 flag。
-	collector.SetDefaultPartTimeout(time.Duration(*timeoutSec) * time.Second)
+	scan.SetDefaultPartTimeout(time.Duration(*timeoutSec) * time.Second)
 	// -days 同理，且它此前根本没有命令行入口：ScanOptions.TimelineDays 全链路都在用、
 	// Web 端两处扫描也都填了，唯独命令行没有 flag 能设置它，于是 -cli / -json / -out
 	// 这些路径永远锁死在各维度的内置默认上——文件时间线只看 7 天。入侵发生在一个月
 	// 以前时，命令行用户没有任何办法让它看到那段时间，而报告不会说「窗口不够」，
 	// 只会显示查不到东西。
-	collector.SetDefaultTimelineDays(*days)
+	shared.SetDefaultTimelineDays(*days)
 
 	if *rulesFile != "" {
 		if data, err := os.ReadFile(*rulesFile); err != nil {
 			fmt.Fprintln(os.Stderr, "读取规则文件失败:", err)
 		} else {
-			collector.SetExtraRulesText(string(data))
+			memshell.SetExtraRulesText(string(data))
 		}
 	}
 
-	scanOptions := func() collector.ScanOptions {
+	scanOptions := func() scan.ScanOptions {
 		opt := parseSkip(*skip)
 		opt.CloudAuditPath = *cloudAudit
 		opt.CloudLive = *cloudLive
@@ -166,7 +172,7 @@ func main() {
 		opt.CloudObjectSample = *cloudObjectSample
 		return opt
 	}
-	scan := func() collector.ScanResult {
+	runScan := func() model.ScanResult {
 		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
 	}
 
@@ -176,18 +182,18 @@ func main() {
 		runWatch(*watchSec)
 		return
 	case *yaraScanDir != "":
-		hits := collector.YaraScanDir(*yaraScanDir)
+		hits := memshell.YaraScanDir(*yaraScanDir)
 		fmt.Printf("== 全盘 YARA filescan: %s（命中 %d）==\n", *yaraScanDir, len(hits))
 		for _, h := range hits {
 			fmt.Printf("  [%s] %s  规则=%s 家族=%s 命中=%s\n", h.RiskLevel, h.Path, h.Rule, h.Family, h.Matched)
 		}
 		return
 	case *tableDim != "":
-		printTable(os.Stdout, scan(), *tableDim)
+		printTable(os.Stdout, runScan(), *tableDim)
 		return
 	case *baseSave != "":
-		res := scan()
-		baseline := collector.CaptureBaseline(&res)
+		res := runScan()
+		baseline := scan.CaptureBaseline(&res)
 		if err := os.WriteFile(*baseSave, []byte(strings.Join(baseline.Lines(), "\n")), 0o600); err != nil {
 			fmt.Fprintln(os.Stderr, "保存基线失败:", err)
 			os.Exit(1)
@@ -205,8 +211,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, "读取基线失败:", err)
 			os.Exit(1)
 		}
-		res := scan()
-		diff := collector.CompareBaselines(collector.ParseBaseline(string(data)), collector.CaptureBaseline(&res))
+		res := runScan()
+		diff := scan.CompareBaselines(scan.ParseBaseline(string(data)), scan.CaptureBaseline(&res))
 		fmt.Printf("== 基线 drift 对比：已比对项新增 %d / 消失 %d；%d 类清单未比对 ==\n", len(diff.Added), len(diff.Removed), len(diff.Uncompared))
 		printBaselineUncompared(diff.Uncompared)
 		fmt.Println("[新增 — 重点核实是否入侵后改动]")
@@ -219,7 +225,7 @@ func main() {
 		}
 		return
 	case *dumpPID > 0:
-		msg, err := collector.DumpProcessMem(*dumpPID, "")
+		msg, err := forensics.DumpProcessMem(*dumpPID, "")
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "内存 dump 失败:", err)
 			os.Exit(1)
@@ -227,14 +233,14 @@ func main() {
 		fmt.Println("已 dump 进程内存:", msg)
 		return
 	case *procGraph > 0:
-		fmt.Print(collector.ProcessGraph(*procGraph))
+		fmt.Print(forensics.ProcessGraph(*procGraph))
 		return
 	case *evidence != "":
 		path := *evidence
 		if path == "auto" {
 			path = ""
 		}
-		msg, err := collector.CollectEvidence(path)
+		msg, err := scan.CollectEvidence(path)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "证据采集失败:", err)
 			os.Exit(1)
@@ -242,13 +248,13 @@ func main() {
 		fmt.Println("证据包已生成:", msg)
 		return
 	case *tlCSV != "":
-		exportTimelineCSV(scan(), *tlCSV)
+		exportTimelineCSV(runScan(), *tlCSV)
 		return
 	case *recoverOut != "":
-		writeRecoveryReport(scan(), *recoverOut)
+		writeRecoveryReport(runScan(), *recoverOut)
 		return
 	case *recoverDir != "":
-		writeRecoveryArtifacts(scan(), recovery.Options{
+		writeRecoveryArtifacts(runScan(), recovery.Options{
 			Provider:      *recoverProvider,
 			BackupSource:  *backupSource,
 			RestoreTarget: *restoreTarget,
@@ -259,7 +265,7 @@ func main() {
 		})
 		return
 	case *recoverExec != "":
-		executeRecoveryStage(scan(), recovery.Options{
+		executeRecoveryStage(runScan(), recovery.Options{
 			Stage:         *recoverExec,
 			Provider:      *recoverProvider,
 			BackupSource:  *backupSource,
@@ -278,7 +284,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "读取恢复基线失败:", err)
 			os.Exit(1)
 		}
-		verification := recovery.VerifyBaseline(baseline, scan())
+		verification := recovery.VerifyBaseline(baseline, runScan())
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(verification); err != nil {
@@ -290,7 +296,7 @@ func main() {
 		}
 		return
 	case *aiOut != "":
-		writeAIReport(scan(), ai.Config{
+		writeAIReport(runScan(), ai.Config{
 			Endpoint:         *aiEndpoint,
 			BaseURL:          *aiBaseURL,
 			APIKey:           firstNonEmpty(*aiKey, os.Getenv("GUARDIAN_AI_KEY"), os.Getenv("OPENAI_API_KEY")),
@@ -299,10 +305,10 @@ func main() {
 		}, *aiOut, *aiFormat)
 		return
 	case *hardenOut != "":
-		writeHardenScript(scan(), *hardenOut)
+		writeHardenScript(runScan(), *hardenOut)
 		return
 	case *asJSON || *out != "":
-		res := scan()
+		res := runScan()
 		data, _ := json.MarshalIndent(res, "", "  ")
 		if *out != "" {
 			if err := os.WriteFile(*out, data, 0o600); err != nil {
@@ -316,7 +322,7 @@ func main() {
 		fmt.Println()
 		return
 	case *cli:
-		printSummary(os.Stdout, scan())
+		printSummary(os.Stdout, runScan())
 		return
 	}
 
@@ -376,7 +382,7 @@ func installAbortOnInterrupt() func() {
 			return
 		}
 		fmt.Fprintln(os.Stderr, "\n收到中断：正在停止剩余采集，已完成的部分仍会照常输出…（再按一次立即退出）")
-		collector.AbortScan()
+		scan.AbortScan()
 		select {
 		case <-ch:
 			os.Exit(130) // 128+SIGINT，与 shell 惯例一致
@@ -389,12 +395,12 @@ func installAbortOnInterrupt() func() {
 	}
 }
 
-func printBaselineUncompared(gaps []collector.BaselineInventoryGap) {
+func printBaselineUncompared(gaps []scan.BaselineInventoryGap) {
 	for _, gap := range gaps {
 		fmt.Printf("  %s 未比对", gap.Prefix)
 		for _, side := range []struct {
 			name  string
-			issue collector.BaselineInventoryIssue
+			issue scan.BaselineInventoryIssue
 		}{{"基线", gap.Baseline}, {"当前扫描", gap.Current}} {
 			if side.issue.State != "" {
 				fmt.Printf("；%s：%s", side.name, safeField(side.issue.State))
@@ -408,14 +414,14 @@ func printBaselineUncompared(gaps []collector.BaselineInventoryGap) {
 }
 
 // scanWithIOC 执行一次扫描（按 skip 跳过维度），用合并后的 IOC 命中标注，并应用白名单降级。
-func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt collector.ScanOptions) collector.ScanResult {
+func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions) model.ScanResult {
 	restore := installAbortOnInterrupt()
 	defer restore()
 
-	res := collector.ScanAllWith(opt)
+	res := scan.ScanAllWith(opt)
 	set := loadIOCSet(iocFile, feedURL, tfKey, tfMalware)
 	if !set.Empty() {
-		n := ioc.Annotate(&res, set)
+		n := ioc.Annotate(res, set)
 		st := set.Stats()
 		fmt.Fprintf(os.Stderr, "已加载 IOC：哈希 %d / IP %d / 域名 %d / 关键词 %d，命中 %d 条\n",
 			st.Hashes, st.IPs, st.Domains, st.Keywords, n)
@@ -424,16 +430,16 @@ func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt colle
 		if data, err := os.ReadFile(allowFile); err != nil {
 			fmt.Fprintln(os.Stderr, "读取白名单失败:", err)
 		} else {
-			n := ioc.ApplyWhitelist(&res, ioc.Parse(string(data)))
+			n := ioc.ApplyWhitelist(res, ioc.Parse(string(data)))
 			fmt.Fprintf(os.Stderr, "已应用白名单基线，降级 %d 条误报\n", n)
 		}
 	}
-	return res
+	return *res
 }
 
 // parseSkip 把逗号分隔的维度名解析为扫描开关。
-func parseSkip(skip string) collector.ScanOptions {
-	var opt collector.ScanOptions
+func parseSkip(skip string) scan.ScanOptions {
+	var opt scan.ScanOptions
 	for _, s := range strings.Split(skip, ",") {
 		switch strings.TrimSpace(strings.ToLower(s)) {
 		case "process", "proc":
@@ -462,7 +468,7 @@ func parseSkip(skip string) collector.ScanOptions {
 }
 
 // runServe 启动纯 Go Web 端（阻塞），可预置 IOC / 白名单并自动打开浏览器。
-func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt collector.ScanOptions, open bool) {
+func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions, open bool) {
 	srv := web.NewServer()
 	srv.SetScanOptions(opt)
 	if set := loadIOCSet(iocFile, feedURL, tfKey, tfMalware); !set.Empty() {
@@ -571,7 +577,7 @@ func openBrowser(url string) {
 	}
 }
 
-func printSummary(w io.Writer, r collector.ScanResult) {
+func printSummary(w io.Writer, r model.ScanResult) {
 	// 抬头这三行同样过 safeField。主机名和 Platform/PlatformVer 在 Linux 上来自
 	// /etc/os-release——被调查机器上一个普通文本文件，拿下这台机器的人改得动，一个
 	// \x1b[2A 就能让下面几行盖在抬头上。ToolVersion（ldflags 注入）和 ScanTime
@@ -597,14 +603,14 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	// 过：它经常把命令行片段原样嵌进去佐证结论。详见 safefield.go。
 	fmt.Fprintln(w, "[ 风险进程 ]")
 	for _, p := range r.Processes {
-		if p.RiskLevel == collector.RiskHigh || p.RiskLevel == collector.RiskMedium {
+		if p.RiskLevel == model.RiskHigh || p.RiskLevel == model.RiskMedium {
 			fmt.Fprintf(w, "  (%s) pid=%d %s  %s\n    %v\n", p.RiskLevel, p.PID,
 				safeField(p.Name), safeField(p.Exe), safeFieldSlice(p.RiskReasons))
 		}
 	}
 	fmt.Fprintln(w, "[ 风险连接 ]")
 	for _, c := range r.Connections {
-		if c.RiskLevel == collector.RiskHigh || c.RiskLevel == collector.RiskMedium {
+		if c.RiskLevel == model.RiskHigh || c.RiskLevel == model.RiskMedium {
 			fmt.Fprintf(w, "  (%s) %s %s -> %s:%d  pid=%d %s\n    %v\n",
 				c.RiskLevel, safeField(c.Proto), safeField(c.LocalAddr), safeField(c.RemoteAddr),
 				c.RemotePort, c.PID, safeField(c.ProcessName), safeFieldSlice(c.RiskReasons))
@@ -612,14 +618,14 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	}
 	fmt.Fprintln(w, "[ 风险自启 ]")
 	for _, p := range r.Persistence {
-		if p.RiskLevel == collector.RiskHigh || p.RiskLevel == collector.RiskMedium {
+		if p.RiskLevel == model.RiskHigh || p.RiskLevel == model.RiskMedium {
 			fmt.Fprintf(w, "  (%s) [%s] %s -> %s\n    %v\n", p.RiskLevel, safeField(p.Category),
 				safeField(p.Name), safeField(p.Command), safeFieldSlice(p.RiskReasons))
 		}
 	}
 	fmt.Fprintln(w, "[ 风险账号 ]")
 	for _, a := range r.Accounts {
-		if a.RiskLevel == collector.RiskHigh || a.RiskLevel == collector.RiskMedium {
+		if a.RiskLevel == model.RiskHigh || a.RiskLevel == model.RiskMedium {
 			fmt.Fprintf(w, "  (%s) %s uid=%d %s  shell=%s\n    %v\n", a.RiskLevel,
 				safeField(a.Username), a.UID, safeField(a.PasswdStatus), safeField(a.Shell),
 				safeFieldSlice(a.RiskReasons))
@@ -627,7 +633,7 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	}
 	fmt.Fprintln(w, "[ 风险日志事件 ]")
 	for _, e := range r.EventLogs {
-		if e.RiskLevel == collector.RiskHigh || e.RiskLevel == collector.RiskMedium {
+		if e.RiskLevel == model.RiskHigh || e.RiskLevel == model.RiskMedium {
 			src := safeField(e.Channel)
 			if e.EventID > 0 {
 				src = fmt.Sprintf("%s/%d", src, e.EventID)
@@ -651,12 +657,12 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 }
 
 // printOptInNotes 列出因未显式开启而没有执行的检查。
-func printOptInNotes(w io.Writer, r collector.ScanResult) {
+func printOptInNotes(w io.Writer, r model.ScanResult) {
 	for _, c := range r.Coverage {
 		if c.Dimension != "自启/持久化" || !c.Ran() {
 			continue
 		}
-		if notes := collector.OptInNotes(runtime.GOOS); len(notes) > 0 {
+		if notes := scan.OptInNotes(runtime.GOOS); len(notes) > 0 {
 			fmt.Fprintln(w, "\n[ 默认关闭的检查项 ]")
 			for _, n := range notes {
 				fmt.Fprintln(w, "  -", n)
@@ -668,7 +674,7 @@ func printOptInNotes(w io.Writer, r collector.ScanResult) {
 // printSourceStatus 列出本次扫描中未完整读取的采集源。
 //
 // Source 与 Detail 可能携带目标机路径或系统错误信息，因此统一经过 safeField 清洗。
-func printSourceStatus(w io.Writer, r collector.ScanResult) {
+func printSourceStatus(w io.Writer, r model.ScanResult) {
 	inc := r.IncompleteSources()
 	if len(inc) == 0 {
 		return
@@ -693,7 +699,7 @@ func printSourceStatus(w io.Writer, r collector.ScanResult) {
 //
 // 措辞用「本平台没有」而不是「未检查」：后者听起来像这次没查、下次能补，会把人
 // 引向一次注定无用的重扫。
-func printPlatformGaps(w io.Writer, r collector.ScanResult) {
+func printPlatformGaps(w io.Writer, r model.ScanResult) {
 	if len(r.Unsupported) == 0 {
 		return
 	}
@@ -710,7 +716,7 @@ func printPlatformGaps(w io.Writer, r collector.ScanResult) {
 // 是片段级的——「自启/持久化」里 Webshell 扫描卡住、其余十项跑完，维度带着部分
 // 结果，只报维度名说不清差的是哪一块。运行环境判定和主机信息这两项更是压根不在
 // 覆盖清单里，卡住了在那份清单上一个字都不会出现。
-func printTimeouts(w io.Writer, r collector.ScanResult) {
+func printTimeouts(w io.Writer, r model.ScanResult) {
 	if len(r.Timeouts) == 0 {
 		return
 	}
@@ -725,7 +731,7 @@ func printTimeouts(w io.Writer, r collector.ScanResult) {
 // 放在摘要最后而不是省略：上面「风险 X」小节为空时读起来就是「没问题」，
 // 但如果对应维度根本没跑，这个「没问题」是无效结论。终端输出是最常用的入口，
 // 也是最容易漏掉这个前提的地方——报告和 Web 端都有专门的采集范围清单，这里必须至少给一行提醒。
-func printUnrunDimensions(w io.Writer, r collector.ScanResult) {
+func printUnrunDimensions(w io.Writer, r model.ScanResult) {
 	var unrun []string
 	for _, c := range r.Coverage {
 		if !c.Ran() {
@@ -742,7 +748,7 @@ func printUnrunDimensions(w io.Writer, r collector.ScanResult) {
 }
 
 // exportTimelineCSV 把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）。
-func exportTimelineCSV(r collector.ScanResult, path string) {
+func exportTimelineCSV(r model.ScanResult, path string) {
 	f, err := os.Create(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建 CSV 失败:", err)
@@ -759,7 +765,7 @@ func exportTimelineCSV(r collector.ScanResult, path string) {
 }
 
 // writeRecoveryReport 生成 AI 快速恢复与溯源报告：输出恢复优先级、根因候选、证据和验证清单。
-func writeRecoveryReport(r collector.ScanResult, path string) {
+func writeRecoveryReport(r model.ScanResult, path string) {
 	data, err := report.RecoveryHTML(r)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "生成恢复报告失败:", err)
@@ -776,7 +782,7 @@ func writeRecoveryReport(r collector.ScanResult, path string) {
 }
 
 // writeRecoveryArtifacts 生成恢复编排包：计划 JSON、系统脚本和批量恢复运行表。
-func writeRecoveryArtifacts(r collector.ScanResult, opt recovery.Options) {
+func writeRecoveryArtifacts(r model.ScanResult, opt recovery.Options) {
 	plan := recovery.BuildPlan(r, opt)
 	paths, err := recovery.WriteArtifacts(plan, opt.WorkDir)
 	if err != nil {
@@ -793,7 +799,7 @@ func writeRecoveryArtifacts(r collector.ScanResult, opt recovery.Options) {
 }
 
 // writeAIReport 调用 AI 生成专家级溯源与恢复报告；无 key 时降级为本地规则报告。
-func writeAIReport(r collector.ScanResult, cfg ai.Config, path, format string) {
+func writeAIReport(r model.ScanResult, cfg ai.Config, path, format string) {
 	plan := recovery.BuildPlan(r, recovery.Options{GuardianPath: os.Args[0]})
 	rep, err := ai.NewClient(cfg).Analyze(context.Background(), r, plan)
 	if err != nil {
@@ -822,7 +828,7 @@ func writeAIReport(r collector.ScanResult, cfg ai.Config, path, format string) {
 }
 
 // executeRecoveryStage 执行需要确认的恢复阶段；未提供确认令牌时仅打印 dry-run。
-func executeRecoveryStage(r collector.ScanResult, opt recovery.Options, confirm string) {
+func executeRecoveryStage(r model.ScanResult, opt recovery.Options, confirm string) {
 	plan := recovery.BuildPlan(r, opt)
 	result := recovery.ExecuteStage(plan, opt.Stage, confirm)
 	data, _ := json.MarshalIndent(result, "", "  ")
@@ -842,7 +848,7 @@ func firstNonEmpty(vals ...string) string {
 }
 
 // writeHardenScript 根据扫描结果生成一键加固脚本：关 root 登录、封爆破源、提示装 fail2ban。
-func writeHardenScript(r collector.ScanResult, path string) {
+func writeHardenScript(r model.ScanResult, path string) {
 	var b strings.Builder
 	b.WriteString("#!/bin/bash\n# Guardian 自动生成的加固脚本 —— 请务必先审阅再执行！\n# 生成时间: " + time.Now().Format(time.RFC3339) + "\nset -e\n\n")
 
@@ -894,7 +900,7 @@ func runWatch(interval int) {
 	seenC := map[string]bool{}
 	first := true
 	for {
-		procs := collector.CollectProcesses()
+		procs := host.CollectProcesses()
 		pidNames := make(map[int32]string, len(procs))
 		for _, p := range procs {
 			pidNames[p.PID] = p.Name
@@ -906,14 +912,14 @@ func runWatch(interval int) {
 			seenP[p.PID] = true
 			if !first {
 				mark := ""
-				if p.RiskLevel == collector.RiskHigh || p.RiskLevel == collector.RiskMedium {
+				if p.RiskLevel == model.RiskHigh || p.RiskLevel == model.RiskMedium {
 					mark = " [" + string(p.RiskLevel) + "]"
 				}
 				fmt.Printf("[%s][新进程%s] pid=%d %s  %s\n", time.Now().Format("15:04:05"), mark, p.PID,
 					safeField(p.Name), safeField(p.Cmdline))
 			}
 		}
-		for _, c := range collector.CollectConnections(pidNames) {
+		for _, c := range host.CollectConnections(pidNames) {
 			if c.RemoteAddr == "" || c.RemotePort == 0 {
 				continue
 			}
@@ -943,7 +949,7 @@ func runWatch(interval int) {
 // 输出走 io.Writer 而不是直接 fmt.Printf 到 stdout，是为了让测试能真的调用这个函数。
 // 这次改动最可能出的错不是 safeField 写错，而是六张表二十来个字段里漏包了一个；而把列
 // 复制一份到测试里去拼的做法恰好测不到漏包——它测的是那份副本。
-func printTable(w io.Writer, r collector.ScanResult, dim string) {
+func printTable(w io.Writer, r model.ScanResult, dim string) {
 	switch strings.ToLower(dim) {
 	case "processes", "process", "proc":
 		fmt.Fprintln(w, "pid\tppid\trisk\tname\texe\tcmdline")

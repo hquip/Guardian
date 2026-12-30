@@ -6,8 +6,10 @@ import (
 	"strconv"
 	"strings"
 
-	"guardian/collector"
+	"guardian/collector/shared"
 	"guardian/ioc"
+	"guardian/model"
+	"guardian/scan"
 )
 
 // startScan 在后台 goroutine 异步执行一次扫描（已在扫描则忽略）。
@@ -122,10 +124,10 @@ func (s *Server) startTimelineRescan(days int) {
 		s.mu.Unlock()
 
 		res := base // 浅拷贝：仅替换按天数采集的那三个维度与派生字段，其余维度复用
-		fresh := collector.RescanTimelineDims(opt)
+		fresh := scan.RescanTimelineDims(opt)
 		// 仅对新采集的这几维做 IOC/白名单标注（避免重复标注已注解的其它维度）
 		if !set.Empty() || !allow.Empty() {
-			tmp := collector.ScanResult{
+			tmp := model.ScanResult{
 				FileTimeline: fresh.FileTimeline,
 				EventLogs:    fresh.EventLogs,
 				WebLogs:      fresh.WebLogs,
@@ -139,7 +141,7 @@ func (s *Server) startTimelineRescan(days int) {
 			fresh.FileTimeline, fresh.EventLogs, fresh.WebLogs = tmp.FileTimeline, tmp.EventLogs, tmp.WebLogs
 		}
 		// 标注必须赶在这一步之前：它会重算统计与覆盖清单，而那两样要数的正是标注后的等级。
-		collector.ApplyTimelineRescan(&res, fresh, opt)
+		scan.ApplyTimelineRescan(&res, fresh, opt)
 
 		s.mu.Lock()
 		s.prev, s.hasPrev = s.last, true
@@ -159,7 +161,7 @@ func (s *Server) startTimelineRescan(days int) {
 }
 
 // ensureResult 同步保证有一份结果（供 /report、/api 等数据型请求使用）。
-func (s *Server) ensureResult() collector.ScanResult {
+func (s *Server) ensureResult() model.ScanResult {
 	s.mu.Lock()
 	if s.hasLast {
 		res := s.last
@@ -223,7 +225,7 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	// days：设置采集回溯天数，让攻击/文件时间线真正采集 N 天数据（0/缺省=跟随 collector 默认）。
 	if v := strings.TrimSpace(r.FormValue("days")); v != "" {
 		if d, err := strconv.Atoi(v); err == nil && d > 0 {
-			d = collector.ClampTimelineDays(d)
+			d = shared.ClampTimelineDays(d)
 			s.mu.Lock()
 			s.scanDays = d
 			s.mu.Unlock()
@@ -251,7 +253,7 @@ func (s *Server) handleTimelineRescan(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	if v := strings.TrimSpace(r.FormValue("days")); v != "" {
 		if d, err := strconv.Atoi(v); err == nil && d > 0 {
-			d = collector.ClampTimelineDays(d)
+			d = shared.ClampTimelineDays(d)
 			days = d
 			s.mu.Lock()
 			s.scanDays = d
@@ -287,7 +289,7 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	if scanning {
-		collector.AbortScan()
+		scan.AbortScan()
 	}
 
 	if r.URL.Query().Get("ajax") == "1" || r.FormValue("ajax") == "1" {
@@ -314,7 +316,7 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 // 与 s.scanning 取交是必须的：那个通道一旦 close 就一直是 close 状态，单看
 // collector 会把上一次的中断读成这一次的，于是新扫描一开始就显示「正在停止」。
 func (s *Server) abortingLocked() bool {
-	return s.scanning && (s.abortReq || collector.ScanAborted())
+	return s.scanning && (s.abortReq || scan.ScanAborted())
 }
 
 // handleStatus 轻量、非阻塞地回报扫描状态（前端静默重扫时轮询用）。
@@ -342,12 +344,12 @@ func (s *Server) handleTimelineJSON(w http.ResponseWriter, r *http.Request) {
 	days := s.scanDays
 	s.mu.Unlock()
 	if tl == nil {
-		tl = []collector.TimelineEvent{}
+		tl = []model.TimelineEvent{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	b, _ := json.Marshal(struct {
-		Days     int                       `json:"days"`
-		Timeline []collector.TimelineEvent `json:"timeline"`
+		Days     int                   `json:"days"`
+		Timeline []model.TimelineEvent `json:"timeline"`
 	}{days, tl})
 	_, _ = w.Write(b)
 }
@@ -359,12 +361,12 @@ func (s *Server) handleFileTimelineJSON(w http.ResponseWriter, r *http.Request) 
 	days := s.scanDays
 	s.mu.Unlock()
 	if ft == nil {
-		ft = []collector.FileTimelineItem{}
+		ft = []model.FileTimelineItem{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	b, _ := json.Marshal(struct {
-		Days         int                          `json:"days"`
-		FileTimeline []collector.FileTimelineItem `json:"fileTimeline"`
+		Days         int                      `json:"days"`
+		FileTimeline []model.FileTimelineItem `json:"fileTimeline"`
 	}{days, ft})
 	_, _ = w.Write(b)
 }
@@ -376,12 +378,12 @@ func (s *Server) handleEventLogJSON(w http.ResponseWriter, r *http.Request) {
 	days := s.scanDays
 	s.mu.Unlock()
 	if el == nil {
-		el = []collector.EventLogItem{}
+		el = []model.EventLogItem{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	b, _ := json.Marshal(struct {
-		Days      int                      `json:"days"`
-		EventLogs []collector.EventLogItem `json:"eventLogs"`
+		Days      int                  `json:"days"`
+		EventLogs []model.EventLogItem `json:"eventLogs"`
 	}{days, el})
 	_, _ = w.Write(b)
 }
@@ -393,12 +395,12 @@ func (s *Server) handleWebLogJSON(w http.ResponseWriter, r *http.Request) {
 	days := s.scanDays
 	s.mu.Unlock()
 	if wl == nil {
-		wl = []collector.WebLogItem{}
+		wl = []model.WebLogItem{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	b, _ := json.Marshal(struct {
-		Days    int                    `json:"days"`
-		WebLogs []collector.WebLogItem `json:"webLogs"`
+		Days    int                `json:"days"`
+		WebLogs []model.WebLogItem `json:"webLogs"`
 	}{days, wl})
 	_, _ = w.Write(b)
 }

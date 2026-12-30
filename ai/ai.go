@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"guardian/collector"
+	"guardian/model"
 	"guardian/recovery"
 	"guardian/report"
 )
@@ -73,7 +73,7 @@ func ConfigFromEnv() Config {
 	})
 }
 
-func (c *Client) Analyze(ctx context.Context, scan collector.ScanResult, plan recovery.Plan) (Report, error) {
+func (c *Client) Analyze(ctx context.Context, scan model.ScanResult, plan recovery.Plan) (Report, error) {
 	if strings.TrimSpace(c.cfg.APIKey) == "" {
 		return fallbackReport(scan, plan, c.cfg), fmt.Errorf("AI API key 未配置：请设置 OPENAI_API_KEY 或 GUARDIAN_AI_KEY")
 	}
@@ -119,7 +119,7 @@ func (c *Client) Analyze(ctx context.Context, scan collector.ScanResult, plan re
 	return rep, nil
 }
 
-func BuildPrompt(scan collector.ScanResult, plan recovery.Plan, includeSensitive bool) (string, error) {
+func BuildPrompt(scan model.ScanResult, plan recovery.Plan, includeSensitive bool) (string, error) {
 	ctx := buildIncidentContext(scan, plan, includeSensitive)
 	data, err := json.MarshalIndent(ctx, "", "  ")
 	if err != nil {
@@ -138,13 +138,13 @@ Guardian 摘要 JSON：
 }
 
 type incidentContext struct {
-	Host          collector.HostInfo        `json:"host"`
-	ScanTime      string                    `json:"scanTime"`
-	Summary       collector.Summary         `json:"summary"`
-	Recovery      recovery.Plan             `json:"recovery"`
-	TopEvidence   []evidenceLine            `json:"topEvidence"`
-	Timeline      []collector.TimelineEvent `json:"timeline"`
-	RedactionNote string                    `json:"redactionNote"`
+	Host          model.HostInfo        `json:"host"`
+	ScanTime      string                `json:"scanTime"`
+	Summary       model.Summary         `json:"summary"`
+	Recovery      recovery.Plan         `json:"recovery"`
+	TopEvidence   []evidenceLine        `json:"topEvidence"`
+	Timeline      []model.TimelineEvent `json:"timeline"`
+	RedactionNote string                `json:"redactionNote"`
 }
 
 type evidenceLine struct {
@@ -154,7 +154,7 @@ type evidenceLine struct {
 	Risk   string `json:"risk"`
 }
 
-func buildIncidentContext(scan collector.ScanResult, plan recovery.Plan, includeSensitive bool) incidentContext {
+func buildIncidentContext(scan model.ScanResult, plan recovery.Plan, includeSensitive bool) incidentContext {
 	ctx := incidentContext{
 		Host:     scan.Host,
 		ScanTime: scan.ScanTime,
@@ -167,7 +167,7 @@ func buildIncidentContext(scan collector.ScanResult, plan recovery.Plan, include
 		plan.Host.Hostname = ctx.Host.Hostname
 		ctx.Recovery = plan
 	}
-	add := func(kind, object, detail string, risk collector.RiskLevel) {
+	add := func(kind, object, detail string, risk model.RiskLevel) {
 		if len(ctx.TopEvidence) >= 35 {
 			return
 		}
@@ -231,7 +231,7 @@ func JSON(rep Report) ([]byte, error) {
 	return json.MarshalIndent(rep, "", "  ")
 }
 
-func fallbackReport(scan collector.ScanResult, plan recovery.Plan, cfg Config) Report {
+func fallbackReport(scan model.ScanResult, plan recovery.Plan, cfg Config) Report {
 	rr := report.BuildRecoveryReport(scan)
 	lines := []string{
 		"## 管理层摘要",
@@ -340,8 +340,8 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func isRisk(level collector.RiskLevel) bool {
-	return level == collector.RiskHigh || level == collector.RiskMedium
+func isRisk(level model.RiskLevel) bool {
+	return level == model.RiskHigh || level == model.RiskMedium
 }
 
 func redactValue(s string) string {

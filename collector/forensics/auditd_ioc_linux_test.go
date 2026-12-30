@@ -14,9 +14,9 @@ import (
 	"testing"
 
 	"guardian/ai"
-	"guardian/collector"
 	"guardian/collector/forensics"
 	"guardian/ioc"
+	"guardian/model"
 	"guardian/recovery"
 	"guardian/report"
 )
@@ -34,14 +34,14 @@ func TestRedactedAuditCommandMatchesIOCWithoutDisclosure(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "audit.log"), []byte(tt.line+"\n"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			scan := collector.ScanResult{EventLogs: forensics.CollectAuditLogFixture(dir)}
+			scan := model.ScanResult{EventLogs: forensics.CollectAuditLogFixture(dir)}
 			if len(scan.EventLogs) != 1 || !strings.Contains(scan.EventLogs[0].Detail, "已隐藏原命令") {
 				t.Fatal("expected one redacted audit finding")
 			}
 			if got := ioc.Annotate(&scan, ioc.Parse("absent-fixture.example")); got != 0 {
 				t.Fatalf("unrelated IOC matched %d findings", got)
 			}
-			if got := ioc.Annotate(&scan, ioc.Parse(indicator)); got != 1 || scan.EventLogs[0].RiskLevel != collector.RiskHigh {
+			if got := ioc.Annotate(&scan, ioc.Parse(indicator)); got != 1 || scan.EventLogs[0].RiskLevel != model.RiskHigh {
 				t.Fatalf("expected one high-risk IOC finding, got %d hits", got)
 			}
 
@@ -61,7 +61,7 @@ func TestRedactedAuditCommandMatchesIOCWithoutDisclosure(t *testing.T) {
 			}
 			body, err := json.Marshal(scan)
 			check("scan JSON", body, err)
-			var decoded collector.ScanResult
+			var decoded model.ScanResult
 			if err := json.Unmarshal(body, &decoded); err != nil {
 				t.Fatal(err)
 			}
@@ -91,10 +91,10 @@ func TestRedactedAuditCommandMatchesIOCWithoutDisclosure(t *testing.T) {
 			body, err = ai.HTML(rep)
 			check("AI report HTML", body, err)
 
-			if got := ioc.ApplyWhitelist(&scan, ioc.Parse("absent-fixture.example")); got != 0 || scan.EventLogs[0].RiskLevel != collector.RiskHigh {
+			if got := ioc.ApplyWhitelist(&scan, ioc.Parse("absent-fixture.example")); got != 0 || scan.EventLogs[0].RiskLevel != model.RiskHigh {
 				t.Fatalf("unrelated whitelist changed a finding: %d hits", got)
 			}
-			if got := ioc.ApplyWhitelist(&scan, ioc.Parse(indicator)); got != 1 || scan.EventLogs[0].RiskLevel != collector.RiskInfo || scan.EventLogs[0].RiskScore != 0 {
+			if got := ioc.ApplyWhitelist(&scan, ioc.Parse(indicator)); got != 1 || scan.EventLogs[0].RiskLevel != model.RiskInfo || scan.EventLogs[0].RiskScore != 0 {
 				t.Fatalf("expected the whitelisted audit IOC to be downgraded, got %d hits", got)
 			}
 			body, err = json.Marshal(scan)

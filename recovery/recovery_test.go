@@ -6,22 +6,22 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestBuildPlanIncludesProviderStepsAndRiskActions(t *testing.T) {
-	scan := collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "host1", Platform: "linux"},
-		Connections: []collector.Connection{{
+	scan := model.ScanResult{
+		Host: model.HostInfo{Hostname: "host1", Platform: "linux"},
+		Connections: []model.Connection{{
 			RemoteAddr: "8.8.8.8",
 			RemotePort: 4444,
-			RiskLevel:  collector.RiskHigh,
+			RiskLevel:  model.RiskHigh,
 		}},
-		Accounts: []collector.AccountItem{{
+		Accounts: []model.AccountItem{{
 			Username:  "backdoor",
-			RiskLevel: collector.RiskHigh,
+			RiskLevel: model.RiskHigh,
 		}},
-		Summary: collector.Summary{HighCount: 2},
+		Summary: model.Summary{HighCount: 2},
 	}
 
 	plan := BuildPlan(scan, Options{OS: "linux", Provider: "restic", BackupSource: "sftp:repo", RestoreTarget: "/restore"})
@@ -46,7 +46,7 @@ func TestBuildPlanIncludesProviderStepsAndRiskActions(t *testing.T) {
 }
 
 func TestGenerateScriptForWindowsAndLinux(t *testing.T) {
-	linuxPlan := BuildPlan(collector.ScanResult{}, Options{OS: "linux", Provider: "borg"})
+	linuxPlan := BuildPlan(model.ScanResult{}, Options{OS: "linux", Provider: "borg"})
 	data, name, err := GenerateScript(linuxPlan)
 	if err != nil {
 		t.Fatalf("GenerateScript(linux) error: %v", err)
@@ -55,7 +55,7 @@ func TestGenerateScriptForWindowsAndLinux(t *testing.T) {
 		t.Fatalf("unexpected linux script %q: %s", name, string(data))
 	}
 
-	winPlan := BuildPlan(collector.ScanResult{}, Options{OS: "windows", Provider: "wbadmin"})
+	winPlan := BuildPlan(model.ScanResult{}, Options{OS: "windows", Provider: "wbadmin"})
 	data, name, err = GenerateScript(winPlan)
 	if err != nil {
 		t.Fatalf("GenerateScript(windows) error: %v", err)
@@ -69,9 +69,9 @@ func TestGenerateScriptQuotesDynamicValues(t *testing.T) {
 	const payload = "$(calc) `id` \"; whoami # '"
 	const psPayload = "$(calc) `id` \"; whoami # ''"
 	const shPayload = "$(calc) `id` \"; whoami # '\\''"
-	scan := collector.ScanResult{
-		Accounts:    []collector.AccountItem{{Username: payload, RiskLevel: collector.RiskHigh}},
-		Connections: []collector.Connection{{RemoteAddr: "2001:db8::1", RiskLevel: collector.RiskHigh}},
+	scan := model.ScanResult{
+		Accounts:    []model.AccountItem{{Username: payload, RiskLevel: model.RiskHigh}},
+		Connections: []model.Connection{{RemoteAddr: "2001:db8::1", RiskLevel: model.RiskHigh}},
 	}
 	for _, tc := range []struct {
 		os   string
@@ -134,7 +134,7 @@ func TestLoadHostsSortsByPriority(t *testing.T) {
 }
 
 func TestExecuteStageDryRunWithoutConfirm(t *testing.T) {
-	plan := BuildPlan(collector.ScanResult{}, Options{})
+	plan := BuildPlan(model.ScanResult{}, Options{})
 	res := ExecuteStage(plan, "contain", "")
 	if !res.DryRun {
 		t.Fatal("ExecuteStage without confirm should be dry-run")

@@ -21,7 +21,7 @@ import (
 	"time"
 
 	"guardian/action"
-	"guardian/collector"
+	"guardian/model"
 	"guardian/report"
 )
 
@@ -40,23 +40,23 @@ type Options struct {
 }
 
 type Plan struct {
-	Generated     string             `json:"generated"`
-	Host          collector.HostInfo `json:"host"`
-	OS            string             `json:"os"`
-	IncidentLevel string             `json:"incidentLevel"`
-	Confidence    string             `json:"confidence"`
-	RestoreMode   string             `json:"restoreMode"`
-	Provider      string             `json:"provider"`
-	BackupSource  string             `json:"backupSource,omitempty"`
-	RestoreTarget string             `json:"restoreTarget,omitempty"`
-	BaselinePath  string             `json:"baselinePath,omitempty"`
-	GuardianPath  string             `json:"guardianPath"`
-	WorkDir       string             `json:"workDir"`
-	ProviderSteps []string           `json:"providerSteps"`
-	Capabilities  []Capability       `json:"capabilities"`
-	Actions       []PlannedAction    `json:"actions"`
-	Hosts         []HostTarget       `json:"hosts,omitempty"`
-	IOC           []string           `json:"ioc,omitempty"`
+	Generated     string          `json:"generated"`
+	Host          model.HostInfo  `json:"host"`
+	OS            string          `json:"os"`
+	IncidentLevel string          `json:"incidentLevel"`
+	Confidence    string          `json:"confidence"`
+	RestoreMode   string          `json:"restoreMode"`
+	Provider      string          `json:"provider"`
+	BackupSource  string          `json:"backupSource,omitempty"`
+	RestoreTarget string          `json:"restoreTarget,omitempty"`
+	BaselinePath  string          `json:"baselinePath,omitempty"`
+	GuardianPath  string          `json:"guardianPath"`
+	WorkDir       string          `json:"workDir"`
+	ProviderSteps []string        `json:"providerSteps"`
+	Capabilities  []Capability    `json:"capabilities"`
+	Actions       []PlannedAction `json:"actions"`
+	Hosts         []HostTarget    `json:"hosts,omitempty"`
+	IOC           []string        `json:"ioc,omitempty"`
 }
 
 type Capability struct {
@@ -95,7 +95,7 @@ type ExecutionResult struct {
 	Errors  []string `json:"errors,omitempty"`
 }
 
-func BuildPlan(res collector.ScanResult, opt Options) Plan {
+func BuildPlan(res model.ScanResult, opt Options) Plan {
 	if opt.OS == "" {
 		opt.OS = runtime.GOOS
 	}
@@ -281,7 +281,7 @@ func ExecuteStage(plan Plan, stage, confirm string) ExecutionResult {
 	return res
 }
 
-func plannedActions(scan collector.ScanResult, plan Plan) []PlannedAction {
+func plannedActions(scan model.ScanResult, plan Plan) []PlannedAction {
 	var out []PlannedAction
 	add := func(stage, name, mode, command, risk, reason string, supported bool) {
 		out = append(out, PlannedAction{stage, name, mode, command, risk, reason, supported})
@@ -357,7 +357,7 @@ func runContainment(plan Plan, res *ExecutionResult) {
 	}
 }
 
-func riskIPs(scan collector.ScanResult) []string {
+func riskIPs(scan model.ScanResult) []string {
 	seen := map[string]bool{}
 	add := func(ip string) {
 		if net.ParseIP(ip) != nil {
@@ -382,7 +382,7 @@ func riskIPs(scan collector.ScanResult) []string {
 	return out
 }
 
-func riskUsers(scan collector.ScanResult) []string {
+func riskUsers(scan model.ScanResult) []string {
 	seen := map[string]bool{}
 	for _, a := range scan.Accounts {
 		if isRisk(a.RiskLevel) && a.Username != "" && a.Username != "root" && a.Username != "Administrator" {
@@ -397,7 +397,7 @@ func riskUsers(scan collector.ScanResult) []string {
 	return out
 }
 
-func firstIOCs(scan collector.ScanResult, max int) []string {
+func firstIOCs(scan model.ScanResult, max int) []string {
 	lines := strings.Split(string(report.IOCText(scan)), "\n")
 	var out []string
 	for _, line := range lines {
@@ -413,8 +413,8 @@ func firstIOCs(scan collector.ScanResult, max int) []string {
 	return out
 }
 
-func isRisk(level collector.RiskLevel) bool {
-	return level == collector.RiskHigh || level == collector.RiskMedium
+func isRisk(level model.RiskLevel) bool {
+	return level == model.RiskHigh || level == model.RiskMedium
 }
 
 func defaultWorkDir() string {

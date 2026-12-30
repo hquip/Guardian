@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 type RecoveryReport struct {
 	Generated      string             `json:"generated"`
-	Host           collector.HostInfo `json:"host"`
+	Host           model.HostInfo     `json:"host"`
 	ScanTime       string             `json:"scanTime"`
 	IncidentLevel  string             `json:"incidentLevel"`
 	Confidence     string             `json:"confidence"`
@@ -28,7 +28,7 @@ type RecoveryReport struct {
 	Verification   []string           `json:"verification"`
 	ResidualRisk   []string           `json:"residualRisk"`
 	IOCPreview     []string           `json:"iocPreview"`
-	Stats          collector.Summary  `json:"stats"`
+	Stats          model.Summary      `json:"stats"`
 }
 
 type RecoveryMetric struct {
@@ -64,12 +64,12 @@ type RecoveryEvidence struct {
 }
 
 // RecoveryJSON 返回智能恢复与溯源报告的结构化 JSON。
-func RecoveryJSON(res collector.ScanResult) ([]byte, error) {
+func RecoveryJSON(res model.ScanResult) ([]byte, error) {
 	return json.MarshalIndent(BuildRecoveryReport(res), "", "  ")
 }
 
 // RecoveryHTML 返回自包含的智能恢复与溯源 HTML 报告。
-func RecoveryHTML(res collector.ScanResult) ([]byte, error) {
+func RecoveryHTML(res model.ScanResult) ([]byte, error) {
 	var buf bytes.Buffer
 	if err := recoveryTmpl.Execute(&buf, BuildRecoveryReport(res)); err != nil {
 		return nil, err
@@ -77,7 +77,7 @@ func RecoveryHTML(res collector.ScanResult) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func BuildRecoveryReport(res collector.ScanResult) RecoveryReport {
+func BuildRecoveryReport(res model.ScanResult) RecoveryReport {
 	r := RecoveryReport{
 		Generated: time.Now().Format("2006-01-02 15:04:05"),
 		Host:      res.Host,
@@ -113,7 +113,7 @@ type recoverySignals struct {
 	family     bool
 }
 
-func collectRecoverySignals(res collector.ScanResult) recoverySignals {
+func collectRecoverySignals(res model.ScanResult) recoverySignals {
 	var s recoverySignals
 	contains := func(parts ...string) bool {
 		text := strings.ToLower(strings.Join(parts, " "))
@@ -203,7 +203,7 @@ func collectRecoverySignals(res collector.ScanResult) recoverySignals {
 	return s
 }
 
-func incidentLevel(res collector.ScanResult, s recoverySignals) string {
+func incidentLevel(res model.ScanResult, s recoverySignals) string {
 	switch {
 	case s.ransomware || s.rootkit || res.Summary.HighCount >= 5:
 		return "严重"
@@ -216,7 +216,7 @@ func incidentLevel(res collector.ScanResult, s recoverySignals) string {
 	}
 }
 
-func confidence(res collector.ScanResult, s recoverySignals) string {
+func confidence(res model.ScanResult, s recoverySignals) string {
 	score := 0
 	if res.Summary.HighCount > 0 {
 		score += 2
@@ -240,7 +240,7 @@ func confidence(res collector.ScanResult, s recoverySignals) string {
 	}
 }
 
-func recoverySummary(res collector.ScanResult, s recoverySignals, level string) string {
+func recoverySummary(res model.ScanResult, s recoverySignals, level string) string {
 	var focus []string
 	if s.ransomware {
 		focus = append(focus, "勒索/加密破坏迹象")
@@ -267,7 +267,7 @@ func recoverySummary(res collector.ScanResult, s recoverySignals, level string) 
 		level, res.Summary.HighCount, res.Summary.MediumCount, strings.Join(focus, "、"))
 }
 
-func recoveryImpact(res collector.ScanResult) []RecoveryMetric {
+func recoveryImpact(res model.ScanResult) []RecoveryMetric {
 	return []RecoveryMetric{
 		{"高危项", res.Summary.HighCount, "需优先隔离、确认或恢复"},
 		{"可疑项", res.Summary.MediumCount, "需人工复核"},
@@ -280,7 +280,7 @@ func recoveryImpact(res collector.ScanResult) []RecoveryMetric {
 	}
 }
 
-func rootCauseCandidates(res collector.ScanResult, s recoverySignals) []RecoveryFinding {
+func rootCauseCandidates(res model.ScanResult, s recoverySignals) []RecoveryFinding {
 	var out []RecoveryFinding
 	add := func(title, detail, conf string) { out = append(out, RecoveryFinding{title, detail, conf}) }
 	if s.webEntry {
@@ -307,7 +307,7 @@ func rootCauseCandidates(res collector.ScanResult, s recoverySignals) []Recovery
 	return out
 }
 
-func priorityAssets(res collector.ScanResult) []RecoveryFinding {
+func priorityAssets(res model.ScanResult) []RecoveryFinding {
 	var out []RecoveryFinding
 	for _, p := range res.Processes {
 		if isRisk(p.RiskLevel) {
@@ -372,9 +372,9 @@ func recoveryPhases(s recoverySignals) []RecoveryPhase {
 	}
 }
 
-func recoveryEvidence(res collector.ScanResult) []RecoveryEvidence {
+func recoveryEvidence(res model.ScanResult) []RecoveryEvidence {
 	var out []RecoveryEvidence
-	add := func(kind, object, detail string, risk collector.RiskLevel) {
+	add := func(kind, object, detail string, risk model.RiskLevel) {
 		if len(out) < 40 {
 			out = append(out, RecoveryEvidence{kind, object, detail, string(risk)})
 		}
@@ -459,7 +459,7 @@ func residualRisks(s recoverySignals) []string {
 	return r
 }
 
-func iocPreview(res collector.ScanResult) []string {
+func iocPreview(res model.ScanResult) []string {
 	lines := strings.Split(string(IOCText(res)), "\n")
 	var out []string
 	for _, line := range lines {
@@ -475,16 +475,16 @@ func iocPreview(res collector.ScanResult) []string {
 	return out
 }
 
-func countRiskProcesses(res collector.ScanResult) int { return countByRiskProcess(res.Processes) }
-func countRiskConnections(res collector.ScanResult) int {
+func countRiskProcesses(res model.ScanResult) int { return countByRiskProcess(res.Processes) }
+func countRiskConnections(res model.ScanResult) int {
 	return countByRiskConnection(res.Connections)
 }
-func countRiskPersistence(res collector.ScanResult) int {
+func countRiskPersistence(res model.ScanResult) int {
 	return countByRiskPersistence(res.Persistence)
 }
-func countRiskAccounts(res collector.ScanResult) int { return countByRiskAccount(res.Accounts) }
-func countRiskFiles(res collector.ScanResult) int    { return countByRiskFiles(res.FileTimeline) }
-func countByRiskProcess(v []collector.ProcessInfo) int {
+func countRiskAccounts(res model.ScanResult) int { return countByRiskAccount(res.Accounts) }
+func countRiskFiles(res model.ScanResult) int    { return countByRiskFiles(res.FileTimeline) }
+func countByRiskProcess(v []model.ProcessInfo) int {
 	n := 0
 	for _, x := range v {
 		if isRisk(x.RiskLevel) {
@@ -493,7 +493,7 @@ func countByRiskProcess(v []collector.ProcessInfo) int {
 	}
 	return n
 }
-func countByRiskConnection(v []collector.Connection) int {
+func countByRiskConnection(v []model.Connection) int {
 	n := 0
 	for _, x := range v {
 		if isRisk(x.RiskLevel) {
@@ -502,7 +502,7 @@ func countByRiskConnection(v []collector.Connection) int {
 	}
 	return n
 }
-func countByRiskPersistence(v []collector.PersistenceItem) int {
+func countByRiskPersistence(v []model.PersistenceItem) int {
 	n := 0
 	for _, x := range v {
 		if isRisk(x.RiskLevel) {
@@ -511,7 +511,7 @@ func countByRiskPersistence(v []collector.PersistenceItem) int {
 	}
 	return n
 }
-func countByRiskAccount(v []collector.AccountItem) int {
+func countByRiskAccount(v []model.AccountItem) int {
 	n := 0
 	for _, x := range v {
 		if isRisk(x.RiskLevel) {
@@ -520,7 +520,7 @@ func countByRiskAccount(v []collector.AccountItem) int {
 	}
 	return n
 }
-func countByRiskFiles(v []collector.FileTimelineItem) int {
+func countByRiskFiles(v []model.FileTimelineItem) int {
 	n := 0
 	for _, x := range v {
 		if isRisk(x.RiskLevel) {

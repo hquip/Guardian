@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 // 同 runtimeenv_render_test.go 的理由：模板对 .Res.TimeoutHeadline 的引用只在
@@ -12,9 +12,9 @@ import (
 // 真渲染一次才会红——而超时声明恰恰是「不显示也没人会发现」的那一类东西。
 
 func TestHTMLRendersTimeoutDeclaration(t *testing.T) {
-	res := collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "srv-01"},
-		Timeouts: []collector.TimedOutPart{
+	res := model.ScanResult{
+		Host: model.HostInfo{Hostname: "srv-01"},
+		Timeouts: []model.TimedOutPart{
 			{Dimension: "文件时间线", Part: "文件遍历", LimitMs: 540000},
 		},
 	}
@@ -37,7 +37,7 @@ func TestHTMLRendersTimeoutDeclaration(t *testing.T) {
 
 func TestHTMLNoTimeoutNoBanner(t *testing.T) {
 	// 没有超时是常态。常态挂红条会让红条失去意义，真出事那次就没人当回事了。
-	data, err := HTML(collector.ScanResult{Host: collector.HostInfo{Hostname: "srv-01"}})
+	data, err := HTML(model.ScanResult{Host: model.HostInfo{Hostname: "srv-01"}})
 	if err != nil {
 		t.Fatalf("HTML 渲染失败：%v", err)
 	}

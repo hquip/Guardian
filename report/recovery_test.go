@@ -4,26 +4,26 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestBuildRecoveryReportRansomwareSignals(t *testing.T) {
-	res := collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "victim", Platform: "windows"},
-		Processes: []collector.ProcessInfo{{
+	res := model.ScanResult{
+		Host: model.HostInfo{Hostname: "victim", Platform: "windows"},
+		Processes: []model.ProcessInfo{{
 			Name:        "encryptor.exe",
 			Exe:         `C:\Users\Public\encryptor.exe`,
-			RiskLevel:   collector.RiskHigh,
+			RiskLevel:   model.RiskHigh,
 			RiskReasons: []string{"疑似勒索加密进程"},
 		}},
-		EventLogs: []collector.EventLogItem{{
+		EventLogs: []model.EventLogItem{{
 			EventID:     4688,
 			Category:    "可疑进程",
 			Detail:      "vssadmin delete shadows /all",
-			RiskLevel:   collector.RiskHigh,
+			RiskLevel:   model.RiskHigh,
 			RiskReasons: []string{"删除卷影副本"},
 		}},
-		Summary: collector.Summary{HighCount: 2},
+		Summary: model.Summary{HighCount: 2},
 	}
 
 	report := BuildRecoveryReport(res)
@@ -39,7 +39,7 @@ func TestBuildRecoveryReportRansomwareSignals(t *testing.T) {
 }
 
 func TestRecoveryHTMLRenders(t *testing.T) {
-	res := collector.ScanResult{Host: collector.HostInfo{Hostname: "host1"}, Summary: collector.Summary{}}
+	res := model.ScanResult{Host: model.HostInfo{Hostname: "host1"}, Summary: model.Summary{}}
 	data, err := RecoveryHTML(res)
 	if err != nil {
 		t.Fatalf("RecoveryHTML returned error: %v", err)

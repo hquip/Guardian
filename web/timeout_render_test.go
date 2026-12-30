@@ -6,15 +6,15 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestDashboardRendersTimeoutDeclaration(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Host:     collector.HostInfo{Hostname: "srv-01", Platform: "linux"},
+	s.last = model.ScanResult{
+		Host:     model.HostInfo{Hostname: "srv-01", Platform: "linux"},
 		ScanTime: "2026-08-27 00:00:00",
-		Timeouts: []collector.TimedOutPart{
+		Timeouts: []model.TimedOutPart{
 			{Dimension: "自启/持久化", Part: "Webshell 扫描", LimitMs: 540000},
 		},
 	}
@@ -43,8 +43,8 @@ func TestDashboardRendersTimeoutDeclaration(t *testing.T) {
 
 func TestDashboardNoTimeoutNoBanner(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "srv-01"}, ScanTime: "2026-08-27 00:00:00",
+	s.last = model.ScanResult{
+		Host: model.HostInfo{Hostname: "srv-01"}, ScanTime: "2026-08-27 00:00:00",
 	}
 	s.hasLast = true
 

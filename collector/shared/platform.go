@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"runtime"
 
-	"github.com/shirou/gopsutil/v3/host"
-
 	"guardian/model"
 )
 
@@ -54,22 +52,6 @@ var unsupportedParts []model.UnsupportedPart
 func UnsupportedOnThisPlatform(what string) string {
 	return "「" + what + "」在当前平台（" + runtime.GOOS + "）没有实现；本工具的「" + what +
 		"」在 Linux 与 Windows 上均可用，需要时请在对应平台上运行"
-}
-
-// CollectHost 采集被排查主机的基础信息。
-func CollectHost() model.HostInfo {
-	info, err := host.Info()
-	if err != nil || info == nil {
-		return model.HostInfo{}
-	}
-	return model.HostInfo{
-		Hostname:    info.Hostname,
-		OS:          info.OS,
-		Platform:    info.Platform,
-		PlatformVer: info.PlatformVersion,
-		KernelArch:  info.KernelArch,
-		BootTime:    int64(info.BootTime),
-	}
 }
 
 // JSONArrayBytes 把 PowerShell ConvertTo-Json 对单元素返回的对象 {} 兜底包成数组 []。

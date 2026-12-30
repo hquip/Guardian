@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"guardian/collector"
 	"guardian/ioc"
+	"guardian/model"
 )
 
 // postAbort 发一次「停止扫描」请求并返回响应。
@@ -80,7 +80,7 @@ func TestAbortOnIdleServerDoesNotArmAbort(t *testing.T) {
 //
 // 场景是真实的：/report 的同步扫描正持着 scanMu（分钟级），用户打开首页又触发了一次
 // 后台扫描，它卡在 scanMu.Lock() 上。此时页面显示「扫描中」，用户按停止——
-// collector.AbortScan() 只打断了持锁的那一个，排队的这次照跑不误，而它开头的
+// scan.AbortScan() 只打断了持锁的那一个，排队的这次照跑不误，而它开头的
 // resetAbort() 会清掉中断状态，于是停不住。所以 startScan 的循环必须自己再查一次。
 func TestAbortStopsQueuedScan(t *testing.T) {
 	s := NewServer()
@@ -219,7 +219,7 @@ func TestScanBannerKeepsAbortButtonOutsidePolledSpan(t *testing.T) {
 // renderScanningDashboard 渲染一份「已有结果 + 后台正在重扫」状态的首页。
 func renderScanningDashboard(t *testing.T) string {
 	t.Helper()
-	page := buildPage(collector.ScanResult{}, ioc.Stats{})
+	page := buildPage(model.ScanResult{}, ioc.Stats{})
 	page.Scanning = true
 	var sb strings.Builder
 	if err := dashboardTmpl.Execute(&sb, page); err != nil {
@@ -239,7 +239,7 @@ func renderScanningDashboard(t *testing.T) string {
 func TestAbortStopsQueuedTimelineRescan(t *testing.T) {
 	s := NewServer()
 	s.hasLast = true // 有基线结果，否则快速路径会退化成完整扫描
-	s.last = collector.ScanResult{Host: collector.HostInfo{Hostname: "srv-01"}}
+	s.last = model.ScanResult{Host: model.HostInfo{Hostname: "srv-01"}}
 	s.scanMu.Lock() // 扮演「另一次扫描正持着锁」
 
 	s.startTimelineRescan(7) // 后台 goroutine 就此卡在 scanMu.Lock()

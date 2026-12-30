@@ -622,7 +622,7 @@ func (a *evidenceArchive) finish(statuses []model.SourceStatus) error {
 
 // CollectEvidence 把关键取证文件打包为 tar.gz 并生成 SHA256 清单(MANIFEST.txt)，
 // 形成可归档、可法证、防篡改的证据包（取证工具区别于纯扫描器的核心能力）。
-func CollectEvidence(outPath string, middleware func(model.SourceScope) MiddlewareEvidence) (string, error) {
+func CollectEvidence(outPath string, collectHost func() model.HostInfo, middleware func(model.SourceScope) MiddlewareEvidence) (string, error) {
 	if outPath == "" {
 		outPath = "guardian-evidence-" + time.Now().Format("20060102-150405") + ".tar.gz"
 	}
@@ -644,7 +644,7 @@ func CollectEvidence(outPath string, middleware func(model.SourceScope) Middlewa
 	tw := tar.NewWriter(gz)
 	defer tw.Close()
 
-	host := shared.CollectHost()
+	host := collectHost()
 	tracker := model.NewSourceTracker()
 	scope := tracker.Scope("证据留存", "证据包")
 	a := evidenceArchive{tar: tw, output: target, scope: scope}

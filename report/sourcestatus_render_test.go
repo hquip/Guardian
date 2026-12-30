@@ -4,17 +4,17 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestHTMLRendersSourceStatusTable(t *testing.T) {
-	res := collector.ScanResult{
-		Host: collector.HostInfo{Hostname: "srv-01"},
-		Sources: []collector.SourceStatus{
-			{Dimension: collector.DimAccounts, Part: "账号与登录", Source: "/etc/passwd", Status: collector.SourceRead, Count: 12},
-			{Dimension: collector.DimAccounts, Part: "账号与登录", Source: "/etc/shadow", Status: collector.SourceNoPermission, Detail: "需 root 权限"},
-			{Dimension: collector.DimIntegrity, Part: "包校验", Source: "rpm / dpkg", Status: collector.SourceMissingDep, Detail: "无包管理器"},
-			{Dimension: collector.DimWebLog, Part: "Web 访问日志", Source: "/var/log/nginx/access.log", Status: collector.SourceHitLimit, Count: 200000},
+	res := model.ScanResult{
+		Host: model.HostInfo{Hostname: "srv-01"},
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Part: "账号与登录", Source: "/etc/passwd", Status: model.SourceRead, Count: 12},
+			{Dimension: model.DimAccounts, Part: "账号与登录", Source: "/etc/shadow", Status: model.SourceNoPermission, Detail: "需 root 权限"},
+			{Dimension: model.DimIntegrity, Part: "包校验", Source: "rpm / dpkg", Status: model.SourceMissingDep, Detail: "无包管理器"},
+			{Dimension: model.DimWebLog, Part: "Web 访问日志", Source: "/var/log/nginx/access.log", Status: model.SourceHitLimit, Count: 200000},
 		},
 	}
 	data, err := HTML(res)
@@ -37,7 +37,7 @@ func TestHTMLRendersSourceStatusTable(t *testing.T) {
 }
 
 func TestHTMLOmitsSourceStatusTableWhenEmpty(t *testing.T) {
-	data, err := HTML(collector.ScanResult{Host: collector.HostInfo{Hostname: "srv-01"}})
+	data, err := HTML(model.ScanResult{Host: model.HostInfo{Hostname: "srv-01"}})
 	if err != nil {
 		t.Fatalf("HTML 渲染失败：%v", err)
 	}

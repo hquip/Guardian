@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"guardian/action"
-	"guardian/collector"
+	"guardian/collector/memshell"
 	"guardian/ioc"
+	"guardian/model"
+	"guardian/scan"
 )
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
@@ -24,9 +26,9 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	aborting := s.abortingLocked()
 	scanDays := s.scanDays
 	stats := s.iocSet.Stats()
-	var diff collector.DiffReport
+	var diff scan.DiffReport
 	if s.hasPrev {
-		diff = collector.Diff(s.prev, res)
+		diff = scan.Diff(s.prev, res)
 	}
 	s.mu.Unlock()
 
@@ -75,11 +77,11 @@ type pageData struct {
 	AIReportHTML string
 	AIReportJSON string
 
-	Res       collector.ScanResult
+	Res       model.ScanResult
 	Generated string
 	IOC       ioc.Stats
 	Highs     []highlight
-	Diff      collector.DiffReport
+	Diff      scan.DiffReport
 	Scanning  bool
 	Aborting  bool // 已请求停止扫描、尚未收尾：按钮换成「正在停止…」，避免被当成没反应
 	Msg       string
@@ -98,7 +100,7 @@ type pageData struct {
 // 这里只挡住「渲染上万条」这种极端情况。
 const auditDisplayLimit = 300
 
-func buildPage(res collector.ScanResult, stats ioc.Stats) pageData {
+func buildPage(res model.ScanResult, stats ioc.Stats) pageData {
 	p := pageData{Res: res, Generated: time.Now().Format("2006-01-02 15:04:05"), IOC: stats}
 	p.AuditPath = action.AuditLogPath()
 	// 读不出来就不展示：审计日志缺失不该让整个仪表盘打不开。
@@ -108,7 +110,7 @@ func buildPage(res collector.ScanResult, stats ioc.Stats) pageData {
 			p.UnrunDims++
 		}
 	}
-	risk := func(l collector.RiskLevel) bool { return l == collector.RiskHigh || l == collector.RiskMedium }
+	risk := func(l model.RiskLevel) bool { return l == model.RiskHigh || l == model.RiskMedium }
 	for _, x := range res.Processes {
 		if risk(x.RiskLevel) {
 			p.Highs = append(p.Highs, highlight{"进程", x.Name, firstNonEmpty(x.Exe, x.Cmdline), string(x.RiskLevel)})
@@ -184,16 +186,16 @@ var dashboardTmpl = template.Must(template.New("dash").Funcs(template.FuncMap{
 	"hsize": humanSize,
 	"ts":    unixMilliTime,
 	"uts":   unixSecTime,
-	"isJVM": collector.IsJVMProc,
+	"isJVM": memshell.IsJVMProc,
 }).Parse(dashboardHTML))
 
-func riskLabel(l collector.RiskLevel) string {
+func riskLabel(l model.RiskLevel) string {
 	switch l {
-	case collector.RiskHigh:
+	case model.RiskHigh:
 		return "高危"
-	case collector.RiskMedium:
+	case model.RiskMedium:
 		return "可疑"
-	case collector.RiskLow:
+	case model.RiskLow:
 		return "关注"
 	default:
 		return "正常"
@@ -255,7 +257,7 @@ const abortingHTML = `<div class="h">■ 已请求停止：不再开始新的采
 // scanningPage 渲染「扫描中」页面，并注入当前扫描步骤（来自 collector 进度）。
 // aborting 为真时把「停止」按钮换成中断进行中的说明，而不是留一个再点也无用的按钮。
 func scanningPage(aborting bool) string {
-	step := collector.CurrentProgress()
+	step := scan.CurrentProgress()
 	if step == "" {
 		step = "正在采集主机信息…"
 	}

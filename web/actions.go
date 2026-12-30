@@ -12,7 +12,8 @@ import (
 	"strings"
 
 	"guardian/action"
-	"guardian/collector"
+	"guardian/collector/memshell"
+	"guardian/model"
 )
 
 // checkQuarantinePath 只允许隔离本次扫描结果里实际出现过的路径。
@@ -40,7 +41,7 @@ func (s *Server) checkQuarantinePath(path string) error {
 // quarantineCandidates 收集扫描结果里出现过的文件路径，即允许被隔离的集合。
 // 覆盖界面上所有带「隔离」按钮的维度：进程镜像、持久化项、文件时间线、规则命中、
 // 中间件内存马宿主、完整性异常。
-func quarantineCandidates(res *collector.ScanResult) map[string]bool {
+func quarantineCandidates(res *model.ScanResult) map[string]bool {
 	set := make(map[string]bool, len(res.FileTimeline)+len(res.Processes)+len(res.Persistence))
 	add := func(p string) {
 		if n := normQuarantinePath(p); n != "" {
@@ -82,10 +83,10 @@ func (s *Server) handleJcmdDump(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	var selected collector.MemShellItem
+	var selected model.MemShellItem
 	if s.hasLast {
 		for _, item := range s.last.MemShell {
-			if item.PID == int32(pid) && collector.IsJVMProc(item.Name) {
+			if item.PID == int32(pid) && memshell.IsJVMProc(item.Name) {
 				selected = item
 				break
 			}
@@ -96,7 +97,7 @@ func (s *Server) handleJcmdDump(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "该 PID 不在最近一次内存马扫描的 JVM 进程中", http.StatusNotFound)
 		return
 	}
-	snapshot, err := collector.CollectJVMSnapshotContext(r.Context(), selected.PID, selected.Exe)
+	snapshot, err := memshell.CollectJVMSnapshotContext(r.Context(), selected.PID, selected.Exe)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return

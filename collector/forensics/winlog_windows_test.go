@@ -1,0 +1,75 @@
+package forensics
+
+import (
+	"slices"
+	"testing"
+
+	"guardian/model"
+)
+
+func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  []rawWinEvent
+		want []string
+	}{
+		{"missing query result", nil, []string{"Extended", "USB", "Recycle Bin", "Logging notice"}},
+		{"empty query result", []rawWinEvent{}, []string{"Extended", "USB", "Recycle Bin", "Logging notice"}},
+		{"logged event", []rawWinEvent{{ID: 1102, Channel: "Security"}}, []string{"Security", "Extended", "USB", "Recycle Bin", "Logging notice"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			items := collectEventLogs(tt.raw,
+				func() []model.EventLogItem { return []model.EventLogItem{{Channel: "Extended"}} },
+				func() []model.EventLogItem { return []model.EventLogItem{{Channel: "USB"}} },
+				func() []model.EventLogItem { return []model.EventLogItem{{Channel: "Recycle Bin"}} },
+				func(found int) (model.EventLogItem, bool) {
+					if found != 0 {
+						t.Errorf("found %d script blocks, want 0", found)
+					}
+					return model.EventLogItem{Channel: "Logging notice"}, true
+				})
+			var channels []string
+			for _, item := range items {
+				channels = append(channels, item.Channel)
+			}
+			if !slices.Equal(channels, tt.want) {
+				t.Fatalf("channels = %v, want %v", channels, tt.want)
+			}
+		})
+	}
+}
+
+func TestCollectEventLogsNoFindings(t *testing.T) {
+	empty := func() []model.EventLogItem { return nil }
+	items := collectEventLogs(nil, empty, empty, empty, func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false })
+	if items == nil || len(items) != 0 {
+		t.Fatalf("want a non-nil empty slice, got %#v", items)
+	}
+}
+
+func TestWindowsAccountAuditContext(t *testing.T) {
+	empty := func() []model.EventLogItem { return nil }
+	for _, tc := range []struct {
+		name string
+		id   int
+		data map[string]string
+		want model.RiskLevel
+	}{
+		{"system creates account", 4720, map[string]string{"SubjectUserSid": "S-1-5-18"}, model.RiskMedium},
+		{"operator creates account", 4720, map[string]string{"SubjectUserSid": "S-1-5-21-1-2-3-1000"}, model.RiskHigh},
+		{"system provisioning administrators", 4732, map[string]string{"SubjectUserSid": "S-1-5-18", "TargetSid": "S-1-5-32-544"}, model.RiskMedium},
+		{"operator escalates to administrators", 4732, map[string]string{"TargetSid": "S-1-5-32-544"}, model.RiskHigh},
+		{"ordinary security group", 4728, map[string]string{"TargetSid": "S-1-5-21-1-2-3-513"}, model.RiskMedium},
+		{"domain administrators", 4728, map[string]string{"TargetSid": "S-1-5-21-1-2-3-512"}, model.RiskHigh},
+		{"ordinary token with debug privilege", 4672, map[string]string{"SubjectUserName": "operator", "PrivilegeList": "SeDebugPrivilege"}, model.RiskMedium},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := collectEventLogs([]rawWinEvent{{ID: tc.id, Channel: "Security", Data: tc.data}}, empty, empty, empty,
+				func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false })
+			if len(got) != 1 || got[0].RiskLevel != tc.want {
+				t.Fatalf("want one %s event, got %+v", tc.want, got)
+			}
+		})
+	}
+}

@@ -6,17 +6,17 @@ import (
 	"strings"
 	"testing"
 
-	"guardian/collector"
+	"guardian/model"
 )
 
 func TestDashboardRendersSourceStatusTable(t *testing.T) {
 	s := NewServer()
-	s.last = collector.ScanResult{
-		Host:     collector.HostInfo{Hostname: "srv-01", Platform: "linux"},
+	s.last = model.ScanResult{
+		Host:     model.HostInfo{Hostname: "srv-01", Platform: "linux"},
 		ScanTime: "2026-12-29 16:00:00",
-		Sources: []collector.SourceStatus{
-			{Dimension: collector.DimAccounts, Part: "账号与登录", Source: "/etc/shadow", Status: collector.SourceNoPermission, Detail: "需 root"},
-			{Dimension: collector.DimWebLog, Part: "Web 访问日志", Source: "常见 Web 访问日志", Status: collector.SourceNotFound},
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Part: "账号与登录", Source: "/etc/shadow", Status: model.SourceNoPermission, Detail: "需 root"},
+			{Dimension: model.DimWebLog, Part: "Web 访问日志", Source: "常见 Web 访问日志", Status: model.SourceNotFound},
 		},
 	}
 	s.hasLast = true

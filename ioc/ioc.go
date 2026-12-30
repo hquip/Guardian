@@ -7,7 +7,9 @@ import (
 	"regexp"
 	"strings"
 
-	"guardian/collector"
+	"guardian/collector/shared"
+	"guardian/model"
+	"guardian/scan"
 )
 
 // Set 是一份归一化后的 IOC 集合。
@@ -156,14 +158,14 @@ func Parse(text string) Set {
 
 // Annotate 把 IOC 命中标注到扫描结果上：命中项升为高危并追加命中原因，
 // 最后重算统计。返回命中条目总数。
-func Annotate(res *collector.ScanResult, s Set) int {
+func Annotate(res *model.ScanResult, s Set) int {
 	if res == nil || s.Empty() {
 		return 0
 	}
 	hits := 0
 
-	mark := func(level *collector.RiskLevel, score *int, reasons *[]string, reason string) {
-		*level = collector.RiskHigh
+	mark := func(level *model.RiskLevel, score *int, reasons *[]string, reason string) {
+		*level = model.RiskHigh
 		*score += 100
 		*reasons = append([]string{"⚠ 命中IOC：" + reason}, *reasons...)
 		hits++
@@ -249,8 +251,8 @@ func Annotate(res *collector.ScanResult, s Set) int {
 		}
 	}
 
-	res.Timeline = collector.BuildTimeline(res)
-	collector.Resummarize(res)
+	res.Timeline = scan.BuildTimeline(res)
+	scan.Resummarize(res)
 	return hits
 }
 
@@ -261,16 +263,16 @@ func ipHit(s Set, ip string) bool {
 
 // ApplyWhitelist 把命中白名单基线的项降级为「正常」，用于压制已知良性导致的误报。
 // 复用 IOC 的匹配方式（哈希精确、IP 精确、域名/关键词子串）。返回被降级的条目数。
-func ApplyWhitelist(res *collector.ScanResult, wl Set) int {
+func ApplyWhitelist(res *model.ScanResult, wl Set) int {
 	if res == nil || wl.Empty() {
 		return 0
 	}
 	n := 0
-	clear := func(level *collector.RiskLevel, score *int, reasons *[]string) {
-		if *level == collector.RiskInfo {
+	clear := func(level *model.RiskLevel, score *int, reasons *[]string) {
+		if *level == model.RiskInfo {
 			return
 		}
-		*level = collector.RiskInfo
+		*level = model.RiskInfo
 		*score = 0
 		*reasons = append([]string{"✓ 命中白名单基线，已降级为正常"}, *reasons...)
 		n++
@@ -336,8 +338,8 @@ func ApplyWhitelist(res *collector.ScanResult, wl Set) int {
 			clear(&it.RiskLevel, &it.RiskScore, &it.RiskReasons)
 		}
 	}
-	collector.Resummarize(res)
-	res.Timeline = collector.BuildTimeline(res)
+	scan.Resummarize(res)
+	res.Timeline = scan.BuildTimeline(res)
 	return n
 }
 
@@ -367,7 +369,7 @@ func matchText(s Set, text string) string {
 	}
 	low := strings.ToLower(text)
 	for ip := range s.IPs {
-		if collector.ContainsIP(low, strings.ToLower(ip)) {
+		if shared.ContainsIP(low, strings.ToLower(ip)) {
 			return "IP " + ip
 		}
 	}
