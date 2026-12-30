@@ -13,9 +13,13 @@ func TestInactiveAuditdRisk(t *testing.T) {
 		score   int
 	}{
 		{"ro audit=0 security=kysec", 25},
+		{"audit=off", 25},
+		{"audit=OFF audit=on", 25},
 		{"audit=1", 60},
-		{"audit=0 audit=1", 60},
+		{"audit=0 audit=1", 25},
 		{"audit=1 audit=0", 25},
+		{"audit=off audit=invalid", 25},
+		{"audit=offly", 60},
 		{"noaudit=0", 60},
 		{`param="audit=0 hidden" audit=1`, 60},
 		{`param="word audit=0 word"`, 60},
@@ -24,7 +28,7 @@ func TestInactiveAuditdRisk(t *testing.T) {
 		{"", 60},
 	} {
 		score, reason := inactiveAuditdRisk(tt.cmdline)
-		if score != tt.score || (score == 25) != strings.Contains(reason, "audit=0") {
+		if score != tt.score || (score == 25) != strings.Contains(reason, "audit=") {
 			t.Errorf("cmdline %q: got %d (%s), want %d", tt.cmdline, score, reason, tt.score)
 		}
 	}

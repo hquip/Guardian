@@ -212,7 +212,6 @@ func procRunning(name string) bool {
 }
 
 func inactiveAuditdRisk(cmdline string) (int, string) {
-	var audit string
 	for rest := strings.TrimSpace(cmdline); rest != ""; {
 		quoted := false
 		end := strings.IndexFunc(rest, func(r rune) bool {
@@ -233,11 +232,11 @@ func inactiveAuditdRisk(cmdline string) (int, string) {
 			break
 		}
 		if value, ok := strings.CutPrefix(arg, "audit="); ok {
-			audit = strings.Trim(value, "\"")
+			value = strings.Trim(value, "\"")
+			if value == "0" || strings.EqualFold(value, "off") {
+				return 25, "内核以 audit=" + value + " 引导，auditd 未运行符合该引导配置；审计链路仍未启用，请核实引导参数是否经授权"
+			}
 		}
-	}
-	if audit == "0" {
-		return 25, "内核以 audit=0 引导，auditd 未运行符合该引导配置；审计链路仍未启用，请核实引导参数是否经授权"
 	}
 	return 60, "已安装 auditd 但进程不在运行，审计链路中断（攻击者停用审计以掩盖 execve 痕迹 T1562.002）"
 }
