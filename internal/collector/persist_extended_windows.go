@@ -36,7 +36,7 @@ const (
 func CollectPersistExtendedWin() []PersistenceItem {
 	scope := SourceFor(DimPersistence, "Windows 扩展持久化")
 	names := []string{winPersistServices, winPersistTaskCache, winPersistSAMRecords, winPersistSAMNames, winPersistLocalUsers, winPersistHKU, winPersistProfiles,
-		`Cert:\LocalMachine\Root`, `Cert:\CurrentUser\Root`, `HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\Certificates`,
+		`Cert:\LocalMachine\Root`, `Cert:\CurrentUser\Root`, winAuthRootSource,
 		`HKLM\SOFTWARE\Microsoft\Command Processor`, `HKLM\SOFTWARE\Wow6432Node\Microsoft\Command Processor`,
 		`HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Extensions`, `HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Processes`,
 		`HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Extensions`, `HKLM\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Processes`}
@@ -56,9 +56,12 @@ func CollectPersistExtendedWin() []PersistenceItem {
 		winPersistServices, winPersistTaskCache, winPersistSAMRecords, winPersistSAMNames, winPersistLocalUsers, winPersistHKU, winPersistProfiles,
 		strings.ReplaceAll(scratch, "'", "''"), mountPrefix, winHiveLoaderFile) + winPersistScript
 	var rows, local []winPersistRecord
-	localRead := false
+	localRead, authRootRead := false, false
 	for _, result := range readWinExtSources[winPersistRecord](scope, names, body, 80*time.Second) {
 		recordWinExtSource(scope, result)
+		if result.Source == winAuthRootSource {
+			authRootRead = result.State == "read" || result.State == "absent"
+		}
 		if result.Source == winPersistLocalUsers {
 			local, localRead = result.Rows, result.State == "read"
 			continue
@@ -70,13 +73,33 @@ func CollectPersistExtendedWin() []PersistenceItem {
 		if row.Kind == "sam-name" {
 			samNames[winEvidencePath(row.Name)] = true
 		}
+		if (row.Kind == "root" || row.Kind == "authroot") && normalizeWinRootThumbprint(row.ThumbprintSHA256, 64) == "" {
+			scope.NoPermission(row.Location+" / "+row.Name, "未能从根证书内容读取 SHA-256 指纹")
+		}
 	}
 	for _, row := range local {
 		if !samNames[winEvidencePath(row.Name)] {
 			rows = append(rows, row)
 		}
 	}
-	return scoreWinPersistRecords(rows, local, localRead)
+	return scoreWinPersistRecords(rows, local, localRead, loadWinOrgRoots(os.Getenv(winOrgRootEnv), scope, winLocalRootBaseline), authRootRead)
+}
+
+func winLocalRootBaseline(path string) bool {
+	volume := filepath.VolumeName(path)
+	if len(volume) != 2 || volume[1] != ':' {
+		return false
+	}
+	drive, err := windows.UTF16PtrFromString(volume + `\`)
+	if err != nil {
+		return false
+	}
+	switch windows.GetDriveType(drive) {
+	case windows.DRIVE_FIXED, windows.DRIVE_REMOVABLE, windows.DRIVE_CDROM, windows.DRIVE_RAMDISK:
+		return true
+	default:
+		return false
+	}
 }
 
 var (
@@ -249,9 +272,11 @@ function RegistryValues($k,$kind,$user,$only,$location){
         RegRow $kind $n ($v -join '; ') $location $user
     }
 }
-function RootRow($cert,$loc,$user,$public){
-    [pscustomobject]@{Kind='root';Name=$cert.Subject;Location=$loc;User=$user;Subject=$cert.Subject;Issuer=$cert.Issuer;
-        Thumbprint=$cert.Thumbprint;PublicRoot=$public;KnownRoot=$known.ContainsKey($cert.Thumbprint);Expired=($cert.NotAfter -lt (Get-Date))}
+function RootRow($cert,$loc,$user,$kind,$registryThumb){
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try { $sha256=[BitConverter]::ToString($sha.ComputeHash($cert.RawData)).Replace('-','') } finally { $sha.Dispose() }
+    [pscustomobject]@{Kind=$kind;Name=$cert.Subject;Location=$loc;User=$user;Subject=$cert.Subject;Issuer=$cert.Issuer;
+        Thumbprint=$cert.Thumbprint;ThumbprintSHA256=$sha256;RegistryThumbprint=$registryThumb;Expired=($cert.NotAfter -lt (Get-Date))}
 }
 function DecodeRoot($blob){
     for($i=0; $i+12 -le $blob.Length; ){
@@ -265,6 +290,16 @@ function DecodeRoot($blob){
             return New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList @(,$der)
         }
         $i+=$size
+    }
+}
+function RegistryRootRow($key,$thumb,$loc,$user,$kind){
+    try { $blob=$key.GetValue('Blob') } finally { $key.Dispose() }
+    $cert=$null
+    if($blob -is [byte[]]){ try { $cert=DecodeRoot $blob } catch {} }
+    if($cert -and $cert.Handle -ne [IntPtr]::Zero){
+        try { RootRow $cert $loc $user $kind $thumb } finally { $cert.Reset() }
+    } else {
+        [pscustomobject]@{Kind=$kind;Name=$thumb;Location=$loc;User=$user;RegistryThumbprint=$thumb}
     }
 }
 function FolderRead($dir,$kind,$owner){
@@ -304,15 +339,7 @@ function ReadUserHive($root,$sid,$profilePath){
         $k=OpenUserKey $root $key
         try {
             foreach($thumb in $k.GetSubKeyNames()){
-                $r=OpenUserKey $k $thumb
-                try { $blob=$r.GetValue('Blob') } finally { $r.Dispose() }
-                $cert=$null
-                if($blob -is [byte[]]){ try { $cert=DecodeRoot $blob } catch {} }
-                if($cert -and $cert.Handle -ne [IntPtr]::Zero){
-                    try { RootRow $cert $loc $sid $false } finally { $cert.Reset() }
-                } else {
-                    [pscustomobject]@{Kind='root';Name=$thumb;Location=$loc;User=$sid;Thumbprint=$thumb;KnownRoot=$known.ContainsKey($thumb)}
-                }
+                RegistryRootRow (OpenUserKey $k $thumb) $thumb $loc $sid 'root'
             }
         } finally { $k.Dispose() }
     }
@@ -388,7 +415,6 @@ function ReadOfflineUserHive($file,$sid,$profilePath){
     try { ReadUserHive $root $sid $profilePath } finally { $root.Dispose() }
 }
 $startupSuffix='AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
-$known=@{}
 $results=@(
     ReadSource $services {
         $base='HKLM:\SYSTEM\CurrentControlSet\Services'
@@ -449,25 +475,23 @@ $results=@(
         Get-LocalUser | ForEach-Object { RegRow 'local-user' $_.Name '' 'Get-LocalUser' '' }
     }
     $authPath='HKLM\SOFTWARE\Microsoft\SystemCertificates\AuthRoot\Certificates'
-    $auth=ReadSource $authPath {
+    ReadSource $authPath {
         foreach($k in Get-ChildItem -LiteralPath ('Registry::HKEY_LOCAL_MACHINE'+$authPath.Substring(4))){
-            $k.PSChildName
+            RegistryRootRow $k $k.PSChildName $authPath '' 'authroot'
         }
     }
-    foreach($thumb in $auth.Rows){ $known[$thumb]=$true }
-    [pscustomobject]@{Source=$auth.Source;State=$auth.State;Detail=$auth.Detail;Rows=@(foreach($thumb in $auth.Rows){ RegRow 'authroot' $thumb '' $authPath '' })}
     $machineRoots=ReadSource 'Cert:\LocalMachine\Root' {
         foreach($cert in Get-ChildItem -LiteralPath 'Cert:\LocalMachine\Root'){
-            RootRow $cert 'Cert:\LocalMachine\Root' '' $true
+            RootRow $cert 'Cert:\LocalMachine\Root' '' 'root' ''
         }
     }
     $machineRoots
     $machineThumbprints=@{}
-    foreach($row in $machineRoots.Rows){ $machineThumbprints[$row.Thumbprint]=$true }
+    foreach($row in $machineRoots.Rows){ $machineThumbprints[$row.ThumbprintSHA256]=$true }
     ReadSource 'Cert:\CurrentUser\Root' {
         foreach($cert in Get-ChildItem -LiteralPath 'Cert:\CurrentUser\Root'){
-            if($machineThumbprints.ContainsKey($cert.Thumbprint)){ continue }
-            RootRow $cert 'Cert:\CurrentUser\Root' '' $false
+            $row=RootRow $cert 'Cert:\CurrentUser\Root' '' 'root' ''
+            if(!$machineThumbprints.ContainsKey($row.ThumbprintSHA256)){ $row }
         }
     }
     foreach($k in @('SOFTWARE\Microsoft\Command Processor','SOFTWARE\Wow6432Node\Microsoft\Command Processor')){

@@ -189,6 +189,7 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 
 ## 说明
 
+- **Windows 根证书信任基线**：Guardian 按证书指纹比对本机 Microsoft AuthRoot，不按颁发者或主题名称判断可信。可在启动前设置 `$env:GUARDIAN_TRUSTED_ROOTS = 'C:\Guardian\approved-roots.txt'`，指向经组织审核且受写权限保护的本地文件。支持 PEM 证书包、单张 DER 证书或文本清单（每行一个 SHA-256 或 SHA-1 十六进制指纹，可使用 `sha256:` / `sha1:` 前缀；`#` 开头的行被忽略）。优先使用 SHA-256；仅在需要兼容旧清单时使用 SHA-1。此配置不会安装证书或更新系统信任，不可读的基线会显示在采集源状态中。
 - **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
 - **Web 端访问控制**：无论监听地址是否为回环，启动时都会生成一次性访问 token 并打印在终端（自动打开的 URL 已带上，操作员无感）。回环不是可信边界——本机任意低权用户都能访问 `127.0.0.1:8088`，而 Web 端能杀进程、删账号、整机断网。
 - **Web 端写操作只接受同源提交**：`/action/*`、`/scan`、`/ioc`、`/feed` 等会校验浏览器的 `Sec-Fetch-Site` / `Origin`，阻断挂马页面跨站触发处置。命令行（curl / 脚本）不带来源头，仍可正常驱动，只需带 token。
