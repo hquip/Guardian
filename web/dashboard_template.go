@@ -5,10 +5,10 @@ const dashboardHTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<script>try{if(localStorage.getItem("guardian-theme")==="light")document.documentElement.dataset.theme="light"}catch(e){}</script>
 <title>Guardian · 应急响应 Web 端 · {{.Res.Host.Hostname}}</title>
 <style>
-  :root{--bg:#0f121c;--elev:#161b29;--elev2:#1d2435;--border:#2a3147;--text:#e6e9f0;--dim:#94a3b8;
-    --high:#f87171;--medium:#fbbf24;--low:#60a5fa;--ok:#34d399;--accent:#38bdf8;}
   *{box-sizing:border-box;}
   body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:13px;}
   header{display:flex;align-items:center;gap:18px;padding:12px 22px;background:var(--elev);border-bottom:1px solid var(--border);flex-wrap:wrap;}
@@ -84,17 +84,140 @@ const dashboardHTML = `<!DOCTYPE html>
   textarea{width:100%;height:120px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px;font-family:"Cascadia Code","Consolas",monospace;font-size:12px;margin:8px 0;}
   footer{color:var(--dim);font-size:11px;border-top:1px solid var(--border);padding:12px 22px;}
   h2{font-size:15px;margin:18px 0 8px;border-left:3px solid var(--accent);padding-left:9px;}
+  :root{color-scheme:dark;--bg:#0b1120;--elev:#111827;--elev2:#151e30;--border:#1f2937;--text:#f1f5f9;--dim:#a1b0c6;--accent:#61ddf3;--high:#fb8792;--medium:#f8c66b;--low:#6dd3f6;--ok:#43dbab}
+  .sidebar{position:fixed;inset:0 auto 0 0;width:240px;overflow:auto;padding:0 13px 12px;background:#0e1626;border-right:1px solid var(--border);z-index:3}
+  .sidebar .brand{display:flex;align-items:center;gap:10px;padding:17px 8px;border-bottom:1px solid var(--border)}
+  .brand-mark,.feature-icon{display:grid;place-items:center;width:36px;height:36px;flex:none;border:1px solid #265b68;border-radius:9px;background:#123345;color:var(--accent)}
+  .brand-mark svg{width:20px;height:20px}
+  nav.tabs{display:block;border:0;margin:0;padding:5px 0}
+  .nav-group+.nav-group{border-top:1px solid var(--border);margin-top:5px;padding-top:4px}
+  .nav-label{color:#91a9c0;font-size:11px;letter-spacing:.11em;padding:6px 8px 3px}
+  .tab{display:block;width:100%;text-align:left;padding:4px 8px 4px 25px;border:1px solid transparent;border-radius:6px;font-size:13px}
+  .tab.active{background:#142f40;border-color:#24566b;color:var(--accent)}
+  .console{margin-left:240px;min-width:0}
+  .console>header{min-height:65px;justify-content:space-between;background:#0e1626;flex-wrap:nowrap}
+  .host{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .actions{flex-wrap:nowrap;flex:none}
+  .menu{position:relative}
+  .menu summary,.ioc summary{list-style:none}
+  .menu summary::-webkit-details-marker,.ioc summary::-webkit-details-marker{display:none}
+  .menu-items{position:absolute;right:0;top:calc(100% + 7px);min-width:185px;padding:7px;display:grid;gap:5px;background:var(--elev);border:1px solid #36455a;border-radius:9px;z-index:2;box-shadow:0 12px 28px #020617a0}
+  .menu-items .btn{white-space:nowrap;display:block;text-align:left;width:100%}
+  .menu-items form{display:grid;gap:5px}
+  .menu-items form.unban{display:flex}
+  .menu-items input{min-height:31px}
+  .danger-menu{color:var(--high);background:#351d2c;border-color:#543144}
+  .eyebrow{color:var(--accent);letter-spacing:.12em;font-size:11px;font-weight:700}
+  .overview-title{margin:3px 0 13px;font-size:28px;line-height:1.22}
+  .cards{grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,1.3fr);gap:11px}
+  .card{color:var(--text);border-radius:9px;min-width:0}
+  .metric{text-align:left;min-height:105px;display:flex;flex-direction:column;gap:3px;padding:11px 13px;border-top-color:var(--tone,#33445c)}
+  .metric.c-high{--tone:var(--high)}.metric.c-medium{--tone:var(--medium)}.metric.c-low{--tone:var(--low)}
+  .metric .num,.mono{font-variant-numeric:tabular-nums}
+  .metric .num{font:700 30px/1.18 ui-monospace,monospace}
+  .metric .num small{font-size:15px;color:var(--dim)}
+  .metric .lbl{margin:0}
+  .metric .note{font-size:11px;color:var(--dim)}
+  .metric .warning{color:var(--medium)}
+  .metric progress{width:100%;height:6px;accent-color:var(--ok)}
+  .metric progress.partial{accent-color:var(--medium)}
+  .overview-grid{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(0,1fr);gap:13px;align-items:start}
+  .side-rail{display:grid;gap:10px}
+  .findings h2,.path-preview strong{font-size:16px}
+  .findings h2{border:0;padding:0;margin:0}
+  .findings p,.path-preview small{color:var(--dim);font-size:11px;margin:4px 0 9px}
+  .findings .tlbar{margin-bottom:8px}
+  .findings select{background:var(--elev2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px}
+  .findings-scroll{overflow:auto;max-height:410px}
+  .findings-scroll table{overflow:visible}
+  .findings-scroll th{position:sticky;top:0;background:var(--elev2)}
+  .findings .mono{max-width:34ch;overflow-wrap:anywhere}
+  .findings td:last-child,.findings th:last-child{white-space:nowrap}
+  .findings tr[hidden]{display:none}
+  .path-preview{width:100%;text-align:left;cursor:pointer}
+  .path-preview:hover,.metric.cov:hover{border-color:var(--accent)}
+  .feature-head{display:flex;align-items:center;gap:9px}
+  .feature-head small{display:block;margin:2px 0 0}
+  .chevron{margin-left:auto;color:var(--accent)}
+  .path-stages{margin-top:10px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:5px}
+  .path-stages span{display:grid;place-items:center;gap:2px;text-align:center;padding:5px 2px;background:var(--elev2);border:1px solid var(--border);border-radius:6px;font-size:10px}
+  .path-stages b{color:var(--accent);font-family:ui-monospace,monospace}
+  .ioc.card{margin:0;padding:0}
+  .ioc summary{padding:11px 13px;font-size:13px}
+  .ioc-stats{display:block;color:var(--dim);font-size:11px;margin-top:6px}
+  .ioc-body{border-top:1px solid var(--border);padding:10px 12px}
+  .ioc-body input{min-width:0}
+  .console-context{padding:14px;margin-top:15px}
+  .console-context .tlhint{margin-bottom:0}
+  #path{background:var(--elev);border:1px solid var(--border);border-radius:9px;padding:14px 18px;overflow-wrap:anywhere}
+  #path h2{margin-top:0}#path h3{margin:16px 0 7px;color:var(--accent)}
+  #path svg[viewBox]{background:var(--bg);border:1px solid #304158;border-radius:8px}
+  #path svg[viewBox]>path{stroke:#a1b0c6}
+  #path marker path{fill:#a1b0c6}
+  .empty{color:var(--dim)}
+  .telemetry{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+  .telemetry .btn{display:inline-flex;gap:5px;align-items:center;font-size:11px}
+  .telemetry .num{font-size:inherit}
+  [data-theme=light]{color-scheme:light;--bg:#f8fafc;--elev:#fff;--elev2:#edf2f8;--border:#cbd5e1;--text:#0f172a;--dim:#475569;--accent:#245a83;--high:#a21b37;--medium:#854d0e;--low:#075985;--ok:#047857}
+  [data-theme=light] .sidebar,[data-theme=light] .console>header{background:#f1f5f9}
+  [data-theme=light] .nav-label{color:#435775}
+  [data-theme=light] .tab.active,[data-theme=light] .brand-mark,[data-theme=light] .feature-icon{background:#dcecf8;border-color:#9fb9d2}
+  [data-theme=light] .btn.primary{background:#245a83;color:white}
+  [data-theme=light] .danger-menu{background:#fce8ed;border-color:#e2a6b1}
+  [data-theme=light] #path svg[viewBox]{border-color:var(--border)}
+  [data-theme=light] #path svg[viewBox]>path{stroke:#536980}
+  [data-theme=light] #path marker path{fill:#536980}
+  [data-theme=light] #path svg svg rect{fill:#dcecf8;stroke:#7489a0}
+  [data-theme=light] #path svg svg text{fill:#153b58}
+  .section-warning{color:var(--medium)}
+  @media(max-width:1120px){.overview-grid{grid-template-columns:1fr}.console>header{flex-wrap:wrap}.host{white-space:normal}}
+  @media(max-width:720px){.sidebar{position:static;width:auto;max-height:175px}.console{margin-left:0}.cards{grid-template-columns:1fr 1fr}.actions{margin-left:0}}
 </style>
 </head>
 <body>
+<aside class="sidebar">
+  <div class="brand"><span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 22s7-3.5 7-10V5l-7-3-7 3v7c0 6.5 7 10 7 10Z"/><path d="m9 12 2 2 4-4"/></svg></span><span>Guardian<small>战术指挥台</small></span></div>
+  <nav class="tabs" aria-label="控制台导航">
+    <div class="nav-group"><div class="nav-label">研判总览</div>
+      <button class="tab active" data-tab="overview" aria-current="page">概览</button>
+      <button class="tab" data-tab="path">入侵路径</button>
+      <button class="tab" data-tab="timeline">攻击时间线</button>
+      {{if .Diff.HasPrev}}<button class="tab" data-tab="diff">变化对比</button>{{end}}
+    </div>
+    <div class="nav-group"><div class="nav-label">主机与取证</div>
+      <button class="tab" data-tab="process">进程</button>
+      <button class="tab" data-tab="network">网络</button>
+      <button class="tab" data-tab="persistence">自启 / 持久化</button>
+      <button class="tab" data-tab="accounts">账号</button>
+      <button class="tab" data-tab="sshchg">SSH 改动</button>
+      <button class="tab" data-tab="execart">执行痕迹</button>
+      <button class="tab" data-tab="memshell">内存马</button>
+    </div>
+    <div class="nav-group"><div class="nav-label">日志与审计</div>
+      <button class="tab" data-tab="eventlog">日志审计</button>
+      <button class="tab" data-tab="filetimeline">文件时间线</button>
+      <button class="tab" data-tab="weblog">Web 日志</button>
+      <button class="tab" data-tab="cmdhist">命令历史</button>
+      <button class="tab" data-tab="integrity">命令完整性</button>
+      <button class="tab" data-tab="rules">规则命中</button>
+      <button class="tab" data-tab="netrecon">网络快照</button>
+    </div>
+    <div class="nav-group"><div class="nav-label">覆盖与处置</div>
+      <button class="tab" data-tab="coverage">采集范围{{if .CoverageIncomplete}} <span class="badge b-medium">需复核</span>{{end}}</button>
+      <button class="tab" data-tab="audit">处置记录{{if .Audit}} <span class="badge b-info">{{len .Audit}}</span>{{end}}</button>
+    </div>
+  </nav>
+  <button type="button" class="btn" id="theme-toggle" aria-pressed="false">浅色主题</button>
+</aside>
+<div class="console">
 <header>
-  <div class="brand">🛡 Guardian<small>纯 Go Web 端 · 应急响应</small></div>
   <div class="host">
-    主机 <b>{{.Res.Host.Hostname}}</b> · {{.Res.Host.Platform}} {{.Res.Host.PlatformVer}}（{{.Res.Host.KernelArch}}）<br>
-    扫描 {{.Res.ScanTime}} · 耗时 {{.Res.DurationMs}}ms · 页面 {{.Generated}}{{if .Res.ToolVersion}} · Guardian {{.Res.ToolVersion}}{{end}}
+    主机 <b>{{.Res.Host.Hostname}}</b> · {{.Res.Host.Platform}} {{.Res.Host.PlatformVer}}（{{.Res.Host.KernelArch}}）{{if .Res.Runtime.Kind}} · {{.Res.Runtime.Kind}}{{end}}
+    <span class="mono" title="页面 {{.Generated}}{{if .Res.ToolVersion}} · Guardian {{.Res.ToolVersion}}{{end}}"> · 扫描 {{.Res.ScanTime}} · {{.Res.DurationMs}} ms</span>
   </div>
   <div class="actions">
     <form method="post" action="/scan" style="margin:0"><button class="btn primary" type="submit">↻ 重新扫描</button></form>
+    <details class="menu"><summary class="btn">导出报告 ▾</summary><div class="menu-items">
     <a class="btn" href="/report?format=html">导出 HTML</a>
     <a class="btn" href="/report?format=json">导出 JSON</a>
     <a class="btn" href="/report?format=ioc">导出 IOC</a>
@@ -105,9 +228,12 @@ const dashboardHTML = `<!DOCTYPE html>
       <button class="btn primary" type="submit">AI专家报告</button>
       <button class="btn" type="submit" formaction="{{.AIReportJSON}}">AI报告JSON</button>
     </form>
+    </div></details>
+    <details class="menu"><summary class="btn danger-menu">应急隔离 ▾</summary><div class="menu-items">
     <form method="post" action="/action/isolate" style="margin:0" onsubmit="return confirm('⚠ 确认【网络隔离】本机？\n将用防火墙阻断所有进出站流量（切断 C2 回连 / 横向 / 数据外传），但同时会断开本机的远程连接(含 RDP / 远程访问本页面)！\n请确保你有本地或控制台通道，再继续。')"><button class="btn danger" type="submit">⛔ 网络隔离</button></form>
     <form method="post" action="/action/unisolate" style="margin:0" onsubmit="return confirm('确认【解除隔离】、还原到隔离前的防火墙策略？')"><button class="btn" type="submit">✓ 解除隔离</button></form>
-    <form method="post" action="/action/unban" style="margin:0;display:flex;gap:4px" onsubmit="return confirm('确认解除对该 IP 的防火墙封禁？')"><input name="ip" required placeholder="要解封的 IP" style="width:118px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:0 8px;font-size:12px"><button class="btn" type="submit">解封 IP</button></form>
+    <form class="unban" method="post" action="/action/unban" onsubmit="return confirm('确认解除对该 IP 的防火墙封禁？')"><input name="ip" required aria-label="要解封的 IP" placeholder="要解封的 IP" style="width:118px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:0 8px;font-size:12px"><button class="btn" type="submit">解封 IP</button></form>
+    </div></details>
   </div>
 </header>
 <main>
@@ -116,99 +242,109 @@ const dashboardHTML = `<!DOCTYPE html>
   {{if .Scanning}}<div class="banner scan"><span id="scanmsg">{{if .Aborting}}■ 已请求停止，正在汇总已采集到的部分…（正在跑的那一项要跑完，可能还需十几秒）{{else}}⟳ 正在后台重新扫描…页面将自动刷新{{end}}</span>{{if not .Aborting}}<button class="btn abortbtn" id="abortbtn" type="button" onclick="abortScan(this)">■ 停止扫描</button>{{end}}</div>{{end}}
   {{if .Res.Summary.SilverFoxCount}}<div class="banner err">🦊 检测到<b>疑似银狐木马(ValleyRAT/Winos)</b> {{.Res.Summary.SilverFoxCount}} 处！请在各 Tab 查看标红项并处置（结束进程 / 隔离文件 / 删服务·任务 / 封禁 C2）。</div>{{end}}
   {{if .Res.Summary.FamilyCount}}<div class="banner err">🧬 检测到<b>已知恶意家族特征</b> {{.Res.Summary.FamilyCount}} 处（CobaltStrike / Mimikatz / PlugX / 远控 / 挖矿 / 勒索等）！请在各 Tab 查看标红项并处置。</div>{{end}}
-
-  {{/* 运行环境声明排在统计卡片之前。视野受限时下面每一个数字都只描述那个受限
-       视野——「进程 47」在容器里是真话，读的人却会把它当成宿主机的进程总数。
-       声明放到数字后面就晚了。 */}}
-  {{if .Res.Runtime.Kind}}{{with .Res.Runtime}}
+  {{with .Res.Runtime}}
   {{if .Isolated}}<div class="banner env">⚠ 本次扫描运行在<b>{{.Headline}}</b>——下面所有结论的适用范围受此限制：
     <ul>{{range .Scope}}<li>{{.}}</li>{{end}}</ul>
     {{if .Evidence}}<div style="margin-top:6px;opacity:.8;font-size:12px">判定依据：{{range .Evidence}}{{.}}；{{end}}</div>{{end}}
-  </div>
-  {{else}}<div class="tlhint" style="margin-bottom:14px">运行环境 <b>{{.Headline}}</b>{{range .Scope}}<br>{{.}}{{end}}</div>{{end}}
-  {{if .Blindspots}}<div class="banner info">本机存在本次采集进不去的环境：
-    <ul>{{range .Blindspots}}<li>{{.}}</li>{{end}}</ul>
   </div>{{end}}
-  {{end}}{{else}}<div class="tlhint" style="margin-bottom:14px">本次结果未附运行环境声明（可能来自旧版本导入）——无法确认采集是否受容器或 WSL 等隔离环境遮挡</div>{{end}}
-
-  {{/* 超时声明同样排在卡片之前：卡住的采集会让下面的数字变小甚至归零，
-       而小和零看上去就是「干净」。 */}}
+  {{end}}
   {{if .Res.TimeoutHeadline}}<div class="banner timeout">⚠ {{.Res.TimeoutHeadline}}——下面的数字是不完整的：
     <ul>{{range .Res.TimeoutScope}}<li>{{.}}</li>{{end}}</ul>
   </div>{{end}}
 
-  <div class="cards">
-    <div class="card c-high" onclick="goTab('overview')" style="cursor:pointer"><div class="num">{{.Res.Summary.HighCount}}</div><div class="lbl">高危项</div></div>
-    <div class="card c-medium" onclick="goTab('overview')" style="cursor:pointer"><div class="num">{{.Res.Summary.MediumCount}}</div><div class="lbl">可疑项</div></div>
-    <div class="card c-low" onclick="goTab('overview')" style="cursor:pointer"><div class="num">{{.Res.Summary.LowCount}}</div><div class="lbl">关注项</div></div>
-    <div class="card" onclick="goTab('process')" style="cursor:pointer"><div class="num">{{.Res.Summary.ProcessCount}}</div><div class="lbl">进程</div></div>
-    <div class="card" onclick="goTab('network')" style="cursor:pointer"><div class="num">{{.Res.Summary.ConnectionCount}}</div><div class="lbl">连接</div></div>
-    <div class="card" onclick="goTab('persistence')" style="cursor:pointer"><div class="num">{{.Res.Summary.PersistenceCount}}</div><div class="lbl">自启项</div></div>
-    <div class="card" onclick="goTab('accounts')" style="cursor:pointer"><div class="num">{{.Res.Summary.AccountCount}}</div><div class="lbl">账号</div></div>
-    <div class="card" onclick="goTab('eventlog')" style="cursor:pointer"><div class="num">{{.Res.Summary.EventLogCount}}</div><div class="lbl">日志事件</div></div>
-    <div class="card" onclick="goTab('filetimeline')" style="cursor:pointer"><div class="num">{{.Res.Summary.FileTimelineCount}}</div><div class="lbl">文件时间线</div></div>
-    <div class="card" onclick="goTab('weblog')" style="cursor:pointer"><div class="num">{{.Res.Summary.WebLogCount}}</div><div class="lbl">Web 日志</div></div>
-    <div class="card" onclick="goTab('cmdhist')" style="cursor:pointer"><div class="num">{{.Res.Summary.CmdHistoryCount}}</div><div class="lbl">命令历史</div></div>
-    <div class="card" onclick="goTab('integrity')" style="cursor:pointer"><div class="num">{{.Res.Summary.IntegrityCount}}</div><div class="lbl">命令完整性</div></div>
-    <div class="card" onclick="goTab('rules')" style="cursor:pointer"><div class="num">{{.Res.Summary.RuleHitCount}}</div><div class="lbl">规则命中</div></div>
-    <div class="card" onclick="goTab('memshell')" style="cursor:pointer"><div class="num">{{.Res.Summary.MemShellCount}}</div><div class="lbl">内存马</div></div>
-    <div class="card" onclick="goTab('execart')" style="cursor:pointer"><div class="num">{{.Res.Summary.ExecArtifactCount}}</div><div class="lbl">执行痕迹</div></div>
-    <div class="card" onclick="goTab('netrecon')" style="cursor:pointer"><div class="num">{{.Res.Summary.NetReconCount}}</div><div class="lbl">网络快照</div></div>
-    {{if .Diff.HasPrev}}<div class="card c-medium"><div class="num">{{.Diff.Count}}</div><div class="lbl">较上次新增</div></div>{{end}}
-  </div>
-
-  <nav class="tabs">
-    <button class="tab active" data-tab="overview">概览</button>
-    <button class="tab" data-tab="process">进程</button>
-    <button class="tab" data-tab="network">网络</button>
-    <button class="tab" data-tab="persistence">自启 / 持久化</button>
-    <button class="tab" data-tab="sshchg">SSH 改动</button>
-    <button class="tab" data-tab="accounts">账号</button>
-    <button class="tab" data-tab="eventlog">日志审计</button>
-    <button class="tab" data-tab="filetimeline">文件时间线</button>
-    <button class="tab" data-tab="weblog">Web 日志</button>
-    <button class="tab" data-tab="timeline">攻击时间线</button>
-    <button class="tab" data-tab="path">入侵路径</button>
-    <button class="tab" data-tab="cmdhist">命令历史</button>
-    <button class="tab" data-tab="integrity">命令完整性</button>
-    <button class="tab" data-tab="rules">规则命中</button>
-    <button class="tab" data-tab="memshell">内存马</button>
-    <button class="tab" data-tab="execart">执行痕迹</button>
-    <button class="tab" data-tab="netrecon">网络快照</button>
-    <button class="tab" data-tab="coverage">采集范围{{if .UnrunDims}} <span class="badge b-medium">{{.UnrunDims}}</span>{{end}}</button>
-    <button class="tab" data-tab="audit">处置记录{{if .Audit}} <span class="badge b-info">{{len .Audit}}</span>{{end}}</button>
-    {{if .Diff.HasPrev}}<button class="tab" data-tab="diff">变化对比</button>{{end}}
-  </nav>
-
   <section class="pane active" id="overview">
-    <details class="ioc" {{if .IOC.Total}}open{{end}}>
-      <summary>威胁情报 (IOC) 导入 ── 当前已加载：哈希 {{.IOC.Hashes}} · IP {{.IOC.IPs}} · 域名 {{.IOC.Domains}} · 关键词 {{.IOC.Keywords}}</summary>
-      <form method="post" action="/ioc">
-        <textarea name="ioc" placeholder="44d88612fea8a8f36de82e1278abb02f&#10;8.8.8.8&#10;evil.example.com&#10;xmrig&#10;# 每行/逗号/空格分隔，# 之后为注释，命中即升为高危"></textarea>
-        <button class="btn primary" type="submit">导入并重新比对</button>
-      </form>
-      <form method="post" action="/feed" style="margin-top:8px;display:flex;gap:8px;align-items:center">
-        <input name="url" placeholder="情报源 URL（返回纯文本 IOC：哈希/IP/域名/关键词，每行一个）— 拉取银狐最新特征" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px">
-        <button class="btn" type="submit">⬇ 拉取最新特征</button>
-      </form>
-      <form method="post" action="/allow" style="margin-top:8px">
-        <textarea name="allow" placeholder="白名单基线（路径/哈希/IP/域名/关键词，每行一个）— 命中即降级为正常，压制已知良性的误报"></textarea>
-        <button class="btn" type="submit">✓ 导入白名单并重扫</button>
-      </form>
-      <form method="post" action="/rules" style="margin-top:8px">
-        <textarea name="rules" placeholder="自定义规则：[规则名|家族|阈值] 后接 str:明文 / hex:4D5A / re:正则 — 追加到内置规则，扫描落地脚本·可执行文件"></textarea>
-        <button class="btn" type="submit">✓ 导入规则并重扫</button>
-      </form>
-    </details>
-    <h2>重点关注（高危 / 可疑）</h2>
-    {{if .Highs}}
-    <table><thead><tr><th>风险</th><th>类别</th><th>对象</th><th>详情</th></tr></thead><tbody>
-    {{range .Highs}}<tr>
-      <td><span class="badge b-{{.Level}}">{{if eq .Level "high"}}高危{{else}}可疑{{end}}</span></td>
-      <td>{{.Kind}}</td><td>{{.Label}}</td><td class="mono">{{.Detail}}</td>
-    </tr>{{end}}
-    </tbody></table>
-    {{else}}<div class="empty">✓ 未发现高危 / 可疑项（仍建议逐 Tab 复核）</div>{{end}}
+    <div class="eyebrow">● 研判总览</div>
+    <h1 class="overview-title">主机风险态势</h1>
+    <div class="cards">
+      <div class="card metric c-high"><span class="lbl">高危项</span><strong class="num">{{.Res.Summary.HighCount}}</strong><span class="note">本次扫描</span></div>
+      <div class="card metric c-medium"><span class="lbl">可疑项</span><strong class="num">{{.Res.Summary.MediumCount}}</strong><span class="note">本次扫描</span></div>
+      <div class="card metric c-low"><span class="lbl">关注项</span><strong class="num">{{.Res.Summary.LowCount}}</strong><span class="note">本次扫描</span></div>
+      <button type="button" class="card metric cov" onclick="goTab('coverage')">
+        <span class="lbl">采集覆盖 · 已执行维度</span>
+        {{if .Res.Coverage}}<strong class="num">{{.RunDims}} <small>/ {{len .Res.Coverage}}</small></strong>
+        <progress class="{{if .CoverageIncomplete}}partial{{end}}" value="{{.RunDims}}" max="{{len .Res.Coverage}}" aria-label="已执行维度"></progress>
+        {{else}}<strong class="note warning">未记录采集范围</strong>{{end}}
+        {{if .UnreadSources}}<span class="note warning">{{.UnreadSources}} 个采集源未完整读取</span>{{end}}
+        {{if .UnrunDims}}<span class="note warning">{{.UnrunDims}} 个维度未完整采集</span>{{end}}
+        {{if .Res.Timeouts}}<span class="note warning">{{len .Res.Timeouts}} 个片段超时或中断</span>{{end}}
+        {{if .Res.Unsupported}}<span class="note warning">{{len .Res.Unsupported}} 个片段不支持</span>{{end}}
+        {{if not .CoverageIncomplete}}<span class="note">查看维度与来源状态</span>{{end}}
+      </button>
+    </div>
+    <div class="overview-grid">
+      <div class="card findings">
+        <h2>高危与可疑发现</h2>
+        <p>高危优先 · 打开对应证据视图核查和处置</p>
+        {{if .Highs}}
+        <div class="tlbar"><label>风险 <select id="finding-risk"><option value="">全部告警</option><option value="high">高危</option><option value="medium">可疑</option></select></label>
+          <input type="search" id="finding-query" class="filter" aria-label="搜索发现或证据" placeholder="搜索发现或证据…">
+        </div>
+        <div class="findings-scroll" tabindex="0" aria-label="高危与可疑发现列表">
+          <table id="finding-table"><thead><tr><th>风险</th><th>类别</th><th>对象</th><th>证据线索</th><th>操作</th></tr></thead><tbody>
+          {{range .Highs}}<tr data-risk="{{.Level}}">
+            <td><span class="badge b-{{.Level}}">{{if eq .Level "high"}}高危{{else}}可疑{{end}}</span></td>
+            <td>{{.Kind}}</td><td>{{.Label}}</td><td class="mono">{{.Detail}}</td>
+            <td><button type="button" class="act" data-finding-tab="{{.Tab}}" data-finding-label="{{.Label}}">查看证据</button></td>
+          </tr>{{end}}
+          </tbody></table>
+        </div>
+        <div id="finding-count" class="tlcount" role="status">{{len .Highs}} 条发现</div>
+        {{else}}<div class="empty">{{if .CoverageIncomplete}}未完整采集；已读取的数据中没有高危 / 可疑发现，不能据此排除异常。{{else}}本次扫描未报告高危 / 可疑发现，仍建议复核。{{end}}</div>{{end}}
+      </div>
+      <aside class="side-rail">
+        <button type="button" class="card path-preview" onclick="goTab('path')">
+          <span class="feature-head"><span class="feature-icon" aria-hidden="true">↳</span><span><strong>入侵路径还原</strong><small>{{with .Res.IntrusionPath}}{{len .Chains}} 条关联路径 · 查看证据与断链{{else}}暂无路径数据 · 查看覆盖盲区{{end}}</small></span><span class="chevron" aria-hidden="true">→</span></span>
+          <span class="path-stages"><span><b>01</b>入口</span><span><b>02</b>载荷</span><span><b>03</b>执行</span><span><b>04</b>持久化</span><span><b>05</b>外联 / 影响</span></span>
+        </button>
+        <details class="card ioc">
+          <summary><span class="feature-head"><span class="feature-icon" aria-hidden="true">◎</span><strong>威胁情报 (IOC) 导入</strong><span class="chevron" aria-hidden="true">▾</span></span>
+          <span class="ioc-stats">当前已加载：哈希 {{.IOC.Hashes}} · IP {{.IOC.IPs}} · 域名 {{.IOC.Domains}} · 关键词 {{.IOC.Keywords}}</span></summary>
+          <div class="ioc-body">
+            <form method="post" action="/ioc">
+              <textarea name="ioc" placeholder="44d88612fea8a8f36de82e1278abb02f&#10;8.8.8.8&#10;evil.example.com&#10;xmrig&#10;# 每行/逗号/空格分隔，# 之后为注释，命中即升为高危"></textarea>
+              <button class="btn primary" type="submit">导入并重新比对</button>
+            </form>
+            <form method="post" action="/feed" style="margin-top:8px;display:flex;gap:8px;align-items:center">
+              <input name="url" placeholder="情报源 URL（返回纯文本 IOC：哈希/IP/域名/关键词，每行一个）— 拉取银狐最新特征" style="flex:1;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px">
+              <button class="btn" type="submit">⬇ 拉取最新特征</button>
+            </form>
+            <form method="post" action="/allow" style="margin-top:8px">
+              <textarea name="allow" placeholder="白名单基线（路径/哈希/IP/域名/关键词，每行一个）— 命中即降级为正常，压制已知良性的误报"></textarea>
+              <button class="btn" type="submit">✓ 导入白名单并重扫</button>
+            </form>
+            <form method="post" action="/rules" style="margin-top:8px">
+              <textarea name="rules" placeholder="自定义规则：[规则名|家族|阈值] 后接 str:明文 / hex:4D5A / re:正则 — 追加到内置规则，扫描落地脚本·可执行文件"></textarea>
+              <button class="btn" type="submit">✓ 导入规则并重扫</button>
+            </form>
+          </div>
+        </details>
+      </aside>
+    </div>
+    <div class="card console-context">
+      <div class="eyebrow">采集视野</div>
+      {{if .Res.Runtime.Kind}}{{with .Res.Runtime}}
+      {{if not .Isolated}}<div class="tlhint">运行环境 <b>{{.Headline}}</b>{{range .Scope}}<br>{{.}}{{end}}</div>{{end}}
+      {{if .Blindspots}}<div class="banner info">本机存在本次采集进不去的环境：
+        <ul>{{range .Blindspots}}<li>{{.}}</li>{{end}}</ul>
+      </div>{{end}}
+      {{end}}{{else}}<div class="tlhint">本次结果未附运行环境声明（可能来自旧版本导入）——无法确认采集是否受容器或 WSL 等隔离环境遮挡</div>{{end}}
+  <div class="telemetry">
+    <div class="btn" onclick="goTab('process')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.ProcessCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.ProcessCount}}{{end}}</div><div class="lbl">进程</div></div>
+    <div class="btn" onclick="goTab('network')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.ConnectionCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.ConnectionCount}}{{end}}</div><div class="lbl">连接</div></div>
+    <div class="btn" onclick="goTab('persistence')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.PersistenceCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.PersistenceCount}}{{end}}</div><div class="lbl">自启项</div></div>
+    <div class="btn" onclick="goTab('accounts')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.AccountCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.AccountCount}}{{end}}</div><div class="lbl">账号</div></div>
+    <div class="btn" onclick="goTab('eventlog')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.EventLogCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.EventLogCount}}{{end}}</div><div class="lbl">日志事件</div></div>
+    <div class="btn" onclick="goTab('filetimeline')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.FileTimelineCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.FileTimelineCount}}{{end}}</div><div class="lbl">文件时间线</div></div>
+    <div class="btn" onclick="goTab('weblog')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.WebLogCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.WebLogCount}}{{end}}</div><div class="lbl">Web 日志</div></div>
+    <div class="btn" onclick="goTab('cmdhist')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.CmdHistoryCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.CmdHistoryCount}}{{end}}</div><div class="lbl">命令历史</div></div>
+    <div class="btn" onclick="goTab('integrity')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.IntegrityCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.IntegrityCount}}{{end}}</div><div class="lbl">命令完整性</div></div>
+    <div class="btn" onclick="goTab('rules')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.RuleHitCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.RuleHitCount}}{{end}}</div><div class="lbl">规则命中</div></div>
+    <div class="btn" onclick="goTab('memshell')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.MemShellCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.MemShellCount}}{{end}}</div><div class="lbl">内存马</div></div>
+    <div class="btn" onclick="goTab('execart')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.ExecArtifactCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.ExecArtifactCount}}{{end}}</div><div class="lbl">执行痕迹</div></div>
+    <div class="btn" onclick="goTab('netrecon')" style="cursor:pointer"><div class="num">{{if .CoverageIncomplete}}{{with .Res.Summary.NetReconCount}}{{.}}{{else}}—{{end}}{{else}}{{.Res.Summary.NetReconCount}}{{end}}</div><div class="lbl">网络快照</div></div>
+    {{if .Diff.HasPrev}}<div class="btn"><div class="num">{{.Diff.Count}}</div><div class="lbl">较上次新增</div></div>{{end}}
+  </div>
+    </div>
   </section>
 
   <section class="pane" id="process">
@@ -395,7 +531,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td><form class="inline" method="post" action="/action/quarantine" onsubmit="return confirm('确认隔离文件 {{.Path}} ？')"><input type="hidden" name="path" value="{{.Path}}"><button class="act" type="submit">隔离</button></form></td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.FileTimeline}}<div class="empty">✓ 近 7 天内未发现可疑落地文件（扫描临时目录 / Web 根 / 用户目录 / 系统 bin / 计划任务目录）</div>{{end}}
+    {{if not .Res.FileTimeline}}<div class="empty">当前结果未返回可疑落地文件；请核查文件时间线的采集范围。</div>{{end}}
   </section>
 
   <section class="pane" id="weblog">
@@ -425,7 +561,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td><form class="inline" method="post" action="/action/ban" onsubmit="return confirm('确认用防火墙封禁 {{.ClientIP}} ？')"><input type="hidden" name="ip" value="{{.ClientIP}}"><button class="act danger" type="submit">封禁IP</button></form></td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.WebLogs}}<div class="empty">✓ 未发现可疑 Web 访问（解析 apache/nginx/IIS access.log；无日志或无可疑来源时为空）</div>{{end}}
+    {{if not .Res.WebLogs}}<div class="empty">当前结果未返回可疑 Web 访问；请核查 Web 访问日志的读取状态。</div>{{end}}
   </section>
 
   <section class="pane" id="path">
@@ -456,7 +592,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td class="mono">{{.Detail}}</td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.Timeline}}<div class="empty">✓ 无可构成攻击链的时间线事件（聚合文件落地 / Web 攻击 / 日志 / 账号 / 进程的高危·可疑项）</div>{{end}}
+    {{if not .Res.Timeline}}<div class="empty">当前结果未返回攻击时间线事件；请核查相关来源的读取状态。</div>{{end}}
   </section>
 
   <section class="pane" id="cmdhist">
@@ -478,7 +614,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td class="mono">{{.Source}}</td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.CmdHistory}}<div class="empty">✓ 命令历史中未发现可疑命令（解析全用户 bash/zsh/PowerShell 历史）</div>{{end}}
+    {{if not .Res.CmdHistory}}<div class="empty">当前快照未返回可疑命令；请核查命令历史的读取状态。</div>{{end}}
   </section>
 
   <section class="pane" id="integrity">
@@ -500,7 +636,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td><form class="inline" method="post" action="/action/quarantine" onsubmit="return confirm('确认隔离文件 {{.Path}} ？')"><input type="hidden" name="path" value="{{.Path}}"><button class="act" type="submit">隔离</button></form></td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.Integrity}}<div class="empty">✓ 关键系统命令完整性正常（Linux：rpm -V / dpkg -V 比对；其它平台不适用）</div>{{end}}
+    {{if not .Res.Integrity}}<div class="empty">当前快照未返回命令完整性异常；请核查当前平台的采集状态。</div>{{end}}
   </section>
 
   <section class="pane" id="rules">
@@ -522,7 +658,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td><form class="inline" method="post" action="/action/quarantine" onsubmit="return confirm('确认隔离文件 {{.Path}} ？')"><input type="hidden" name="path" value="{{.Path}}"><button class="act" type="submit">隔离</button></form></td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.RuleHits}}<div class="empty">✓ 规则引擎未命中（内置 CobaltStrike/Mimikatz/Webshell 等规则；可在概览导入自定义规则）</div>{{end}}
+    {{if not .Res.RuleHits}}<div class="empty">当前快照未返回规则命中；请核查规则引擎的采集状态。</div>{{end}}
   </section>
 
   <section class="pane" id="memshell">
@@ -547,7 +683,7 @@ const dashboardHTML = `<!DOCTYPE html>
       <td>{{if isJVM .Name}}<form class="inline" method="post" action="/action/jcmd-dump"><input type="hidden" name="pid" value="{{.PID}}"><button class="act" type="submit">jcmd 现场采集</button></form>{{end}}</td>
     </tr>{{end}}
     </tbody></table>
-    {{if not .Res.MemShell}}<div class="empty">未发现运行中的可注入运行时进程(java/tomcat/weblogic/jboss、.NET w3wp/iisexpress/dotnet、php、python、node 等)，本机无需扫描内存马；有相应中间件/应用运行时，重扫后这里会列出每个被扫描进程及结果。</div>{{end}}
+    {{if not .Res.MemShell}}<div class="empty">当前快照未返回内存马扫描记录；请核查运行时和采集范围。</div>{{end}}
   </section>
 
   <section class="pane" id="execart">
@@ -599,8 +735,8 @@ const dashboardHTML = `<!DOCTYPE html>
     <table><thead><tr><th>维度</th><th>状态</th><th>条目数</th><th>说明</th></tr></thead><tbody>
     {{range .Res.Coverage}}<tr>
       <td>{{.Dimension}}</td>
-      <td><span class="badge {{if .Ran}}b-low{{else if eq .Status "已跳过"}}b-medium{{else}}b-info{{end}}">{{.Status}}</span></td>
-      <td class="mono">{{if .Ran}}{{.Count}}{{else}}—{{end}}</td>
+      <td><span class="badge {{if and .Ran (not .SourceIssues)}}b-low{{else}}b-medium{{end}}">{{.Status}}{{if .SourceIssues}} · 来源未完整读取{{else if not .Ran}} · 未完整采集{{end}}</span></td>
+      <td class="mono">{{if .Ran}}{{if .SourceIssues}}{{if .Count}}{{.Count}}（部分）{{else}}—{{end}}{{else}}{{.Count}}{{end}}{{else}}—{{end}}</td>
       <td class="reasons">{{.Note}}</td>
     </tr>{{end}}
     </tbody></table>
@@ -613,8 +749,8 @@ const dashboardHTML = `<!DOCTYPE html>
       <td>{{.Dimension}}</td>
       <td class="reasons">{{.Part}}</td>
       <td class="mono">{{.Source}}</td>
-      <td style="white-space:nowrap"><span class="badge {{if eq .Status "已读"}}b-low{{else if eq .Status "未发现"}}b-info{{else if eq .Status "触发上限"}}b-medium{{else}}b-high{{end}}">{{.Status}}</span></td>
-      <td class="mono" style="white-space:nowrap">{{if .Count}}{{.Count}}{{else}}—{{end}}</td>
+      <td style="white-space:nowrap"><span class="badge {{if eq .Status "已读"}}b-low{{else if eq .Status "未发现"}}b-info{{else if eq .Status "触发上限"}}b-medium{{else}}b-high{{end}}">{{if .Incomplete}}未完整读取 · {{end}}{{.Status}}</span></td>
+      <td class="mono" style="white-space:nowrap">{{if .Count}}{{.Count}}{{if .Incomplete}}（部分）{{end}}{{else}}—{{end}}</td>
       <td class="reasons">{{.Detail}}</td>
     </tr>{{end}}
     </tbody></table>
@@ -667,31 +803,82 @@ const dashboardHTML = `<!DOCTYPE html>
       <table><thead><tr><th>风险</th><th>账号</th><th>UID</th></tr></thead><tbody>
       {{range .Diff.NewAccts}}<tr><td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td><td>{{.Username}}</td><td>{{.UID}}</td></tr>{{end}}
       </tbody></table>{{end}}
-      {{if not .Diff.Count}}<div class="empty">✓ 较上次扫描无新增风险项</div>{{end}}
+      {{if not .Diff.Count}}<div class="empty">当前已取得的数据未报告新增风险项；请核查采集范围。</div>{{end}}
     {{else}}<div class="empty">尚无上一次扫描可对比，重新扫描一次后即可看到「新增变化」</div>{{end}}
   </section>
 </main>
 <footer>本页由 Guardian 纯 Go Web 端实时渲染。处置动作均为高危操作，仅供授权的安全排查与取证留存使用。</footer>
+</div>
 <script>
+  var themeToggle=document.getElementById('theme-toggle');
+  function setTheme(light){
+    if(light) document.documentElement.dataset.theme='light';
+    else delete document.documentElement.dataset.theme;
+    themeToggle.textContent=light?'深色主题':'浅色主题';
+    themeToggle.setAttribute('aria-pressed',String(light));
+  }
+  setTheme(document.documentElement.dataset.theme==='light');
+  themeToggle.addEventListener('click',function(){
+    var light=document.documentElement.dataset.theme!=='light';
+    setTheme(light);
+    try{localStorage.setItem('guardian-theme',light?'light':'dark')}catch(e){}
+  });
+  var findingQuery=document.getElementById('finding-query');
+  if(findingQuery){
+    var findingRisk=document.getElementById('finding-risk');
+    var findingRows=document.querySelectorAll('#finding-table tbody tr');
+    function filterFindings(){
+      var q=findingQuery.value.trim().toLowerCase(), shown=0;
+      findingRows.forEach(function(row){
+        row.hidden=Boolean((findingRisk.value && row.dataset.risk!==findingRisk.value) || !row.textContent.toLowerCase().includes(q));
+        if(!row.hidden) shown++;
+      });
+      document.getElementById('finding-count').textContent='显示 '+shown+' / '+findingRows.length+' 条发现';
+    }
+    findingQuery.addEventListener('input',filterFindings);
+    findingRisk.addEventListener('change',filterFindings);
+    document.querySelectorAll('[data-finding-tab]').forEach(function(button){
+      button.addEventListener('click',function(){
+        var tab=button.dataset.findingTab;
+        goTab(tab);
+        var field=document.querySelector('#'+tab+' .filter');
+        if(field){
+          field.value=button.dataset.findingLabel;
+          field.dispatchEvent(new Event('keyup'));
+          field.focus({preventScroll:true});
+        }
+      });
+    });
+  }
+  document.addEventListener('click',function(event){
+    document.querySelectorAll('.menu[open]').forEach(function(menu){
+      if(!menu.contains(event.target)) menu.open=false;
+    });
+  });
   var intrusionPathStale=false;
   document.querySelectorAll('.tab').forEach(function(t){
     t.addEventListener('click',function(){
-      if(t.dataset.tab==='path' && intrusionPathStale){
+      if(['path','coverage','overview'].includes(t.dataset.tab) && intrusionPathStale){
         var url=new URL(location.href);
-        url.searchParams.set('tab','path');
+        url.searchParams.set('tab',t.dataset.tab);
         location.assign(url.href);
         return;
       }
-      document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('active')});
+      document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('active');x.removeAttribute('aria-current')});
       document.querySelectorAll('section.pane').forEach(function(x){x.classList.remove('active')});
       t.classList.add('active');
+      t.setAttribute('aria-current','page');
+      var url=new URL(location.href);
+      url.searchParams.set('tab',t.dataset.tab);
+      history.replaceState(null,'',url);
       document.getElementById(t.dataset.tab).classList.add('active');
+      window.scrollTo(0,0);
     });
   });
   // 概览统计卡片点击 → 快速跳转到对应标签页
-  function goTab(id){ var b=document.querySelector('.tab[data-tab="'+id+'"]'); if(b){ b.click(); window.scrollTo({top:0,behavior:'smooth'}); } }
+  function goTab(id){ var b=Array.from(document.querySelectorAll('.tab')).find(function(button){return button.dataset.tab===id}); if(b) b.click(); }
   // 重扫后按 ?tab=timeline 自动切到对应标签页
-  (function(){ var t=new URLSearchParams(location.search).get('tab'); if(t){ var b=document.querySelector('.tab[data-tab="'+t+'"]'); if(b) b.click(); } })();
+  goTab(new URLSearchParams(location.search).get('tab'));
   // 停止扫描。先改按钮和横幅、再发请求：中断到结果落地之间有十几秒（正在跑的片段
   // 要跑到自然结束，之后还有汇总），这段时间界面若一动不动，用户会当它没反应而去
   // 杀进程——那样丢掉的正是中断本来要保住的那份部分结果。
@@ -830,8 +1017,10 @@ const dashboardHTML = `<!DOCTYPE html>
               else { tlFill(tj); cnt=(tj.timeline||[]).length; }
               var d=(tj&&tj.days)?tj.days:n;
               ['tlCur','tf_cur','e_cur','w_cur'].forEach(function(id){var c=document.getElementById(id); if(c)c.textContent=d;});
-              if(st) st.textContent='✓ 已采集回溯 '+d+' 天（用时 '+sec+'s，'+cnt+' 条）'; tlBusy(false);
-              setTimeout(function(){ if(st&&st.textContent.indexOf('✓')===0) st.textContent=''; },8000);
+              var completeText='已刷新回溯 '+d+' 天（用时 '+sec+'s，'+cnt+' 条已取得；完整性见采集范围）';
+              if(st) st.textContent=completeText;
+              tlBusy(false);
+              setTimeout(function(){ if(st&&st.textContent===completeText) st.textContent=''; },8000);
             });
           }).catch(function(e){ if(st) st.textContent='状态查询失败: '+e.message; tlBusy(false); });
         };
