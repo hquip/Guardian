@@ -112,13 +112,13 @@ def inspect_runtime():
         nonlocal limited
         if depth > 8:
             limited = True
-        elif type(entries) is dict:
-            traverse(list(entries.values()), label, depth + 1)
+        elif isinstance(entries, dict):
+            traverse(list(dict.values(entries)), label, depth + 1)
         elif type(entries) in (list, tuple):
             for entry in entries:
                 if not visit():
                     return
-                if type(entry) in (dict, list, tuple) or isinstance(entry, (types.FunctionType, types.MethodType)):
+                if type(entry) in (list, tuple) or isinstance(entry, (dict, types.FunctionType, types.MethodType)):
                     traverse(entry, label, depth + 1)
                 else:
                     info = getattr(entry, '__dict__', {})
