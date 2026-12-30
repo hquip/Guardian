@@ -540,6 +540,44 @@ exit 1`)
 	}
 }
 
+func TestDBSQLServerRegisteredOutsideProgramFiles(t *testing.T) {
+	dbCLIStub(t, "sqlcmd", `printf 'Sqlcmd: Error: Server is not found or not accessible.\n' >&2; exit 1`)
+	empty := t.TempDir()
+	t.Setenv("ProgramFiles", empty)
+	t.Setenv("ProgramW6432", empty)
+	paths := dbEnvPaths("ProgramFiles", "Microsoft SQL Server/MSSQL*/MSSQL")
+	original := mssqlRegistryInstalledFn
+	t.Cleanup(func() { mssqlRegistryInstalledFn = original })
+	for _, tc := range []struct {
+		name       string
+		registered bool
+		want       SourceState
+		incomplete int
+	}{
+		{"registered", true, SourceUnavailable, 5},
+		{"not registered", false, SourceNotFound, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mssqlRegistryInstalledFn = func() bool { return tc.registered }
+			items, states := dbCheckFixture(t, "MSSQL", func(d *dbCheck) {
+				d.mssqlInstalled = mssqlInstallationFound(paths)
+				d.mssqlRuntime()
+			})
+			if len(items) != 0 || len(states) != 5 {
+				t.Fatalf("unexpected SQL Server results: %+v / %+v", items, states)
+			}
+			for _, state := range states {
+				if state.Status != tc.want {
+					t.Errorf("status = %+v, want %q", state, tc.want)
+				}
+			}
+			if got := len((ScanResult{Sources: states}).IncompleteSources()); got != tc.incomplete {
+				t.Errorf("incomplete sources = %d, want %d", got, tc.incomplete)
+			}
+		})
+	}
+}
+
 func TestDBRuntimeCLI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fixture clients use POSIX shell scripts")

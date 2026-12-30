@@ -39,6 +39,8 @@ func collectMSSQLCompromise(src SourceScope) []PersistenceItem {
 	return d.items
 }
 
+var mssqlRegistryInstalledFn = mssqlRegistryInstalled
+
 func mssqlInstallationFound(paths []string) bool {
 	for _, path := range paths {
 		if dbNonlocalPath(path) {
@@ -48,7 +50,7 @@ func mssqlInstallationFound(paths []string) bool {
 			return true
 		}
 	}
-	return false
+	return mssqlRegistryInstalledFn()
 }
 
 func (d *dbCheck) mssqlFiles(configs, logs []string) {
