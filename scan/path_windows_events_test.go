@@ -81,3 +81,72 @@ func TestIntrusionPathWindowsHistoricalEvidence(t *testing.T) {
 		t.Fatalf("unread Sysmon must remain an impact gap: %+v", graph.Gaps)
 	}
 }
+
+func TestIntrusionPathWindowsTaskInventory(t *testing.T) {
+	const task = `C:\Windows\System32\Tasks\Vendor\Example`
+	r := model.ScanResult{
+		Host:         model.HostInfo{OS: "windows"},
+		FileTimeline: []model.FileTimelineItem{{Path: task, RiskLevel: model.RiskMedium}},
+		Persistence: []model.PersistenceItem{
+			{Category: "计划任务", Name: "Vendor Example", Location: `c:/windows/system32/tasks/vendor/example`, RiskLevel: model.RiskInfo},
+			{Category: "计划任务", Name: "Other Example", Location: `C:\Windows\System32\Tasks\Other\Example`, RiskLevel: model.RiskInfo},
+		},
+	}
+	for _, risk := range []model.RiskLevel{model.RiskMedium, model.RiskHigh} {
+		r.FileTimeline[0].RiskLevel = risk
+		g := BuildIntrusionPath(&r)
+		reportable := risk == model.RiskHigh
+		if len(g.Nodes) != 2 || g.Nodes[1].Label != "Vendor Example" || len(g.Edges) != 1 ||
+			g.Edges[0].Relation != "windows-task-file" || g.Edges[0].Confidence != model.PathEvidenced ||
+			g.Edges[0].Context == reportable || (len(g.Chains) != 0) != reportable {
+			t.Fatalf("risk %s: unexpected task graph: %+v", risk, g)
+		}
+	}
+}
+
+func TestIntrusionPathWindowsExecutionToPersistenceInventory(t *testing.T) {
+	const image = `C:\Windows\System32\cmd.exe`
+	const script = `C:\Lab\example.cmd`
+	r := model.ScanResult{
+		Host: model.HostInfo{OS: "windows"},
+		EventLogs: []model.EventLogItem{{
+			Channel: "Security", EventID: 4688, Time: "2026-01-02T10:00:00Z", RiskLevel: model.RiskHigh,
+			WindowsEvidence: &model.WindowsEventEvidence{PID: 100, Image: image, Command: `cmd.exe /c ` + script},
+		}},
+		Persistence: []model.PersistenceItem{
+			{Name: "Matching action", Command: image + " /c " + script, RiskLevel: model.RiskInfo},
+			{Name: "Only interpreter matches", Command: image + ` /c C:\Other\example.cmd`, RiskLevel: model.RiskInfo},
+		},
+	}
+	g := BuildIntrusionPath(&r)
+	if len(g.Nodes) != 2 || len(g.Chains) != 1 || len(g.Edges) != 1 ||
+		g.Nodes[0].Label != "Matching action" || g.Edges[0].Relation != "windows-execution-persistence" ||
+		g.Edges[0].Confidence != model.PathEvidenced || g.Edges[0].Context {
+		t.Fatalf("unexpected persistence graph: %+v", g)
+	}
+}
+
+func TestIntrusionPathWindowsAuditCoverage(t *testing.T) {
+	const powershell = "Microsoft-Windows-PowerShell/Operational"
+	const tasks = "Microsoft-Windows-TaskScheduler/Operational"
+	r := model.ScanResult{
+		Host: model.HostInfo{OS: "windows"},
+		EventLogs: []model.EventLogItem{{
+			Channel: "PowerShell/Operational", EventID: 4104, Category: "脚本块日志未开启", Detail: "Policy disabled",
+		}},
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimLogAudit, Source: powershell, Status: model.SourceRead},
+			{Dimension: model.DimLogAudit, Source: tasks, Status: model.SourceHitLimit},
+		},
+	}
+	g := BuildIntrusionPath(&r)
+	for stage, sources := range map[string][]string{model.PathExecution: {powershell, tasks}, model.PathPersistence: {tasks}} {
+		for _, source := range sources {
+			if !slices.ContainsFunc(g.Gaps, func(gap model.PathGap) bool {
+				return gap.Stage == stage && slices.Contains(gap.MissingSources, source)
+			}) {
+				t.Errorf("missing %s gap for %s: %+v", stage, source, g.Gaps)
+			}
+		}
+	}
+}

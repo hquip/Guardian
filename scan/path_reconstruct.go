@@ -41,6 +41,7 @@ type pathFinding struct {
 	pid, ppid int32
 	event     *model.EventLogItem
 	win       *model.WindowsEventEvidence
+	winTask   bool
 }
 
 // BuildIntrusionPath links observations from one scan. Even a direct link
@@ -192,7 +193,8 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		if !pathRisk(p.RiskLevel) && (!pathDownstreamRisk(p.RiskLevel) || p.Category == "Webshell") {
 			continue
 		}
-		f := pathFinding{stage: pathPersistence, file: p.Location, command: p.Command, user: p.User}
+		f := pathFinding{stage: pathPersistence, file: p.Location, command: p.Command, user: p.User,
+			winTask: p.Category == "计划任务"}
 		kind := "Persistence"
 		if p.Category == "Webshell" {
 			f.stage, f.file, kind = pathPayload, p.Command, "Webshell"
@@ -359,6 +361,12 @@ func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows b
 func directPathLink(a, b pathFinding, ips []string, windows bool) (string, string) {
 	if windows && (a.win != nil || b.win != nil) {
 		return windowsPathLink(a, b)
+	}
+	if windows && a.Kind == "FileTimeline" && b.winTask {
+		file := pathNormalize(a.file, true)
+		if windowsAbsoluteFile(file) && windowsFilePath(file) == windowsFilePath(pathNormalize(b.file, true)) {
+			return "windows-task-file", "任务配置与文件时间线引用同一任务文件：" + a.file
+		}
 	}
 	switch {
 	case a.Kind == "WebLog" && (b.Kind == "Webshell" || b.Kind == "FileTimeline" || b.Kind == "RuleHit"):
@@ -629,7 +637,9 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		}
 		for _, stage := range pathDirectTargets(f) {
 			for _, j := range byStage[stage] {
-				if eligible(fs[j]) || fs[j].win != nil {
+				if eligible(fs[j]) || fs[j].win != nil || windows &&
+					(f.Kind == "FileTimeline" && fs[j].winTask ||
+						(f.Kind == "WindowsProcess" || f.Kind == "WindowsScriptBlock") && fs[j].Kind == "Persistence") {
 					direct(i, j)
 				}
 			}
@@ -900,6 +910,8 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 				stages = []int{pathPersistence}
 			case "microsoft-windows-powershell/operational":
 				stages = []int{pathExecution}
+			case "microsoft-windows-taskscheduler/operational":
+				stages = []int{pathExecution, pathPersistence}
 			case "microsoft-windows-sysmon/operational":
 				stages = []int{pathExecution, pathPersistence, pathImpact}
 			default:
@@ -917,8 +929,17 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 	}
 	for _, s := range r.Sources {
 		if s.Incomplete() || windows && s.Dimension == model.DimLogAudit && s.Status == model.SourceNotFound &&
-			strings.EqualFold(s.Source, "Microsoft-Windows-Sysmon/Operational") {
+			(strings.EqualFold(s.Source, "Microsoft-Windows-Sysmon/Operational") ||
+				strings.EqualFold(s.Source, "Microsoft-Windows-PowerShell/Operational")) {
 			record(s.Dimension, s.Part, s.Source, string(s.Status)+" "+s.Detail)
+		}
+	}
+	if windows {
+		for _, e := range r.EventLogs {
+			if _, known := issues[pathExecution]["Microsoft-Windows-PowerShell/Operational"]; !known &&
+				e.EventID == 4104 && e.Channel == "PowerShell/Operational" && e.Category == "脚本块日志未开启" {
+				record(model.DimLogAudit, "", "Microsoft-Windows-PowerShell/Operational", e.Detail)
+			}
 		}
 	}
 	for _, t := range r.Timeouts {

@@ -90,10 +90,10 @@ func windowsPathLink(a, b pathFinding) (string, string) {
 	switch {
 	case b.Kind == "WindowsProcess" || b.Kind == "WindowsScriptBlock":
 		if a.stage == pathPayload {
-			file := windowsImage(a.file)
-			if pathAbsolute(file, true) && (windowsImage(b.file) == file || pathToken(b.command, file, true) ||
+			file := pathNormalize(a.file, true)
+			if windowsAbsoluteFile(file) && (windowsFilePath(pathNormalize(b.file, true)) == windowsFilePath(file) || pathToken(b.command, file, true) ||
 				slices.ContainsFunc(pathCommandFields(pathNormalize(b.command, true)), func(arg string) bool {
-					return pathAbsolute(arg, true) && path.Clean(arg) == file
+					return windowsAbsoluteFile(arg) && windowsFilePath(arg) == windowsFilePath(file)
 				})) {
 				return "payload-windows-execution", "历史执行记录引用载荷：" + a.file
 			}
@@ -116,10 +116,8 @@ func windowsPathLink(a, b pathFinding) (string, string) {
 			windowsImage(a.win.Image) == windowsImage(b.win.Image) {
 			return "windows-process-connection", fmt.Sprintf("历史连接与进程的 PID 和映像路径相同（PID=%d）", a.win.PID)
 		}
-	case b.Kind == "WindowsPersistence" && a.stage == pathExecution:
-		if a.win == nil {
-			break
-		}
+	case (b.Kind == "WindowsPersistence" || b.Kind == "Persistence") &&
+		(a.Kind == "WindowsProcess" || a.Kind == "WindowsScriptBlock" || a.Kind == "Process"):
 		if file := windowsPersistenceReference(a, b); file != "" {
 			return "windows-execution-persistence", "历史执行与持久化配置引用同一路径：" + file
 		}
@@ -144,9 +142,26 @@ func windowsImage(image string) string {
 	return path.Clean(pathNormalize(image, true))
 }
 
+func windowsAbsoluteFile(file string) bool {
+	if strings.HasPrefix(file, "//") {
+		host, rest, _ := strings.Cut(file[2:], "/")
+		share, name, _ := strings.Cut(rest, "/")
+		return host != "" && share != "" && name != ""
+	}
+	return len(file) > 3 && file[0] >= 'a' && file[0] <= 'z' && file[1:3] == ":/"
+}
+
+func windowsFilePath(file string) string {
+	cleaned := path.Clean(file)
+	if strings.HasPrefix(file, "//") {
+		return "/" + cleaned
+	}
+	return cleaned
+}
+
 func windowsPersistenceReference(a, b pathFinding) string {
-	for _, file := range append(pathCommandFields(pathNormalize(a.command, true)), windowsImage(a.file)) {
-		if !pathAbsolute(file, true) {
+	for _, file := range append(pathCommandFields(pathNormalize(a.command, true)), pathNormalize(a.file, true)) {
+		if !windowsAbsoluteFile(file) {
 			continue
 		}
 		switch path.Base(file) {
@@ -154,8 +169,8 @@ func windowsPersistenceReference(a, b pathFinding) string {
 			continue
 		}
 		for _, target := range pathCommandFields(pathNormalize(b.command, true)) {
-			if pathAbsolute(target, true) && path.Clean(target) == path.Clean(file) {
-				return path.Clean(file)
+			if windowsAbsoluteFile(target) && windowsFilePath(target) == windowsFilePath(file) {
+				return windowsFilePath(file)
 			}
 		}
 	}
