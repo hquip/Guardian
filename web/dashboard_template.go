@@ -600,7 +600,7 @@ const dashboardHTML = `<!DOCTYPE html>
     {{range .Res.Coverage}}<tr>
       <td>{{.Dimension}}</td>
       <td><span class="badge {{if .Ran}}b-low{{else if eq .Status "已跳过"}}b-medium{{else}}b-info{{end}}">{{.Status}}</span></td>
-      <td class="mono">{{if .Ran}}{{.Count}}{{else}}—{{end}}</td>
+      <td class="mono">{{if or .Ran (eq .Status "未完整采集")}}{{.Count}}{{else}}—{{end}}</td>
       <td class="reasons">{{.Note}}</td>
     </tr>{{end}}
     </tbody></table>

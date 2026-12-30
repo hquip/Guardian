@@ -178,6 +178,9 @@ func TestCoverageIntegratesSourceStatus(t *testing.T) {
 	if ft.SourceIssues != 1 || !strings.Contains(ft.Note, "触发上限") {
 		t.Errorf("触发上限的维度应记录 SourceIssues=1 与说明: %+v", ft)
 	}
+	if ft.Status != CoveragePartial || ft.Ran() {
+		t.Errorf("触发上限的维度不应标为已执行: %+v", ft)
+	}
 
 	netw, _ := findCoverage(cov, DimNetwork)
 	if netw.Status != CoverageSkipped || netw.SourceIssues != 0 {

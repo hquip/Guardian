@@ -130,3 +130,25 @@ func TestWebshellArchivesRespectLimits(t *testing.T) {
 		t.Errorf("unexpected limits/error statuses: %v", states)
 	}
 }
+
+func TestWebshellScriptReadLimits(t *testing.T) {
+	dir := t.TempDir()
+	tracker := model.NewSourceTracker()
+	for name, size := range map[string]int{"exact.aspx": webshellMaxEntry, "truncated.aspx": webshellMaxEntry + 1, "skipped.aspx": webshellMaxFileSize + 1} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(strings.Repeat("x", size)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared.WithSourceTracker(tracker, func() {
+		collectWebshell([]string{dir}, webshellMaxFiles, shared.SourceFor(model.DimPersistence, "Webshell 扫描"))
+	})
+	got := make(map[string]int)
+	for _, source := range tracker.List() {
+		if source.Status == model.SourceHitLimit {
+			got[filepath.Base(source.Source)] = source.Count
+		}
+	}
+	if n, ok := got["skipped.aspx"]; !ok || n != 0 || got["truncated.aspx"] != 1 || len(got) != 2 {
+		t.Fatalf("unexpected script read limit coverage: %v", got)
+	}
+}

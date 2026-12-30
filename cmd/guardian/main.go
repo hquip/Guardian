@@ -662,7 +662,7 @@ func printSummary(w io.Writer, r model.ScanResult) {
 // printOptInNotes 列出因未显式开启而没有执行的检查。
 func printOptInNotes(w io.Writer, r model.ScanResult) {
 	for _, c := range r.Coverage {
-		if c.Dimension != "自启/持久化" || !c.Ran() {
+		if c.Dimension != "自启/持久化" || (!c.Ran() && c.Status != model.CoveragePartial) {
 			continue
 		}
 		if notes := scan.OptInNotes(runtime.GOOS); len(notes) > 0 {
@@ -737,7 +737,7 @@ func printTimeouts(w io.Writer, r model.ScanResult) {
 func printUnrunDimensions(w io.Writer, r model.ScanResult) {
 	var unrun []string
 	for _, c := range r.Coverage {
-		if !c.Ran() {
+		if !c.Ran() && c.Status != model.CoveragePartial {
 			unrun = append(unrun, c.Dimension+"（"+c.Status+"）")
 		}
 	}

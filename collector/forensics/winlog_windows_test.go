@@ -2,8 +2,10 @@ package forensics
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
+	"guardian/collector/shared"
 	"guardian/model"
 )
 
@@ -37,6 +39,34 @@ func TestCollectEventLogsRunsIndependentChecks(t *testing.T) {
 				t.Fatalf("channels = %v, want %v", channels, tt.want)
 			}
 		})
+	}
+}
+
+func TestWindowsEventLimitsReportIncompleteSources(t *testing.T) {
+	events := slices.Repeat([]rawWinEvent{{ID: 7045, Channel: "System"}}, 41)
+	events = append(events, rawWinEvent{ID: psEventScriptBlock, Data: map[string]string{
+		psFieldScriptText: "Write-Output ok",
+		psFieldTextLen:    strconv.Itoa(psScriptTextLimit + 1),
+	}})
+	for i := range 11 {
+		events = append(events, rawWinEvent{ID: 4625, Channel: "Security", Data: map[string]string{
+			"IpAddress":      "192.0.2." + strconv.Itoa(i+1),
+			"TargetUserName": "operator" + strconv.Itoa(i),
+		}})
+	}
+	tracker := model.NewSourceTracker()
+	empty := func() []model.EventLogItem { return nil }
+	shared.WithSourceTracker(tracker, func() {
+		collectEventLogs(events, empty, empty, empty, func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false })
+	})
+	sources := tracker.List()
+	if len(sources) != 4 {
+		t.Fatalf("want four incomplete sources, got %+v", sources)
+	}
+	for _, source := range sources {
+		if source.Status != model.SourceHitLimit {
+			t.Errorf("cap reported without incomplete status: %+v", source)
+		}
 	}
 }
 

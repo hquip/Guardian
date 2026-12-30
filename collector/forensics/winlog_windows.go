@@ -63,11 +63,13 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 	}
 
 	out := []model.EventLogItem{}
+	scope := shared.SourceFor(model.DimLogAudit, "Windows 事件日志")
 
 	// 普通关键事件：按 ID 映射评分，每类最多保留 40 条（Get-WinEvent 已按时间倒序）。
 	for id, meta := range winEventMeta {
 		evts := byID[id]
 		if len(evts) > 40 {
+			scope.HitLimit(fmt.Sprintf("事件 %d", id), 40, "仅呈现最近 40 条同类事件")
 			evts = evts[:40]
 		}
 		for _, e := range evts {
@@ -148,6 +150,12 @@ func collectEventLogs(raw []rawWinEvent, extended, usbHistory, recycleBin func()
 					lastAcct[acct] = e.Time
 				}
 			}
+		}
+		if len(byIP) > 10 {
+			scope.HitLimit("登录失败来源 IP", 10, "仅呈现失败次数最多的 10 个来源")
+		}
+		if len(byAcct) > 10 {
+			scope.HitLimit("登录失败目标账号", 10, "仅呈现失败次数最多的 10 个账号")
 		}
 		for _, kv := range topNCounts(byIP, 10) {
 			times := ipFailures[kv.k]

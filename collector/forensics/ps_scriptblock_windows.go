@@ -20,10 +20,15 @@ import (
 // 靠上真机验证，所以要尽量少。
 func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 	blocks := make([]psScriptBlock, 0, len(evts))
+	truncated := 0
 	for _, e := range evts {
 		script := wlData(e, psFieldScriptText)
 		if script == "" {
 			continue
+		}
+		trueLen := psAtoi(wlData(e, psFieldTextLen))
+		if trueLen > psScriptTextLimit {
+			truncated++
 		}
 		blocks = append(blocks, psScriptBlock{
 			Time:     e.Time,
@@ -32,12 +37,16 @@ func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
 			BlockID:  wlData(e, psFieldBlockID),
 			MsgNum:   psAtoi(wlData(e, psFieldMsgNum)),
 			MsgTotal: psAtoi(wlData(e, psFieldMsgTotal)),
-			TrueLen:  psAtoi(wlData(e, psFieldTextLen)),
+			TrueLen:  trueLen,
 			// 采集侧把 Level 塞进同一个 map（见 runWinEventQuery 的 _emitps）。
 			// Warning 表示这条记录是 Windows 内置的可疑脚本判定写下的——那条通道
 			// 在没开 ScriptBlockLogging 的机器上也有内容。
 			Warning: strings.TrimSpace(wlData(e, psFieldLevel)) == strconv.Itoa(psLevelWarning),
 		})
+	}
+	if truncated > 0 {
+		shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(
+			"PowerShell 脚本块正文", truncated, "部分事件仅检查了正文前 "+strconv.Itoa(psScriptTextLimit)+" 个字符")
 	}
 	return psScriptBlockItems(blocks)
 }

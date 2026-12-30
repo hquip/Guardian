@@ -140,10 +140,10 @@ func baselineDimensionIssue(r *model.ScanResult, hostOS, dim string) BaselineInv
 	executed := false
 	for _, coverage := range r.Coverage {
 		if coverage.Dimension == dim {
-			if !coverage.Ran() && coverage.Status != model.CoverageTimeout {
+			executed = coverage.Ran() || coverage.Status == model.CoverageTimeout || coverage.Status == model.CoveragePartial
+			if !executed {
 				return BaselineInventoryIssue{coverage.Status, coverage.Note}
 			}
-			executed = coverage.Ran() || coverage.Status == model.CoverageTimeout
 			break
 		}
 	}

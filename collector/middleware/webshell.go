@@ -128,7 +128,11 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 				}
 				return nil
 			}
-			if info.Size() <= 0 || info.Size() > webshellMaxFileSize {
+			if info.Size() > webshellMaxFileSize {
+				src.HitLimit(path, 0, "脚本超出文件大小上限，未读取")
+				return nil
+			}
+			if info.Size() <= 0 {
 				return nil
 			}
 
@@ -137,11 +141,15 @@ func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []mode
 				recordPathErr(path, "无法打开脚本: ", err)
 				return nil
 			}
-			data, err := io.ReadAll(io.LimitReader(file, webshellMaxEntry))
+			data, err := io.ReadAll(io.LimitReader(file, webshellMaxEntry+1))
 			file.Close()
 			if err != nil {
 				recordPathErr(path, "无法读取脚本: ", err)
 				return nil
+			}
+			if len(data) > webshellMaxEntry {
+				data = data[:webshellMaxEntry]
+				src.HitLimit(path, 1, "脚本正文达到读取上限，仅检查了文件开头")
 			}
 			low := strings.ToLower(string(data))
 			hit, ok := shared.MatchAny(low, webshellSigs)
