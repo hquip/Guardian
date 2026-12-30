@@ -56,6 +56,32 @@ func TestAWSChallengeMatches(t *testing.T) {
 	}
 }
 
+func TestAWSManagedSQLiBurst(t *testing.T) {
+	for _, tc := range []struct {
+		rule  string
+		count int
+		burst bool
+	}{
+		{"SQLi_BODY", 5, true},
+		{"SQLi_BODY", 4, false},
+		{"SQLike_BODY", 5, false},
+		{"", 5, false},
+	} {
+		var body strings.Builder
+		for i := 0; i < tc.count; i++ {
+			fmt.Fprintf(&body, "{\"timestamp\":\"2026-01-02T15:04:%02dZ\",\"action\":\"BLOCK\",\"terminatingRuleId\":\"AWSManagedRulesSQLiRuleSet\",\"httpRequest\":{\"clientIp\":\"203.0.113.1\"},\"ruleGroupList\":[{\"terminatingRule\":{\"ruleId\":%q,\"action\":\"BLOCK\"}}]}\n", i, tc.rule)
+		}
+		path := writeLog(t, t.TempDir(), "aws.jsonl", body.String())
+		var burst bool
+		for _, e := range CollectPerimeter(path, 0) {
+			burst = burst || e.Category == "WAF 高频拦截高危攻击" && e.RiskLevel == model.RiskMedium
+		}
+		if burst != tc.burst {
+			t.Errorf("%q (%d records): burst = %v, want %v", tc.rule, tc.count, burst, tc.burst)
+		}
+	}
+}
+
 func TestProductLogShapes(t *testing.T) {
 	dir := t.TempDir()
 	writeLog(t, dir, "openvpn.log", strings.Repeat(

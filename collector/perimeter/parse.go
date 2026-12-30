@@ -345,7 +345,7 @@ var (
 	failPattern  = regexp.MustCompile("(?i)(?:auth[a-z _-]*(?:fail|denied|error)|(?:login|log[ -]?in|authentication|auth)[_ -]*(?:failure|failed|fail|denied|error)|(?:failure|failed|denied)[_ -]*(?:login|authentication)|invalid credentials|tunnel-up-fail)")
 	loginPattern = regexp.MustCompile("(?i)(?:logged[ _-]?in|login[_ -]?(?:success|succeeded|ok|accepted)|authentication[_ -]?(?:success|succeeded|ok)|authenticated|tunnel-up|peer connection initiated|svc session established)")
 	highCommand  = regexp.MustCompile("(?i)(?:\\brm\\s+-[a-z]*r[a-z]*f|\\brm\\s+-[a-z]*f[a-z]*r|\\bchmod\\s+(?:[a-z]*\\+s|[2467][0-7]{3})\\b|\\b(?:useradd|passwd|mysqldump|mimikatz|procdump)(?:\\.exe)?\\b|\\b(?:curl|wget)\\b[^;\\n]*\\|\\s*(?:(?:/bin/)?(?:ba|da|z)?sh)\\b|\\bnc\\s+-e\\b|/dev/tcp/|\\bbase64\\s+(?:-d|--decode)\\b|/etc/shadow\\b|\\bhistory\\s+-c\\b|\\biptables\\s+-F\\b)")
-	webAttack    = regexp.MustCompile("(?i)(?:\\bsqli\\b|sql[-_ ]?injection|\\brce\\b|remote[-_ ]?code[-_ ]?execution|\\bcmdi\\b|command[-_ ]?injection|web[-_ ]?shell|deserializ|\\bssrf\\b|path[-_ ]?traversal|\\blfi\\b|\\bxxe\\b|\\bjndi\\b|log4j|log4shell|(?:^|[^\\d])(?:930[0-9]{3}|932[0-9]{3}|942[0-9]{3})(?:$|[^\\d]))")
+	webAttack    = regexp.MustCompile("(?i)(?:(?:\\b|_)sqli(?:\\b|_)|sql[-_ ]?injection|\\brce\\b|remote[-_ ]?code[-_ ]?execution|\\bcmdi\\b|command[-_ ]?injection|web[-_ ]?shell|deserializ|\\bssrf\\b|path[-_ ]?traversal|\\blfi\\b|\\bxxe\\b|\\bjndi\\b|log4j|log4shell|(?:^|[^\\d])(?:930[0-9]{3}|932[0-9]{3}|942[0-9]{3})(?:$|[^\\d]))")
 )
 
 func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
