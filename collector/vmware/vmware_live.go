@@ -87,6 +87,10 @@ func CollectLive(opt LiveOptions) []model.EventLogItem {
 		sessionPath = legacySessionAPI
 		c.legacy = true
 		status, data = c.request(ctx, http.MethodPost, sessionPath, user, pass)
+		if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+			scope.Unavailable(sessionPath, fmt.Sprintf("无法建立 VMware API 会话：HTTP %d", status))
+			return nil
+		}
 	}
 	if !c.decoded(sessionPath, status, data, &c.session) {
 		return nil

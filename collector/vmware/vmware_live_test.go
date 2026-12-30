@@ -144,6 +144,32 @@ func TestCollectLive(t *testing.T) {
 	}
 }
 
+func TestLiveMissingSessionEndpoints(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("unexpected method %s", r.Method)
+		}
+		switch r.URL.Path {
+		case sessionAPI:
+			w.WriteHeader(http.StatusNotFound)
+		case legacySessionAPI:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	tracker := model.NewSourceTracker()
+	defer shared.BindSourceTracker(tracker)()
+	opt := LiveOptions{Enabled: true, Insecure: true, URL: server.URL, User: "test-user", Pass: "fixture-password"}
+	if got := CollectLive(opt); len(got) != 0 {
+		t.Fatalf("unexpected findings without a session: %+v", got)
+	}
+	expectSources(t, tracker, PartLive, map[string]model.SourceState{
+		sessionAPI: model.SourceNotFound, legacySessionAPI: model.SourceUnavailable,
+	})
+}
+
 func TestLiveMalformedPayload(t *testing.T) {
 	tracker := model.NewSourceTracker()
 	c := liveClient{scope: tracker.Scope(model.DimLogAudit, PartLive)}
