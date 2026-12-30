@@ -345,6 +345,25 @@ func TestPostfixDateRotatedLogs(t *testing.T) {
 	}
 }
 
+func TestPostfixDateRotationYear(t *testing.T) {
+	root := t.TempDir()
+	line := "Dec 29 11:21:00 mx postfix/smtpd[4942]: warning: host[192.0.2.5]: SASL PLAIN authentication failed: authentication failure\n"
+	old := putMailFile(t, root, "maillog-20251229", strings.Repeat(line, authThreshold))
+	current := putMailFile(t, root, "maillog-20261229", strings.Repeat(line, authThreshold))
+	c := mailCheck{product: "Postfix"}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	bases := []string{filepath.Join(root, "maillog")}
+	c.postfixLogs(bases, logWindow{now: now, cutoff: now.AddDate(0, 0, -2)}, nil)
+	if len(c.events) != 1 || c.events[0].Channel != current {
+		t.Fatalf("expected only this year's archive within the cutoff: %+v", c.events)
+	}
+	c.events = nil
+	c.postfixLogs(bases, logWindow{now: now}, nil)
+	if len(c.events) != 2 || c.events[0].Channel != old || c.events[0].Time != "2025-12-29T11:21:00Z" {
+		t.Fatalf("expected old archive with its original year: %+v", c.events)
+	}
+}
+
 func TestZimbraArchiveWarningsInMTALog(t *testing.T) {
 	r := mailFixtures(t)
 	path := putMailFile(t, r.zimbra, "log/zimbra.log", "Jan  2 11:22:00 mx amavis[123]: cpio: refusing symbolic link from attachment.cpio\n"+

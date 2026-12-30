@@ -242,6 +242,18 @@ var (
 	postfixPeer = regexp.MustCompile(`(?:client=|\bfrom\s+|\bwarning:\s+)[^\s\[]*\[([\da-fA-F:.]+)\]`)
 )
 
+func postfixArchiveWindow(w logWindow, base, file string) logWindow {
+	suffix, ok := strings.CutPrefix(strings.ToLower(file), strings.ToLower(base)+"-")
+	if !ok {
+		return w
+	}
+	date, _, _ := strings.Cut(suffix, ".")
+	if at, err := time.ParseInLocation("20060102", date, w.now.Location()); err == nil {
+		w.now = at
+	}
+	return w
+}
+
 func (c *mailCheck) postfixLogs(paths []string, w logWindow, other func(logRow)) {
 	signals := mailSignals{check: c}
 	var rows []logRow
@@ -259,7 +271,7 @@ func (c *mailCheck) postfixLogs(paths []string, w logWindow, other func(logRow))
 				c.src.Unavailable(path, "不支持此日志压缩格式")
 				continue
 			}
-			c.logRows(path, w, w.now.Location(), func(row logRow) {
+			c.logRows(path, postfixArchiveWindow(w, name, filepath.Base(path)), w.now.Location(), func(row logRow) {
 				if postfixLine.MatchString(row.text) {
 					if len(rows) < walkLimit {
 						rows = append(rows, row)
