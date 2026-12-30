@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"guardian/collector/host"
+	"guardian/collector/mail"
 	"guardian/collector/middleware"
 	"guardian/collector/shared"
 	"guardian/model"
@@ -51,6 +52,7 @@ func TestRescanTimeoutShowsAsTimedOutDim(t *testing.T) {
 		{model.DimFileTimeline, shared.PartFileWalk},
 		{model.DimLogAudit, shared.PartSysLog},
 		{model.DimLogAudit, middleware.PartServerLog},
+		{model.DimLogAudit, mail.PartLog},
 		{model.DimLogAudit, partBrowserHist},
 		{model.DimWebLog, middleware.PartAccessLog},
 	}
@@ -328,6 +330,10 @@ func rescanStubs(t *testing.T, delay time.Duration) (called *[]string, days *[]i
 			mark(middleware.PartServerLog, d)
 			return []model.EventLogItem{{Channel: "error.log", Detail: "websrv"}}
 		},
+		mailLogs: func(d int) []model.EventLogItem {
+			mark(mail.PartLog, d)
+			return []model.EventLogItem{{Channel: "mail.log", Detail: "mail"}}
+		},
 		browserHist: func() []model.EventLogItem {
 			mark(partBrowserHist, -1) // 这一项与天数无关，用 -1 把它和其余几项区分开
 			return []model.EventLogItem{{Channel: "browser", Detail: "hist"}}
@@ -351,7 +357,7 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 14})
 
-	want := []string{shared.PartFileWalk, shared.PartSysLog, middleware.PartServerLog, partBrowserHist, middleware.PartAccessLog}
+	want := []string{shared.PartFileWalk, shared.PartSysLog, middleware.PartServerLog, mail.PartLog, partBrowserHist, middleware.PartAccessLog}
 	for _, w := range want {
 		found := false
 		for _, c := range *called {
@@ -363,9 +369,8 @@ func TestRescanTimelineDimsCollectsEveryPart(t *testing.T) {
 			t.Errorf("片段 %q 没被采集：这一维度会比完整扫描少一整块，且界面上只表现为条数变少", w)
 		}
 	}
-	// 日志审计的三个片段要拼成同一份清单，不能只留主采集那一份。
-	if len(got.EventLogs) != 3 {
-		t.Errorf("日志事件 = %d 条，应为 3 条（系统日志 + Web/中间件 + 浏览器历史）：%+v",
+	if len(got.EventLogs) != 4 {
+		t.Errorf("日志事件 = %d 条，应为 4 条（系统日志 + Web/中间件 + 邮件服务器 + 浏览器历史）：%+v",
 			len(got.EventLogs), got.EventLogs)
 	}
 	if len(got.FileTimeline) != 1 || len(got.WebLogs) != 1 {
@@ -420,13 +425,14 @@ func TestRescanTimelineDimsPartsAreTimeboxed(t *testing.T) {
 
 	got := RescanTimelineDims(ScanOptions{TimelineDays: 7, PartTimeout: 10 * time.Millisecond})
 
-	if len(got.Timeouts) != 5 {
-		t.Fatalf("超时记录 = %d 条，应为 5 条（五个片段全部卡住）：%+v", len(got.Timeouts), got.Timeouts)
+	if len(got.Timeouts) != 6 {
+		t.Fatalf("超时记录 = %d 条，应为 6 条（六个片段全部卡住）：%+v", len(got.Timeouts), got.Timeouts)
 	}
 	want := map[string]string{
 		shared.PartFileWalk:      model.DimFileTimeline,
 		shared.PartSysLog:        model.DimLogAudit,
 		middleware.PartServerLog: model.DimLogAudit,
+		mail.PartLog:             model.DimLogAudit,
 		partBrowserHist:          model.DimLogAudit,
 		middleware.PartAccessLog: model.DimWebLog,
 	}
@@ -471,6 +477,7 @@ func TestRescanTimelineDimsAnnotatesFreshData(t *testing.T) {
 			return []model.EventLogItem{{Channel: "auth.log", Detail: `执行 C:\ProgramData\Microsoft\System\system.exe`}}
 		},
 		webSrvLogs:   func(int) []model.EventLogItem { return nil },
+		mailLogs:     func(int) []model.EventLogItem { return nil },
 		browserHist:  func() []model.EventLogItem { return nil },
 		webAccessLog: func(int) []model.WebLogItem { return nil },
 	}

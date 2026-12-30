@@ -5,6 +5,7 @@ import (
 	"guardian/collector/email"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
+	"guardian/collector/mail"
 	"guardian/collector/middleware"
 	"guardian/collector/perimeter"
 	"guardian/collector/shared"
@@ -53,6 +54,7 @@ type rescanFuncs struct {
 	webSrvLogs     func(days int) []model.EventLogItem
 	browserHist    func() []model.EventLogItem
 	webAccessLog   func(days int) []model.WebLogItem
+	mailLogs       func(days int) []model.EventLogItem
 }
 
 // rescanSrc 采集函数表，测试可替换。
@@ -71,6 +73,7 @@ var rescanSrc = rescanFuncs{
 	webSrvLogs:     middleware.CollectWebServerLogs,
 	browserHist:    forensics.CollectBrowserHistory,
 	webAccessLog:   middleware.CollectWebAccessLog,
+	mailLogs:       mail.CollectMailLogs,
 }
 
 // RescanTimelineDims 重采「文件时间线」「日志审计」「Web 访问日志」三个按天数过滤的维度。
@@ -107,6 +110,8 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 		el = append(el, runLogDiscovery(tr, opt, days, src.discoveredLogs)...)
 		el = append(el, runPart(tr, model.DimLogAudit, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return src.webSrvLogs(days) })...)
+		el = append(el, runPart(tr, model.DimLogAudit, mail.PartLog, slowPartMult,
+			func() []model.EventLogItem { return src.mailLogs(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, partBrowserHist, 1, src.browserHist)...)
 		if opt.CloudAuditPath != "" {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,
