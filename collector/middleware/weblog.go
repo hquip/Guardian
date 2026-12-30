@@ -330,6 +330,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 	hostRoots := map[string]map[string][]middlewareRoot{}
 	uriLimit := false
 	var out []model.WebLogItem
+	var floods []model.WebLogItem
 
 	for _, fp := range files {
 		key := webLogPathKey(fp)
@@ -457,7 +458,7 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		if flood.limited {
 			scope.HitLimit(fp+" (L7 CC/DDoS)", webFloodMaxKeys, "DDoS 请求聚合达到上限")
 		}
-		out = append(out, flood.findings(fp)...)
+		floods = append(floods, flood.findings(fp)...)
 	}
 	if uriLimit {
 		scope.HitLimit("日志-磁盘交叉比对", len(requests), "来源与 URI 组合数达到上限")
@@ -537,25 +538,40 @@ func collectWebAccessLog(days int, files []string, roots []middlewareRoot, scope
 		out = append(out, item)
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].RiskScore != out[j].RiskScore {
-			return out[i].RiskScore > out[j].RiskScore
+	less := func(a, b model.WebLogItem) bool {
+		if a.RiskScore != b.RiskScore {
+			return a.RiskScore > b.RiskScore
 		}
-		if out[i].ClientIP != out[j].ClientIP {
-			return out[i].ClientIP < out[j].ClientIP
+		if a.ClientIP != b.ClientIP {
+			return a.ClientIP < b.ClientIP
 		}
-		if out[i].SampleTime != out[j].SampleTime {
-			return out[i].SampleTime < out[j].SampleTime
+		if a.SampleTime != b.SampleTime {
+			return a.SampleTime < b.SampleTime
 		}
-		if out[i].Source != out[j].Source {
-			return out[i].Source < out[j].Source
+		if a.Source != b.Source {
+			return a.Source < b.Source
 		}
-		return strings.Join(out[i].RiskReasons, "") < strings.Join(out[j].RiskReasons, "")
-	})
+		return strings.Join(a.RiskReasons, "") < strings.Join(b.RiskReasons, "")
+	}
+	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
 	if len(out) > weblogMaxItems {
 		scope.HitLimit(PartAccessLog, weblogMaxItems, "风险条目达到上报上限")
 		out = out[:weblogMaxItems]
 	}
+	const floodLimit = 12
+	sort.Slice(floods, func(i, j int) bool {
+		a, b := floods[i], floods[j]
+		if a.RiskScore == b.RiskScore && a.Hits != b.Hits {
+			return a.Hits > b.Hits
+		}
+		return less(a, b)
+	})
+	if len(floods) > floodLimit {
+		scope.HitLimit(PartAccessLog+" (L7 CC/DDoS)", floodLimit, "DDoS 峰值窗口达到独立上报上限")
+		floods = floods[:floodLimit]
+	}
+	out = append(out, floods...)
+	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
 	return out
 }
 

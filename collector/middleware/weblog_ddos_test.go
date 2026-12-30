@@ -86,3 +86,34 @@ func TestWebFloodFromAccessLog(t *testing.T) {
 		})
 	}
 }
+
+func TestWebFloodWindowsCannotEvictIntrusionEvidence(t *testing.T) {
+	var content strings.Builder
+	start := time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC)
+	for i := range weblogMaxItems + 1 {
+		timestamp := start.Add(time.Duration(i) * time.Minute).Format("02/Jan/2006:15:04:05 -0700")
+		hits := 600
+		if i == weblogMaxItems {
+			hits = 700
+		}
+		line := fmt.Sprintf("192.0.2.1 - - [%s] \"GET /search HTTP/1.1\" 503 1\n", timestamp)
+		content.WriteString(strings.Repeat(line, hits))
+	}
+	content.WriteString("192.0.2.2 - - [02/Jan/2026:00:01:00 +0000] \"GET /search HTTP/1.1\" 200 1 \"-\" \"sqlmap\"\n")
+	log := filepath.Join(t.TempDir(), "access.log")
+	if err := os.WriteFile(log, []byte(content.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	items := collectWebAccessLog(0, []string{log}, nil, model.SourceScope{}, nil, nil)
+	intrusion, peak := false, false
+	for _, item := range items {
+		if shared.WebFloodReason(item.RiskReasons) != "" {
+			peak = peak || item.Hits == 700
+		} else if item.ClientIP == "192.0.2.2" && strings.Contains(item.UserAgent, "sqlmap") {
+			intrusion = true
+		}
+	}
+	if len(items) != 13 || !intrusion || !peak {
+		t.Fatalf("got %d findings; intrusion=%t, peak=%t", len(items), intrusion, peak)
+	}
+}
