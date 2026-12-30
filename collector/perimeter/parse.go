@@ -394,6 +394,8 @@ func normalize(f fields, raw, hint string, now time.Time) (record, bool) {
 	case "allow", "allowed", "accept", "accepted", "permit", "pass", "passed", "monitor", "detect", "log", "alert", "count",
 		"passthrough", "accept_action", "close":
 		r.allowed = true
+	case "timeout":
+		r.allowed = r.channel == Firewall
 	case "block", "blocked", "deny", "denied", "drop", "dropped", "reject", "rejected", "reset-client", "reset-server", "reset-both", "challenge", "captcha":
 		r.blocked = true
 	default:

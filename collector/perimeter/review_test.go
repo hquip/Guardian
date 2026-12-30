@@ -53,3 +53,18 @@ func TestVPNSyslogHeaderIP(t *testing.T) {
 		}
 	}
 }
+
+func TestFirewallExpiredSessions(t *testing.T) {
+	for _, action := range []string{"close", "timeout"} {
+		path := writeLog(t, t.TempDir(), "fortigate.log",
+			"product=FortiGate type=traffic action="+action+" srcip=10.0.0.2 dstip=203.0.113.9 dstport=4444 sentbyte=120000000 duration=30\n"+
+				"product=FortiGate type=traffic action="+action+" srcip=203.0.113.9 dstip=10.0.0.2 dstport=3389 sentbyte=128 duration=30")
+		want := map[string]bool{"出站访问可疑端口": true, "防火墙大流量出站": true, "公网入站访问高风险管理端口": true}
+		for _, e := range CollectPerimeter(path, 0) {
+			delete(want, e.Category)
+		}
+		if len(want) != 0 {
+			t.Errorf("%s: missing %v", action, want)
+		}
+	}
+}
