@@ -85,10 +85,10 @@ function Get-GroupMembers($base, $dn, $sid, $source, $prefix) {
         }
     })
     if ($nested.Count) { $members += @(Query-AD $base "(|$($nested -join ''))" $attributes $source 26 -prefix $prefix) }
-    $seen = @{}
+    # Base64 is case-sensitive; hashtable keys are not.
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($member in $members) {
-        $key = [Convert]::ToBase64String([byte[]]$member['objectsid'][0])
-        if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; $member }
+        if ($seen.Add([Convert]::ToBase64String([byte[]]$member['objectsid'][0]))) { $member }
     }
 }
 

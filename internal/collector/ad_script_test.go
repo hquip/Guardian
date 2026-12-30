@@ -103,7 +103,8 @@ $ast = [Management.Automation.Language.Parser]::ParseFile('`+script+`', [ref]$to
 $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { . ([ScriptBlock]::Create($_.Extent.Text)) }
 function Query-AD($base, $filter, $attributes, $source, $max, $prefix) {
     $script:filters += $filter
-    foreach ($i in 1, 2, 1) { @{samaccountname = @("u$i"); objectsid = @(,[byte[]]@($i)); objectclass = @('user')} }
+    # 字节 0 与 104 的 Base64 只差大小写。
+    foreach ($i in 0, 104, 0) { @{samaccountname = @("u$i"); objectsid = @(,[byte[]]@($i)); objectclass = @('user')} }
 }
 $script:filters = @()
 $members = @(Get-GroupMembers 'DC=corp' 'CN=g(1),DC=corp' 'S-1-5-21-1-2-3-1105' @{} 'LDAP://')
