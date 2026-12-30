@@ -1,8 +1,12 @@
 package forensics
 
 import (
+	"encoding/json"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestWindowsDiscoveredLogCommandLine(t *testing.T) {
@@ -66,6 +70,82 @@ func TestWindowsDockerDataRoot(t *testing.T) {
 		got, err := parseWindowsDockerRoot([]byte(test.config), fallback)
 		if got != test.want || (err != nil) != test.invalid {
 			t.Errorf("%s: got %q (%v), want %q", test.config, got, err, test.want)
+		}
+	}
+}
+
+func TestWindowsLogPathRejectsRemotePaths(t *testing.T) {
+	t.Setenv("GuardianRemote", `\\example.invalid\logs`)
+	for _, path := range []string{
+		`\\example.invalid\logs\app.log`,
+		`//example.invalid/logs/app.log`,
+		`\??\UNC\example.invalid\logs\app.log`,
+		`\\?\UNC\example.invalid\logs\app.log`,
+		`%GuardianRemote%\app.log`,
+	} {
+		if got := windowsLogPath(path, `C:\local`); got != "" {
+			t.Errorf("accepted remote path %q as %q", path, got)
+		}
+	}
+	if got := windowsLogPath("app.log", `\\example.invalid\logs`); got != "" {
+		t.Errorf("accepted remote base: %q", got)
+	}
+	if got := windowsLogPath(`\\?\D:\App Logs\app.log`, ""); got != `D:\App Logs\app.log` {
+		t.Errorf("local extended path rejected: %q", got)
+	}
+}
+
+func TestDiscoveredWindowsEventQuery(t *testing.T) {
+	script := discoveredWindowsEventScript(time.Time{}, 500)
+	first, _, _ := strings.Cut(script, "$r=ReadSource")
+	if !strings.HasPrefix(first, "$path=$env:"+discoveredEVTXPathEnv+"\n") ||
+		!strings.Contains(script, "Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1)") ||
+		strings.Contains(first, "StartTime") {
+		t.Fatalf("unexpected query: %s", script)
+	}
+	_, ids, ok := strings.Cut(first, "Id=@(")
+	ids, _, closed := strings.Cut(ids, ")")
+	want := "104,1102,4104,4624,4625,4648,4656,4662,4663,4672,4688,4698,4699,4702,4719,4720,4722,4723,4724,4725,4726,4728,4732,4738,4742,4756,4765,4766,5136,5140,5145,7045"
+	if !ok || !closed || ids != want {
+		t.Errorf("event ID filter: %q, want %q", ids, want)
+	}
+	if !strings.Contains(discoveredWindowsEventScript(time.Unix(12345, 0), 500), "FromUnixTimeSeconds(12345)") {
+		t.Error("missing cutoff filter")
+	}
+}
+
+func TestDiscoveredWindowsEvent104Provider(t *testing.T) {
+	for _, tc := range []struct {
+		channel, provider string
+		want              bool
+	}{
+		{"Microsoft-Windows-TaskScheduler/Operational", "Microsoft-Windows-TaskScheduler", false},
+		{"", "", false},
+		{"Custom", "microsoft-windows-eventlog", true},
+		{"System", "", true},
+	} {
+		event := discoveredWindowsEvent{rawWinEvent: rawWinEvent{ID: 104, Channel: tc.channel}, ProviderName: tc.provider}
+		if _, got := event.auditEvent(); got != tc.want {
+			t.Errorf("%q/%q: got %v, want %v", tc.channel, tc.provider, got, tc.want)
+		}
+	}
+}
+
+func TestDiscoveredWindowsScriptBlockMetadata(t *testing.T) {
+	var event discoveredWindowsEvent
+	data := `{"id":4104,"channel":"Microsoft-Windows-PowerShell/Operational","data":{"ScriptBlockText":"Get-Date"},"ScriptTextLength":5600,"Level":3,"LevelDisplayName":"Localized"}`
+	if err := json.Unmarshal([]byte(data), &event); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		level   int
+		display string
+		want    int
+	}{{3, "Localized", 3}, {0, "Warning", 3}, {5, "Verbose", 5}} {
+		event.Level, event.LevelDisplayName = tc.level, tc.display
+		row, ok := event.auditEvent()
+		if !ok || row.Data[psFieldTextLen] != "5600" || row.Data[psFieldLevel] != strconv.Itoa(tc.want) || row.Data[psFieldScriptText] != "Get-Date" {
+			t.Errorf("lost script metadata: %+v", row)
 		}
 	}
 }

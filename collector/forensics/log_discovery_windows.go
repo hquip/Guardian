@@ -33,16 +33,20 @@ func windowsLogPath(path, base string) string {
 			path = v
 		}
 	}
-	if strings.HasPrefix(strings.ToLower(path), "\\\\?\\unc\\") {
-		path = "\\\\" + path[len("\\\\?\\UNC\\"):]
-	} else if strings.HasPrefix(path, "\\\\?\\") {
+	path = strings.ReplaceAll(path, "/", "\\")
+	if strings.HasPrefix(path, "\\\\?\\") {
 		path = path[len("\\\\?\\"):]
+		if !filepath.IsAbs(path) {
+			return ""
+		}
 	}
-	if path == "" || strings.ContainsAny(path, "\x00\r\n*?") || strings.HasPrefix(path, "\\\\.\\") {
+	if path == "" || strings.ContainsAny(path, "\x00\r\n*?") || strings.HasPrefix(path, "\\") {
 		return ""
 	}
-	if !filepath.IsAbs(path) && filepath.IsAbs(base) && filepath.IsLocal(path) {
-		path = filepath.Join(base, path)
+	if !filepath.IsAbs(path) && base != "" && filepath.IsLocal(path) {
+		if localBase := windowsLogPath(base, ""); localBase != "" {
+			path = filepath.Join(localBase, path)
+		}
 	}
 	if !filepath.IsAbs(path) {
 		return ""

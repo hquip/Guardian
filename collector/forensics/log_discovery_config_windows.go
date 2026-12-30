@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -246,22 +248,63 @@ func collectNativeDiscoveredLog(log DiscoveredLog, cutoff time.Time, src model.S
 	return readDiscoveredWindowsEvents(log, cutoff, src), true
 }
 
-func readDiscoveredWindowsEvents(log DiscoveredLog, cutoff time.Time, src model.SourceScope) []model.EventLogItem {
-	path := "'" + strings.ReplaceAll(log.Path, "'", "''") + "'"
+const discoveredEVTXPathEnv = "GUARDIAN_EVTX_PATH"
+
+type discoveredWindowsEvent struct {
+	rawWinEvent
+	ProviderName     string
+	Level            int
+	LevelDisplayName string
+	ScriptTextLength int
+}
+
+func (e discoveredWindowsEvent) auditEvent() (rawWinEvent, bool) {
+	if e.ID == 104 && !strings.EqualFold(e.ProviderName, "Microsoft-Windows-Eventlog") && !strings.EqualFold(e.Channel, "System") {
+		return rawWinEvent{}, false
+	}
+	if e.ID == psEventScriptBlock && e.Data != nil {
+		level := e.Level
+		if level == 0 && strings.EqualFold(e.LevelDisplayName, "Warning") {
+			level = psLevelWarning
+		}
+		e.Data[psFieldLevel] = strconv.Itoa(level)
+		e.Data[psFieldTextLen] = strconv.Itoa(e.ScriptTextLength)
+	}
+	return e.rawWinEvent, true
+}
+
+func discoveredWindowsEventScript(cutoff time.Time, maxRecords int) string {
+	ids := []int{104, 4732, 4738, 4742, 4648, 4672, 4662, 4663, 4656, 5145, 5140, 4765, 4766, 5136, 4624, 4625, 4688, psEventScriptBlock}
+	for id := range winEventMeta {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	idStrings := make([]string, len(ids))
+	for i, id := range ids {
+		idStrings[i] = strconv.Itoa(id)
+	}
 	cutoffFilter := ""
 	if !cutoff.IsZero() {
 		cutoffFilter = fmt.Sprintf("$filter.StartTime = [DateTimeOffset]::FromUnixTimeSeconds(%d).LocalDateTime\n", cutoff.Unix())
 	}
-	const maxRecords = 500
-	script := fmt.Sprintf("$path=%s\n$filter=@{Path=$path}\n%s$max=%d\n", path, cutoffFilter, maxRecords) + `
+	return fmt.Sprintf("$path=$env:%s\n$filter=@{Path=$path; Id=@(%s)}\n%s$max=%d\n", discoveredEVTXPathEnv, strings.Join(idStrings, ","), cutoffFilter, maxRecords) + fmt.Sprintf(`
 $r=ReadSource $path {
     Get-WinEvent -FilterHashtable $filter -MaxEvents ($max+1) -ErrorAction Stop | ForEach-Object {
         $e=$_
         $d=@{}
+        $scriptLength=0
         try{
             $x=[xml]$e.ToXml()
             foreach($n in $x.Event.EventData.Data){
-                if($n.Name){ $v=[string]$n.'#text'; $d[[string]$n.Name]=$v.Substring(0,[Math]::Min(4096,$v.Length)) }
+                if($n.Name){
+                    $v=[string]$n.'#text'
+                    $limit=4096
+                    if($e.Id -eq %d -and $n.Name -eq '%s'){
+                        $scriptLength=$v.Length
+                        $limit=%d
+                    }
+                    $d[[string]$n.Name]=$v.Substring(0,[Math]::Min($limit,$v.Length))
+                }
             }
         }catch{}
         $m=''
@@ -269,11 +312,16 @@ $r=ReadSource $path {
             $v=[string]$e.Message
             $m=$v.Substring(0,[Math]::Min(512,$v.Length))
         }catch{}
-        [pscustomobject]@{time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d}
+        [pscustomobject]@{time=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'); id=[int]$e.Id; channel=$e.LogName; msg=$m; data=$d; ProviderName=$e.ProviderName; Level=[int]$e.Level; LevelDisplayName=$e.LevelDisplayName; ScriptTextLength=$scriptLength}
     }
 }
-$json = ConvertTo-Json -InputObject @($r) -Compress -Depth 6`
-	results := shared.ReadWinExtSources[rawWinEvent](src, []string{log.Path}, script, 15*time.Second)
+$json = ConvertTo-Json -InputObject @($r) -Compress -Depth 6`, psEventScriptBlock, psFieldScriptText, psScriptTextLimit)
+}
+
+func readDiscoveredWindowsEvents(log DiscoveredLog, cutoff time.Time, src model.SourceScope) []model.EventLogItem {
+	const maxRecords = 500
+	script := discoveredWindowsEventScript(cutoff, maxRecords)
+	results := shared.ReadWinExtSources[discoveredWindowsEvent](src, []string{log.Path}, script, 15*time.Second, discoveredEVTXPathEnv+"="+log.Path)
 	var out []model.EventLogItem
 	for _, result := range results {
 		result.Detail = strings.TrimSpace(result.Detail + " 格式: EVTX; 来源: " + log.Origin)
@@ -285,7 +333,13 @@ $json = ConvertTo-Json -InputObject @($r) -Compress -Depth 6`
 		shared.RecordWinExtSource(src, result)
 		noEvents := func() []model.EventLogItem { return nil }
 		noNotice := func(int) (model.EventLogItem, bool) { return model.EventLogItem{}, false }
-		out = append(out, collectEventLogs(result.Rows, noEvents, noEvents, noEvents, noNotice)...)
+		rows := make([]rawWinEvent, 0, len(result.Rows))
+		for _, row := range result.Rows {
+			if event, ok := row.auditEvent(); ok {
+				rows = append(rows, event)
+			}
+		}
+		out = append(out, collectEventLogs(rows, noEvents, noEvents, noEvents, noNotice)...)
 		for _, row := range result.Rows {
 			if signal := discoveredLogSignal(row.Msg); signal != "" {
 				out = append(out, discoveredLogEvent(log, row.Time, "可疑日志特征", signal, 40))
