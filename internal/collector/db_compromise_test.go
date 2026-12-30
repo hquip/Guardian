@@ -398,6 +398,32 @@ func TestDBOracle(t *testing.T) {
 	dbAssertState(t, statuses, log, SourceRead)
 }
 
+func TestDBOracleGrantDBA(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{`GRANT DBA TO sample`, true},
+		{`GRANT "DBA" TO sample`, true},
+		{`GRANT CONNECT, DBA TO sample`, true},
+		{`GRANT "OTHER ROLE", "DBA", RESOURCE TO sample`, true},
+		{`GRANT CONNECT TO DBA`, false},
+		{`GRANT DBA_HELPER, "DBA$" TO sample`, false},
+		{`GRANT CONNECT TO sample; SELECT other, DBA FROM test`, false},
+		{"", false},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			var d dbCheck
+			d.matchDBLog("audit", tc.sql, oracleLogSignals, nil)
+			if tc.want {
+				dbAssertFindings(t, d.items, "GRANT DBA")
+			} else if len(d.items) != 0 {
+				t.Fatalf("unexpected audit findings: %+v", d.items)
+			}
+		})
+	}
+}
+
 func TestDBSourceLimitsAndEmpty(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing")

@@ -690,7 +690,7 @@ var oracleLogSignals = []dbSignal{
 	oracleSignal(`[u]tl_file`, "UTL_FILE", 40),
 	oracleSignal(`[u]tl_http`, "UTL_HTTP", 35),
 	oracleSignal(`[d]bms_java|java[[:space:]]+source`, "Oracle JVM 操作", 45),
-	oracleSignal(`grant[[:space:]]+dba`, "GRANT DBA", 55),
+	dbSig(`(^|[^[:alnum:]_$#])grant[[:space:]]+(([[:alnum:]_$#]+|"[^";]+")[[:space:]]*,[[:space:]]*)*("dba"|dba)([[:space:],;]|$)`, "GRANT DBA", 55),
 }
 
 func oracleSignal(pattern, name string, score int) dbSignal {
