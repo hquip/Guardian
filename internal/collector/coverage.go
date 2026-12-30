@@ -15,7 +15,7 @@ type CoverageItem struct {
 	Dimension    string `json:"dimension"`              // 维度名，与界面标签一致
 	Status       string `json:"status"`                 // 已执行 / 已跳过 / 本平台不支持 / 超时中止
 	Count        int    `json:"count"`                  // 采集到的条目数
-	SourceIssues int    `json:"sourceIssues,omitempty"` // 本维度中无权限/依赖缺失/触发上限的采集源数
+	SourceIssues int    `json:"sourceIssues,omitempty"` // 本维度中未完整读取的采集源数
 	Note         string `json:"note"`                   // 未执行的原因，或该平台上的替代覆盖途径与盲区说明
 }
 
@@ -185,6 +185,14 @@ func buildCoverageFor(goos string, opt ScanOptions, r *ScanResult) []CoverageIte
 			note = mergeGapNote(note, gaps[d.name])
 			if !skipped[d.name] {
 				note, srcIssues = mergeSourceGapNote(note, srcs[d.name])
+			}
+		}
+		if d.name == dimPersist && !skipped[d.name] {
+			for _, n := range OptInNotes(goos) {
+				if note != "" {
+					note += "；"
+				}
+				note += n
 			}
 		}
 		it := CoverageItem{Dimension: d.name, Count: count[d.name], SourceIssues: srcIssues, Note: note}

@@ -311,7 +311,8 @@ func TestADTriageSourceTracker(t *testing.T) {
 		"host": adHost, "directory": adDirectory, "groups": adGroups, "krbtgt": adKrbtgt,
 		"holder": adHolder, "domainACL": adDomainACL, "dsrm": adDSRM, "trusts": adTrusts,
 		"sysvol": adSYSVOL, "templates": adTemplates, "services": adServices, "editFlags": adEditFlags, "web": adWeb,
-		"gpos": adGPOs, "gpLinks": adGPLinks,
+		"gpos": adGPOs, "gpLinks": adGPLinks, "gpoRemote": adGPORemote, "gpoAccess": adGPOAccess,
+		"remoteCA": adRemoteCA, "remoteWeb": adRemoteWeb,
 	}
 	snap := adSnapshot{DC: adTestPtr(true), Accounts: []adAccount{{DN: "user", SIDHistory: true}}}
 	want := make(map[string]SourceState)
@@ -357,8 +358,8 @@ func TestADTriageEmptyAndInvalidSnapshots(t *testing.T) {
 		{`{"DC":false,"Accounts":[{"SIDHistory":true}]}`, 1, SourceNotFound},
 		{`{"DC":false,"Sources":[{"Key":"host","State":"absent"}]}`, 1, SourceNotFound},
 		{`{"Sources":[{"Key":"host","State":"denied"}]}`, 1, SourceNoPermission},
-		{`{"DC":true,"Sources":[{"Key":"host","State":"read"}]}`, 15, SourceRead},
-		{`{"DC":true,"Sources":[{"Key":"host","State":"unexpected"}]}`, 15, SourceMissingDep},
+		{`{"DC":true,"Sources":[{"Key":"host","State":"read"}]}`, 19, SourceRead},
+		{`{"DC":true,"Sources":[{"Key":"host","State":"unexpected"}]}`, 19, SourceMissingDep},
 		{`{"DC":`, 1, SourceMissingDep},
 		{`null`, 1, SourceMissingDep},
 		{"", 1, SourceMissingDep},

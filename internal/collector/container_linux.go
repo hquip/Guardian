@@ -10,10 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -25,21 +26,34 @@ func CollectContainers() []PersistenceItem {
 }
 
 func (s runtimeSources) collectContainers() []PersistenceItem {
-	layers := s.dockerOverlayMounts()
+	inv := newRuntimeAttribution()
+	docker := s.collectDockerRuntime(inv, true)
+	s.completeDockerAttribution(inv)
+	persistence := s.withPart("容器关联宿主持久化")
+	inv.addOfflineDockerMounts(persistence)
+	cri := s.collectCRI(inv)
+	inv.finalizeMounts(persistence.src)
 	checks := []func() []PersistenceItem{
-		s.collectDocker, func() []PersistenceItem { return s.collectDockerOverlay(layers) }, s.collectCRI,
+		func() []PersistenceItem { return s.collectDockerOverlay(inv.layers) },
 		func() []PersistenceItem {
-			return s.withPart("容器宿主机取证").collectHostContainerArtifacts(layers)
+			return s.withPart("容器宿主机取证").collectHostContainerArtifacts(inv)
 		},
-		s.withPart("容器关联宿主持久化").collectHostContainerPersistence,
-		s.collectStaticPods, s.collectKubernetesAPI, s.withPart("Kubernetes 审计").collectKubernetesAudit,
+		func() []PersistenceItem { return persistence.collectHostContainerPersistence(inv) },
+		s.collectStaticPods,
+		func() []PersistenceItem {
+			if !k8sAPIOn.Load() {
+				return nil
+			}
+			return s.collectKubernetesAPI()
+		},
+		s.withPart("Kubernetes 审计").collectKubernetesAudit,
 	}
 	results := make([]chan []PersistenceItem, len(checks))
 	for i, check := range checks {
 		results[i] = make(chan []PersistenceItem, 1)
 		go func() { results[i] <- check() }()
 	}
-	var out []PersistenceItem
+	out := append(docker, cri...)
 	for _, result := range results {
 		out = append(out, (<-result)...)
 	}
@@ -77,29 +91,52 @@ func runtimeFinding(name, summary, location string, w runtimeWorkload) []Persist
 	return []PersistenceItem{newPersist(containerCategory, name, summary, location, r)}
 }
 
-func (s runtimeSources) collectDocker() (out []PersistenceItem) {
+func (s runtimeSources) collectDockerRuntime(inv *runtimeAttribution, findings bool) (out []PersistenceItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Second)
 	defer cancel()
 	foundSocket := false
 	for _, socket := range []string{"/var/run/docker.sock", "/run/docker.sock"} {
 		if item, ok := s.socket(socket); ok {
-			out = append(out, *item)
+			if findings {
+				out = append(out, *item)
+			}
 			foundSocket = true
 			break
 		}
 	}
 	configuredEndpoint := os.Getenv("DOCKER_HOST") != "" || os.Getenv("DOCKER_CONTEXT") != ""
 	_, dockerLookupErr := exec.LookPath("docker")
+	var host string
+	if dockerLookupErr == nil {
+		host = s.localDockerHost(ctx)
+	}
 	docker := func(source string, args []string, parse func([]byte, bool) (int, bool, error)) {
 		if !foundSocket && !configuredEndpoint && errors.Is(dockerLookupErr, exec.ErrNotFound) {
 			s.src.NotFound(source, "未发现 docker.sock 且未安装 docker 命令")
 			return
 		}
-		s.command(ctx, source, "docker", args, parse)
+		if host == "" && dockerLookupErr == nil {
+			s.src.NotFound(source, "未确认本机 Docker Unix socket；不连接非本机 Docker 端点")
+			return
+		}
+		s.commandEnv(ctx, source, "docker", append([]string{"--host", host}, args...), append(os.Environ(), "DOCKER_CONTEXT="), parse)
+	}
+	if inv != nil {
+		docker("docker info (DockerRootDir)", []string{"info", "--format", "{{.DockerRootDir}}"}, func(data []byte, partial bool) (int, bool, error) {
+			root := strings.TrimSpace(string(data))
+			if partial {
+				return 0, false, nil
+			}
+			if !filepath.IsAbs(root) || filepath.Clean(root) != root || strings.ContainsAny(root, "\r\n\x00") {
+				return 0, false, errors.New("无效 DockerRootDir")
+			}
+			inv.roots[root] = true
+			return 1, false, nil
+		})
 	}
 	known := make(map[string]bool)
 	privileged := make(map[string]bool)
-	add := func(c dockerArtifact, id, location string, hostConfigRead bool) {
+	add := func(c dockerArtifact, id, location string, hostConfigRead, inspected bool) {
 		if c.ID == "" {
 			c.ID = id
 		}
@@ -107,6 +144,15 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 			known[c.ID] = true
 		}
 		privileged[c.ID] = c.HostConfig.Privileged
+		if inv != nil {
+			inv.addDocker(c)
+			if inspected && findings {
+				inv.addDockerMounts(c, true)
+			}
+		}
+		if !findings {
+			return
+		}
 		name := strings.TrimPrefix(c.Name, "/")
 		if name == "" {
 			name = c.ID
@@ -114,7 +160,7 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 		out = append(out, runtimeFinding(name, fmt.Sprintf("%s (Docker: %s)", c.Config.Image, c.state()), location, c.workload())...)
 	}
 	var ids []string
-	docker("docker ps -a -q", []string{"ps", "-a", "-q"}, func(data []byte, partial bool) (int, bool, error) {
+	docker("docker ps -a -q", []string{"ps", "-a", "-q", "--no-trunc"}, func(data []byte, partial bool) (int, bool, error) {
 		if partial {
 			return 0, false, nil
 		}
@@ -146,35 +192,45 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 			}
 			for _, c := range items {
 				if c.ID != "" {
-					add(c, c.ID, source, true)
+					add(c, c.ID, source, true, true)
 				}
 			}
 			return len(items), false, nil
 		})
 	}
-	s.entries("/var/lib/docker/containers", runtimeObjectLimit, func(entry os.DirEntry) {
-		id := entry.Name()
-		if !entry.IsDir() || known[id] {
-			return
-		}
-		dir := filepath.Join("/var/lib/docker/containers", id)
-		config := filepath.Join(dir, "config.v2.json")
-		hostConfig := filepath.Join(dir, "hostconfig.json")
-		var c dockerArtifact
-		var h dockerHostConfig
-		configOK := s.jsonFile(config, &c)
-		hostOK := s.jsonFile(hostConfig, &h)
-		if hostOK {
-			c.HostConfig = h
-		}
-		if configOK || hostOK {
-			location := config
-			if !configOK {
-				location = hostConfig
+	roots := []string{"/var/lib/docker"}
+	if inv != nil {
+		roots = sortedRuntimeKeys(inv.roots)
+	}
+	for _, root := range roots {
+		dir := filepath.Join(root, "containers")
+		s.entries(dir, runtimeObjectLimit, func(entry os.DirEntry) {
+			id := entry.Name()
+			if !entry.IsDir() || known[id] {
+				return
 			}
-			add(c, id, location, hostOK)
-		}
-	})
+			dir := filepath.Join(dir, id)
+			config := filepath.Join(dir, "config.v2.json")
+			hostConfig := filepath.Join(dir, "hostconfig.json")
+			var c dockerArtifact
+			var h dockerHostConfig
+			configOK := s.jsonFile(config, &c)
+			hostOK := s.jsonFile(hostConfig, &h)
+			if hostOK {
+				c.HostConfig = h
+			}
+			if configOK || hostOK {
+				location := config
+				if !configOK {
+					location = hostConfig
+				}
+				add(c, id, location, hostOK, false)
+			}
+		})
+	}
+	if !findings {
+		return nil
+	}
 	docker("docker events (24h)", []string{"events", "--since", "24h", "--until", "0s", "--format", "{{json .}}"}, func(data []byte, partial bool) (int, bool, error) {
 		scanner := bufio.NewScanner(bytes.NewReader(data))
 		scanner.Buffer(make([]byte, 4096), runtimeFileLimit)
@@ -219,27 +275,6 @@ func (s runtimeSources) collectDocker() (out []PersistenceItem) {
 
 const dockerOverlayMountsDir = "/var/lib/docker/image/overlay2/layerdb/mounts"
 
-func (s runtimeSources) dockerOverlayMounts() map[string]string {
-	layers := make(map[string]string)
-	s.entries(dockerOverlayMountsDir, runtimeObjectLimit, func(entry os.DirEntry) {
-		if !entry.IsDir() {
-			return
-		}
-		s.file(filepath.Join(dockerOverlayMountsDir, entry.Name(), "mount-id"), 256, func(data []byte) (int, error) {
-			id := strings.TrimSpace(string(data))
-			if !runtimeID(id) {
-				return 0, errors.New("无效 overlay2 mount-id")
-			}
-			layers[id] = entry.Name()
-			return 1, nil
-		})
-	})
-	if _, err := os.Stat(s.path(dockerOverlayMountsDir)); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return layers
-}
-
 func (s runtimeSources) collectDockerOverlay(layers map[string]string) (out []PersistenceItem) {
 	const overlay = "/var/lib/docker/overlay2"
 	const entryLimit = 16384
@@ -250,9 +285,9 @@ func (s runtimeSources) collectDockerOverlay(layers map[string]string) (out []Pe
 		if remaining <= 0 || findingsLimited {
 			return
 		}
-		diff := filepath.Join(overlay, layer, "diff")
+		diff := filepath.Join(layer, "diff")
 		info, err := os.Lstat(s.path(diff))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
 			s.fileError(diff, err)
 		}
 		if err != nil || !info.IsDir() {
@@ -301,39 +336,27 @@ func (s runtimeSources) collectDockerOverlay(layers map[string]string) (out []Pe
 			return false
 		})
 	}
-	if layers != nil {
-		ids := make([]string, 0, len(layers))
-		for layer := range layers {
-			ids = append(ids, layer)
+	for _, layer := range sortedRuntimeKeys(layers) {
+		scan(layer, layers[layer])
+	}
+	source := overlay + "/*/diff"
+	for layer := range layers {
+		if filepath.Dir(layer) != overlay {
+			source = "Docker overlay2 可写层"
+			break
 		}
-		slices.Sort(ids)
-		for _, layer := range ids {
-			scan(layer, layers[layer])
-		}
-	} else {
-		s.entries(overlay, runtimeObjectLimit, func(entry os.DirEntry) {
-			if !entry.IsDir() {
-				return
-			}
-			work := filepath.Join(overlay, entry.Name(), "work")
-			if info, err := os.Lstat(s.path(work)); err == nil && info.IsDir() {
-				scan(entry.Name(), "")
-			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-				s.fileError(work, err)
-			}
-		})
 	}
 	if findingsLimited {
-		s.src.HitLimit(overlay+"/*/diff", len(out), "命中记录上限")
+		s.src.HitLimit(source, len(out), "命中记录上限")
 	} else if limited || remaining == 0 {
-		s.src.HitLimit(overlay+"/*/diff", entryLimit-remaining, "遍历条目或深度上限")
+		s.src.HitLimit(source, entryLimit-remaining, "遍历条目或深度上限")
 	} else if remaining < entryLimit {
-		s.src.Read(overlay+"/*/diff", entryLimit-remaining, "容器可写层")
+		s.src.Read(source, entryLimit-remaining, "容器可写层")
 	}
 	return out
 }
 
-func (s runtimeSources) collectCRI() (out []PersistenceItem) {
+func (s runtimeSources) collectCRI(inv *runtimeAttribution) (out []PersistenceItem) {
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Second)
 	defer cancel()
 	for _, socket := range []string{"/run/containerd/containerd.sock", "/run/crio/crio.sock"} {
@@ -342,22 +365,31 @@ func (s runtimeSources) collectCRI() (out []PersistenceItem) {
 		}
 	}
 	type result struct {
-		items []PersistenceItem
-		ids   map[string]bool
+		items     []PersistenceItem
+		ids       map[string]bool
+		artifacts map[string]criArtifact
 	}
 	containerd := make(chan result, 1)
 	crio := make(chan result, 1)
 	go func() {
-		items, ids := s.collectCRICTL(ctx, "/run/containerd/containerd.sock")
-		containerd <- result{items, ids}
+		artifacts := make(map[string]criArtifact)
+		items, ids := s.collectCRICTL(ctx, "/run/containerd/containerd.sock", artifacts)
+		containerd <- result{items, ids, artifacts}
 	}()
 	go func() {
-		items, ids := s.collectCRICTL(ctx, "/run/crio/crio.sock")
-		crio <- result{items, ids}
+		artifacts := make(map[string]criArtifact)
+		items, ids := s.collectCRICTL(ctx, "/run/crio/crio.sock", artifacts)
+		crio <- result{items, ids, artifacts}
 	}()
 	c := <-containerd
-	out = append(out, c.items...)
-	out = append(out, (<-crio).items...)
+	for _, r := range []result{c, <-crio} {
+		out = append(out, r.items...)
+		if inv != nil {
+			for id, artifact := range r.artifacts {
+				inv.addCRI(id, artifact)
+			}
+		}
+	}
 	for _, ns := range []string{"k8s.io", "default"} {
 		listSource := "ctr -n " + ns + " containers ls"
 		base := []string{"--address", "/run/containerd/containerd.sock", "-n", ns, "containers"}
@@ -402,7 +434,7 @@ func (s runtimeSources) collectCRI() (out []PersistenceItem) {
 	return out
 }
 
-func (s runtimeSources) collectCRICTL(ctx context.Context, socket string) (out []PersistenceItem, known map[string]bool) {
+func (s runtimeSources) collectCRICTL(ctx context.Context, socket string, artifacts map[string]criArtifact) (out []PersistenceItem, known map[string]bool) {
 	known = make(map[string]bool)
 	base := []string{"--runtime-endpoint", "unix://" + socket}
 	listSource := "crictl ps -a (" + socket + ")"
@@ -439,6 +471,7 @@ func (s runtimeSources) collectCRICTL(ctx context.Context, socket string) (out [
 				return 0, false, err
 			}
 			known[id] = c.Info.RuntimeSpec != nil
+			artifacts[id] = c
 			name := c.Status.Metadata.Name
 			if name == "" {
 				name = id
@@ -505,22 +538,42 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 		}
 	}
 	verified := make(map[string]bool)
+	ports := make(map[uint64]bool)
 	check := func(d dockerAPIConfig, source string) {
 		if d.TLSVerify == nil && usesConfig(d) {
 			d.TLSVerify = c.TLSVerify
 		}
-		if d.verifiesTLS() {
-			for _, addr := range d.tcpEndpoints() {
-				verified[addr] = true
+		for _, addr := range d.tcpEndpoints() {
+			_, port, _ := net.SplitHostPort(addr)
+			if n, err := strconv.ParseUint(port, 10, 16); err == nil {
+				ports[n] = true
 			}
-			return
-		}
-		for _, addr := range d.endpoints() {
-			add(addr, source, false)
+			if d.verifiesTLS() {
+				verified[addr] = true
+			} else {
+				add(addr, source, false)
+			}
 		}
 	}
 	check(c, configSource)
+	customConfigs := make(map[string]dockerAPIConfig)
 	for _, d := range procs {
+		if !usesConfig(d.config) && filepath.IsAbs(d.config.ConfigFile) {
+			name := filepath.Clean(d.config.ConfigFile)
+			custom, exists := customConfigs[name]
+			if !exists {
+				s.jsonFile(name, &custom)
+				custom.ConfigFile = name
+				if custom.TLSVerify == nil {
+					custom.TLSVerify = d.config.TLSVerify
+				}
+				check(custom, name)
+				customConfigs[name] = custom
+			}
+			if d.config.TLSVerify == nil {
+				d.config.TLSVerify = custom.TLSVerify
+			}
+		}
 		check(d.config, d.source)
 	}
 	for _, d := range unitConfigs {
@@ -533,7 +586,7 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 	}
 	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		s.file(name, runtimeFileLimit, func(data []byte) (int, error) {
-			list := parseDockerListeners(string(data), binary.NativeEndian.Uint16([]byte{1, 0}) == 1)
+			list := parseDockerListeners(string(data), binary.NativeEndian.Uint16([]byte{1, 0}) == 1, ports)
 			for _, l := range list {
 				targets[l.inode] = true
 				listeners = append(listeners, struct {
@@ -550,17 +603,50 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 	owners := s.dockerListenerOwners(targets)
 	probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	suppressed := make(map[int]bool)
+	confirmedFindings := make(map[int]bool)
 	for _, l := range listeners {
 		owner := owners[l.inode]
 		attributed := owner.dockerd
 		if owner.pid != "" && !attributed {
 			continue
 		}
-		confirmed := false
-		if attributed && s.root == "" && probeCtx.Err() == nil {
-			confirmed = probeDockerPing(probeCtx, l.address)
+		_, port, _ := net.SplitHostPort(l.address)
+		if !attributed && port != "2375" && port != "2376" {
+			continue
 		}
-		if !confirmed && verified[l.address] {
+		result := dockerPingNone
+		if attributed && s.root == "" {
+			source := "Docker /_ping " + l.address
+			if probeCtx.Err() != nil {
+				s.src.HitLimit(source, 0, "本机监听探测时间上限")
+			} else {
+				result = probeDockerPing(probeCtx, l.address)
+				if result == dockerPingNone {
+					s.src.NotFound(source, "未取得可确认认证状态的 Docker /_ping 响应")
+				} else {
+					s.src.Read(source, 1, string(result))
+				}
+			}
+		}
+		configured := l.address
+		host, _, _ := net.SplitHostPort(l.address)
+		if _, exists := findings[l.address]; !exists && (host == "127.0.0.1" || host == "::1") {
+			alias := net.JoinHostPort("localhost", port)
+			if _, exists := findings[alias]; exists || verified[alias] {
+				configured = alias
+			}
+		}
+		if result == dockerPingMTLS {
+			for _, addr := range []string{l.address, configured} {
+				if i, exists := findings[addr]; exists {
+					suppressed[i] = true
+				}
+			}
+			continue
+		}
+		confirmed := result == dockerPingHTTP || result == dockerPingTLS
+		if !confirmed && (verified[l.address] || verified[configured]) {
 			continue
 		}
 		if !confirmed && !attributed {
@@ -569,19 +655,14 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 		}
 		r := dockerEndpointRisk(l.address, true)
 		if confirmed {
-			if loopbackDockerEndpoint(l.address) {
-				r = riskAccumulator{}
-				r.add(30, "Docker API 无需认证即可响应 HTTP /_ping（仅回环）")
-			} else {
-				r = riskAccumulator{}
-				r.add(80, "Docker API 无需认证即可响应 HTTP /_ping（非回环）")
-			}
+			r = dockerPingRisk(l.address, result)
 		}
 		r.add(0, "监听 socket 归属 dockerd，PID "+owner.pid)
 		item := newPersist(containerCategory, "Docker TCP", l.address, l.source, r)
-		if i, exists := findings[l.address]; exists {
+		if i, exists := findings[configured]; exists {
 			if confirmed {
 				out[i] = item
+				confirmedFindings[i] = true
 			} else {
 				out[i].RiskReasons = append(out[i].RiskReasons, r.reasons[len(r.reasons)-1])
 			}
@@ -589,6 +670,15 @@ func (s runtimeSources) collectDockerAPI(procs []dockerDaemonProcess) (out []Per
 			findings[l.address] = len(out)
 			out = append(out, item)
 		}
+	}
+	if len(suppressed) != 0 {
+		items := out[:0]
+		for i, item := range out {
+			if !suppressed[i] || confirmedFindings[i] {
+				items = append(items, item)
+			}
+		}
+		out = items
 	}
 	return out
 }

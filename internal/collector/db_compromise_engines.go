@@ -1,9 +1,13 @@
 package collector
 
 import (
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -22,7 +26,10 @@ var mssqlLogSignals = []dbSignal{
 var mssqlAuthFailure = regexp.MustCompile(`(?im)^.*\blogin failed for user\b`)
 
 func collectMSSQLCompromise(src SourceScope) []PersistenceItem {
-	d := dbCheck{src: src, engine: "MSSQL"}
+	d := dbCheck{src: src, engine: "MSSQL", mssqlInstalled: mssqlInstallationFound(dbPaths(
+		[]string{"/var/opt/mssql", "/opt/mssql/bin/sqlservr", "/etc/mssql/mssql.conf"},
+		[]string{"ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL", "ProgramW6432/Microsoft SQL Server/MSSQL*/MSSQL"},
+	))}
 	d.mssqlFiles(
 		dbPaths([]string{"/var/opt/mssql/mssql.conf", "/etc/mssql/mssql.conf"}, []string{"ProgramFiles/Microsoft SQL Server/MSSQL*/MSSQL/mssql.conf"}),
 		dbPaths([]string{"/var/opt/mssql/log/errorlog", "/var/opt/mssql/log/errorlog.[1-3]", "/var/opt/mssql/log/sqlagent.out"},
@@ -30,6 +37,20 @@ func collectMSSQLCompromise(src SourceScope) []PersistenceItem {
 	)
 	d.mssqlRuntime()
 	return d.items
+}
+
+var mssqlRegistryInstalledFn = mssqlRegistryInstalled
+
+func mssqlInstallationFound(paths []string) bool {
+	for _, path := range paths {
+		if dbNonlocalPath(path) {
+			continue
+		}
+		if matches, _ := filepath.Glob(path); len(matches) != 0 {
+			return true
+		}
+	}
+	return mssqlRegistryInstalledFn()
 }
 
 func (d *dbCheck) mssqlFiles(configs, logs []string) {
@@ -75,7 +96,6 @@ func (d *dbCheck) mssqlRuntime() {
 		{"xp_cmdshell", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'xp_' + 'cmdshell' AND value_in_use = 1", "实例启用了操作系统命令执行功能", 65},
 		{"CLR", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'clr ' + 'enabled' AND value_in_use = 1", "实例启用了用户 CLR 代码执行", 40},
 		{"OLE Automation", "SELECT COUNT(*) FROM sys.configurations WHERE name = 'Ole Automation ' + 'Procedures' AND value_in_use = 1", "实例启用了 OLE 自动化过程", 50},
-		{"SQL Agent Jobs", "SELECT COUNT(*) FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps s ON s.job_id = j.job_id WHERE s.subsystem IN ('Cmd'+'Exec','Power'+'Shell','Active'+'Scripting') OR LOWER(s.command) LIKE '%xp_'+'cmdshell%' OR LOWER(s.command) LIKE '%sp_'+'oacreate%'", "作业步骤存在命令执行子系统或高风险过程调用", 60},
 	}
 	for _, q := range queries {
 		source := "sqlcmd: " + q.name
@@ -83,32 +103,94 @@ func (d *dbCheck) mssqlRuntime() {
 			d.countFinding(source, q.name, q.reason, q.score, output)
 		}
 	}
+	d.mssqlJobs()
 	d.mssqlAssemblies()
 }
 
 func (d *dbCheck) sqlcmd(source, sql string) (string, bool) {
-	args := []string{"-S", "tcp:127.0.0.1", "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-w", "2048",
+	args := []string{"-S", mssqlAddress(runtime.GOOS), "-E", "-l", "3", "-b", "-X1", "-h", "-1", "-W", "-w", "4096",
 		"-Q", "SET NOCOUNT ON; " + sql}
-	return d.cli(source, []string{"sqlcmd"}, args, []string{"SQLCMD"})
+	return d.cli(source, mssqlClients(runtime.GOOS), args, []string{"SQLCMD"})
+}
+
+func mssqlAddress(goos string) string {
+	if goos == "windows" {
+		return "lpc:."
+	}
+	return "tcp:127.0.0.1"
+}
+
+func mssqlClients(goos string) []string {
+	if goos == "windows" {
+		return []string{"sqlcmd"}
+	}
+	return []string{"sqlcmd", "/opt/mssql-tools18/bin/sqlcmd", "/opt/mssql-tools/bin/sqlcmd"}
+}
+
+const mssqlPolicyJob = "syspolicy_purge_history"
+const mssqlPolicyStep = "Erase Phantom System Health Records."
+const mssqlPolicyCommand = `if ('$(ESCAPE_SQUOTE(INST))' -eq 'MSSQLSERVER') {$a = '\DEFAULT'} ELSE {$a = ''};
+(Get-Item SQLSERVER:\SQLPolicy\$(ESCAPE_NONE(SRVR))$a).EraseSystemHealthPhantomRecords()`
+
+func (d *dbCheck) mssqlJobs() {
+	const source = "sqlcmd: SQL Agent Jobs"
+	sql := fmt.Sprintf(`
+SELECT TOP (%d) CONVERT(varchar(512), CONVERT(varbinary(256), j.name), 2)
+    + ' ' + CONVERT(varchar(512), CONVERT(varbinary(256), s.step_name), 2)
+    + ' ' + CONVERT(varchar(160), CONVERT(varbinary(80), CONVERT(nvarchar(40), s.subsystem)), 2)
+    + ' ' + CASE WHEN j.name = '%s' AND s.step_name = '%s'
+        AND s.subsystem = 'Power'+'Shell' AND DATALENGTH(s.command) BETWEEN 2 AND 1024
+        THEN CONVERT(varchar(2048), CONVERT(varbinary(1024), s.command), 2) ELSE '-' END
+FROM msdb.dbo.sysjobs j JOIN msdb.dbo.sysjobsteps s ON s.job_id = j.job_id
+WHERE s.subsystem IN ('Cmd'+'Exec','Power'+'Shell','Active'+'Scripting')
+    OR LOWER(s.command) LIKE '%%xp_'+'cmdshell%%' OR LOWER(s.command) LIKE '%%sp_'+'oacreate%%'
+ORDER BY j.name, j.job_id, s.step_id;`, dbInventoryLimit+1, mssqlPolicyJob, mssqlPolicyStep)
+	output, ok := d.sqlcmd(source, sql)
+	if !ok {
+		return
+	}
+	d.inventory(source, output, dbInventoryLimit, func(row string) bool {
+		fields := strings.Fields(row)
+		if len(fields) != 4 {
+			return false
+		}
+		job, jobOK := dbUTF16HexText(fields[0])
+		step, stepOK := dbUTF16HexText(fields[1])
+		subsystem, subsystemOK := dbUTF16HexText(fields[2])
+		if !jobOK || !stepOK || !subsystemOK {
+			return false
+		}
+		if fields[3] != "-" {
+			command, ok := dbUTF16HexText(fields[3])
+			if !ok {
+				return false
+			}
+			if job == mssqlPolicyJob && step == mssqlPolicyStep && strings.EqualFold(subsystem, "PowerShell") &&
+				strings.EqualFold(strings.Join(strings.Fields(command), " "), strings.Join(strings.Fields(mssqlPolicyCommand), " ")) {
+				return true
+			}
+		}
+		d.finding(source, "SQL Agent Jobs", dbDisplay(job)+" / "+dbDisplay(step)+" ("+dbDisplay(subsystem)+")", 60)
+		return true
+	})
 }
 
 func (d *dbCheck) mssqlAssemblies() {
 	const source = "sqlcmd: CLR Assemblies"
-	sql := `
-DECLARE @db sysname, @sql nvarchar(max), @read int, @remaining int = ` + strconv.Itoa(dbInventoryLimit+1) + `;
+	sql := fmt.Sprintf(`
+DECLARE @db sysname, @sql nvarchar(max), @limit int = %d;
+DECLARE @results TABLE (permission_set tinyint, db sysname, name sysname, perm_desc nvarchar(60));
 DECLARE databases CURSOR LOCAL FAST_FORWARD FOR SELECT name FROM sys.databases WHERE state = 0 ORDER BY name;
 OPEN databases;
 FETCH NEXT FROM databases INTO @db;
-WHILE @@FETCH_STATUS = 0 AND @remaining > 0
+WHILE @@FETCH_STATUS = 0
 BEGIN
     BEGIN TRY
-        SET @sql = N'SELECT TOP (@remaining) ''A '' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2)
-               + '' '' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + '' '' + permission_set_desc
+        SET @sql = N'SELECT TOP (@limit) permission_set, @db, name, permission_set_desc
             FROM ' + QUOTENAME(@db) +
-            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (2,3) ORDER BY name;
-            SET @read = @@ROWCOUNT;';
-        EXEC sys.sp_executesql @sql, N'@db sysname, @remaining int, @read int OUTPUT', @db, @remaining, @read OUTPUT;
-        SET @remaining = @remaining - @read;
+            N'.sys.assemblies WHERE is_user_defined = 1 AND permission_set IN (1,2,3) ORDER BY permission_set DESC, name;';
+        INSERT INTO @results (permission_set, db, name, perm_desc)
+            EXEC sys.sp_executesql @sql, N'@db sysname, @limit int', @db, @limit;
     END TRY
     BEGIN CATCH
         SELECT 'E ' + CONVERT(varchar(512), CONVERT(varbinary(256), @db), 2);
@@ -116,7 +198,10 @@ BEGIN
     FETCH NEXT FROM databases INTO @db;
 END;
 CLOSE databases;
-DEALLOCATE databases;`
+DEALLOCATE databases;
+SELECT TOP (@limit) 'A ' + CONVERT(varchar(512), CONVERT(varbinary(256), db), 2)
+    + ' ' + CONVERT(varchar(512), CONVERT(varbinary(256), name), 2) + ' ' + perm_desc
+FROM @results ORDER BY permission_set DESC, db, name;`, dbInventoryLimit+1)
 	output, ok := d.sqlcmd(source, sql)
 	if !ok {
 		return
@@ -134,7 +219,16 @@ DEALLOCATE databases;`
 	}
 	d.inventory(source, strings.Join(rows, "\n"), dbInventoryLimit, func(row string) bool {
 		fields := strings.Fields(row)
-		if len(fields) != 4 || fields[0] != "A" || (fields[3] != "EXTERNAL_ACCESS" && fields[3] != "UNSAFE_ACCESS" && fields[3] != "UNSAFE") {
+		if len(fields) != 4 || fields[0] != "A" {
+			return false
+		}
+		var score int
+		switch fields[3] {
+		case "SAFE_ACCESS", "SAFE":
+			score = 35
+		case "EXTERNAL_ACCESS", "UNSAFE_ACCESS", "UNSAFE":
+			score = 60
+		default:
 			return false
 		}
 		db, dbOK := dbUTF16HexText(fields[1])
@@ -142,7 +236,7 @@ DEALLOCATE databases;`
 		if !dbOK || !assemblyOK {
 			return false
 		}
-		d.finding(source, "CLR Assemblies", dbDisplay(db)+"."+dbDisplay(assembly)+" ("+fields[3]+")", 60)
+		d.finding(source, "CLR Assemblies", dbDisplay(db)+"."+dbDisplay(assembly)+" ("+fields[3]+")", score)
 		return true
 	})
 }
@@ -216,14 +310,16 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			d.finding(sourceFor("listen_addresses"), "监听全部地址", "listen_addresses 允许监听全部网络接口", 30)
 		}
 		unknownPreload := false
-		for _, library := range strings.Split(cfg["shared_preload_libraries"], ",") {
-			name := strings.Trim(strings.TrimSpace(library), `"'`)
+		pkglibdir := pgConfiguredLibDir(configDir)
+		dynamicPath, configured := cfg["dynamic_library_path"]
+		if !configured {
+			dynamicPath = "$libdir"
+		}
+		for _, name := range pgPreloadNames(cfg["shared_preload_libraries"]) {
 			if name != "" && !containsDBValue(strings.Fields("auto_explain pg_stat_statements pg_cron pg_hint_plan pg_prewarm pgaudit timescaledb citus"), name) {
 				unknownPreload = true
 			}
-			if filepath.IsAbs(name) {
-				d.pgLibrary(sourceFor("shared_preload_libraries"), name, "", "预加载库")
-			}
+			d.pgPreloadLibrary(sourceFor("shared_preload_libraries"), name, pkglibdir, dynamicPath, dir)
 		}
 		if unknownPreload {
 			d.finding(sourceFor("shared_preload_libraries"), "异常预加载库", "shared_preload_libraries 包含未识别库，需核验来源", 45)
@@ -347,14 +443,17 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 		address, method := fields[3], fields[4]
 		network, err := netip.ParsePrefix(address)
 		open := address == "all" || err == nil && network.Bits() == 0
+		loopback := err == nil && pgLoopbackPrefix(network)
 		if len(fields) >= 6 {
-			_, ipErr := netip.ParseAddr(address)
+			ip, ipErr := netip.ParseAddr(address)
 			if mask, maskErr := netip.ParseAddr(fields[4]); ipErr == nil && maskErr == nil {
 				open = mask.IsUnspecified()
 				method = fields[5]
+				ones, bits := net.IPMask(mask.AsSlice()).Size()
+				loopback = bits == ip.BitLen() && pgLoopbackPrefix(netip.PrefixFrom(ip, ones))
 			}
 		}
-		trust = trust || method == "trust"
+		trust = trust || method == "trust" && !loopback
 		broad = broad || open && method != "reject"
 	}
 	if trust {
@@ -363,6 +462,11 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 	if broad {
 		d.finding(path, "pg_hba.conf 允许全部地址", "存在匹配全部客户端地址的允许规则，需核验规则顺序及访问边界", 40)
 	}
+}
+
+func pgLoopbackPrefix(prefix netip.Prefix) bool {
+	addr := prefix.Addr()
+	return addr.IsLoopback() && (addr.Is4() && prefix.Bits() >= 8 || addr.Is6() && prefix.Bits() == 128)
 }
 
 func (d *dbCheck) pgRuntime() {
@@ -407,6 +511,37 @@ func (d *dbCheck) pgRuntime() {
 			} else {
 				d.src.NoPermission(source, "客户端未返回可读取的 PKGLIBDIR")
 			}
+		}
+	}
+	const preloads = "psql: shared_preload_libraries"
+	if value, ok := d.psql(preloads, maintenance, "SELECT encode(convert_to(current_setting('shared_preload_libraries'),'UTF8'),'hex')"); ok {
+		if raw, valid := dbHexText(strings.TrimSpace(value)); valid {
+			names := pgPreloadNames(raw)
+			d.src.Read(preloads, len(names), "")
+			var dynamicPath, dataDir string
+			dynamicChecked, dataDirChecked := false, false
+			for _, name := range names {
+				loadLibdir(maintenance)
+				if !pgLibraryExplicit(name) && !dynamicChecked {
+					dynamicChecked = true
+					const source = "psql: dynamic_library_path"
+					if value, ok := d.psql(source, maintenance, "SHOW dynamic_library_path"); ok {
+						dynamicPath = strings.TrimRight(value, "\r\n")
+						d.src.Read(source, 1, "")
+					}
+				}
+				if pgLibraryExplicit(name) && !filepath.IsAbs(name) && !strings.HasPrefix(name, "$libdir/") && !dataDirChecked {
+					dataDirChecked = true
+					const source = "psql: data_directory"
+					if value, ok := d.psql(source, maintenance, "SHOW data_directory"); ok {
+						dataDir = strings.TrimRight(value, "\r\n")
+						d.src.Read(source, 1, "")
+					}
+				}
+				d.pgPreloadLibrary(preloads, name, pkglibdir, dynamicPath, dataDir)
+			}
+		} else {
+			d.src.NoPermission(preloads, "客户端未返回可读取的 shared_preload_libraries")
 		}
 	}
 	const knownExtensions = "('plpgsql','pg_stat_statements','pgaudit','pgcrypto','uuid-ossp','hstore','postgis','citext','btree_gin','btree_gist','pg_trgm','unaccent','pg_cron')"
@@ -486,7 +621,7 @@ func (d *dbCheck) pgKnownExtensionLibraries(prefix, db, knownExtensions, limit s
 				d.finding(source, "异常扩展库", dbDisplay(extension+": "+path)+"：不读取网络或设备路径", 65)
 				return true
 			}
-			detail, suspicious := d.inspectLibrary(path, false)
+			evidence := d.inspectLibrary(path, false)
 			resolved, err := filepath.EvalSymlinks(path)
 			reason := ""
 			switch {
@@ -494,12 +629,14 @@ func (d *dbCheck) pgKnownExtensionLibraries(prefix, db, knownExtensions, limit s
 				reason = "库路径位于 PKGLIBDIR 外"
 			case os.IsNotExist(err):
 				reason = "未找到扩展库文件"
-			case suspicious:
+			case evidence.status.suspicious():
+				reason = "扩展库软件包完整性异常"
+			case evidence.suspicious:
 				reason = "库格式或内容命中可疑特征"
 			}
 			if reason != "" {
-				if detail != "" {
-					reason += "；" + detail
+				if evidence.detail != "" {
+					reason += "；" + evidence.detail
 				}
 				d.finding(source, "异常扩展库", dbDisplay(extension+": "+path)+"："+reason, 65)
 			}
@@ -556,21 +693,135 @@ func pgLibraryPath(library, pkglibdir string) string {
 	return path
 }
 
+func pgPreloadNames(value string) []string {
+	var names []string
+	for entry := range strings.SplitSeq(value, ",") {
+		if name := strings.Trim(strings.TrimSpace(entry), `"'`); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func pgConfiguredLibDir(configDir string) string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	parent := filepath.Dir(configDir)
+	version := filepath.Base(parent)
+	if strings.Trim(version, "0123456789.") != "" || version == "." {
+		return ""
+	}
+	switch filepath.Dir(parent) {
+	case "/etc/postgresql", "/var/lib/postgresql":
+		return filepath.Join("/usr/lib/postgresql", version, "lib")
+	case "/var/lib/pgsql":
+		return filepath.Join("/usr/pgsql-"+version, "lib")
+	}
+	return ""
+}
+
 func (d *dbCheck) pgLibrary(source, library, pkglibdir, name string) {
-	path := pgLibraryPath(library, pkglibdir)
-	if path == "" {
+	if library == "" {
 		return
 	}
-	detail, suspicious := d.inspectLibrary(path, false)
+	path := pgLibraryPath(library, pkglibdir)
+	if path == "" {
+		d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(library), "无法安全解析库文件路径或未取得 PKGLIBDIR")
+		return
+	}
+	d.pgInspectLibrary(source, path, name, "")
+}
+
+func pgLibraryExplicit(name string) bool {
+	return filepath.IsAbs(name) || strings.ContainsRune(name, '/') || (runtime.GOOS == "windows" && strings.ContainsRune(name, '\\'))
+}
+
+func (d *dbCheck) pgPreloadLibrary(source, library, pkglibdir, dynamicPath, dataDir string) {
+	var candidates []string
+	incomplete := false
+	if pgLibraryExplicit(library) {
+		switch {
+		case strings.HasPrefix(library, "$libdir/"):
+			if pkglibdir != "" {
+				candidates = append(candidates, filepath.Join(pkglibdir, strings.TrimPrefix(library, "$libdir/")))
+			}
+		case filepath.IsAbs(library):
+			candidates = append(candidates, library)
+		case filepath.IsAbs(dataDir):
+			candidates = append(candidates, filepath.Join(dataDir, library))
+		}
+	} else {
+		for _, dir := range filepath.SplitList(dynamicPath) {
+			if dir == "$libdir" || strings.HasPrefix(dir, "$libdir/") {
+				if pkglibdir == "" {
+					incomplete = true
+					break
+				}
+				dir = filepath.Join(pkglibdir, strings.TrimPrefix(strings.TrimPrefix(dir, "$libdir"), "/"))
+			}
+			if !filepath.IsAbs(dir) {
+				incomplete = true
+				break
+			}
+			candidates = append(candidates, filepath.Join(dir, library))
+		}
+	}
+	suffix := ".so"
+	if runtime.GOOS == "windows" {
+		suffix = ".dll"
+	}
+	if incomplete {
+		d.src.NoPermission("PostgreSQL 动态库搜索路径: "+dbDisplay(library), "部分路径无法安全解析")
+	}
+	for _, path := range candidates {
+		candidates = append(candidates, path+suffix)
+	}
+	for _, path := range candidates {
+		if dbNonlocalPath(path) {
+			d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(path), "不读取网络或设备路径")
+			d.finding(source, "预加载库完整性异常", dbDisplay(path)+"：不读取网络或设备路径", 65)
+			return
+		}
+		fi, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			recordIntegrityError(d.src, path, err)
+			return
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		outside := ""
+		resolved, err := filepath.EvalSymlinks(path)
+		if pkglibdir != "" && (!pgLibraryWithin(pkglibdir, path) || (err == nil && !pgLibraryWithin(pgResolvedDir(pkglibdir), resolved))) {
+			outside = "库路径位于 PKGLIBDIR 外"
+		}
+		d.pgInspectLibrary(source, path, "预加载库", outside)
+		return
+	}
+	d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(library), "未能从动态库搜索路径解析预加载库")
+}
+
+func (d *dbCheck) pgInspectLibrary(source, path, name, outside string) {
+	evidence := d.inspectLibrary(path, false)
 	score := 25
-	if suspicious || dbSuspiciousLibraryPath(path) {
+	if evidence.suspicious || dbSuspiciousLibraryPath(path) || outside != "" {
 		score = 65
-	} else if detail == "" {
+		if (evidence.status.suspicious() || outside != "") && name == "预加载库" {
+			name = "预加载库完整性异常"
+		}
+	} else if evidence.detail == "" || evidence.status == pkgVerified {
 		return
 	}
 	reason := dbDisplay(path)
-	if detail != "" {
-		reason += "；" + detail
+	if outside != "" {
+		reason += "；" + outside
+	}
+	if evidence.detail != "" {
+		reason += "；" + evidence.detail
 	}
 	d.finding(source, name, reason, score)
 }
@@ -667,11 +918,15 @@ func mongoLegacySetting(line string) string {
 }
 
 var oracleLogSignals = []dbSignal{
-	dbSig(`\bdbms_scheduler\b`, "DBMS_SCHEDULER", 40),
-	dbSig(`\butl_file\b`, "UTL_FILE", 40),
-	dbSig(`\butl_http\b`, "UTL_HTTP", 35),
-	dbSig(`\bdbms_java\b|\bjava\s+source\b`, "Oracle JVM 操作", 45),
-	dbSig(`\bgrant\s+dba\b`, "GRANT DBA", 55),
+	oracleSignal(`[d]bms_scheduler`, "DBMS_SCHEDULER", 40),
+	oracleSignal(`[u]tl_file`, "UTL_FILE", 40),
+	oracleSignal(`[u]tl_http`, "UTL_HTTP", 35),
+	oracleSignal(`[d]bms_java|java[[:space:]]+source`, "Oracle JVM 操作", 45),
+	dbSig(`(^|[^[:alnum:]_$#])grant[[:space:]]+(([[:alnum:]_$#]+|"[^";]+")[[:space:]]*,[[:space:]]*)*("dba"|dba)([[:space:],;]|$)`, "GRANT DBA", 55),
+}
+
+func oracleSignal(pattern, name string, score int) dbSignal {
+	return dbSig(`(^|[^[:alnum:]_])(`+pattern+`)([^[:alnum:]_]|$)`, name, score)
 }
 
 var oracleAuthFailure = regexp.MustCompile(`(?im)^.*\bora-01017\b`)
@@ -699,7 +954,89 @@ func collectOracleCompromise(src SourceScope) []PersistenceItem {
 		logs = append(logs, dbEnvPaths(hints.env, hints.logs...)...)
 	}
 	d.oracleFiles(configs, logs)
+	d.oracleRuntimeIfAvailable(dbPaths([]string{"/opt/oracle", "/u01/app/oracle"},
+		[]string{"SystemDrive/app/*/product", "ProgramFiles/Oracle"}))
 	return d.items
+}
+
+func (d *dbCheck) oracleRuntimeIfAvailable(serverPaths []string) {
+	names := []string{"sqlplus"}
+	if home := os.Getenv("ORACLE_HOME"); filepath.IsAbs(home) && !dbNonlocalPath(home) {
+		names = append(names, filepath.Join(home, "bin", "sqlplus"))
+	}
+	for _, name := range names {
+		if _, err := exec.LookPath(name); !errors.Is(err, exec.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+			d.oracleRuntime(names)
+			return
+		}
+	}
+	for _, key := range []string{"ORACLE_HOME", "ORACLE_BASE", "TNS_ADMIN"} {
+		if os.Getenv(key) != "" {
+			d.oracleRuntime(names)
+			return
+		}
+	}
+	for _, path := range serverPaths {
+		if matches, _ := filepath.Glob(path); len(matches) != 0 {
+			d.oracleRuntime(names)
+			return
+		}
+	}
+	d.src.NotFound("sqlplus CLI", "未发现本地 Oracle 服务")
+}
+
+func (d *dbCheck) oracleRuntime(names []string) {
+	const source = "sqlplus CLI: UNIFIED_AUDIT_TRAIL"
+	const rowPrefix = "GUARDIAN_ORACLE_AUDIT|"
+	var columns strings.Builder
+	columns.WriteString("SELECT COUNT(*) || '|' || NVL(SUM(CASE WHEN RETURN_CODE = 1017 THEN 1 ELSE 0 END),0)")
+	for _, sig := range oracleLogSignals {
+		pattern := strings.TrimPrefix(sig.pattern.String(), "(?i)")
+		fmt.Fprintf(&columns, " || '|' || NVL(SUM(CASE WHEN REGEXP_LIKE(OBJECT_NAME,'%[1]s','i') OR REGEXP_LIKE(ACTION_NAME,'%[1]s','i') OR REGEXP_LIKE(SQL_TEXT,'%[1]s','i') THEN 1 ELSE 0 END),0)", pattern)
+	}
+	script := fmt.Sprintf(`WHENEVER OSERROR EXIT FAILURE
+WHENEVER SQLERROR EXIT FAILURE
+SET HEADING OFF FEEDBACK OFF PAGESIZE 0 TRIMSPOOL ON DEFINE OFF
+SET SERVEROUTPUT ON
+DECLARE
+    audit_view VARCHAR2(32) := 'UNIFIED_AUDIT_TRAIL';
+    counts VARCHAR2(256);
+BEGIN
+    IF SYS_CONTEXT('USERENV','CON_ID') = '1' THEN
+        audit_view := 'CDB_UNIFIED_AUDIT_TRAIL';
+    END IF;
+    EXECUTE IMMEDIATE q'~%s FROM (SELECT RETURN_CODE, OBJECT_NAME, ACTION_NAME, SQL_TEXT FROM ~' ||
+        audit_view || ' ORDER BY EVENT_TIMESTAMP_UTC DESC FETCH FIRST %d ROWS ONLY)' INTO counts;
+    DBMS_OUTPUT.PUT_LINE('%s' || counts);
+END;
+/
+EXIT
+`, columns.String(), dbAuthWindow, rowPrefix)
+	output, ok := d.cliInput(source, names, []string{"-S", "-L", "-R", "3", "/", "as", "sysdba"},
+		[]string{"TWO_TASK", "LOCAL", "SQLPATH", "ORACLE_PATH"}, script, "", nil)
+	if !ok {
+		return
+	}
+	var row string
+	for line := range strings.SplitSeq(output, "\n") {
+		if value, found := strings.CutPrefix(line, rowPrefix); found {
+			row = strings.TrimSpace(value)
+			break
+		}
+	}
+	counts, ok := d.aggregateCounts(source, strings.Split(row, "|"), 1+len(oracleLogSignals))
+	if !ok {
+		return
+	}
+	d.src.Read(source, counts[0], "最近最多 200 条统一审计记录；CDB 根包含可见 PDB")
+	if counts[1] >= dbAuthThreshold {
+		d.finding(source, "集中认证失败", fmt.Sprintf("最近 %d 条审计记录中有 %d 条 ORA-01017", counts[0], counts[1]), 40)
+	}
+	for i, sig := range oracleLogSignals {
+		if n := counts[i+2]; n > 0 {
+			d.finding(source, sig.name, fmt.Sprintf("统一审计存在相关操作记录（%d 条），需核验上下文", n), sig.score)
+		}
+	}
 }
 
 func (d *dbCheck) oracleFiles(configs, logs []string) {

@@ -178,3 +178,22 @@ func TestCollectKubernetesAuditPreservesHTTPOutcome(t *testing.T) {
 	checkRuntimeStatus(t, tr, first, SourceRead)
 	checkRuntimeStatus(t, tr, second, SourceRead)
 }
+
+func TestKubernetesAPIOptIn(t *testing.T) {
+	s, tr := runtimeTestScope(t)
+	runtimeTestFile(t, s.root, "bin/kubectl", `#!/bin/sh
+echo 'The connection to the server 192.0.2.1:6443 was refused - connection refused' >&2
+exit 1
+`, 0o755)
+	s.collectContainers()
+	for _, status := range tr.List() {
+		if strings.HasPrefix(status.Source, "kubectl ") {
+			t.Fatalf("kubectl ran without opt-in: %+v", status)
+		}
+	}
+
+	SetK8sAPI(true)
+	defer SetK8sAPI(false)
+	s.collectContainers()
+	checkRuntimeStatus(t, tr, "kubectl get daemonset -A", SourceMissingDep)
+}

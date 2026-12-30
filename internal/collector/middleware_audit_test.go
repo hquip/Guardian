@@ -167,10 +167,11 @@ func TestMiddlewareAuditPHPExtensionResolution(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		module = "php_custom.dll"
 	}
-	resolved := middlewareFixture(t, dir, "php/ext/"+module, "")
+	binary := "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	resolved := middlewareFixture(t, dir, "php/ext/"+module, binary)
 	d := discoverMiddleware([]middlewareConfig{{kind: "php", path: cfg}, {kind: "php", path: bare}}, SourceScope{})
 	want := map[string]string{resolved: "文件近 30 天有修改", filepath.Join(dir, "php", "ext", "missing.so"): "不在标准目录", "memshell": "后门特征"}
-	for _, it := range auditMiddleware(d) {
+	for _, it := range auditMiddlewareWithIntegrity(d, SourceScope{}, func(string, SourceScope) pkgFileStatus { return pkgUnknown }) {
 		if reason := want[it.Command]; reason == "" || !strings.Contains(strings.Join(it.RiskReasons, " "), reason) {
 			t.Errorf("unexpected PHP finding: %+v", it)
 		}
@@ -265,4 +266,79 @@ func TestMiddlewareAuditStandardModules(t *testing.T) {
 	if withinMiddlewareDirs(filepath.Join(t.TempDir(), "mods-other", "x.so"), []string{filepath.Join(t.TempDir(), "mods")}) {
 		t.Error("module path outside allowed root accepted")
 	}
+}
+
+func TestPHPExtensionVersionResolution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux PHP ABI layout")
+	}
+	root := t.TempDir()
+	const elf = "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	stock := middlewareFixture(t, root, "lib/20200930/example.so", elf)
+	modified := middlewareFixture(t, root, "lib/20210902/example.so", elf)
+	for _, tc := range []struct {
+		config string
+		want   []string
+	}{
+		{"etc/php/8.1/fpm/conf.d/extension.ini", []string{modified}},
+		{"etc/php/8.0/cli/conf.d/extension.ini", []string{stock}},
+		{"etc/php.ini", []string{stock, modified}},
+		{"etc/php/9.9/conf.d/extension.ini", []string{stock, modified}},
+	} {
+		t.Run(tc.config, func(t *testing.T) {
+			path := filepath.Join(root, tc.config)
+			d := middlewareDiscovery{directives: []middlewareDirective{{kind: "php", name: "extension", value: "example", path: path, base: filepath.Dir(path)}}}
+			var verified []string
+			items := auditMiddlewareWithPHPPaths(d, SourceScope{}, func(path string, _ SourceScope) pkgFileStatus {
+				verified = append(verified, path)
+				if path == modified {
+					return pkgModified
+				}
+				return pkgVerified
+			}, []string{filepath.Join(root, "lib", "*")})
+			if strings.Join(verified, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("verified %q, want %q", verified, tc.want)
+			}
+			if tc.config == "etc/php/8.0/cli/conf.d/extension.ini" {
+				if len(items) != 0 {
+					t.Fatalf("clean PHP version produced findings: %+v", items)
+				}
+				return
+			}
+			if len(items) != 1 || items[0].Command != modified || items[0].RiskScore != 75 {
+				t.Fatalf("expected the modified PHP extension, got %+v", items)
+			}
+		})
+	}
+}
+
+func TestPHPExtensionPackageIntegrity(t *testing.T) {
+	root := t.TempDir()
+	file := middlewareFixture(t, root, "extension.so", "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	d := middlewareDiscovery{directives: []middlewareDirective{{kind: "php", name: "zend_extension", value: file, path: "php.ini", base: root}}}
+	for _, tc := range []struct {
+		status pkgFileStatus
+		score  int
+	}{
+		{pkgVerified, 0}, {pkgUnowned, 65}, {pkgModified, 75}, {pkgUnknown, 65},
+	} {
+		got := auditMiddlewareWithIntegrity(d, SourceScope{}, func(path string, _ SourceScope) pkgFileStatus {
+			if path != file {
+				t.Fatalf("incorrect resolved path %s", path)
+			}
+			return tc.status
+		})
+		if tc.score == 0 {
+			if len(got) != 0 {
+				t.Errorf("stock package extension: %+v", got)
+			}
+		} else if len(got) != 1 || got[0].RiskScore != tc.score || !strings.Contains(strings.Join(got[0].RiskReasons, " "), "SHA256=") {
+			t.Errorf("package status %v: %+v", tc.status, got)
+		}
+	}
+	tracker := NewSourceTracker()
+	src := tracker.Scope(DimPersistence, partMiddlewareAudit)
+	d.directives[0].value = filepath.Join(root, "missing.so")
+	auditMiddlewareWithIntegrity(d, src, func(string, SourceScope) pkgFileStatus { return pkgUnknown })
+	dbAssertState(t, tracker.List(), d.directives[0].value, SourceNotFound)
 }

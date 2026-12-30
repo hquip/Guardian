@@ -4,7 +4,7 @@ GOARCH ?= $(shell $(GO) env GOARCH)
 GOOS ?= $(shell $(GO) env GOOS)
 EXE = $(if $(filter windows,$(GOOS)),.exe)
 
-.PHONY: build build-all build-linux build-windows build-darwin test vet fmt fmt-check clean
+.PHONY: build build-all build-linux build-windows build-darwin build-clr-agent verify-clr-agent test vet fmt fmt-check clean
 
 build: | bin
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) $(GO) build -o bin/guardian$(EXE) .
@@ -19,6 +19,12 @@ build-windows: | bin
 
 build-darwin: | bin
 	CGO_ENABLED=0 GOOS=darwin GOARCH=$(GOARCH) $(GO) build -o bin/guardian-darwin-$(GOARCH) .
+
+build-clr-agent:
+	./scripts/build-clr-agent.sh build
+
+verify-clr-agent:
+	./scripts/build-clr-agent.sh verify
 
 bin:
 	mkdir -p bin

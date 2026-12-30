@@ -4,3 +4,7 @@ build
 dist
 .env
 .env.*
+internal/collector/clragent/bin
+internal/collector/clragent/obj
+internal/collector/clragent/publish/*
+!internal/collector/clragent/publish/.gitkeep

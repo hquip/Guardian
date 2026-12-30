@@ -61,75 +61,91 @@ func dbSuspiciousLibraryPath(path string) bool {
 		strings.Contains(path, "/temp/") || strings.Contains(path, "/var/tmp/")
 }
 
-func (d *dbCheck) inspectLibrary(path string, redis bool) (string, bool) {
+func (d *dbCheck) inspectLibrary(path string, redis bool) dbLibraryEvidence {
 	if !filepath.IsAbs(path) || dbNonlocalPath(path) {
 		d.src.NoPermission(dbDisplay(path), "库路径不是可安全读取的本地绝对路径")
-		return "", false
+		return dbLibraryEvidence{}
 	}
 	path = filepath.Clean(path)
 	if d.libraries == nil {
 		d.libraries = make(map[string]dbLibraryEvidence)
 	}
 	if evidence, ok := d.libraries[path]; ok {
-		return evidence.detail, evidence.suspicious
+		return evidence
 	}
 	if len(d.libraries) == dbInventoryLimit {
 		d.src.HitLimit(d.engine+" 本地库检查", len(d.libraries), "达到库文件数上限")
-		return "", false
+		return dbLibraryEvidence{}
 	}
-	evidence := d.readLibrary(path, redis)
+	if d.verify == nil {
+		d.verify = newPackageVerifier()
+	}
+	status := d.verify(path, d.src)
+	data, ok := readIntegrityLibrary(path, d.src)
+	evidence := dbLibraryEvidence{status: status, suspicious: status.suspicious()}
+	if ok {
+		format, detail := describeIntegrityLibrary(data)
+		indicators := dbLibraryIndicators(data, redis)
+		evidence.detail = detail + "；" + status.detail()
+		evidence.suspicious = evidence.suspicious || format == ""
+		for _, indicator := range indicators {
+			// Redis 模块注册命令是正常 API，不能单独作为风险依据。
+			evidence.suspicious = evidence.suspicious || (status != pkgVerified && indicator != "RedisModule_CreateCommand")
+		}
+		if len(indicators) > 0 {
+			evidence.detail += "；命中：" + strings.Join(indicators, ", ")
+		}
+	} else if status.suspicious() {
+		evidence.detail = status.detail()
+	}
 	d.libraries[path] = evidence
-	return evidence.detail, evidence.suspicious
+	return evidence
 }
 
 type dbLibraryEvidence struct {
 	detail     string
 	suspicious bool
+	status     pkgFileStatus
 }
 
-func (d *dbCheck) readLibrary(path string, redis bool) dbLibraryEvidence {
+func readIntegrityLibrary(path string, src SourceScope) ([]byte, bool) {
 	st, err := os.Stat(path)
 	if err != nil {
-		d.fileError(path, err)
-		return dbLibraryEvidence{}
+		recordIntegrityError(src, path, err)
+		return nil, false
 	}
 	if !st.Mode().IsRegular() {
-		d.src.NoPermission(path, "不是可读取的常规库文件")
-		return dbLibraryEvidence{}
+		src.NoPermission(path, "不是可读取的常规库文件")
+		return nil, false
 	}
 	if st.Size() > dbLibraryLimit {
-		d.src.HitLimit(path, 0, "库文件超过完整哈希检查的字节上限")
-		return dbLibraryEvidence{}
+		src.HitLimit(path, 0, "库文件超过完整哈希检查的字节上限")
+		return nil, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		d.fileError(path, err)
-		return dbLibraryEvidence{}
+		recordIntegrityError(src, path, err)
+		return nil, false
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, dbLibraryLimit+1))
 	if err != nil {
-		d.fileError(path, err)
-		return dbLibraryEvidence{}
+		recordIntegrityError(src, path, err)
+		return nil, false
 	}
 	if len(data) > dbLibraryLimit {
-		d.src.HitLimit(path, len(data), "库文件超过完整哈希检查的字节上限")
-		return dbLibraryEvidence{}
+		src.HitLimit(path, len(data), "库文件超过完整哈希检查的字节上限")
+		return nil, false
 	}
-	d.src.Read(path, len(data), "")
+	src.Read(path, len(data), "")
+	return data, true
+}
+
+func describeIntegrityLibrary(data []byte) (string, string) {
 	format := dbLibraryFormat(data)
-	indicators := dbLibraryIndicators(data, redis)
-	suspicious := format == ""
-	for _, indicator := range indicators {
-		// Redis 模块注册命令是正常 API，不能单独作为风险依据。
-		suspicious = suspicious || indicator != "RedisModule_CreateCommand"
+	formatLabel := format
+	if formatLabel == "" {
+		formatLabel = "无有效 ELF/PE 标识"
 	}
-	if format == "" {
-		format = "无有效 ELF/PE 标识"
-	}
-	detail := fmt.Sprintf("SHA256=%x；格式：%s", sha256.Sum256(data), format)
-	if len(indicators) > 0 {
-		detail += "；命中：" + strings.Join(indicators, ", ")
-	}
-	return dbLibraryEvidence{detail, suspicious}
+	return format, fmt.Sprintf("SHA256=%x；格式：%s", sha256.Sum256(data), formatLabel)
 }

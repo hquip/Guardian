@@ -2,6 +2,7 @@ package collector
 
 import (
 	"archive/zip"
+	"cmp"
 	"encoding/xml"
 	"io"
 	"os"
@@ -17,7 +18,7 @@ const partMiddlewareAudit = "中间件配置与模块审计"
 func CollectMiddlewareAudit() []PersistenceItem {
 	scope := SourceFor(DimPersistence, partMiddlewareAudit)
 	d := discoverMiddleware(defaultMiddlewareConfigs(), scope)
-	return auditMiddleware(d)
+	return auditMiddlewareWithIntegrity(d, scope, newPackageVerifier())
 }
 
 func (r *middlewareReader) readTomcatAuditFiles(c middlewareConfig, dir string) {
@@ -183,9 +184,9 @@ func suspiciousMiddlewareName(name string) bool {
 	return false
 }
 
-func phpExtensionPath(x middlewareDirective, dir string) string {
+func phpExtensionPaths(x middlewareDirective, dir string, patterns []string) []string {
 	if strings.ContainsAny(x.value, "/\\:$%") {
-		return middlewarePath(x.base, x.value)
+		return []string{middlewarePath(x.base, x.value)}
 	}
 	name := x.value
 	if ext := strings.ToLower(filepath.Ext(name)); ext != ".so" && ext != ".dll" {
@@ -202,24 +203,79 @@ func phpExtensionPath(x middlewareDirective, dir string) string {
 		base := middlewarePath(x.base, dir)
 		if base != "" {
 			if fi, err := os.Stat(filepath.Join(base, x.value)); err == nil && fi.Mode().IsRegular() {
-				return filepath.Join(base, x.value)
+				return []string{filepath.Join(base, x.value)}
 			}
-			return filepath.Join(base, name)
+			return []string{filepath.Join(base, name)}
 		}
-		return ""
+		return nil
 	}
-	patterns := []string{"/usr/lib/php/*", "/usr/lib64/php/modules", "/usr/lib/php8/modules", "/usr/local/lib/php/extensions/*", "/usr/lib64/php-zts/modules"}
 	if runtime.GOOS == "windows" {
 		patterns = []string{filepath.Join(x.base, "ext")}
 	}
+	abi := phpConfigABI(x.path)
+	var matches, preferred []string
 	for _, pattern := range patterns {
 		for _, candidate := range expandLogGlobs([]string{filepath.Join(pattern, name)}) {
 			if fi, err := os.Stat(candidate); err == nil && fi.Mode().IsRegular() {
-				return candidate
+				matches = append(matches, candidate)
+				if abi != "" && filepath.Base(filepath.Dir(candidate)) == abi {
+					preferred = append(preferred, candidate)
+				}
 			}
 		}
 	}
-	return ""
+	if len(preferred) != 0 {
+		return dedupPaths(preferred)
+	}
+	return dedupPaths(matches)
+}
+
+func phpConfigABI(path string) string {
+	_, versionPath, found := strings.Cut(filepath.ToSlash(path), "/etc/php/")
+	if !found {
+		return ""
+	}
+	version, _, _ := strings.Cut(versionPath, "/")
+	return map[string]string{
+		"7.0": "20151012", "7.1": "20160303", "7.2": "20170718", "7.3": "20180731", "7.4": "20190902",
+		"8.0": "20200930", "8.1": "20210902", "8.2": "20220829", "8.3": "20230831", "8.4": "20240924", "8.5": "20250925",
+	}[version]
+}
+
+func scorePHPExtension(x middlewareDirective, dir, resolved string, src SourceScope, verify pkgFileVerifier) (int, string) {
+	status := pkgUnknown
+	var detail, format string
+	if filepath.IsAbs(resolved) && !dbNonlocalPath(resolved) {
+		status = verify(resolved, src)
+		if data, ok := readIntegrityLibrary(resolved, src); ok {
+			format, detail = describeIntegrityLibrary(data)
+		}
+	} else {
+		src.NoPermission("PHP 扩展: "+x.path+": "+x.value, "无法在本机解析扩展文件")
+	}
+	score, reason := 0, ""
+	switch {
+	case status == pkgModified:
+		score, reason = 75, "PHP 扩展与软件包校验和不符，疑似被篡改"
+	case status == pkgUnowned:
+		score, reason = 65, "PHP 扩展未归属任何系统软件包，需核验来源"
+	case suspiciousMiddlewareName(filepath.Base(x.value)):
+		score, reason = 65, "PHP 扩展名称命中已知后门特征"
+	case detail != "" && format == "":
+		score, reason = 65, "PHP 扩展缺少有效的 ELF/PE 标识"
+	case status != pkgVerified && resolved != "" && !standardMiddlewareModule("php", resolved):
+		score, reason = 65, "PHP 扩展路径不在标准目录或指向用户/临时目录"
+		if fi, err := os.Stat(resolved); err == nil && fi.Mode().IsRegular() &&
+			fi.ModTime().After(time.Now().AddDate(0, 0, -30)) {
+			reason += "，文件近 30 天有修改"
+		}
+	case resolved == "" && (dir != "" || strings.ContainsAny(x.value, "/\\:$%")):
+		score, reason = 65, "PHP 扩展路径无法静态解析，需核实来源"
+	}
+	if score > 0 && detail != "" {
+		reason += "；" + detail
+	}
+	return score, reason
 }
 
 func weakTomcatPassword(name, password string) bool {
@@ -258,6 +314,14 @@ func hexString(s string) bool {
 }
 
 func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
+	return auditMiddlewareWithIntegrity(d, SourceScope{}, newPackageVerifier())
+}
+
+func auditMiddlewareWithIntegrity(d middlewareDiscovery, src SourceScope, verify pkgFileVerifier) []PersistenceItem {
+	return auditMiddlewareWithPHPPaths(d, src, verify, []string{"/usr/lib/php/*", "/usr/lib64/php/modules", "/usr/lib/php8/modules", "/usr/local/lib/php/extensions/*", "/usr/lib64/php-zts/modules"})
+}
+
+func auditMiddlewareWithPHPPaths(d middlewareDiscovery, src SourceScope, verify pkgFileVerifier, phpPatterns []string) []PersistenceItem {
 	phpExtDirs := map[string]string{}
 	for _, x := range d.directives {
 		if x.kind == "php" && x.name == "extension_dir" {
@@ -266,6 +330,21 @@ func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
 	}
 	var out []PersistenceItem
 	seen := map[[3]string]bool{}
+	add := func(x middlewareDirective, keyValue, value string, score int, reason string) {
+		key := [3]string{x.path, x.name, keyValue}
+		if score == 0 || seen[key] {
+			return
+		}
+		seen[key] = true
+		item := PersistenceItem{Category: partMiddlewareAudit, Name: x.kind + " " + x.name, Command: value, Location: x.path}
+		if x.kind == "tomcat" && strings.HasSuffix(x.name, "管理账号") {
+			item.Command, item.User = "", value
+		}
+		var risk riskAccumulator
+		risk.add(score, reason)
+		item.RiskLevel, item.RiskScore, item.RiskReasons = risk.result()
+		out = append(out, item)
+	}
 	for _, x := range d.directives {
 		score, reason := 0, ""
 		value := x.value
@@ -287,22 +366,15 @@ func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
 				continue
 			case "extension", "zend_extension":
 				dir := phpExtDirs[x.base]
-				resolved := phpExtensionPath(x, dir)
-				switch {
-				case suspiciousMiddlewareName(filepath.Base(value)):
-					score, reason = 65, "PHP 扩展名称命中已知后门特征"
-				case resolved != "" && !standardMiddlewareModule("php", resolved):
-					score, reason = 65, "PHP 扩展路径不在标准目录或指向用户/临时目录"
-					if fi, err := os.Stat(resolved); err == nil && fi.Mode().IsRegular() &&
-						fi.ModTime().After(time.Now().AddDate(0, 0, -30)) {
-						reason += "，文件近 30 天有修改"
-					}
-				case resolved == "" && (dir != "" || strings.ContainsAny(value, "/\\:$%")):
-					score, reason = 65, "PHP 扩展路径无法静态解析，需核实来源"
+				paths := phpExtensionPaths(x, dir, phpPatterns)
+				if len(paths) == 0 {
+					paths = []string{""}
 				}
-				if resolved != "" {
-					value = resolved
+				for _, resolved := range paths {
+					score, reason := scorePHPExtension(x, dir, resolved, src, verify)
+					add(x, cmp.Or(resolved, value), cmp.Or(resolved, value), score, reason)
 				}
+				continue
 			default:
 				score, reason = 70, "PHP 配置为每个请求自动加载文件"
 				if middlewarePath(x.base, value) == "" {
@@ -325,19 +397,7 @@ func auditMiddleware(d middlewareDiscovery) []PersistenceItem {
 				}
 			}
 		}
-		key := [3]string{x.path, x.name, x.value}
-		if score == 0 || seen[key] {
-			continue
-		}
-		seen[key] = true
-		item := PersistenceItem{Category: partMiddlewareAudit, Name: x.kind + " " + x.name, Command: value, Location: x.path}
-		if x.kind == "tomcat" && strings.HasSuffix(x.name, "管理账号") {
-			item.Command, item.User = "", value
-		}
-		var risk riskAccumulator
-		risk.add(score, reason)
-		item.RiskLevel, item.RiskScore, item.RiskReasons = risk.result()
-		out = append(out, item)
+		add(x, x.value, value, score, reason)
 	}
 	return out
 }

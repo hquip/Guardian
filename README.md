@@ -24,7 +24,7 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 | 日志审计 | Windows：Get-WinEvent 关键事件（1102 清日志 / 4720·4726 账户增删 / 4732 提权组 / 4625 登录爆破（**按来源 IP/账号聚合 TopN** 定位爆破源）/ 4698 计划任务 / 7045 服务安装 / 4688 可疑进程）；**攻击链中后段高级检测**（基于 EventData 结构化字段，**语言无关**、命中标注 MITRE ATT&CK）：4624(类型10) RDP 远程登录、4648 跨主机显式凭据(横向)、4672 敏感权限(SeDebug)、4662 DCSync 凭据复制(T1003.006)、4663/4656 LSASS 内存访问(转储 T1003.001)、5145/5140 管理共享访问(T1021.002)、4765/4766 SID History 注入(T1134.005)、5136 AD 对象篡改(RBCD/影子凭据/SPN/GPO/ACL DCSync)、4738/4742 账户属性高危变更(AS-REP Roast/委派/无密码)、4732 特权组用 well-known SID 判定、4688 命令行 Mimikatz/Kerberoast/Defender 关闭/AMSI 绕过/tscon 会话劫持等签名；Linux：auth.log 登录·爆破·sudo + .bash_history 可疑命令 |
 | 加固基线审计 (Windows) | Defender 实时/篡改保护、防火墙各 Profile、RDP 网络级认证(NLA)、LSA Protection(RunAsPPL，防 LSASS 转储)、SMBv1、PowerShell ScriptBlock 日志、Guest 账号等基线项评分并产出整改清单（并入「自启/持久化」维度） |
 | 服务提权面 (Windows) | 未引用服务路径(Unquoted Service Path，T1574.009 可被同级可写目录恶意 exe 劫持提权)、AlwaysInstallElevated(双键=1 时任意 MSI 以 SYSTEM 安装，本地提权) |
-| 执行痕迹深化 (Windows) | 解析 Prefetch 运行次数和时间、LNK / JumpList 目标和参数、ShimCache 文件记录及可读取的 SRUM 应用和网络用量；检查下载来源标记和 USN 删除/重命名记录，对系统卷 NTFS `$MFT` 限量扫描已删除的可执行文件/脚本记录及异常时间差，辅以指定目录抽查。权限和采集上限见来源状态，原始件仍随证据包留存 |
+| 执行痕迹深化 (Windows) | 解析 Prefetch 运行次数和时间、LNK / JumpList 目标和参数、ShimCache 文件记录及可读取的 SRUM 应用和网络用量；检查下载来源标记和 USN 删除/重命名记录，对系统卷 NTFS `$MFT` 默认限量（64 MiB / 15 秒，`-mft-full` 读取全部）扫描已删除的可执行文件/脚本记录及异常时间差，辅以指定目录抽查。权限和采集上限见来源状态，原始件仍随证据包留存 |
 | 证据固定 / 内存取证 | `-evidence` 打包关键注册表(Run/Services/Winlogon/IFEO)+事件日志(.evtx)+Prefetch+原始 hive → zip + SHA256 清单；`-dump-pid` comsvcs MiniDump 进程完整内存；`-procgraph` 进程取证画像(路径/模块/连接)；Linux 同名能力对等 |
 | 持久化盲区 (Windows) | BITS Jobs(T1197) / Netsh Helper DLL(T1546.007) / Print Monitor(T1547.010) / Active Setup(T1547.014) / Time Provider(T1547.003) / 屏保劫持(T1546.002) / AppCompat Shim·.sdb(T1546.011) / Office Test 加载项(T1137.002)，仅报指向非系统目录·非默认值的可疑项 |
 | 凭据明文残留 (Windows) | GPP cpassword(T1552.006) / unattend·sysprep 应答文件口令(T1552.001) / 凭据管理器(cmdkey) / 浏览器密码库存在性(T1555.003) |
@@ -46,6 +46,8 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 风险分级：高危 / 可疑 / 关注 / 正常，按启发式分数着色。
 
 ## 构建
+
+需要内置可选的 .NET 内存检查（`-clr-scan`）时，先按下文运行 `make build-clr-agent`，再编译 Go 二进制。仅用 Go 可构建不带 CLR 辅助程序的版本。
 
 ```bash
 # 本机
@@ -75,17 +77,17 @@ docker run --rm guardian -version
 
 ### 仓库中的二进制资源
 
-- `internal/collector/clragent/publish/` 中的 DLL、`clrscan.deps.json` 和 `clrscan.runtimeconfig.json` 是嵌入 Go 二进制的 .NET 8 辅助程序。
-  开启 `-clr-scan` 后，Guardian 解包这些文件，通过宿主的 `dotnet clrscan.dll` 启动辅助程序；
-  `clrscan.dll` 编自 `internal/collector/clragent/Program.cs`，其余 DLL 是项目文件声明的 NuGet 运行时依赖。
-  不需要原生 apphost（`clrscan.exe`）或调试符号（`clrscan.pdb`）。
-  用 .NET 8 SDK 从项目文件重新发布：
+- `internal/collector/clragent/publish/` 不再跟踪预编译 DLL 和 JSON。使用 `internal/collector/clragent/global.json` 指定的 .NET 8 SDK，
+  从仓库源码构建 `clrscan.dll`；第三方 DLL 从官方 NuGet 源还原，并由 `packages.lock.json` 锁定版本及 SHA-512 内容哈希。
+  CI 和 Docker 构建会先生成辅助程序，再将其嵌入 Go 二进制。本地构建和验证（Linux 或 WSL）：
 
   ```bash
-  dotnet publish internal/collector/clragent/clrscan.csproj -c Release --self-contained false \
-    -p:UseAppHost=false -p:DebugType=None -p:DebugSymbols=false \
-    -o internal/collector/clragent/publish
+  make build-clr-agent
+  make verify-clr-agent
   ```
+
+  `verify-clr-agent` 在独立的临时目录构建两次，逐文件比较 SHA-256；如本地已生成待嵌入的文件，也一并比较。
+  开启 `-clr-scan` 后，Guardian 通过宿主的 .NET 8 运行时启动辅助程序；未内置辅助程序时会报告缺少依赖，不会报告为检查正常。
 
 - `internal/collector/jvmagent/agent.jar` 是 JVM 现场扫描用的嵌入式 Java agent，源代码和入口清单与 JAR 同目录。
   例如用 JDK 17 重建 Java 8 字节码的 JAR（Attach API 不在 `--release 8` 的 API 列表中）：
@@ -133,6 +135,9 @@ guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快�
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
 guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
+guardian -cli -cloud-live -cloud-provider aws -cloud-region us-east-1  # 实时只读检查 EC2 / S3
+guardian -cli -cloud-imds     # 同时检查云元数据 IMDSv1（默认关闭）
+guardian -cli -k8s-api        # 同时用 kubectl 查询 Kubernetes API（默认关闭，仅 Linux）
 guardian -recover recovery.html # 生成 AI 快速恢复与溯源报告（恢复优先级、根因候选、验证清单）
 guardian -recover-dir ./recovery-kit   # 生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量运行表
 guardian -recover-provider restic -backup-source sftp:repo -restore-target /mnt/recovery -recover-dir ./kit
@@ -156,7 +161,19 @@ guardian -version             # 打印版本号、构建信息与运行平台
 
 `-skip` 同样适用于 Web 端的首次扫描和重扫。可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules`。
 
+`$MFT` 导出：`-mft-export MFT.bin` 写出原始 `$MFT`（保留磁盘上的 update sequence 修复值，供外部取证工具解析），`-mft-csv records.csv` 写出全部记录清单，可单独或同时使用；`-mft-source` 指定卷（默认系统盘）、卷影副本设备路径、NTFS 卷镜像，清单还接受已导出的 `$MFT` 文件。读取卷需要管理员权限，清单中以 `=` `+` `-` `@` 开头的名称前加单引号，避免被电子表格当公式执行；输出文件不能已存在，失败时保留为 `.partial`。输出应放在被调查卷之外，避免覆盖已删除数据。
+
+域控检查（在域控上运行）默认只读取本机与本地目录服务（含林根域查询）。`-ad-remote` 额外读取跨域 GPO 链接目标及其 SYSVOL、远程 CA 的 `EditFlags`（经远程注册表，需 Remote Registry 服务）、远程注册主机经管理共享的 `applicationHost.config` / `web.config`，并对注册端点发送匿名 GET；`-ad-auth-probe` 再用当前账户做 NTLM 握手实测 EPA。**后者会把当前账户的认证凭证发给目录中登记的主机（HTTP 端点上可被中继），仅在确认这些主机可信时使用；** 握手只能发现扩展保护未启用，对 Windows 客户端 IIS 的 `Allow` 与 `Require` 表现相同，需看 IIS 配置项；HTTPS 证书未通过验证时不发送凭证，本机端点不做回环实测。未开启或读取失败的项目在来源状态中列出，不代表无风险。GPO 有效访问按目录 DACL 与 SYSVOL 目录 ACL 计算，不含 SMB 共享权限、GPT 内单个文件的独立 ACL 和条件 ACE。
+
 JVM 内存马排查：`-jvm-attach` 向目标 JVM 加载 agent 以枚举可疑框架组件及其来源，默认不检查字节码篡改。**警告：重转换可能撤销一次性 `ClassFileTransformer` 在类加载时的修改，改变服务行为并破坏现场证据。** 仅在接受风险后才将 `-jvm-retransform` 与 `-jvm-attach` 同用。空结果不能排除字节码篡改，因为一次性转换器可能不会重新应用其修改。
+
+PHP / Node.js / Python 内存马排查：Linux 默认被动检查进程内存、原生映射以及 PHP 打开的脚本描述符。授权并接受影响后，可显式开启 `-runtime-attach`；空结果不等于排除内存马。不可读或不支持的来源会列在采集源状态和进程备注中。
+
+| 运行时 | 检查范围与限制 |
+| --- | --- |
+| PHP | 检查已删除或位于临时目录的打开脚本，并在可读进程内存中匹配输入流、执行和回调等组合。已经关闭的文件不会出现在描述符中；如果只有 Zend/OPcache 操作码、脚本已释放、关键词被混淆，或内存不可读，文本扫描可能漏检。PHP 没有安全的远程对象枚举接口，不附加调试器，不尝试转储 Zend 对象或 OPcache 操作码。 |
+| Node.js | 只连接目标进程已经拥有、同一网络命名空间中的回环 V8 Inspector 监听，不发送信号开启调试端口。通过固定表达式检查 HTTP(S) 监听器、可直接读取的 Express 路由栈、CommonJS 缓存和核心钩子。不会调用 Express 5 的惰性路由 getter，也看不到其他 V8 isolate、完整 ESM 缓存、绑定函数目标或不可见的闭包；普通函数源码不能可靠区分是否由 `eval` 创建。合法的模块插桩或热更新也可能命中。 |
+| Python | 使用 gdb 在有可解析 CPython 符号且允许 ptrace 的同一挂载命名空间内枚举模块、导入钩子、内置函数与部分 HTTP/Flask/ASGI/Django 路由。依赖对象及函数来源仍在内存并可遍历；不覆盖独立子解释器、原生扩展内部代码、任意框架或所有被包装的回调。**附着可能暂停服务，执行检查代码可能加载标准库，线程锁或 ABI 不兼容可能导致失败；生产环境慎用。** |
 
 Attach 会尝试读取可达的框架运行时注册表，报告可疑注册名和映射；若容器未公开运行时引用或模块限制反射，则仍检查已加载的类。空结果不能证明所有注册表均已读取。启用字节码检查时，Guardian 在磁盘基线可用时比较关键方法指令，并检查实际调用危险 API 的字节码；差异是核验线索，不代表已识别修改者。
 
@@ -189,7 +206,11 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 
 ## 说明
 
+- **Windows 根证书信任基线**：Guardian 按证书指纹比对本机 Microsoft AuthRoot，不按颁发者或主题名称判断可信。可在启动前设置 `$env:GUARDIAN_TRUSTED_ROOTS = 'C:\Guardian\approved-roots.txt'`，指向经组织审核且受写权限保护的本地文件。支持 PEM 证书包、单张 DER 证书或文本清单（每行一个 SHA-256 或 SHA-1 十六进制指纹，可使用 `sha256:` / `sha1:` 前缀；`#` 开头的行被忽略）。优先使用 SHA-256；仅在需要兼容旧清单时使用 SHA-1。此配置不会安装证书或更新系统信任，不可读的基线会显示在采集源状态中。
+- **默认关闭的外连检查**：`-cloud-imds` 向 169.254.169.254 与 100.100.100.200 发无令牌请求，检查 IMDSv1 是否开放；端点超时记为「触发上限」，无法连接记为「依赖缺失」。`-k8s-api` 按当前 kubeconfig 运行 `kubectl get`（DaemonSet、CronJob、RBAC、准入 Webhook），集群可能在远程；控制平面节点上需要这些检查时也须显式开启。静态 Pod 清单与本地审计日志不受此开关影响。
 - **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
+- **实时云检查（默认关闭）**：`-cloud-live` 启用 AWS EC2/S3 或阿里云 ECS/OSS 的只读 API 盘点；`-cloud-provider auto|aws|aliyun` 默认按已配置凭据选择，若两者均已配置请明确指定。AWS 使用 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（临时凭据还需 `AWS_SESSION_TOKEN`）或共享凭据文件，区域默认 `us-east-1`，可用 `-cloud-account` 跳过 STS 查询。阿里云使用 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`（或 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`），请指定 `-cloud-region` 或配置 `ALIBABA_CLOUD_REGION_ID`。如需使用自定义端点（包括 AWS 的 `AWS_ENDPOINT_URL`），只将凭据发给可信服务；仅回环地址允许 HTTP。
+- 实时结果基于配置推导，不连接业务端口或下载对象内容。网络检查限所选地域和直接公网路径（公网地址、默认路由、已附加安全组和入站 ACL），不验证应用是否监听、返回路径或负载均衡等间接路径；对象存储只检查前 64 个桶及每桶最多 20 个对象 ACL（`-cloud-object-sample` 可调至 100）。权限不足、响应无法读取或达到采集上限时查看「数据来源状态」；无发现不等于全部私有。
 - **Web 端访问控制**：无论监听地址是否为回环，启动时都会生成一次性访问 token 并打印在终端（自动打开的 URL 已带上，操作员无感）。回环不是可信边界——本机任意低权用户都能访问 `127.0.0.1:8088`，而 Web 端能杀进程、删账号、整机断网。
 - **Web 端写操作只接受同源提交**：`/action/*`、`/scan`、`/ioc`、`/feed` 等会校验浏览器的 `Sec-Fetch-Site` / `Origin`，阻断挂马页面跨站触发处置。命令行（curl / 脚本）不带来源头，仍可正常驱动，只需带 token。
 - **隔离动作只允许作用于扫描结果中出现过的路径**，避免任意路径被误传或篡改而移走关键文件。

@@ -139,16 +139,8 @@ func (b correlationFailure) inWindow(at time.Time) bool {
 }
 
 func (b correlationFailure) matches(id loginIdentity, at time.Time) bool {
-	if !b.inWindow(at) {
-		return false
-	}
-	if b.identity.ip.IsValid() && id.ip.IsValid() {
-		return b.identity.ip == id.ip && (b.identity.user == "" || id.user == "" || b.identity.user == id.user)
-	}
-	if b.identity.user != "" && id.user != "" {
-		return b.identity.user == id.user
-	}
-	return false
+	return b.inWindow(at) && b.identity.ip.IsValid() && id.ip.IsValid() && b.identity.ip == id.ip &&
+		(b.identity.user == "" || id.user == "" || b.identity.user == id.user)
 }
 
 type creationIdentity struct {
@@ -387,10 +379,10 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 				break
 			}
 		}
-		if best >= 0 && len(created) < 3 {
-			created = append(created, "["+attribution.String()+"] "+creation.sample())
-		}
-		if best >= 0 {
+		if best >= 1 {
+			if len(created) < 3 {
+				created = append(created, "["+attribution.String()+"] "+creation.sample())
+			}
 			creations = append(creations, creation)
 		}
 	}
@@ -430,7 +422,7 @@ func CollectCorrelations(r *ScanResult) []EventLogItem {
 	if len(success) > 0 {
 		add(80, "研判:疑似爆破成功入侵",
 			"成功登录样本: "+strings.Join(success, "; "),
-			"爆破与成功登录的来源 IP 或账号吻合，且在 24 小时内——核实是否为本人登录")
+			"爆破与成功登录的来源 IP 吻合，双方均记录账号时账号也须匹配，且在 24 小时内——核实是否为本人登录")
 	}
 	if len(created) > 0 {
 		add(75, "研判:疑似后门账号", "新建用户样本: "+strings.Join(created, "; "),
@@ -447,7 +439,7 @@ chain:
 				continue
 			}
 			a, ok := creation.id.compare(login.burst.identity, accountUIDs)
-			if !ok || a.strength() <= best {
+			if !ok || a.strength() < 1 || a.strength() <= best {
 				continue
 			}
 			best = a.strength()
@@ -461,7 +453,7 @@ chain:
 	}
 	if best == 2 {
 		add(90, "研判:爆破成功并新建后门账号", chainDetail, "新建用户日志的来源 IP 和操作账号均匹配爆破后的登录")
-	} else if best >= 0 {
+	} else if best == 1 {
 		add(75, "研判:爆破成功后新建用户(来源未确认)", chainDetail, "尚未确认新建用户的来源 IP 和操作账号均匹配成功登录")
 	}
 	for _, p := range r.Persistence {

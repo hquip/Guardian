@@ -1,9 +1,17 @@
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:8.0.428 AS clragent
+WORKDIR /src
+COPY internal/collector/clragent/clrscan.csproj internal/collector/clragent/global.json internal/collector/clragent/nuget.config internal/collector/clragent/packages.lock.json ./
+RUN dotnet restore clrscan.csproj --configfile nuget.config --locked-mode
+COPY internal/collector/clragent/Program.cs ./
+RUN dotnet publish clrscan.csproj -c Release --self-contained false --no-restore -o /out
+
 FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY main.go safefield.go silverfox-ioc-seed.txt ./
+COPY *.go silverfox-ioc-seed.txt ./
 COPY internal ./internal
+COPY --from=clragent /out/ ./internal/collector/clragent/publish/
 ARG TARGETOS
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \

@@ -6,15 +6,24 @@ import java.io.InputStream;
 import java.lang.annotation.Annotation;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.lang.management.ManagementFactory;
+import java.lang.reflect.Array;
 import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.security.CodeSource;
+import java.security.MessageDigest;
 import java.security.ProtectionDomain;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.jar.JarEntry;
@@ -40,18 +49,21 @@ public class GuardianMemShellAgent {
     ));
     private static final int MAX_RETRANSFORMS = 128;
     private static final String RETRANSFORM_PREFIX = "retransform=1|";
+    private static final String DUMP_PREFIX = "dump=1|";
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 2 || args.length > 3 || (args.length == 3 && !"--retransform".equals(args[2]))) {
-            System.err.println("usage: GuardianMemShellAgent <pid> <outfile> [--retransform]");
+        boolean retransform = args.length >= 3 && "--retransform".equals(args[2]);
+        boolean dump = retransform && args.length == 5 && "--dump-dir".equals(args[3]) && !args[4].isEmpty();
+        if (args.length != 2 && !(retransform && args.length == 3) && !dump) {
+            System.err.println("usage: GuardianMemShellAgent <pid> <outfile> [--retransform [--dump-dir <dir>]]");
             System.exit(2);
+            return;
         }
         String pid = args[0];
         String outFile = args[1];
-        if (outFile.startsWith(RETRANSFORM_PREFIX)) {
+        if (outFile.startsWith(RETRANSFORM_PREFIX) || outFile.startsWith(DUMP_PREFIX)) {
             outFile = "." + File.separator + outFile;
         }
-        boolean retransform = args.length == 3;
         if (retransform) {
             System.err.println("Warning: retransformation can undo one-shot ClassFileTransformer changes, altering service behavior and evidence.");
         }
@@ -59,7 +71,9 @@ public class GuardianMemShellAgent {
                 .getCodeSource().getLocation().toURI()).getAbsolutePath();
         VirtualMachine vm = VirtualMachine.attach(pid);
         try {
-            vm.loadAgent(self, retransform ? RETRANSFORM_PREFIX + outFile : outFile);
+            String options = dump ? DUMP_PREFIX + Base64.getEncoder().encodeToString(
+                    args[4].getBytes(StandardCharsets.UTF_8)) + "|" + outFile : outFile;
+            vm.loadAgent(self, retransform ? RETRANSFORM_PREFIX + options : options);
         } finally {
             vm.detach();
         }
@@ -68,9 +82,18 @@ public class GuardianMemShellAgent {
     public static void agentmain(String agentArgs, Instrumentation inst) throws IOException {
         boolean retransform = agentArgs.startsWith(RETRANSFORM_PREFIX);
         String outFile = retransform ? agentArgs.substring(RETRANSFORM_PREFIX.length()) : agentArgs;
+        Path dumpDir = null;
+        if (retransform && outFile.startsWith(DUMP_PREFIX)) {
+            int separator = outFile.indexOf('|', DUMP_PREFIX.length());
+            if (separator < 0) throw new IOException("missing dump argument separator");
+            dumpDir = Paths.get(new String(Base64.getDecoder().decode(
+                    outFile.substring(DUMP_PREFIX.length(), separator)), StandardCharsets.UTF_8));
+            outFile = outFile.substring(separator + 1);
+        }
         StringBuilder sb = new StringBuilder("[");
         int remaining = MAX_RETRANSFORMS;
         Class<?>[] loaded = inst.getAllLoadedClasses();
+        String attribution = transformerAttribution(inst, loaded, sb);
         if (retransform) {
             for (Class<?> c : loaded) {
                 if (!CORE.contains(c.getName()) || remaining <= 0) {
@@ -78,22 +101,9 @@ public class GuardianMemShellAgent {
                 }
                 try {
                     remaining--;
-                    GuardianClassFile live = liveClassFile(inst, c);
-                    if (live == null) {
-                        continue;
-                    }
-                    GuardianClassFile disk = diskClassFile(c, location(c));
-                    Set<String> changed = live.changedBodies(disk);
-                    if (!changed.isEmpty()) {
-                        add(sb, c, "关键方法字节码", "相对磁盘方法体发生变化: " + changed);
-                    }
-                    if (disk != null) {
-                        live.calls.removeAll(disk.calls);
-                    }
-                    if (!live.calls.isEmpty()) {
-                        add(sb, c, "关键类字节码", (disk == null ? "无基线，运行时危险调用: "
-                                : "相对磁盘新增的危险调用: ") + live.calls);
-                    }
+                    BytecodeFinding change = inspectBytecode(inst, c, loaded, attribution, dumpDir);
+                    if (!change.bodies.isEmpty()) add(sb, c, "关键方法字节码", change.bodies + change.evidence);
+                    if (!change.calls.isEmpty()) add(sb, c, "关键类字节码", change.calls + change.evidence);
                 } catch (Exception | LinkageError ignored) {
                 }
             }
@@ -105,20 +115,17 @@ public class GuardianMemShellAgent {
             if (retransform && !CORE.contains(c.getName()) && remaining > 0) {
                 remaining--;
                 try {
-                    GuardianClassFile live = liveClassFile(inst, c);
-                    if (live != null) {
-                        GuardianClassFile disk = diskClassFile(c, location(c));
-                        if (disk != null) live.calls.removeAll(disk.calls);
-                        if (!live.calls.isEmpty()) bytecode = "；运行时危险调用: " + live.calls;
-                    }
+                    bytecode = inspectBytecode(inst, c, loaded, attribution, dumpDir).detail();
                 } catch (Exception | LinkageError ignored) {
                 }
             }
-            if (bytecode.isEmpty() && GuardianFrameworkRegistry.origin(c) == null) {
+            if (bytecode.isEmpty() && (GuardianFrameworkRegistry.generatedProxySubclass(c)
+                    || GuardianFrameworkRegistry.origin(c) == null)) {
                 continue;
             }
             for (Map.Entry<String, Set<String>> finding : entry.getValue().entrySet()) {
-                String detail = String.join("；", finding.getValue()) + bytecode;
+                String detail = String.join("；", finding.getValue());
+                if (!bytecode.isEmpty()) detail = detail.isEmpty() ? bytecode : detail + "；" + bytecode;
                 add(sb, c, finding.getKey(), detail.startsWith("；") ? detail.substring(1) : detail);
             }
         }
@@ -142,10 +149,8 @@ public class GuardianMemShellAgent {
                 if (retransform && !CORE.contains(c.getName()) && remaining > 0) {
                     remaining--;
                     try {
-                        GuardianClassFile live = liveClassFile(inst, c);
-                        if (live != null && !live.calls.isEmpty()) {
-                            detail += "；运行时危险调用: " + live.calls;
-                        }
+                        String bytecode = inspectBytecode(inst, c, loaded, attribution, dumpDir).detail();
+                        if (!bytecode.isEmpty()) detail += "；" + bytecode;
                     } catch (Exception | LinkageError ignored) {
                     }
                 }
@@ -162,7 +167,7 @@ public class GuardianMemShellAgent {
         return cs == null ? null : cs.getLocation();
     }
 
-    private static GuardianClassFile liveClassFile(Instrumentation inst, Class<?> c) throws Exception {
+    private static byte[] liveClassFile(Instrumentation inst, Class<?> c) throws Exception {
         final byte[][] captured = {null};
         if (inst.isRetransformClassesSupported() && inst.isModifiableClass(c)) {
             ClassFileTransformer observer = new ClassFileTransformer() {
@@ -182,7 +187,122 @@ public class GuardianMemShellAgent {
                 inst.removeTransformer(observer);
             }
         }
-        return captured[0] == null ? null : GuardianClassFile.read(captured[0]);
+        return captured[0];
+    }
+
+    private static final class BytecodeFinding {
+        final String bodies, calls, evidence;
+
+        BytecodeFinding(String bodies, String calls, String evidence) {
+            this.bodies = bodies;
+            this.calls = calls;
+            this.evidence = evidence;
+        }
+
+        String detail() {
+            return bodies + (!bodies.isEmpty() && !calls.isEmpty() ? "；" : "") + calls + evidence;
+        }
+    }
+
+    private static BytecodeFinding inspectBytecode(Instrumentation inst, Class<?> c, Class<?>[] loaded,
+            String attribution, Path dumpDir) throws Exception {
+        byte[] bytes = liveClassFile(inst, c);
+        if (bytes == null) return new BytecodeFinding("", "", "");
+        GuardianClassFile live = GuardianClassFile.read(bytes);
+        GuardianClassFile disk = diskClassFile(c, location(c));
+        Set<String> changed = GuardianFrameworkRegistry.generatedProxySubclass(c)
+                ? Collections.<String>emptySet() : live.changedBodies(disk);
+        if (disk != null) live.calls.removeAll(disk.calls);
+        if (changed.isEmpty() && live.calls.isEmpty()) return new BytecodeFinding("", "", "");
+
+        Set<String> methods = new LinkedHashSet<String>(changed);
+        for (String call : live.calls) methods.add(call.substring(0, call.lastIndexOf(" → ")));
+        Set<String> targets = new LinkedHashSet<String>();
+        for (String target : live.addedCalls(disk, methods)) {
+            int separator = target.lastIndexOf('.');
+            String owner = target.substring(0, separator).replace('/', '.');
+            Class<?> resolved = resolveCallOwner(owner, c.getClassLoader(), loaded);
+            targets.add(owner + target.substring(separator)
+                    + (resolved != null && location(resolved) == null ? " [无 CodeSource]" : ""));
+        }
+        String evidence = (targets.isEmpty() ? "" : "；" + (disk == null ? "调用目标: " : "新增调用目标: ") + targets)
+                + attribution + dumpClass(c, bytes, dumpDir);
+        return new BytecodeFinding(changed.isEmpty() ? "" : "相对磁盘方法体发生变化: " + changed,
+                live.calls.isEmpty() ? "" : (disk == null ? "无基线，运行时危险调用: "
+                        : "相对磁盘新增的危险调用: ") + live.calls, evidence);
+    }
+
+    private static Class<?> resolveCallOwner(String owner, ClassLoader caller, Class<?>[] loaded) {
+        List<Class<?>> matches = new ArrayList<Class<?>>();
+        for (Class<?> type : loaded) {
+            if (owner.equals(type.getName())) matches.add(type);
+        }
+        for (ClassLoader loader = caller; ; loader = loader.getParent()) {
+            for (Class<?> match : matches) {
+                if (match.getClassLoader() == loader) return match;
+            }
+            if (loader == null) break;
+        }
+        return matches.size() == 1 ? matches.get(0) : null;
+    }
+
+    private static String dumpClass(Class<?> c, byte[] bytes, Path dumpDir) {
+        if (dumpDir == null) return "";
+        try {
+            StringBuilder sha = new StringBuilder(64);
+            for (byte b : MessageDigest.getInstance("SHA-256").digest(bytes)) sha.append(String.format("%02x", b & 0xff));
+            String name = c.getName().replaceAll("[^A-Za-z0-9_.$-]", "_");
+            Path path = dumpDir.resolve(name.substring(0, Math.min(name.length(), 180))
+                    + "." + sha.substring(0, 12) + ".class");
+            Files.write(path, bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            return "；重转换前字节码副本: " + path + " (sha256=" + sha + ")";
+        } catch (Exception ignored) {
+            return "；未能保存重转换回调字节码副本";
+        }
+    }
+
+    private static String transformerAttribution(Instrumentation inst, Class<?>[] loaded, StringBuilder sb) {
+        Set<Class<?>> candidates = new LinkedHashSet<Class<?>>(Arrays.asList(loaded));
+        for (String manager : Arrays.asList("mTransformerManager", "mRetransfomableTransformerManager",
+                "mRetransformableTransformerManager")) {
+            Object list = GuardianFrameworkRegistry.field(GuardianFrameworkRegistry.field(inst, manager), "mTransformerList");
+            if (list == null || !list.getClass().isArray()) continue;
+            for (int i = 0; i < Array.getLength(list); i++) {
+                Object transformer = GuardianFrameworkRegistry.field(Array.get(list, i), "mTransformer");
+                if (transformer instanceof ClassFileTransformer) candidates.add(transformer.getClass());
+            }
+        }
+        Set<String> transformers = new LinkedHashSet<String>();
+        for (Class<?> c : candidates) {
+            try {
+                String name = c.getName();
+                if (c.isInterface() || !ClassFileTransformer.class.isAssignableFrom(c)
+                        || c == GuardianMemShellAgent.class || name.startsWith("GuardianMemShellAgent$")
+                        || name.startsWith("java.") || name.startsWith("javax.") || name.startsWith("sun.")
+                        || name.startsWith("jdk.")) continue;
+                URL loc = location(c);
+                String origin = GuardianFrameworkRegistry.origin(c);
+                if (origin != null) {
+                    add(sb, c, "ClassFileTransformer", loc == null ? "已加载的转换器无 CodeSource"
+                            : "已加载的转换器 CodeSource 路径不存在: " + loc);
+                }
+                transformers.add(name
+                        + " (" + (loc == null ? "无 CodeSource" : loc) + ")");
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+        }
+        Set<String> agents = new LinkedHashSet<String>();
+        try {
+            for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+                if (arg.startsWith("-javaagent:") || arg.startsWith("-agentlib:") || arg.startsWith("-agentpath:")) {
+                    int options = arg.indexOf('=');
+                    agents.add(options < 0 ? arg : arg.substring(0, options));
+                }
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return "；已加载 ClassFileTransformer 线索（Instrumentation 按 agent 隔离，无法确认其他 agent 的注册状态或修改者）: "
+                + transformers + "；启动 agents: " + agents;
     }
 
     private static GuardianClassFile diskClassFile(Class<?> c, URL loc) {
@@ -220,6 +340,7 @@ public class GuardianMemShellAgent {
     }
 
     private static String componentKind(Class<?> c) {
+        if (Proxy.isProxyClass(c)) return null;
         Set<Class<?>> types = new LinkedHashSet<Class<?>>();
         collect(c, types);
         for (Class<?> type : types) {
@@ -245,7 +366,7 @@ public class GuardianMemShellAgent {
                 case "com.opensymphony.xwork2.interceptor.Interceptor":
                 case "org.apache.struts2.interceptor.Interceptor": return "Struts2 Interceptor";
                 case "com.opensymphony.xwork2.Action":
-                case "org.apache.struts2.action.Action": return Proxy.isProxyClass(c) ? null : "Struts2 Action";
+                case "org.apache.struts2.action.Action": return "Struts2 Action";
                 case "io.netty.channel.ChannelHandler": return "Netty ChannelHandler";
                 case "org.eclipse.jetty.server.Handler": return "Jetty Handler";
                 case "weblogic.servlet.internal.ServletStubImpl": return "WebLogic ServletStub";

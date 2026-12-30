@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -12,17 +13,23 @@ import (
 
 // ScanOptions 控制本次扫描启用哪些维度（零值表示全部启用）。
 type ScanOptions struct {
-	SkipProcess      bool
-	SkipNetwork      bool
-	SkipPersistence  bool
-	SkipAccounts     bool
-	SkipEventLogs    bool
-	SkipFileTimeline bool
-	SkipWebLog       bool
-	SkipCmdHistory   bool
-	SkipIntegrity    bool
-	SkipRules        bool
-	CloudAuditPath   string // 离线云控制面审计日志文件或目录；留空不导入。
+	SkipProcess       bool
+	SkipNetwork       bool
+	SkipPersistence   bool
+	SkipAccounts      bool
+	SkipEventLogs     bool
+	SkipFileTimeline  bool
+	SkipWebLog        bool
+	SkipCmdHistory    bool
+	SkipIntegrity     bool
+	SkipRules         bool
+	CloudAuditPath    string // 离线云控制面审计日志文件或目录；留空不导入。
+	CloudLive         bool
+	CloudProvider     string
+	CloudRegion       string
+	CloudEndpoint     string
+	CloudAccount      string
+	CloudObjectSample int
 	// TimelineDays 时间相关维度的采集回溯天数：文件时间线、事件日志、Web 日志、
 	// 持久化取证都按它过滤。> 0 时所有片段一致采用它（上限 timelineDaysMax）。
 	//
@@ -159,9 +166,11 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 	}
 
 	var persist []PersistenceItem
+	var enabledProbes []string
 	var kernelModules []string
 	var ebpfInventory []string
 	if !opt.SkipPersistence {
+		enabledProbes = enabledOptInProbes(runtime.GOOS)
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
 		// 这个维度由十来个独立子采集拼成，逐个计时而不是整体包一个超时：
 		// Webshell 扫描要遍历整个 web 目录，是最容易卡住的一个，而它卡住
@@ -210,6 +219,10 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		if opt.CloudAuditPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, partCloudAudit, 1,
 				func() []EventLogItem { return CollectCloudAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
+		}
+		if opt.CloudLive {
+			eventLogs = append(eventLogs, runPart(tr, dim, partCloudLive, 1,
+				func() []EventLogItem { return CollectCloudLive(opt) })...)
 		}
 	}
 	var fileTimeline []FileTimelineItem
@@ -262,6 +275,7 @@ func ScanAllWith(opt ScanOptions) ScanResult {
 		Processes:     procs,
 		Connections:   conns,
 		Persistence:   persist,
+		EnabledProbes: enabledProbes,
 		KernelModules: kernelModules,
 		EbpfInventory: ebpfInventory,
 		Accounts:      accounts,

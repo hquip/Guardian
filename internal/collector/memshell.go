@@ -126,7 +126,7 @@ func memReadResult(scanned, maxScan int64, cappedRegions int, regionLimit bool, 
 	return memScanDiag{status: status, detail: strings.Join(details, "；"), bytes: scanned}
 }
 
-func scanMemShell(pid int32, rt memRuntime) (families, heuristics []string, dyn int, coverage memScanDiag) {
+func scanMemShell(pid int32, rt memRuntime) (families, heuristics []string, phpBackdoor bool, dyn int, coverage memScanDiag) {
 	family, heuristic := map[string]bool{}, map[string]bool{}
 	coverage = forProcMemChunks(pid, func(buf []byte, private bool) {
 		low := bytes.ToLower(buf)
@@ -135,6 +135,9 @@ func scanMemShell(pid int32, rt memRuntime) (families, heuristics []string, dyn 
 		}
 		for _, lbl := range runtimeMemoryHits(rt, low) {
 			heuristic[lbl] = true
+		}
+		if rt == memRuntimePHP && private && !phpBackdoor {
+			phpBackdoor = phpMemoryBackdoorHit(low)
 		}
 		if private {
 			dyn += bytes.Count(buf, cafeMagic)

@@ -1,6 +1,8 @@
 package collector
 
 import (
+	"errors"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -9,6 +11,9 @@ import (
 const partCloudIMDS = "云元数据 IMDSv1"
 
 func collectCloudIMDS() []PersistenceItem {
+	if !cloudIMDSOn.Load() {
+		return nil
+	}
 	transport := &http.Transport{DisableKeepAlives: true}
 	client := &http.Client{
 		Transport:     transport,
@@ -30,7 +35,12 @@ func probeCloudIMDS(client *http.Client, endpoints []string) []PersistenceItem {
 		}
 		resp, err := client.Get(endpoint)
 		if err != nil {
-			scope.NotFound(endpoint, "元数据端点无法连接或请求超时")
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				scope.HitLimit(endpoint, 0, "元数据端点请求超时")
+			} else {
+				scope.MissingDep(endpoint, "元数据端点无法连接")
+			}
 			continue
 		}
 		resp.Body.Close()

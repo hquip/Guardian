@@ -36,6 +36,38 @@ $json=ConvertTo-Json -InputObject $results -Depth 4 -Compress
 	}
 }
 
+func TestWinExtendedCurrentUserRootFallback(t *testing.T) {
+	tracker := NewSourceTracker()
+	scope := tracker.Scope(DimPersistence, "root fixture")
+	rows := readWinExtSources[winPersistRecord](scope, nil, winPersistUserHiveRoots+`
+function OpenUserKey($root,$key){
+    throw [System.Management.Automation.ItemNotFoundException]::new($key)
+}
+$currentSID='S-1-5-21-1-2-3-1001'
+$otherSID='S-1-5-21-1-2-3-1002'
+$currentUserRoots=[pscustomobject]@{State='read';Rows=@()}
+$results=@(
+    ReadUserHiveRoots $null $currentSID
+    ReadUserHiveRoots $null $otherSID
+    foreach($state in @('denied','incomplete','absent')){
+        $currentUserRoots.State=$state
+        ReadUserHiveRoots $null $currentSID
+    }
+)
+$json=ConvertTo-Json -InputObject $results -Depth 4 -Compress
+`, 15*time.Second)
+	const rootKey = `\Software\Microsoft\SystemCertificates\Root\Certificates`
+	want := []string{`HKU\S-1-5-21-1-2-3-1002`, `HKU\S-1-5-21-1-2-3-1001`, `HKU\S-1-5-21-1-2-3-1001`, `HKU\S-1-5-21-1-2-3-1001`}
+	if len(rows) != len(want) {
+		t.Fatalf("expected only the other user's read and current-user fallbacks, got %+v", rows)
+	}
+	for i, row := range rows {
+		if row.Source != want[i]+rootKey || row.State != "absent" {
+			t.Errorf("fallback %d: got %+v, want absent %s", i, row, want[i]+rootKey)
+		}
+	}
+}
+
 func TestMatchBYOVDDriver(t *testing.T) {
 	for path, want := range map[string]string{
 		`C:\Windows\System32\drivers\EhStorTcgDrv.sys`: "",

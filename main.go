@@ -61,12 +61,21 @@ func main() {
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
 	cloudAudit := flag.String("cloud-audit", "", "离线导入云控制面审计日志或配置快照（.json/.jsonl/.json.gz 文件或目录）")
+	cloudLive := flag.Bool("cloud-live", false, "实时只读检查云安全组与 OSS/S3 公网暴露")
+	cloudProvider := flag.String("cloud-provider", "auto", "实时云检查提供方：auto|aws|aliyun")
+	cloudRegion := flag.String("cloud-region", "", "实时云检查地域")
+	cloudEndpoint := flag.String("cloud-endpoint", "", "实时云检查自定义 API 端点")
+	cloudAccount := flag.String("cloud-account", "", "AWS 账号 ID（用于读取账号级公开访问阻止设置）")
+	cloudObjectSample := flag.Int("cloud-object-sample", 20, "每桶最多检查的对象 ACL 数量（上限 100）")
 	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
 	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+collector.JVMRetransformWarning)
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
+	runtimeAttach := flag.Bool("runtime-attach", false, "开启 Node.js / Python 运行时深度检测（可能暂停服务或在目标中执行检查代码，仅在授权排查时启用）")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
+	cloudIMDS := flag.Bool("cloud-imds", false, "开启云元数据 IMDSv1 检查(向 169.254.169.254 与 100.100.100.200 发无令牌请求)")
+	k8sAPI := flag.Bool("k8s-api", false, "开启 Kubernetes API 检查(Linux：按当前 kubeconfig 运行 kubectl get，集群可能在远程)")
 	evidence := flag.String("evidence", "", "采集取证证据包（Linux: .tar.gz；Windows: .zip；传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
 	tlCSV := flag.String("timeline-csv", "", "把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）")
 	recoverOut := flag.String("recover", "", "生成 AI 快速恢复与溯源报告 HTML（基于扫描结果给出隔离、恢复、根因和验证步骤）")
@@ -99,6 +108,12 @@ func main() {
 	// 一部分维度成立。而半真的默认值比不写更容易误导——读的人会据此推断「20 天前的事
 	// 没出现是因为超出了窗口」，从而放弃一条本该查下去的线索。
 	days := flag.Int("days", 0, "时间相关维度的回溯天数(文件时间线/事件日志/Web 日志/持久化取证)：0 表示各维度用自己的默认(文件时间线 7 天、取证类 30 天、Web/事件日志不设窗口)，上限 3650；入侵发生在更早时需调大，代价是扫描更慢")
+	mftExport := flag.String("mft-export", "", "把完整的原始 $MFT 写入指定文件（不覆盖已有文件；Windows 需管理员），不做扫描")
+	mftCSV := flag.String("mft-csv", "", "把全部 $MFT 记录清单写为 CSV（含已删除记录），不做扫描")
+	mftSource := flag.String("mft-source", "", "-mft-export / -mft-csv 的来源：盘符、卷影副本设备路径、NTFS 卷镜像或已导出的原始 $MFT（仅 -mft-csv）；Windows 默认系统盘")
+	mftFull := flag.Bool("mft-full", false, "扫描时读完整个系统卷 $MFT（默认最多读 64 MiB / 15 秒，仍受 -timeout 限制）")
+	adRemote := flag.Bool("ad-remote", false, "域控检查时访问其他主机：跨域 GPO 与 SYSVOL、远程 CA EditFlags、远程 IIS 配置(管理共享)、注册端点 GET 实测")
+	adAuthProbe := flag.Bool("ad-auth-probe", false, "在 -ad-remote 基础上用当前账户向注册端点做 NTLM 握手实测 EPA（会向目标主机发送当前账户的认证凭证）")
 	showVersion := flag.Bool("version", false, "打印版本号、构建信息与运行平台后退出")
 	flag.Parse()
 
@@ -107,6 +122,14 @@ func main() {
 		fmt.Println(buildinfo.Full())
 		return
 	}
+	if *mftExport != "" || *mftCSV != "" {
+		if !runMFTExport(*mftSource, *mftExport, *mftCSV) {
+			os.Exit(1)
+		}
+		return
+	}
+	collector.SetMFTFullScan(*mftFull)
+	collector.SetADRemote(*adRemote, *adAuthProbe)
 	collector.SetMemScanLimitMB(*memScanMB)
 	collector.SetJVMAttach(*jvmAttach)
 	if *jvmRetransform {
@@ -114,7 +137,10 @@ func main() {
 	}
 	collector.SetJVMRetransform(*jvmRetransform)
 	collector.SetCLRScan(*clrScan)
+	collector.SetRuntimeAttach(*runtimeAttach)
 	collector.SetYaraMem(*yaraMem)
+	collector.SetCloudIMDS(*cloudIMDS)
+	collector.SetK8sAPI(*k8sAPI)
 	// 放在这里而不是在各扫描入口里传参：-timeout 说的是「本次运行怎么跑」，
 	// 而发起扫描的地方有十几处，Web 端那两处还是 HTTP 请求触发的，够不着 flag。
 	collector.SetDefaultPartTimeout(time.Duration(*timeoutSec) * time.Second)
@@ -133,10 +159,19 @@ func main() {
 		}
 	}
 
-	scan := func() collector.ScanResult {
+	scanOptions := func() collector.ScanOptions {
 		opt := parseSkip(*skip)
 		opt.CloudAuditPath = *cloudAudit
-		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, opt)
+		opt.CloudLive = *cloudLive
+		opt.CloudProvider = *cloudProvider
+		opt.CloudRegion = *cloudRegion
+		opt.CloudEndpoint = *cloudEndpoint
+		opt.CloudAccount = *cloudAccount
+		opt.CloudObjectSample = *cloudObjectSample
+		return opt
+	}
+	scan := func() collector.ScanResult {
+		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
 	}
 
 	// 取证动作 / 数据 / 终端模式（一次性，不启动服务）。
@@ -291,9 +326,7 @@ func main() {
 
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
-	opt := parseSkip(*skip)
-	opt.CloudAuditPath = *cloudAudit
-	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, opt, !*noOpen)
+	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions(), !*noOpen)
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。
@@ -617,10 +650,26 @@ func printSummary(w io.Writer, r collector.ScanResult) {
 	printUnrunDimensions(w, r)
 	printTimeouts(w, r)
 	printPlatformGaps(w, r)
+	printOptInNotes(w, r)
 	printSourceStatus(w, r)
 }
 
-// printSourceStatus 列出本次扫描中未完整读取的采集源（无权限 / 依赖缺失 / 触发上限）。
+// printOptInNotes 列出因未显式开启而没有执行的检查。
+func printOptInNotes(w io.Writer, r collector.ScanResult) {
+	for _, c := range r.Coverage {
+		if c.Dimension != "自启/持久化" || !c.Ran() {
+			continue
+		}
+		if notes := collector.OptInNotes(runtime.GOOS); len(notes) > 0 {
+			fmt.Fprintln(w, "\n[ 默认关闭的检查项 ]")
+			for _, n := range notes {
+				fmt.Fprintln(w, "  -", n)
+			}
+		}
+	}
+}
+
+// printSourceStatus 列出本次扫描中未完整读取的采集源。
 //
 // Source 与 Detail 可能携带目标机路径或系统错误信息，因此统一经过 safeField 清洗。
 func printSourceStatus(w io.Writer, r collector.ScanResult) {

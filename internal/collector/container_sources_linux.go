@@ -148,6 +148,10 @@ func (o *runtimeOutput) Write(data []byte) (int, error) {
 }
 
 func (s runtimeSources) command(ctx context.Context, source, binary string, args []string, parse func([]byte, bool) (int, bool, error)) {
+	s.commandEnv(ctx, source, binary, args, nil, parse)
+}
+
+func (s runtimeSources) commandEnv(ctx context.Context, source, binary string, args, env []string, parse func([]byte, bool) (int, bool, error)) {
 	exe, err := exec.LookPath(binary)
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
@@ -160,6 +164,7 @@ func (s runtimeSources) command(ctx context.Context, source, binary string, args
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Env = env
 	cmd.WaitDelay = time.Second
 	stdout, stderr := runtimeOutput{limit: runtimeOutputLimit}, runtimeOutput{limit: 16 << 10}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -174,7 +179,7 @@ func (s runtimeSources) command(ctx context.Context, source, binary string, args
 		switch {
 		case errors.Is(err, os.ErrPermission), strings.Contains(msg, "permission denied"), strings.Contains(msg, "access denied"), strings.Contains(msg, "unauthorized"), strings.Contains(msg, "forbidden"), strings.Contains(msg, "provide credentials"):
 			s.src.NoPermission(source, "命令或服务拒绝访问")
-		case strings.Contains(msg, "connection refused"), strings.Contains(msg, "cannot connect"), strings.Contains(msg, "no such file or directory"), strings.Contains(msg, "not found"):
+		case binary != "kubectl" && (strings.Contains(msg, "connection refused") || strings.Contains(msg, "cannot connect") || strings.Contains(msg, "no such file or directory") || strings.Contains(msg, "not found")):
 			s.src.NotFound(source, "运行时端点或对象不可用")
 		default:
 			s.src.MissingDep(source, fmt.Sprintf("%s 无法返回数据 (%v)", binary, err))

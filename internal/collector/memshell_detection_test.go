@@ -166,6 +166,7 @@ func TestJVMScanRetransformOptIn(t *testing.T) {
 	}
 	dir := t.TempDir()
 	t.Setenv("JAVA_HOME", dir)
+	t.Setenv("TMPDIR", dir)
 	for _, sub := range []string{"bin", "lib"} {
 		if err := os.Mkdir(filepath.Join(dir, sub), 0o700); err != nil {
 			t.Fatal(err)
@@ -176,7 +177,11 @@ func TestJVMScanRetransformOptIn(t *testing.T) {
 	}
 	const java = `#!/bin/sh
 case "$GUARDIAN_TEST_RETRANSFORM:$6" in
-  off:|on:--retransform) ;;
+  off:) [ "$#" -eq 5 ] || exit 1 ;;
+  on:--retransform)
+    [ "$#" -eq 8 ] && [ "$7" = --dump-dir ] && [ -d "$8" ] || exit 1
+    printf '%s' "$8" > "$GUARDIAN_TEST_DUMP_PATH"
+    if [ "$GUARDIAN_TEST_SAVE_DUMP" = yes ]; then printf 'class' > "$8/Fixture.class"; fi ;;
   *) exit 1 ;;
 esac
 case "$GUARDIAN_TEST_ATTACH_RESULT" in
@@ -210,10 +215,31 @@ esac
 			SetJVMRetransform(tc.mode == "on")
 			t.Setenv("GUARDIAN_TEST_RETRANSFORM", tc.mode)
 			t.Setenv("GUARDIAN_TEST_ATTACH_RESULT", tc.data)
+			pathFile := filepath.Join(t.TempDir(), "dump-path")
+			t.Setenv("GUARDIAN_TEST_DUMP_PATH", pathFile)
+			saveDump := tc.name == "opt-in finding"
+			if saveDump {
+				t.Setenv("GUARDIAN_TEST_SAVE_DUMP", "yes")
+			} else {
+				t.Setenv("GUARDIAN_TEST_SAVE_DUMP", "no")
+			}
 			tracker := NewSourceTracker()
 			hits, note := jvmAttachScan(tracker.Scope(DimMemShell, "JVM Attach"), int32(os.Getpid()))
 			if len(hits) != tc.hits || note != tc.note {
 				t.Fatalf("Attach returned %v / %q", hits, note)
+			}
+			if tc.mode == "on" {
+				path, err := os.ReadFile(pathFile)
+				if err != nil || !strings.HasPrefix(filepath.Base(string(path)), "guardian-jvm-dump-") {
+					t.Fatalf("unexpected dump directory %q: %v", path, err)
+				}
+				if saveDump {
+					if bytes, err := os.ReadFile(filepath.Join(string(path), "Fixture.class")); err != nil || string(bytes) != "class" {
+						t.Fatalf("class dump not preserved: %q / %v", bytes, err)
+					}
+				} else if _, err := os.Stat(string(path)); !os.IsNotExist(err) {
+					t.Fatalf("empty dump directory was not removed: %v", err)
+				}
 			}
 			if rows := collectMemShell([]ProcessInfo{{PID: 2147483647, Name: "java"}}); len(rows) != 1 || !strings.Contains(rows[0].Note, tc.note) {
 				t.Fatalf("MemShell rows missing %q: %+v", tc.note, rows)

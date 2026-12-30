@@ -62,7 +62,7 @@ func TestContainerAPIEndpoints(t *testing.T) {
 		" 2: 00000000000000000000000001000000:0948 0:0 0A 0:0 0:0 0 0 0 323\n" +
 		" 3: 00000000:0947 0:0 01 0:0 0:0 0 0 0 324\n" +
 		" 4: 00000000:ZZZZ 0:0 0A 0:0 0:0 0 0 0 325\n"
-	got := parseDockerListeners(table, true)
+	got := parseDockerListeners(table, true, nil)
 	if len(got) != 3 || got[0].address != "127.0.0.1:2375" || got[1].address != "[::]:2376" || got[2].address != "[::1]:2376" || got[2].inode != "323" {
 		t.Fatalf("listeners=%+v", got)
 	}
@@ -159,6 +159,29 @@ func TestContainerEscapeSignals(t *testing.T) {
 	for line, want := range map[string]int{"[Unit]": 0, "# /host/bin/sh": 0, "ExecStart=/usr/bin/docker run": 45, "command=\"chroot /host\" ssh-ed25519 key": 45} {
 		if r := hostContainerPersistenceRisk(line); r.score != want {
 			t.Errorf("%q: %+v, want %d", line, r, want)
+		}
+	}
+}
+
+func TestRuntimeAttributionParsing(t *testing.T) {
+	const id = "0123456789abcdef"
+	for _, group := range []string{"/docker/" + id, "/system.slice/docker-" + id + ".scope", "/crio-" + id + ".scope", "/kubepods.slice/cri-containerd-" + id + ".scope/tasks"} {
+		if got := processContainerID("9:cpu:/\n0::" + group + "\n"); got != id {
+			t.Errorf("group %q: got %q", group, got)
+		}
+	}
+	for _, raw := range []string{"", "0::/system.slice/docker.service", "0::/docker/0123", "0::/user/docker-" + id + ".scope-other", "0::/foo/prefixdocker/" + id} {
+		if got := processContainerID(raw); got != "" {
+			t.Errorf("malformed cgroup %q yielded %q", raw, got)
+		}
+	}
+	const mount = `11 1 0:4 / / rw - overlay overlay rw,upperdir=/custom\040root/overlay2/layer/diff`
+	if got := mountInfoOverlayLayer(mount); got != "/custom root/overlay2/layer" {
+		t.Fatalf("layer=%q", got)
+	}
+	for _, malformed := range []string{"", strings.Replace(mount, " / / ", " / /elsewhere ", 1), strings.Replace(mount, "/diff", "/../diff", 1), strings.Replace(mount, "overlay2", "overlay", 1)} {
+		if got := mountInfoOverlayLayer(malformed); got != "" {
+			t.Errorf("malformed mountinfo %q yielded %q", malformed, got)
 		}
 	}
 }

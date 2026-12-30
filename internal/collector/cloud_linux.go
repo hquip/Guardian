@@ -22,8 +22,13 @@ const (
 )
 
 func collectCloudEnvironment() []PersistenceItem {
-	out := collectCloudProcEnv("/proc", cloudEnvMaxHits)
-	return append(out, collectCloudContainerEnv(cloudEnvMaxHits)...)
+	s := runtimeSources{src: SourceFor(DimPersistence, partCloudEnv)}
+	inv := newRuntimeAttribution()
+	s.collectDockerRuntime(inv, false)
+	s.completeDockerAttribution(inv)
+	out := collectCloudContainerEnv(inv, cloudEnvMaxHits)
+	out = append(out, collectCloudProcEnv("/proc", cloudEnvMaxHits, inv)...)
+	return append(out, s.collectCloudOverlay(inv.layers, cloudEnvMaxHits)...)
 }
 
 func cloudEnvItem(name, source string, keys []string) PersistenceItem {
@@ -31,7 +36,62 @@ func cloudEnvItem(name, source string, keys []string) PersistenceItem {
 	return bump(newPersistItem(partCloudEnv, name, strings.Join(keys, ", "), source, ""), 65, reason)
 }
 
-func collectCloudProcEnv(root string, maxHits int) []PersistenceItem {
+func (s runtimeSources) collectCloudOverlay(layers map[string]string, maxHits int) (out []PersistenceItem) {
+	const entryLimit = 16384
+	remaining, limited := entryLimit, false
+	for _, layer := range sortedRuntimeKeys(layers) {
+		if ScanAborted() || len(out) >= maxHits || remaining == 0 {
+			s.src.HitLimit("overlay2 云凭据", len(out), "容器可写层遍历达到上限")
+			return out
+		}
+		diff := filepath.Join(layer, "diff")
+		fi, err := os.Lstat(s.path(diff))
+		if err != nil {
+			s.fileError(diff, err)
+			continue
+		}
+		if !fi.IsDir() {
+			s.src.NotFound(diff, "overlay2 diff 不是普通目录")
+			continue
+		}
+		before := remaining
+		s.walkRuntimeDir(diff, 16, &remaining, &limited, func(rel string, entry os.DirEntry) bool {
+			if ScanAborted() || len(out) >= maxHits {
+				limited = true
+				return false
+			}
+			if entry.IsDir() {
+				return true
+			}
+			if !entry.Type().IsRegular() || !cloudOverlayFile(rel) {
+				return false
+			}
+			location := filepath.Join(diff, rel)
+			s.file(location, 256<<10, func(data []byte) (int, error) {
+				keys := parseCloudOverlayFile(rel, data)
+				if len(keys) != 0 {
+					owner := layers[layer]
+					if owner == "" {
+						owner = "未确定容器（overlay2 层 " + filepath.Base(layer) + "）"
+					}
+					item := newPersistItem(partCloudEnv, "容器可写层凭据 / "+owner, strings.Join(keys, ", "), location, "")
+					out = append(out, bump(item, 65, "容器可写层文件包含疑似凭据（T1552.001），不显示凭据值"))
+				}
+				return len(keys), nil
+			})
+			return false
+		})
+		if before > remaining {
+			s.src.Read(diff, before-remaining, "容器可写层目录条目")
+		}
+	}
+	if limited {
+		s.src.HitLimit("overlay2 云凭据", entryLimit-remaining, "遍历条目或深度上限")
+	}
+	return out
+}
+
+func collectCloudProcEnv(root string, maxHits int, inv *runtimeAttribution) []PersistenceItem {
 	scope := SourceFor(DimPersistence, partCloudEnv)
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -84,6 +144,9 @@ func collectCloudProcEnv(root string, maxHits int) []PersistenceItem {
 				name += " (" + comm + ")"
 			}
 		}
+		if id := (runtimeSources{src: scope}).readProcessContainerID(filepath.Join(root, pid, "cgroup")); id != "" {
+			name += " / 容器: " + inv.owner(id)
+		}
 		out = append(out, cloudEnvItem(name, path, keys))
 	}
 	scope.Read(root, len(out), "已枚举进程")
@@ -110,12 +173,13 @@ func (b *cloudCommandBuffer) Write(p []byte) (int, error) {
 func runCloudContainerCommand(ctx context.Context, bin string, args ...string) ([]byte, bool, error) {
 	var buf cloudCommandBuffer
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), "DOCKER_CONTEXT=")
 	cmd.Stdout = &buf
 	err := cmd.Run()
 	return buf.Bytes(), buf.clipped, err
 }
 
-func collectCloudContainerEnv(maxHits int) []PersistenceItem {
+func collectCloudContainerEnv(inv *runtimeAttribution, maxHits int) []PersistenceItem {
 	scope := SourceFor(DimPersistence, partCloudEnv)
 	var out []PersistenceItem
 	found := false
@@ -125,13 +189,22 @@ func collectCloudContainerEnv(maxHits int) []PersistenceItem {
 			continue
 		}
 		found = true
-		endpoints := []string{""}
-		if runtime == "crictl" {
-			endpoints = append(endpoints, cloudCRIEndpoints(
-				"/run/containerd/containerd.sock", "/run/crio/crio.sock",
-				"/var/run/containerd/containerd.sock", "/var/run/crio/crio.sock")...)
+		var endpoints []string
+		if runtime == "docker" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			endpoint := (runtimeSources{src: scope}).localDockerHost(ctx)
+			cancel()
+			if endpoint != "" {
+				endpoints = []string{endpoint}
+			}
+		} else {
+			endpoints = (runtimeSources{src: scope}).configuredCloudCRIEndpoints()
 		}
-		out = append(out, scanCloudContainerEndpoints(scope, runtime, bin, endpoints, maxHits-len(out))...)
+		if len(endpoints) == 0 {
+			scope.NotFound(runtime, "未确认本机运行时 Unix socket")
+			continue
+		}
+		out = append(out, scanCloudContainerEndpoints(scope, runtime, bin, endpoints, maxHits-len(out), inv)...)
 		if ScanAborted() {
 			break
 		}
@@ -142,14 +215,43 @@ func collectCloudContainerEnv(maxHits int) []PersistenceItem {
 	return out
 }
 
-func cloudCRIEndpoints(paths ...string) []string {
+func (s runtimeSources) configuredCloudCRIEndpoints() []string {
+	var paths []string
+	add := func(endpoint string) {
+		if localUnixEndpoint(endpoint) {
+			paths = append(paths, strings.TrimPrefix(endpoint, "unix://"))
+		}
+	}
+	add(os.Getenv("CONTAINER_RUNTIME_ENDPOINT"))
+	s.file("/etc/crictl.yaml", 64<<10, func(data []byte) (int, error) {
+		for _, line := range strings.Split(string(data), "\n") {
+			key, value, ok := kubeYAMLPair(strings.TrimSpace(kubeYAMLComment(line)), false)
+			if ok && strings.Trim(key, `"'`) == "runtime-endpoint" {
+				add(strings.Trim(value, `"'`))
+				return 1, nil
+			}
+		}
+		return 0, nil
+	})
+	paths = append(paths, "/run/containerd/containerd.sock", "/run/crio/crio.sock",
+		"/var/run/containerd/containerd.sock", "/var/run/crio/crio.sock")
+	return s.cloudCRIEndpoints(paths...)
+}
+
+func (s runtimeSources) cloudCRIEndpoints(paths ...string) []string {
 	var endpoints []string
 	var sockets []os.FileInfo
 	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil || info.Mode()&os.ModeSocket == 0 {
+		info, err := os.Stat(s.path(path))
+		if err != nil {
+			s.fileError(path, err)
 			continue
 		}
+		if info.Mode()&os.ModeSocket == 0 {
+			s.src.NotFound(path, "路径不是 Unix socket")
+			continue
+		}
+		s.src.Read(path, 1, "本机 CRI Unix socket")
 		duplicate := false
 		for _, socket := range sockets {
 			if os.SameFile(info, socket) {
@@ -165,7 +267,7 @@ func cloudCRIEndpoints(paths ...string) []string {
 	return endpoints
 }
 
-func scanCloudContainerEndpoints(scope SourceScope, runtime, bin string, endpoints []string, maxHits int) []PersistenceItem {
+func scanCloudContainerEndpoints(scope SourceScope, runtime, bin string, endpoints []string, maxHits int, inv *runtimeAttribution) []PersistenceItem {
 	var out []PersistenceItem
 	seen := make(map[string]bool)
 	for _, endpoint := range endpoints {
@@ -173,18 +275,21 @@ func scanCloudContainerEndpoints(scope SourceScope, runtime, bin string, endpoin
 			break
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		out = append(out, scanCloudContainerRuntime(ctx, scope, runtime, bin, endpoint, seen, maxHits-len(out))...)
+		out = append(out, scanCloudContainerRuntime(ctx, scope, runtime, bin, endpoint, seen, maxHits-len(out), inv)...)
 		cancel()
 	}
 	return out
 }
 
-func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, bin, endpoint string, seen map[string]bool, maxHits int) []PersistenceItem {
+func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, bin, endpoint string, seen map[string]bool, maxHits int, inv *runtimeAttribution) []PersistenceItem {
 	label := runtime
 	var prefix []string
 	if endpoint != "" {
 		label += " " + endpoint
 		prefix = []string{"--runtime-endpoint", endpoint}
+		if runtime == "docker" {
+			prefix[0] = "--host"
+		}
 	}
 	listArgs := []string{"ps", "-a", "-q"}
 	if runtime == "docker" {
@@ -239,6 +344,9 @@ func scanCloudContainerRuntime(ctx context.Context, scope SourceScope, runtime, 
 			continue
 		}
 		seen[id] = true
+		if name != "" && !cloudAKPattern.MatchString(name) {
+			inv.names[id] = name
+		}
 		inspected++
 		scope.Read(source, len(keys), "")
 		if len(keys) > 0 {

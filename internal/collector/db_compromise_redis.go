@@ -1,9 +1,13 @@
 package collector
 
 import (
+	"bytes"
+	"debug/elf"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -145,7 +149,8 @@ func (d *dbCheck) redisModule(source, module, dir string) {
 			filepath.IsAbs(dir) && !dbNonlocalPath(dir) {
 			path = filepath.Join(dir, path)
 		}
-		detail, suspicious = d.inspectLibrary(path, true)
+		evidence := d.inspectLibrary(path, true)
+		detail, suspicious = evidence.detail, evidence.suspicious
 	}
 	base := filepath.Base(dbSlashPath(module))
 	name, score := "已加载 MODULE", 25
@@ -236,14 +241,131 @@ func (d *dbCheck) redisRuntime() {
 		} else {
 			d.src.Read(source, len(modules), "")
 		}
+		missingPaths := 0
 		for _, info := range modules {
 			if info.Path != "" {
 				d.redisModule(source, info.Path, cfg.dir)
 			} else if info.Name != "" {
 				d.redisModule(source, info.Name, "")
+				missingPaths++
+			}
+		}
+		if missingPaths > 0 {
+			checked := 0
+			if runtime.GOOS == "linux" {
+				const infoSource = "redis-cli: INFO server / process_id"
+				if output, ok := d.cli(infoSource, names, append(base, "INFO", "server"), drop); ok {
+					if pid, err := strconv.Atoi(redisInfo(output)["process_id"]); err == nil && pid > 0 {
+						d.src.Read(infoSource, 1, "")
+						checked = d.redisMappedModules("/proc", pid, source)
+					} else {
+						d.src.NoPermission(infoSource, "Redis 未返回有效的进程 ID")
+					}
+				}
+			}
+			if checked < missingPaths {
+				d.src.NoPermission(source+" / 模块文件路径", "Redis 未返回全部模块路径，且未能从本机进程映射补齐")
 			}
 		}
 	}
+}
+
+func (d *dbCheck) redisMappedModules(proc string, pid int, source string) int {
+	process := filepath.Join(proc, strconv.Itoa(pid))
+	exe, err := os.Readlink(filepath.Join(process, "exe"))
+	maps := filepath.Join(process, "maps")
+	if err != nil {
+		recordIntegrityError(d.src, maps, err)
+		return 0
+	}
+	comm, err := os.ReadFile(filepath.Join(process, "comm"))
+	if err != nil {
+		recordIntegrityError(d.src, maps, err)
+		return 0
+	}
+	if base := filepath.Base(exe); strings.TrimSpace(string(comm)) != "redis-server" ||
+		(base != "redis-server" && base != "redis-check-rdb") {
+		d.src.NoPermission(maps, "返回的进程 ID 无法与本机 Redis 进程对应")
+		return 0
+	}
+	body, ok := d.read(maps, dbConfigLimit, false)
+	if !ok {
+		return 0
+	}
+	seen := make(map[string]bool)
+	count, denied := 0, false
+	for line := range strings.SplitSeq(body, "\n") {
+		path := redisMappedLibrary(line)
+		if path == "" || seen[path] {
+			continue
+		}
+		if strings.HasSuffix(line, " (deleted)") {
+			denied = true
+			continue
+		}
+		if len(seen) == 128 {
+			d.src.HitLimit(maps+" / Redis 模块", count, "达到映射库检查数量上限")
+			return count
+		}
+		seen[path] = true
+		mapped, mappedErr := os.Stat(filepath.Join(process, "root", path))
+		local, localErr := os.Stat(path)
+		if mappedErr != nil || localErr != nil || !os.SameFile(mapped, local) {
+			denied = true
+			continue
+		}
+		data, readable := readIntegrityLibrary(path, SourceScope{})
+		if !readable {
+			denied = true
+			continue
+		}
+		if redisModuleELF(data) {
+			d.redisModule(source, path, "")
+			count++
+		}
+	}
+	if denied {
+		d.src.Record(maps+" / Redis 模块", SourceNoPermission, count, "部分映射库无法读取")
+	} else {
+		d.src.Read(maps+" / Redis 模块", count, "")
+	}
+	return count
+}
+
+func redisMappedLibrary(line string) string {
+	for i := 0; i < 5; i++ {
+		line = strings.TrimLeft(line, " \t")
+		end := strings.IndexAny(line, " \t")
+		if end < 0 || (i == 1 && (end < 3 || line[2] != 'x')) {
+			return ""
+		}
+		line = line[end:]
+	}
+	path := strings.TrimLeft(line, " \t")
+	path = strings.TrimSuffix(path, " (deleted)")
+	if filepath.IsAbs(path) && strings.HasSuffix(path, ".so") {
+		return path
+	}
+	return ""
+}
+
+func redisModuleELF(data []byte) bool {
+	if !bytes.Contains(data, []byte("RedisModule_OnLoad\x00")) {
+		return false
+	}
+	f, err := elf.NewFile(bytes.NewReader(data))
+	if err != nil || f.Type != elf.ET_DYN {
+		return false
+	}
+	symbols, err := f.DynamicSymbols()
+	if err == nil {
+		for _, s := range symbols {
+			if s.Name == "RedisModule_OnLoad" && s.Section != elf.SHN_UNDEF && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func redisInfo(output string) map[string]string {
