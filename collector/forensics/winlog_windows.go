@@ -286,8 +286,7 @@ func runWinEventQuery(days int, includeSigmaFields bool) []rawWinEvent {
 	// _len 带回截断前的真实长度，让判定侧能如实声明「只看了前 N 字符」而不是假装看了全文。
 	psFns := fmt.Sprintf(`function _qps($log,$lvl,$max){ _query @{LogName=$log; Id=%d; Level=$lvl} $max }
 function _emitps($e,$lv){ $d=_nd $e; $t=[string]$d['%s']; $d['%s']=[string]$t.Length; if($t.Length -gt %d){ $d['%s']=$t.Substring(0,%d) }; $d['%s']=$lv; _emit $e $d }
-function _emitpsdata($e){ $d=_nd $e; foreach($key in @('Data','ContextInfo','Payload')){ $t=[string]$d[$key]; if($t.Length -gt %d){ $d[$key]=$t.Substring(0,%d) } }; _emit $e $d }
-`, psEventScriptBlock, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel, psScriptTextLimit, psScriptTextLimit)
+`, psEventScriptBlock, psFieldScriptText, psFieldTextLen, psScriptTextLimit, psFieldScriptText, psScriptTextLimit, psFieldLevel)
 
 	// Warning 与 Verbose 分两次查、各拿各自的配额，而不是一次 Level=@(3,5)。
 	// 理由：开了 ScriptBlockLogging 的机器上 Verbose 记录能有几万条，合并查询时
@@ -305,12 +304,12 @@ function _emitpsdata($e){ $d=_nd $e; foreach($key in @('Data','ContextInfo','Pay
 			channel, psLevelWarning, psMaxWarningEvents, psLevelWarning,
 			channel, psLevelVerbose, psMaxVerboseEvents, psLevelVerbose)
 		if includeSigmaFields {
-			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emitpsdata $_ }\n", channel, rules.SigmaPowerShellModuleID, psMaxVerboseEvents)
+			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emit $_ (_nd $_) }\n", channel, rules.SigmaPowerShellModuleID, psMaxVerboseEvents)
 		}
 	}
 	if includeSigmaFields {
 		for _, id := range rules.SigmaPowerShellClassicIDs() {
-			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emitpsdata $_ }\n", rules.SigmaWindowsPowerShellClassic, id, psMaxVerboseEvents)
+			fmt.Fprintf(&psQueries, "_q '%s' @(%d) %d | %%{ _emit $_ (_nd $_) }\n", rules.SigmaWindowsPowerShellClassic, id, psMaxVerboseEvents)
 		}
 	}
 

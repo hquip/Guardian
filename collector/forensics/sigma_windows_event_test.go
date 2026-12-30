@@ -2,6 +2,7 @@ package forensics
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -77,6 +78,31 @@ func TestSigmaWindowsPowerShellChannels(t *testing.T) {
 			e.EventID = 1
 			if strings.HasPrefix(tc.logsource, "category:") && list[0].Matches(e) {
 				t.Fatalf("unexpected match for wrong EventID: %+v", e)
+			}
+		})
+	}
+}
+
+func TestSigmaWindowsPowerShellLongFields(t *testing.T) {
+	for _, tc := range []struct {
+		category, channel, field, suffix string
+		id                               int
+	}{
+		{"ps_classic_start", rules.SigmaWindowsPowerShellClassic, "Data", "\nHostApplication=fixture.exe", 400},
+		{"ps_module", rules.SigmaWindowsPowerShellCore, "Payload", "fixture.exe", 4103},
+		{"ps_module", rules.SigmaWindowsPowerShellCore, "ContextInfo", "\nHostName=fixture.exe", 4103},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			input := "title: PS fixture\nlogsource: {product: windows, category: " + tc.category +
+				"}\ndetection: {selection: {EventID: %d}, marker: {" + tc.field +
+				"|endswith: fixture.exe}, condition: %s}"
+			data := map[string]string{tc.field: strings.Repeat("x", psScriptTextLimit+1) + tc.suffix}
+			event := sigmaWindowsEvent(tc.channel, "", "", "", tc.id, 1, data)
+			for condition, want := range map[string]bool{"selection and marker": true, "selection and not marker": false} {
+				list, skipped := rules.ParseSigma("ps.yml", []byte(fmt.Sprintf(input, tc.id, condition)))
+				if len(list) != 1 || len(skipped) != 0 || list[0].Matches(event) != want {
+					t.Fatalf("condition %q: expected match=%v, rules=%v skipped=%v", condition, want, list, skipped)
+				}
 			}
 		})
 	}
