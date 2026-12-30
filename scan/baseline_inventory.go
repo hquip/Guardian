@@ -10,6 +10,7 @@ import (
 
 	"guardian/collector/cloud"
 	"guardian/collector/host"
+	"guardian/collector/middleware"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -21,6 +22,7 @@ const (
 	baselineMissingHeader = "# GUARDIAN_MISSING_DEP|"
 	baselineProbeHeader   = "# GUARDIAN_ENABLED_PROBE|"
 	baselineNonLinux      = "# GUARDIAN_LINUX_INVENTORIES_NOT_APPLICABLE"
+	webFileBaselinePrefix = "WEBFILE"
 )
 
 var baselineInventories = [...]struct {
@@ -50,6 +52,7 @@ type BaselineSnapshot struct {
 	unread        map[string]BaselineInventoryIssue
 	missingDeps   map[[3]string]bool
 	nonLinux      bool
+	webFiles      bool
 }
 
 func (b BaselineSnapshot) WasMissingDependency(source model.SourceStatus) bool {
@@ -63,6 +66,7 @@ func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
 	}
 	b := BaselineSnapshot{unread: make(map[string]BaselineInventoryIssue), nonLinux: hostOS != "linux", enabledProbes: slices.Clone(r.EnabledProbes)}
 	b.missingDeps = make(map[[3]string]bool)
+	b.webFiles = len(r.WebFileInventory) != 0
 	for _, source := range r.Sources {
 		if source.Status == model.SourceMissingDep {
 			b.missingDeps[[3]string{source.Dimension, source.Part, source.Source}] = true
@@ -71,10 +75,20 @@ func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
 			key := imdsEndpointKey(shared.BaselineField.Replace(source.Source))
 			b.unread[key] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
 		}
+		if source.Dimension == model.DimPersistence && source.Part == middleware.PartWebTamper {
+			b.webFiles = true
+			if source.Incomplete() && b.unread[webFileBaselinePrefix].State == "" {
+				b.unread[webFileBaselinePrefix] = BaselineInventoryIssue{string(source.Status), source.Source + "：" + source.Detail}
+			}
+		}
 	}
 	for _, timeout := range r.Timeouts {
 		if timeout.Dimension == model.DimPersistence && timeout.Part == cloud.PartIMDS {
 			b.unread[cloudIMDSFlag] = BaselineInventoryIssue{"未采集", "云元数据采集片段超时或中止，结果未返回"}
+		}
+		if timeout.Dimension == model.DimPersistence && timeout.Part == middleware.PartWebTamper {
+			b.webFiles = true
+			b.unread[webFileBaselinePrefix] = BaselineInventoryIssue{"未采集", "网页篡改采集片段超时或中止，结果未返回"}
 		}
 	}
 	for _, inv := range baselineDimensions {
@@ -130,7 +144,7 @@ func CaptureBaseline(r *model.ScanResult) BaselineSnapshot {
 
 func baselineDimensionIssue(r *model.ScanResult, hostOS, dim string) BaselineInventoryIssue {
 	for _, timeout := range r.Timeouts {
-		if timeout.Dimension == dim && timeout.Part != host.KernelBaselinePart && timeout.Part != cloud.PartIMDS {
+		if timeout.Dimension == dim && timeout.Part != host.KernelBaselinePart && timeout.Part != cloud.PartIMDS && timeout.Part != middleware.PartWebTamper {
 			if timeout.Aborted {
 				return BaselineInventoryIssue{"未采集", "采集片段已中断，结果未返回"}
 			}
@@ -161,7 +175,7 @@ func baselineDimensionIssue(r *model.ScanResult, hostOS, dim string) BaselineInv
 	readRequired := false
 	var missing BaselineInventoryIssue
 	for _, src := range r.Sources {
-		if src.Dimension != dim || (dim == model.DimPersistence && (src.Part == host.KernelBaselinePart || src.Part == "eBPF" || src.Part == cloud.PartIMDS)) {
+		if src.Dimension != dim || (dim == model.DimPersistence && (src.Part == host.KernelBaselinePart || src.Part == "eBPF" || src.Part == cloud.PartIMDS || src.Part == middleware.PartWebTamper)) {
 			continue
 		}
 		if src.Status == model.SourceMissingDep && missing.State == "" {
@@ -190,6 +204,9 @@ func (b BaselineSnapshot) Lines() []string {
 	}
 	for _, inv := range baselineDimensions {
 		lines = b.appendInventoryLine(lines, inv.prefix)
+	}
+	if b.webFiles {
+		lines = b.appendInventoryLine(lines, webFileBaselinePrefix)
 	}
 	for _, inv := range baselineInventories {
 		if !b.nonLinux {
@@ -259,6 +276,7 @@ func ParseBaseline(data string) BaselineSnapshot {
 	for _, inv := range baselineDimensions {
 		markUnknown(inv.prefix)
 	}
+	b.webFiles = read[webFileBaselinePrefix] || b.unread[webFileBaselinePrefix].State != ""
 	for _, inv := range baselineInventories {
 		if !b.nonLinux {
 			markUnknown(inv.prefix)
@@ -315,6 +333,9 @@ func (b BaselineSnapshot) UnreadInventories() []BaselineInventoryGap {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
 		}
 	}
+	if issue, ok := b.unread[webFileBaselinePrefix]; ok {
+		out = append(out, BaselineInventoryGap{Prefix: webFileBaselinePrefix, Baseline: issue})
+	}
 	for _, inv := range baselineInventories {
 		if issue, ok := b.unread[inv.prefix]; ok && !b.nonLinux {
 			out = append(out, BaselineInventoryGap{Prefix: inv.prefix, Baseline: issue})
@@ -339,6 +360,15 @@ func CompareBaselines(saved, current BaselineSnapshot) BaselineComparison {
 	}
 	for _, inv := range baselineDimensions {
 		addGap(inv.prefix, saved.unread[inv.prefix], current.unread[inv.prefix])
+	}
+	if saved.webFiles || current.webFiles {
+		issue := func(b BaselineSnapshot) BaselineInventoryIssue {
+			if !b.webFiles {
+				return BaselineInventoryIssue{"未知", "未记录 Web 文件清单，请重新采集可信基线"}
+			}
+			return b.unread[webFileBaselinePrefix]
+		}
+		addGap(webFileBaselinePrefix, issue(saved), issue(current))
 	}
 	for _, probe := range []string{cloudIMDSFlag, k8sAPIFlag} {
 		old, now := saved.unread[probe], current.unread[probe]

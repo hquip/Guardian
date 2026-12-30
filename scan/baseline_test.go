@@ -1,9 +1,14 @@
 package scan
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"guardian/collector/middleware"
+	"guardian/collector/shared"
 	"guardian/model"
 )
 
@@ -53,5 +58,60 @@ func TestBaselineIgnoresOnlyLiveNFTCounters(t *testing.T) {
 		if added, removed := DiffBaseline([]string{legacy}, BaselineFingerprints(&scan)); len(added) != 1 || len(removed) != 1 {
 			t.Errorf("rule change %q did not produce drift: added=%q removed=%q", command, added, removed)
 		}
+	}
+}
+
+func TestBaselineWebFileModification(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "index.html")
+	prefix := "WEBFILE|" + shared.BaselineField.Replace(path) + "|"
+	oldRoots := middleware.WebRoots
+	middleware.WebRoots = []string{root}
+	t.Cleanup(func() { middleware.WebRoots = oldRoots })
+	capture := func(content string) BaselineSnapshot {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, all := middleware.CollectWebTamper()
+		var inventory []string
+		for _, fp := range all {
+			if strings.HasPrefix(fp, prefix) {
+				inventory = append(inventory, fp)
+			}
+		}
+		if len(inventory) != 1 {
+			t.Fatalf("want exactly one fingerprint for %q; got %q", path, inventory)
+		}
+		return CaptureBaseline(&model.ScanResult{WebFileInventory: inventory})
+	}
+	saved := ParseBaseline(strings.Join(capture("<h1>Welcome</h1>").Lines(), "\n"))
+	current := capture("<h1>Changed</h1>")
+	diff := CompareBaselines(saved, current)
+	if !slices.Equal(diff.Added, current.Fingerprints) || !slices.Equal(diff.Removed, saved.Fingerprints) ||
+		slices.Equal(diff.Added, diff.Removed) || len(diff.Added) != 1 {
+		t.Fatalf("HTML modification was not reported: %+v", diff)
+	}
+	unchanged := CompareBaselines(saved, capture("<h1>Welcome</h1>"))
+	if len(unchanged.Added)+len(unchanged.Removed) != 0 {
+		t.Fatalf("unchanged file produced drift: %+v", unchanged)
+	}
+	for name, now := range map[string]BaselineSnapshot{
+		"legacy or skipped": CaptureBaseline(&model.ScanResult{}),
+		"unreadable": CaptureBaseline(&model.ScanResult{Sources: []model.SourceStatus{
+			{Dimension: model.DimPersistence, Part: middleware.PartWebTamper, Source: root, Status: model.SourceNoPermission},
+		}}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			diff := CompareBaselines(saved, ParseBaseline(strings.Join(now.Lines(), "\n")))
+			if len(diff.Added)+len(diff.Removed) != 0 || !slices.ContainsFunc(diff.Uncompared, func(gap BaselineInventoryGap) bool {
+				return gap.Prefix == "WEBFILE" && gap.Current.State != ""
+			}) {
+				t.Fatalf("missing inventory should not be reported as deletion: %+v", diff)
+			}
+		})
 	}
 }

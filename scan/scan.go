@@ -160,6 +160,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	var enabledProbes []string
 	var kernelModules []string
 	var ebpfInventory []string
+	var webFileInventory []string
 	if !opt.SkipPersistence {
 		enabledProbes = enabledOptInProbes(runtime.GOOS)
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
@@ -174,6 +175,16 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, host.PartSilverFox, 1, host.CollectSilverFoxArtifacts)...)
 		persist = append(persist, runPart(tr, dim, ad.Part, slowPartMult, ad.CollectADTriage)...)
 		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, middleware.CollectWebshell)...)
+		type webTamperResult struct {
+			findings  []model.PersistenceItem
+			inventory []string
+		}
+		webTamper := runPart(tr, dim, middleware.PartWebTamper, slowPartMult, func() webTamperResult {
+			findings, inventory := middleware.CollectWebTamper()
+			return webTamperResult{findings, inventory}
+		})
+		persist = append(persist, webTamper.findings...)
+		webFileInventory = webTamper.inventory
 		persist = append(persist, runPart(tr, dim, middleware.PartAudit, 1, middleware.CollectMiddlewareAudit)...)
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, host.CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, host.PartHiddenProcs, 1, host.CollectHiddenProcs)...)
@@ -285,6 +296,8 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		Timeouts:      tr.list(),
 		Unsupported:   shared.UnsupportedParts(),
 		Sources:       st.List(),
+
+		WebFileInventory: webFileInventory,
 	}
 	host.AnnotateSilverFox(&res)
 	AnnotateFamilies(&res)
