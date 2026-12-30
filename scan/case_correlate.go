@@ -172,6 +172,8 @@ type edgeAccum struct {
 	hasInbound    bool
 	outboundUnix  int64
 	inboundUnix   int64
+	outboundTimes []int64
+	inboundTimes  []int64
 	hostSourceHit bool
 }
 
@@ -453,11 +455,17 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				acc.edge.LastUnix = unix
 				acc.edge.LastTime = tstr
 			}
-			if isOutbound && (acc.outboundUnix == 0 || unix < acc.outboundUnix) {
-				acc.outboundUnix = unix
+			if isOutbound {
+				acc.outboundTimes = append(acc.outboundTimes, unix)
+				if acc.outboundUnix == 0 || unix < acc.outboundUnix {
+					acc.outboundUnix = unix
+				}
 			}
-			if isInbound && (acc.inboundUnix == 0 || unix < acc.inboundUnix) {
-				acc.inboundUnix = unix
+			if isInbound {
+				acc.inboundTimes = append(acc.inboundTimes, unix)
+				if acc.inboundUnix == 0 || unix < acc.inboundUnix {
+					acc.inboundUnix = unix
+				}
 			}
 		}
 		if isOutbound {
@@ -803,6 +811,9 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				continue // 已在 2b 按源 IP 精确归因
 			}
 			unix, tstr := parseEventUnixInLoc(e.Time, dst.loc)
+			if unix <= 0 {
+				continue
+			}
 			var best *edgeAccum
 			bestDelta := int64(1<<62 - 1)
 			for _, acc := range edges {
@@ -815,14 +826,17 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 				if isWinRMIn && !edgeHasAnyTech(acc, "WinRM", "远程登录") {
 					continue
 				}
-				refUnix := acc.inboundUnix
-				if refUnix == 0 {
-					refUnix = acc.outboundUnix
+				var candidates []int64
+				if isSvcExec {
+					candidates = acc.inboundTimes
+				} else {
+					candidates = append(candidates, acc.outboundTimes...)
+					candidates = append(candidates, acc.inboundTimes...)
 				}
-				if refUnix == 0 {
-					refUnix = acc.edge.FirstUnix
-				}
-				if unix > 0 && refUnix > 0 {
+				for _, refUnix := range candidates {
+					if refUnix <= 0 {
+						continue
+					}
 					diff := unix - refUnix
 					if diff < -int64(clockSkewAlertThreshold.Seconds()) || diff > int64(corrWin.Seconds()) {
 						continue
@@ -835,8 +849,6 @@ func CorrelateCase(scans []LoadedScan, loadIssues []model.CaseLoadIssue, opt Cas
 						bestDelta = absDiff
 						best = acc
 					}
-				} else if best == nil {
-					best = acc
 				}
 			}
 			if best == nil {
