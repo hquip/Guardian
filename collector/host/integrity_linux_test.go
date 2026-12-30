@@ -1,10 +1,12 @@
 package host
 
 import (
-	"guardian/model"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"guardian/model"
 )
 
 func TestCollectIntegrityPackageSelection(t *testing.T) {
@@ -28,6 +30,9 @@ func TestCollectIntegrityPackageSelection(t *testing.T) {
 				}
 				return "", exec.ErrNotFound
 			}, func(name string, args ...string) (string, model.SourceState, string) {
+				if name == "dpkg-query" {
+					return "bash: /bin/bash\n", model.SourceRead, ""
+				}
 				if name != "rpm" {
 					t.Fatalf("unexpected command %q", name)
 				}
@@ -36,9 +41,12 @@ func TestCollectIntegrityPackageSelection(t *testing.T) {
 				}
 				rpm = true
 				return "", model.SourceRead, ""
-			}, func() ([]model.IntegrityItem, bool) {
+			}, func(_ ...string) (string, model.SourceState, string) {
 				dpkg = true
-				return nil, tt.timeout
+				if tt.timeout {
+					return "", model.SourceHitLimit, "timeout"
+				}
+				return "", model.SourceRead, ""
 			})
 			if rpm != tt.wantRPM || dpkg != tt.wantDpkg {
 				t.Fatalf("used rpm=%t, dpkg=%t; want rpm=%t, dpkg=%t", rpm, dpkg, tt.wantRPM, tt.wantDpkg)
@@ -49,6 +57,39 @@ func TestCollectIntegrityPackageSelection(t *testing.T) {
 					want = model.SourceHitLimit
 				}
 				dbAssertState(t, tr.List(), "dpkg -V", want)
+			}
+		})
+	}
+}
+
+func TestIntegrityDpkgVerifiesOnlyTargetOwners(t *testing.T) {
+	for _, tt := range []struct {
+		name, body string
+		state      model.SourceState
+		verify     bool
+	}{
+		{"owned targets", "coreutils: /bin/ls\nbash: /bin/bash\ncoreutils: /usr/bin/ls\ndpkg-query: no path found matching pattern /usr/bin/bash\n", model.SourceNoPermission, true},
+		{"no owners", "dpkg-query: no path found matching pattern /bin/bash\n", model.SourceNoPermission, false},
+		{"query timed out", "", model.SourceHitLimit, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := model.NewSourceTracker()
+			called := false
+			got := integrityDpkg([]string{"/bin/bash", "/usr/bin/ls"}, src.Scope(model.DimIntegrity, "测试"),
+				func(name string, args ...string) (string, model.SourceState, string) {
+					if name != "dpkg-query" || !slices.Equal(args, []string{"-S", "--", "/bin/bash", "/usr/bin/bash", "/usr/bin/ls", "/bin/ls"}) {
+						t.Fatalf("query: %s %v", name, args)
+					}
+					return tt.body, tt.state, ""
+				}, func(args ...string) (string, model.SourceState, string) {
+					called = true
+					if !slices.Equal(args, []string{"-V", "--", "bash", "coreutils"}) {
+						t.Fatalf("verify: %v", args)
+					}
+					return "??5?????? /bin/ls\n??5?????? /usr/bin/unrelated\n", model.SourceRead, ""
+				})
+			if called != tt.verify || tt.verify && (len(got) != 1 || got[0].Path != "/bin/ls") || !tt.verify && len(got) != 0 {
+				t.Fatalf("verify=%t findings=%+v", called, got)
 			}
 		})
 	}
