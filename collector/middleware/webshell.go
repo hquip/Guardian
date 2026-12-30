@@ -62,6 +62,11 @@ func CollectWebshell() []model.PersistenceItem {
 	return collectWebshell(WebRoots, webshellMaxFiles, shared.SourceFor(model.DimPersistence, "Webshell 扫描"))
 }
 
+// ScanWebshellDir scans one site directory without discovering host paths.
+func ScanWebshellDir(dir string) []model.PersistenceItem {
+	return collectWebshell([]string{dir}, webshellMaxFiles, model.SourceScope{})
+}
+
 func collectWebshell(roots []string, maxFiles int, src model.SourceScope) []model.PersistenceItem {
 	var out []model.PersistenceItem
 	seen := map[string]bool{}

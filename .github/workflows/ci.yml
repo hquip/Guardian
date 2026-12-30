@@ -40,6 +40,9 @@ jobs:
       - name: Test in UTC
         run: TZ=UTC go test -count=1 ./...
 
+      - name: Attack replay test set
+        run: make replay
+
       - name: Build Docker image
         run: docker build --tag guardian:ci .
 
