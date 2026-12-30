@@ -55,11 +55,18 @@ final class GuardianMemShellAgentTest {
         Method inspect = GuardianMemShellAgent.class.getDeclaredMethod("inspectBytecode",
                 Instrumentation.class, Class.class, Class[].class, String.class, Path.class);
         inspect.setAccessible(true);
-        Object result = inspect.invoke(null, inst, Baseline.class, loaded, "；attribution", dir);
+        Method attribute = GuardianMemShellAgent.class.getDeclaredMethod("transformerAttribution",
+                Instrumentation.class, Class[].class, StringBuilder.class);
+        attribute.setAccessible(true);
+        String attribution = (String) attribute.invoke(null, inst, loaded, new StringBuilder("["));
+        if (!attribution.contains("已加载 ClassFileTransformer") || !attribution.contains("Instrumentation 按 agent 隔离")
+                || !attribution.contains(Transformer.class.getName() + " (无 CodeSource)")
+                || attribution.contains("已注册")) throw new AssertionError(attribution);
+        Object result = inspect.invoke(null, inst, Baseline.class, loaded, attribution, dir);
         Method detail = result.getClass().getDeclaredMethod("detail");
         detail.setAccessible(true);
         String report = (String) detail.invoke(result);
-        if (!report.contains("java.lang.Math.abs") || !report.contains("；attribution")) throw new AssertionError(report);
+        if (!report.contains("java.lang.Math.abs") || !report.contains(attribution)) throw new AssertionError(report);
         java.util.regex.Matcher dump = java.util.regex.Pattern.compile("重转换前字节码副本: (.+) \\(sha256=([0-9a-f]{64})\\)")
                 .matcher(report);
         if (!dump.find()) throw new AssertionError(report);

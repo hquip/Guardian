@@ -20,8 +20,6 @@ import java.security.MessageDigest;
 import java.security.ProtectionDomain;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -250,18 +248,18 @@ public class GuardianMemShellAgent {
     }
 
     private static String transformerAttribution(Instrumentation inst, Class<?>[] loaded, StringBuilder sb) {
-        Set<Class<?>> registered = Collections.newSetFromMap(new IdentityHashMap<Class<?>, Boolean>());
+        Set<Class<?>> candidates = new LinkedHashSet<Class<?>>(Arrays.asList(loaded));
         for (String manager : Arrays.asList("mTransformerManager", "mRetransfomableTransformerManager",
                 "mRetransformableTransformerManager")) {
             Object list = GuardianFrameworkRegistry.field(GuardianFrameworkRegistry.field(inst, manager), "mTransformerList");
             if (list == null || !list.getClass().isArray()) continue;
             for (int i = 0; i < Array.getLength(list); i++) {
                 Object transformer = GuardianFrameworkRegistry.field(Array.get(list, i), "mTransformer");
-                if (transformer instanceof ClassFileTransformer) registered.add(transformer.getClass());
+                if (transformer instanceof ClassFileTransformer) candidates.add(transformer.getClass());
             }
         }
         Set<String> transformers = new LinkedHashSet<String>();
-        for (Class<?> c : loaded) {
+        for (Class<?> c : candidates) {
             try {
                 String name = c.getName();
                 if (c.isInterface() || !ClassFileTransformer.class.isAssignableFrom(c)
@@ -274,7 +272,7 @@ public class GuardianMemShellAgent {
                     add(sb, c, "ClassFileTransformer", loc == null ? "已加载的转换器无 CodeSource"
                             : "已加载的转换器 CodeSource 路径不存在: " + loc);
                 }
-                transformers.add((registered.contains(c) ? "已注册 " : "已加载 ") + name
+                transformers.add(name
                         + " (" + (loc == null ? "无 CodeSource" : loc) + ")");
             } catch (RuntimeException | LinkageError ignored) {
             }
@@ -289,7 +287,8 @@ public class GuardianMemShellAgent {
             }
         } catch (RuntimeException | LinkageError ignored) {
         }
-        return "；ClassFileTransformer 归因线索（非修改者证明）: " + transformers + "；启动 agents: " + agents;
+        return "；已加载 ClassFileTransformer 线索（Instrumentation 按 agent 隔离，无法确认其他 agent 的注册状态或修改者）: "
+                + transformers + "；启动 agents: " + agents;
     }
 
     private static GuardianClassFile diskClassFile(Class<?> c, URL loc) {
