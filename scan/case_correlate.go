@@ -1335,7 +1335,7 @@ func edgeHasAnyTech(acc *edgeAccum, techs ...string) bool {
 
 func isLateralEvent(e model.EventLogItem) bool {
 	switch e.EventID {
-	case 4624, 4625, 4768, 4769, 4776, 5140, 5145, 7045, 4697, 4698, 21, 22, 24, 25, 1149:
+	case 4624, 4625, 4768, 4769, 4776, 5140, 5145, 7045, 4697, 4698, 21, 22, 25, 1149:
 		return true
 	}
 	if isWinRMChannel(e.Channel) && (e.EventID == 91 || e.EventID == 169) {
