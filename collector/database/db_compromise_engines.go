@@ -338,7 +338,7 @@ func (d *dbCheck) pgFiles(configs, hbas, logs []string) {
 			configuredHBA = append(configuredHBA, path)
 		}
 	}
-	d.pgHBAFiles(configuredHBA)
+	d.hostBasedAuthFiles(configuredHBA, "pg_hba.conf")
 	d.logs(logs, pgLogSignals, pgAuthFailure)
 }
 
@@ -356,25 +356,25 @@ func pgHBAPathKey(path string) string {
 	return path
 }
 
-func (d *dbCheck) pgHBAFiles(paths []string) {
+func (d *dbCheck) hostBasedAuthFiles(paths []string, filename string) {
 	active, seen := make(map[string]bool), make(map[string]bool)
 	var walk func(path string, depth int)
 	walk = func(path string, depth int) {
 		path = filepath.Clean(path)
 		if NonlocalPath(path) {
-			d.src.NoPermission("pg_hba.conf include", "不读取网络或设备路径")
+			d.src.NoPermission(filename+" include", "不读取网络或设备路径")
 			return
 		}
 		key := pgHBAPathKey(path)
 		if active[key] {
-			d.src.HitLimit(path+" (pg_hba include)", depth, "检测到 pg_hba.conf 循环引用")
+			d.src.HitLimit(path+" ("+strings.TrimSuffix(filename, ".conf")+" include)", depth, "检测到认证配置循环引用")
 			return
 		}
 		if seen[key] {
 			return
 		}
 		if depth > pgHBAIncludeDepth || len(seen) >= dbPathLimit {
-			d.src.HitLimit(path+" (pg_hba include)", depth, "达到 pg_hba.conf 引用深度或数量上限")
+			d.src.HitLimit(path+" ("+strings.TrimSuffix(filename, ".conf")+" include)", depth, "达到认证配置引用深度或数量上限")
 			return
 		}
 		seen[key], active[key] = true, true
@@ -383,10 +383,10 @@ func (d *dbCheck) pgHBAFiles(paths []string) {
 		if !ok {
 			return
 		}
-		d.pgHBA(path, text, func(kind, value string) {
+		d.hostBasedAuth(path, text, filename, func(kind, value string) {
 			include := dbLogPath(filepath.Dir(path), value)
 			if kind == "include_dir" {
-				for _, name := range d.pgHBAIncludeDir(include) {
+				for _, name := range d.hostBasedAuthIncludeDir(include, filename) {
 					walk(name, depth+1)
 				}
 			} else {
@@ -399,9 +399,9 @@ func (d *dbCheck) pgHBAFiles(paths []string) {
 	}
 }
 
-func (d *dbCheck) pgHBAIncludeDir(path string) []string {
+func (d *dbCheck) hostBasedAuthIncludeDir(path, filename string) []string {
 	if NonlocalPath(path) {
-		d.src.NoPermission("pg_hba.conf include_dir", "不读取网络或设备路径")
+		d.src.NoPermission(filename+" include_dir", "不读取网络或设备路径")
 		return nil
 	}
 	dir, err := os.Open(path)
@@ -422,7 +422,7 @@ func (d *dbCheck) pgHBAIncludeDir(path string) []string {
 		}
 	}
 	if len(entries) > dbPathLimit {
-		d.src.HitLimit(path, len(files), "达到 pg_hba.conf 引用目录条目上限")
+		d.src.HitLimit(path, len(files), "达到认证配置引用目录条目上限")
 	} else {
 		d.src.Read(path, len(files), "")
 	}
@@ -431,11 +431,15 @@ func (d *dbCheck) pgHBAIncludeDir(path string) []string {
 }
 
 func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
+	d.hostBasedAuth(path, text, "pg_hba.conf", include)
+}
+
+func (d *dbCheck) hostBasedAuth(path, text, filename string, include func(kind, value string)) {
 	trust, broad := false, false
 	for _, line := range strings.Split(text, "\n") {
 		line = dbSetting(line)
 		kind, value, _ := strings.Cut(strings.ReplaceAll(strings.TrimSpace(line), "\t", " "), " ")
-		if value = dbSetting(value); value != "" && containsDBValue([]string{"include", "include_if_exists", "include_dir"}, kind) {
+		if value = dbSetting(value); include != nil && value != "" && containsDBValue([]string{"include", "include_if_exists", "include_dir"}, kind) {
 			include(kind, value)
 			continue
 		}
@@ -460,10 +464,10 @@ func (d *dbCheck) pgHBA(path, text string, include func(kind, value string)) {
 		broad = broad || open && method != "reject"
 	}
 	if trust {
-		d.finding(path, "pg_hba.conf 远程 trust", "主机连接允许无需认证的 trust 模式", 70)
+		d.finding(path, filename+" 远程 trust", "主机连接允许无需认证的 trust 模式", 70)
 	}
 	if broad {
-		d.finding(path, "pg_hba.conf 允许全部地址", "存在匹配全部客户端地址的允许规则，需核验规则顺序及访问边界", 40)
+		d.finding(path, filename+" 允许全部地址", "存在匹配全部客户端地址的允许规则，需核验规则顺序及访问边界", 40)
 	}
 }
 
@@ -775,14 +779,14 @@ func (d *dbCheck) pgPreloadLibrary(source, library, pkglibdir, dynamicPath, data
 		suffix = ".dll"
 	}
 	if incomplete {
-		d.src.NoPermission("PostgreSQL 动态库搜索路径: "+dbDisplay(library), "部分路径无法安全解析")
+		d.src.NoPermission(d.engine+" 动态库搜索路径: "+dbDisplay(library), "部分路径无法安全解析")
 	}
 	for _, path := range candidates {
 		candidates = append(candidates, path+suffix)
 	}
 	for _, path := range candidates {
 		if NonlocalPath(path) {
-			d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(path), "不读取网络或设备路径")
+			d.src.NoPermission(d.engine+" 库路径: "+dbDisplay(path), "不读取网络或设备路径")
 			d.finding(source, "预加载库完整性异常", dbDisplay(path)+"：不读取网络或设备路径", 65)
 			return
 		}
@@ -805,7 +809,7 @@ func (d *dbCheck) pgPreloadLibrary(source, library, pkglibdir, dynamicPath, data
 		d.pgInspectLibrary(source, path, "预加载库", outside)
 		return
 	}
-	d.src.NoPermission("PostgreSQL 库路径: "+dbDisplay(library), "未能从动态库搜索路径解析预加载库")
+	d.src.NoPermission(d.engine+" 库路径: "+dbDisplay(library), "未能从动态库搜索路径解析预加载库")
 }
 
 func (d *dbCheck) pgInspectLibrary(source, path, name, outside string) {
