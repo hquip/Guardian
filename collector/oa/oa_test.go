@@ -12,6 +12,15 @@ import (
 	"guardian/model"
 )
 
+func oaTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		return real
+	}
+	return dir
+}
+
 func writeFixture(t *testing.T, base, rel, data string) string {
 	t.Helper()
 	path := join(base, rel)
@@ -69,7 +78,7 @@ func TestOAProductAudit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.root, func(t *testing.T) {
-			base := t.TempDir()
+			base := oaTempDir(t)
 			root := join(base, tc.root)
 			path := writeFixture(t, root, tc.config, tc.clean)
 			log := writeFixture(t, root, tc.logDir+"/access.log", clf("/index.html"))
@@ -128,7 +137,7 @@ func TestOANoInstallation(t *testing.T) {
 }
 
 func TestOAUnreadableInput(t *testing.T) {
-	base := t.TempDir()
+	base := oaTempDir(t)
 	root := join(base, "ecology")
 	config := writeFixture(t, root, "WEB-INF/web.xml", "<web-app/>")
 	log := writeFixture(t, root, "logs/access.log.gz", "not a gzip stream")
@@ -162,7 +171,7 @@ func TestOAUnreadableInput(t *testing.T) {
 }
 
 func TestOAExplicitAndProcessLocations(t *testing.T) {
-	base := t.TempDir()
+	base := oaTempDir(t)
 	hint := join(base, "Custom")
 	writeFixture(t, hint, "WEB-INF/web.xml", "<web-app/>")
 	c := newCheck(model.SourceScope{})
@@ -181,7 +190,7 @@ func TestOAExplicitAndProcessLocations(t *testing.T) {
 }
 
 func TestOACustomResinHome(t *testing.T) {
-	base := t.TempDir()
+	base := oaTempDir(t)
 	conf := writeFixture(t, base, "conf/resin.xml", `<servlet-class>other.ShellServlet</servlet-class>`)
 	log := writeFixture(t, base, "log/access.log", clf("/weaver/bsh.servlet.BshServlet"))
 	writeFixture(t, base, "webapps/ecology/WEB-INF/web.xml", "<web-app/>")
@@ -212,7 +221,7 @@ func TestOAResinHomeRequiresWeaverEvidence(t *testing.T) {
 		{"Weaver reference", `<resin><web-app root-directory="/apps/Weaver/ecology"/></resin>`, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base := t.TempDir()
+			base := oaTempDir(t)
 			writeFixture(t, base, "conf/resin.conf", tc.config)
 			writeFixture(t, base, "WEB-INF/web.xml", "<web-app/>")
 			var roots []string
@@ -229,7 +238,7 @@ func TestOAResinHomeRequiresWeaverEvidence(t *testing.T) {
 }
 
 func TestOAResinHomeWithNumberedWeaverPatch(t *testing.T) {
-	base := t.TempDir()
+	base := oaTempDir(t)
 	writeFixture(t, base, "conf/resin.xml", "<resin/>")
 	patch := writeFixture(t, base, "WEB-INF/prop/weaver_fix_001.properties", "isFix=0")
 	log := writeFixture(t, base, "log/access.log", clf("/weaver/bsh.servlet.BshServlet"))
@@ -247,7 +256,7 @@ func TestOAResinHomeWithNumberedWeaverPatch(t *testing.T) {
 }
 
 func TestOALogLookback(t *testing.T) {
-	base := t.TempDir()
+	base := oaTempDir(t)
 	writeFixture(t, base, "WEB-INF/web.xml", "<web-app/>")
 	row := func(when time.Time, endpoint string) string {
 		return `192.0.2.1 - - [` + when.Format("02/Jan/2006:15:04:05 -0700") + `] "GET ` + endpoint + ` HTTP/1.1" 200 13` + "\n"

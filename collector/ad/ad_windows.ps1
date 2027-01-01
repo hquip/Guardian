@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $sources = [Collections.Generic.List[object]]::new()
 $snapshot = @{Sources = $sources}
 $limit = 5000
@@ -161,9 +161,17 @@ function Get-PolicyFolder($gpo) {
     }
 }
 
+function Get-LocalFqdn {
+    try {
+        $fqdn = [Net.Dns]::GetHostEntry('').HostName
+        if ($fqdn) { return $fqdn }
+    } catch {}
+    return $env:COMPUTERNAME
+}
+
 function Test-LocalHost($name) {
     $short = $env:COMPUTERNAME
-    $name -ieq $short -or $name -ieq 'localhost' -or $name -ieq [Net.Dns]::GetHostEntry('').HostName
+    $name -ieq $short -or $name -ieq 'localhost' -or $name -ieq (Get-LocalFqdn)
 }
 
 function Read-XmlFile($file, $maxBytes) {
@@ -306,7 +314,7 @@ function Read-IIS($source, $hostName) {
                 if ($binding.GetAttribute('bindingInformation') -match '^.*:(\d+):(.*)$') {
                     $port = $Matches[1]
                     $name = $Matches[2]
-                    if (-not $name) { $name = $(if ($hostName) { $hostName } else { [Net.Dns]::GetHostEntry('').HostName }) }
+                    if (-not $name) { $name = $(if ($hostName) { $hostName } else { Get-LocalFqdn }) }
                     $probe += "${protocol}://${name}:${port}$($path.TrimEnd('/'))/"
                     if (-not $result.Incomplete -and -not ($requireSSL -and $protocol -eq 'http')) { "${protocol}://${name}:${port}$path" }
                 }

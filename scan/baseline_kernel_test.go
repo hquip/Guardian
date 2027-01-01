@@ -12,6 +12,7 @@ import (
 
 func TestBaselineFingerprintsKernelInventory(t *testing.T) {
 	r := model.ScanResult{
+		Host:          model.HostInfo{OS: "linux"},
 		KernelModules: []string{"overlay", "nf_tables", "overlay", ""},
 		EbpfInventory: []string{
 			"EBPF|xdp|cilium_net|deadbeef", "EBPF|xdp|cilium_net|deadbeef",
@@ -214,6 +215,7 @@ func TestBaselineDoesNotTrustSourcesFromTimedOutCollector(t *testing.T) {
 
 func TestDiffBaselineKernelInventory(t *testing.T) {
 	clean := model.ScanResult{
+		Host:          model.HostInfo{OS: "linux"},
 		KernelModules: []string{"overlay"},
 		EbpfInventory: []string{"EBPF|xdp|cilium_net|a1"},
 	}
@@ -231,6 +233,7 @@ func TestDiffBaselineKernelInventory(t *testing.T) {
 func TestBaselinePreservesLegacyEbpfFindings(t *testing.T) {
 	command := `id=7 type=xdp name="odd" tag="a1" pids=7(test)`
 	r := model.ScanResult{
+		Host:          model.HostInfo{OS: "linux"},
 		EbpfInventory: []string{"EBPF|xdp|odd|a1", "EBPF_PIN|/sys/fs/bpf/prog"},
 		Persistence: []model.PersistenceItem{
 			{Category: "eBPF", Name: "程序 7", Command: command, RiskScore: 35},

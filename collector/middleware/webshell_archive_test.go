@@ -117,6 +117,9 @@ func TestWebshellDiscoveredRoots(t *testing.T) {
 
 func TestWebshellArchiveFindings(t *testing.T) {
 	dir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
 	war, jar := filepath.Join(dir, "app.war"), filepath.Join(dir, "classes.jar")
 	writeWebshellZip(t, war, webshellZipEntry{"public/fragment.jspf", "fixture signature: runtime.getruntime"})
 	writeWebshellZip(t, jar, webshellZipEntry{"WEB-INF/classes/Example.class", string(testConstantPool("java/lang/Runtime", "exec"))})
@@ -165,6 +168,9 @@ func TestWebshellArchiveFindings(t *testing.T) {
 
 func TestWebshellArchivesRespectLimits(t *testing.T) {
 	dir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
 	sizeBomb := filepath.Join(dir, "large-entry.war")
 	countBomb := filepath.Join(dir, "many-entries.jar")
 	bad := filepath.Join(dir, "bad.jar")

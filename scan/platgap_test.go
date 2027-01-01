@@ -22,7 +22,7 @@ import (
 // 必然为真的条目只会把真正的缺口淹掉（见 cnsec_other.go 里不声明的理由）。
 func TestPlatformGapsDeclaredForThisBuild(t *testing.T) {
 	want := map[string][]string{
-		"windows": {host.PartHiddenProcs, host.PartRootkit},
+		"windows": {host.PartHiddenProcs, host.PartRootkit, "DDoS 网络协议栈"},
 		"linux":   {host.PartSilverFox, ad.Part},
 	}[runtime.GOOS]
 	if want == nil {

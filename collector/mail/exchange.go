@@ -93,7 +93,9 @@ func (c *mailCheck) exchangeAgentFile(root, path string) {
 		}
 		publishedName := strings.HasPrefix(filepath.Base(filepath.FromSlash(norm)), "microsoft.exchange.") && strings.HasSuffix(norm, ".dll") &&
 			strings.HasPrefix(strings.ToLower(agent.Factory), "microsoft.exchange.")
-		if !strings.HasPrefix(norm, base+"/") || hasAny(norm, "/temp/", "/users/", "/public/", "/programdata/") || !publishedName {
+		outsideBase := !strings.HasPrefix(norm, base+"/")
+		rel := "/" + strings.TrimPrefix(norm, base+"/")
+		if outsideBase || hasAny(rel, "/temp/", "/users/", "/public/", "/programdata/") || !publishedName {
 			c.finding(path, "可疑传输代理 "+agent.Name, "已启用的传输代理指向安装目录外、临时位置或非 Exchange 命名的程序集；请核实发布者（T1505.002）", 75)
 		}
 	}

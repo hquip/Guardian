@@ -3,6 +3,7 @@ package forensics
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -295,6 +296,9 @@ func TestApplyTimestompSignalsPkgManagedTarUnpack(t *testing.T) {
 }
 
 func TestScoreTimelineFileEtcOwnership(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		t.Skip("当前平台 StatTimes 不提供 ctime/birthtime 参照物，无法测试真实文件时间倒挂")
+	}
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "backdoor")
 	if err := os.WriteFile(sample, []byte("* * * * * root /bin/true\n"), 0o600); err != nil {
