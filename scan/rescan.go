@@ -2,9 +2,12 @@ package scan
 
 import (
 	"guardian/collector/cloud"
+	"guardian/collector/email"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
+	"guardian/collector/mail"
 	"guardian/collector/middleware"
+	"guardian/collector/perimeter"
 	"guardian/collector/shared"
 	"guardian/model"
 )
@@ -45,11 +48,14 @@ var rescanDims = []string{model.DimFileTimeline, model.DimLogAudit, model.DimWeb
 
 // rescanFuncs 快速路径实际调用的那几个采集函数。
 type rescanFuncs struct {
-	fileTimeline func(days int) []model.FileTimelineItem
-	eventLogs    func(days int) []model.EventLogItem
-	webSrvLogs   func(days int) []model.EventLogItem
-	browserHist  func() []model.EventLogItem
-	webAccessLog func(days int) []model.WebLogItem
+	fileTimeline   func(days int) []model.FileTimelineItem
+	eventLogs      func(days int) []model.EventLogItem
+	discoveredLogs func(days int, dirs []string) []model.EventLogItem
+	webSrvLogs     func(days int) []model.EventLogItem
+	browserHist    func() []model.EventLogItem
+	webAccessLog   func(days int) []model.WebLogItem
+	mailLogs       func(days int) []model.EventLogItem
+	dnsTunnel      func(days int) []model.EventLogItem
 }
 
 // rescanSrc 采集函数表，测试可替换。
@@ -63,10 +69,13 @@ var rescanSrc = rescanFuncs{
 	fileTimeline: func(days int) []model.FileTimelineItem {
 		return forensics.CollectFileTimeline(days, forensics.CollectConfigTimeline)
 	},
-	eventLogs:    forensics.CollectEventLogs,
-	webSrvLogs:   middleware.CollectWebServerLogs,
-	browserHist:  forensics.CollectBrowserHistory,
-	webAccessLog: middleware.CollectWebAccessLog,
+	eventLogs:      forensics.CollectEventLogs,
+	discoveredLogs: forensics.CollectDiscoveredLogs,
+	webSrvLogs:     middleware.CollectWebServerLogs,
+	browserHist:    forensics.CollectBrowserHistory,
+	webAccessLog:   middleware.CollectWebAccessLog,
+	mailLogs:       mail.CollectMailLogs,
+	dnsTunnel:      host.CollectDNSTunnelLogs,
 }
 
 // RescanTimelineDims 重采「文件时间线」「日志审计」「Web 访问日志」三个按天数过滤的维度。
@@ -99,26 +108,46 @@ func RescanTimelineDims(opt ScanOptions) TimelineRescan {
 	if !opt.SkipEventLogs {
 		setProgress("采集日志审计…")
 		el = runPart(tr, model.DimLogAudit, shared.PartSysLog, slowPartMult,
-			func() []model.EventLogItem { return src.eventLogs(days) })
+			func() []model.EventLogItem { return collectEventRules(opt, src.eventLogs) })
+		el = append(el, runLogDiscovery(tr, opt, days, src.discoveredLogs)...)
 		el = append(el, runPart(tr, model.DimLogAudit, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return src.webSrvLogs(days) })...)
+		el = append(el, runPart(tr, model.DimLogAudit, mail.PartLog, slowPartMult,
+			func() []model.EventLogItem { return src.mailLogs(days) })...)
+		el = append(el, runPart(tr, model.DimLogAudit, host.PartDNSTunnel, 1,
+			func() []model.EventLogItem { return src.dnsTunnel(days) })...)
 		el = append(el, runPart(tr, model.DimLogAudit, partBrowserHist, 1, src.browserHist)...)
 		if opt.CloudAuditPath != "" {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartAudit, 1,
 				func() []model.EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, days) })...)
 		}
+		if opt.PerimeterLogPath != "" {
+			el = append(el, runPart(tr, model.DimLogAudit, perimeter.PartPerimeter, 1,
+				func() []model.EventLogItem { return perimeter.CollectPerimeter(opt.PerimeterLogPath, days) })...)
+		}
+		if opt.CloudOfficeAuditPath != "" {
+			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartOfficeAudit, 1,
+				func() []model.EventLogItem { return cloud.CollectOfficeAudit(opt.CloudOfficeAuditPath, days) })...)
+		}
 		if opt.CloudLive {
 			el = append(el, runPart(tr, model.DimLogAudit, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)
 		}
+		if opt.EmailPhishPath != "" {
+			el = append(el, runPart(tr, model.DimLogAudit, email.PartPhishing, 1,
+				func() []model.EventLogItem { return email.CollectPhishing(opt.EmailPhishPath, days) })...)
+		}
+		el = append(el, collectVMwareLogs(tr, opt)...)
 	}
 
 	var wl []model.WebLogItem
 	if !opt.SkipWebLog {
 		setProgress("分析 Web 访问日志…")
-		wl = runPart(tr, model.DimWebLog, middleware.PartAccessLog, slowPartMult,
-			func() []model.WebLogItem { return src.webAccessLog(days) })
+		collected := runPart(tr, model.DimWebLog, middleware.PartAccessLog, slowPartMult,
+			func() webRulesResult { return collectWebRules(opt, src.webAccessLog) })
+		wl, el = collected.logs, append(el, collected.findings...)
 	}
+	recordSigmaOmissions(opt)
 
 	setProgress("汇总研判…")
 	// 家族与银狐标注只加在刚采到的这三份上。整份结果重标一遍是不行的：其余维度沿用的是

@@ -40,6 +40,12 @@ jobs:
       - name: Test in UTC
         run: TZ=UTC go test -count=1 ./...
 
+      - name: Attack replay test set
+        run: make replay
+
+      - name: Live attack replay (disposable host)
+        run: make replay-live
+
       - name: Build Docker image
         run: docker build --tag guardian:ci .
 
@@ -47,5 +53,6 @@ jobs:
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/guardian
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/guardian
+          CGO_ENABLED=0 GOOS=linux GOARCH=loong64 go build ./cmd/guardian
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./cmd/guardian
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/guardian

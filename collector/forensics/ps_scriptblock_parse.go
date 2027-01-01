@@ -7,6 +7,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // PowerShell 4104 脚本块内容的判定逻辑。不带平台标签，便于用真实脚本样本验证。
@@ -27,9 +28,9 @@ import (
 // 查询串（winlog_windows.go）和判定侧引用同一份定义——字段名写错的后果是静默拿到空串，
 // 判定会一路正常跑完并得出「这台机器没有可疑脚本」，是最难发现的一类错。
 const (
-	psOperationalChannel = "Microsoft-Windows-PowerShell/Operational"
+	psOperationalChannel = rules.SigmaWindowsPowerShell
 	psChannelLabel       = "PowerShell/Operational" // 报告里的显示名，全称太长会挤掉表格其它列
-	psEventScriptBlock   = 4104
+	psEventScriptBlock   = rules.SigmaPowerShellScriptID
 
 	psFieldScriptText = "ScriptBlockText"
 	psFieldPath       = "Path"
@@ -46,8 +47,7 @@ const (
 
 	psMaxWarningEvents = 200
 	psMaxVerboseEvents = 300
-	// psScriptTextLimit 单条事件回传的正文上限（字符）。4104 的正文可达几十 KB，
-	// 不截断则一次扫描的 JSON 能到几十 MB。
+	// psScriptTextLimit 内置检测的单条 4104 正文上限（UTF-16 码元）。
 	psScriptTextLimit = 4000
 	// psScriptMergedLimit 分片合并后的总长上限，防止一个超大脚本吃掉整份报告。
 	psScriptMergedLimit = 12000
@@ -106,7 +106,7 @@ var psScriptSigs = []psSuspectSig{
 	{regexp.MustCompile(`(?i)Get-Net(User|Group|Computer|Domain|Session|Share)|Invoke-ShareFinder|Find-DomainShare|Get-ADUser\s+-Filter\s+\*`),
 		55, "域内侦察(PowerView 类)", "T1087.002"},
 	// 持久化：计划任务 / WMI 订阅 / 注册表自启。
-	{regexp.MustCompile(`(?i)Register-(Scheduled|WmiEvent)|New-ScheduledTask|__EventFilter|CommandLineEventConsumer`),
+	{psPersistenceSig,
 		60, "脚本内建立持久化(计划任务/WMI 订阅)", "T1053.005/T1546.003"},
 	// 反射式 DLL 注入与常见攻击框架函数名。
 	{regexp.MustCompile(`(?i)Invoke-(ReflectivePEInjection|Shellcode|DllInjection|Mimikatz|PSInject|TokenManipulation)`),
@@ -248,6 +248,12 @@ var (
 	psReverseRe = regexp.MustCompile(`(?i)(\[array\]::reverse|ToCharArray\(\)[\s\S]{0,40}Reverse)`)
 )
 
+var (
+	psPersistenceSig    = regexp.MustCompile(`(?i)Register-(Scheduled|WmiEvent)|New-ScheduledTask|__EventFilter|CommandLineEventConsumer`)
+	psWMIPersistenceSig = regexp.MustCompile(`(?i)Register-WmiEvent|__EventFilter|CommandLineEventConsumer`)
+	psTaskInvocation    = regexp.MustCompile(`(?im)(?:^|[;|={}])[ \t]*(?:&[ \t]+)?(?:ScheduledTasks\\)?(?:Register|New)-ScheduledTask[\w-]*[ \t]+[-$@]`)
+)
+
 // psScriptBlockVerdict 综合判定一个脚本块。
 //
 // 判定分两层，这个结构本身就是结论：
@@ -270,10 +276,17 @@ var (
 // 「Windows 认为这是恶意的」：该通道未开启 ScriptBlockLogging 时的默认留痕级别就是
 // Warning，而系统内置的可疑判定宽泛到会把整批自动生成的模块代码算进去。同样只配加权。
 func psScriptBlockVerdict(script string, fromFile, warningLevel bool) (int, []string) {
+	low := strings.ToLower(script)
+	taskWrapper := strings.Contains(strings.ReplaceAll(low, "\\", "/"), "root/microsoft/windows/taskscheduler") &&
+		strings.Contains(low, "__cmdletization_")
 	var sigScore int
 	var reasons []string
 	for _, s := range psScriptSigs {
-		if s.re.MatchString(script) {
+		match := s.re.MatchString(script)
+		if match && taskWrapper && s.re == psPersistenceSig {
+			match = psWMIPersistenceSig.MatchString(script) || psTaskInvocation.MatchString(script)
+		}
+		if match {
 			sigScore += s.score
 			reasons = append(reasons, s.label+"（"+s.mitre+"）")
 		}
@@ -399,6 +412,7 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 	}
 
 	out := make([]psScriptBlock, 0, len(order))
+	truncated := 0
 	for _, key := range order {
 		g := groups[key]
 		m := g[0]
@@ -406,8 +420,13 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 			sort.SliceStable(g, func(i, j int) bool { return g[i].MsgNum < g[j].MsgNum })
 			var sb strings.Builder
 			total := 0
+			limited := false
 			for _, f := range g {
+				if f.Script == "" {
+					continue
+				}
 				if total >= psScriptMergedLimit {
+					limited = true
 					break
 				}
 				sb.WriteString(f.Script)
@@ -417,6 +436,10 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 			m.Script = sb.String()
 			if len(m.Script) > psScriptMergedLimit {
 				m.Script = m.Script[:psScriptMergedLimit]
+				limited = true
+			}
+			if limited {
+				truncated++
 			}
 			// Warning 取整组的并集：只要有一片被 Windows 判定可疑，整段脚本就该带上这个信号。
 			for _, f := range g {
@@ -434,6 +457,10 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 		}
 		out = append(out, m)
 	}
+	if truncated > 0 {
+		shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(
+			"PowerShell 脚本块分片", truncated, "部分合并正文达到读取上限")
+	}
 	return out
 }
 
@@ -443,7 +470,12 @@ func psMergeFragments(in []psScriptBlock) []psScriptBlock {
 // 而攻击者的一段脚本往常同时具备两类特征——正文里既有 shellcode 注入 API，
 // 也有 Mimikatz 这种 wlCmdSigs 已覆盖的关键词。只跑一张表就会少半边证据。
 func psScriptBlockItems(blocks []psScriptBlock) []model.EventLogItem {
+	return psScriptBlockEvidenceItems(blocks, false)
+}
+
+func psScriptBlockEvidenceItems(blocks []psScriptBlock, includeContext bool) []model.EventLogItem {
 	var out []model.EventLogItem
+	var context []model.EventLogItem
 	for _, b := range psMergeFragments(blocks) {
 		if strings.TrimSpace(b.Script) == "" {
 			continue
@@ -453,7 +485,19 @@ func psScriptBlockItems(blocks []psScriptBlock) []model.EventLogItem {
 		r.Merge(psCmdSigHits(b.Script))
 		lvl, sc, rr := r.Result()
 		if sc == 0 {
-			continue // 没有任何命中就不上报：4104 在开了日志的机器上量极大
+			if includeContext {
+				context = append(context, model.EventLogItem{
+					Time: b.Time, Channel: psChannelLabel, EventID: psEventScriptBlock,
+					Category: "PowerShell 脚本块", RiskLevel: model.RiskInfo,
+					WindowsEvidence: &model.WindowsEventEvidence{ScriptPath: b.Path, Script: b.Script},
+				})
+			}
+			continue
+		}
+		if len(out) == psMaxItems {
+			shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(
+				"PowerShell 脚本块上报汇总", len(out), "脚本块风险条目达到上报上限")
+			break
 		}
 
 		// 正文被截断时必须说清，否则「已检查」这个印象会盖过「只检查了前 4000 字符」的事实。
@@ -472,18 +516,16 @@ func psScriptBlockItems(blocks []psScriptBlock) []model.EventLogItem {
 		detail += "：" + psScriptSummary(b.Script, 200)
 
 		out = append(out, model.EventLogItem{
-			Time:        b.Time,
-			Channel:     psChannelLabel,
-			EventID:     psEventScriptBlock,
-			Category:    "PowerShell 脚本块",
-			Detail:      detail,
-			RiskLevel:   lvl,
-			RiskScore:   sc,
-			RiskReasons: rr,
+			Time:            b.Time,
+			Channel:         psChannelLabel,
+			EventID:         psEventScriptBlock,
+			Category:        "PowerShell 脚本块",
+			Detail:          detail,
+			RiskLevel:       lvl,
+			RiskScore:       sc,
+			RiskReasons:     rr,
+			WindowsEvidence: &model.WindowsEventEvidence{ScriptPath: b.Path, Script: b.Script},
 		})
-		if len(out) >= psMaxItems {
-			break
-		}
 	}
-	return out
+	return append(out, context...)
 }

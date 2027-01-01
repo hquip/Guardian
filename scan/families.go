@@ -84,6 +84,9 @@ func AnnotateFamilies(res *model.ScanResult) int {
 	}
 	for i := range res.EventLogs {
 		e := &res.EventLogs[i]
+		if e.SigmaRule != nil {
+			continue
+		}
 		scan(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, e.Detail, "日志")
 	}
 	return hits

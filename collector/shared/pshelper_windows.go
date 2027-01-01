@@ -16,16 +16,16 @@ import (
 // 结果以「无 BOM 的 UTF-8」写入临时文件再读回，而非走 stdout——因为 PowerShell 默认按系统 OEM
 // 代码页（中文 Windows 为 GBK）输出 stdout，被 Go 当 UTF-8 读取会把中文（如事件消息、账号描述）
 // 变成乱码。写文件用 .NET UTF8Encoding($false) 明确编码，彻底绕开控制台/管道编码问题。
-func PSRunJSON(body string, timeout time.Duration) []byte {
-	return runPSJSON(body, timeout, false)
+func PSRunJSON(body string, timeout time.Duration, env ...string) []byte {
+	return runPSJSON(body, timeout, false, env)
 }
 
 // psRunJSONStdin 经标准输入传递脚本，用于超过命令行长度上限 (32767) 的脚本。
 func PSRunJSONStdin(body string, timeout time.Duration) []byte {
-	return runPSJSON(body, timeout, true)
+	return runPSJSON(body, timeout, true, nil)
 }
 
-func runPSJSON(body string, timeout time.Duration, stdin bool) []byte {
+func runPSJSON(body string, timeout time.Duration, stdin bool, env []string) []byte {
 	tmp, err := os.CreateTemp("", "guardian-ps-*.json")
 	if err != nil {
 		return nil
@@ -46,6 +46,9 @@ func runPSJSON(body string, timeout time.Duration, stdin bool) []byte {
 		command = ". ([ScriptBlock]::Create([IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd()))"
 	}
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", command)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	if stdin {
 		cmd.Stdin = strings.NewReader(script)
 	}

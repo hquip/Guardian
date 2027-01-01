@@ -1,7 +1,9 @@
 package forensics
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +11,46 @@ import (
 	"guardian/collector/shared"
 	"guardian/model"
 )
+
+func TestUOSChromiumProfiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UOS profile paths are Unix-specific")
+	}
+	home := t.TempDir()
+	if got := chromiumRootsIn(home); len(got) != 0 {
+		t.Fatalf("empty home yielded roots: %+v", got)
+	}
+	for _, name := range []string{"uosbrowser", "browser"} {
+		root := filepath.Join(home, ".config", name)
+		dir := filepath.Join(root, "Default")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, "History"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if got := chromiumProfilesIn(root, "统信浏览器", "uos"); len(got) != 0 {
+			t.Fatalf("a History directory yielded profiles: %+v", got)
+		}
+		dir = filepath.Join(root, "Profile 1")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "History"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	roots := chromiumRootsIn(home)
+	if len(roots) != 2 {
+		t.Fatalf("got roots %+v, want both UOS paths", roots)
+	}
+	for _, root := range roots {
+		got := chromiumProfilesIn(root.root, root.browser, "uos")
+		if len(got) != 1 || got[0].Browser != "统信浏览器" || got[0].Profile != "Profile 1" {
+			t.Fatalf("root %+v yielded profiles %+v", root, got)
+		}
+	}
+}
 
 // 浏览器历史与下载记录判定的测试。
 //

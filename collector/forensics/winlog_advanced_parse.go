@@ -1,10 +1,9 @@
-//go:build windows
-
 package forensics
 
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"guardian/collector/shared"
@@ -52,17 +51,50 @@ func wlData(e rawWinEvent, key string) string {
 
 // wlItem 用单一原因构造一个已评分的 EventLogItem。
 func wlItem(e rawWinEvent, category string, score int, reason string) model.EventLogItem {
-	it := model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID, Category: category, Detail: cleanWinMsg(e.Msg)}
+	it := model.EventLogItem{Time: e.Time, Channel: e.Channel, EventID: e.ID, Category: category, Detail: cleanWinMsg(e.Msg),
+		WindowsEvidence: windowsPathEvidence(e.Channel, e.ID, e.Data)}
 	var r shared.RiskAccumulator
 	r.Add(score, reason)
 	it.RiskLevel, it.RiskScore, it.RiskReasons = r.Result()
 	return it
 }
 
+func wlFindingLimit(count, max int, source string) bool {
+	if count < max {
+		return false
+	}
+	shared.SourceFor(model.DimLogAudit, "Windows 事件日志").HitLimit(source, max, fmt.Sprintf("风险条目仅保留前 %d 条", max))
+	return true
+}
+
 func wlConcat(a, b []rawWinEvent) []rawWinEvent {
 	out := make([]rawWinEvent, 0, len(a)+len(b))
 	out = append(out, a...)
 	out = append(out, b...)
+	return out
+}
+
+func wlDetectRemovableWrites(events []rawWinEvent) []model.EventLogItem {
+	var out []model.EventLogItem
+	seen := make(map[string]bool)
+	for _, event := range events {
+		task := strings.ToLower(wlData(event, "AuditTask"))
+		if task != "removable storage" && task != "可移动存储" {
+			continue
+		}
+		mask, err := strconv.ParseUint(strings.ToLower(wlData(event, "AccessMask")), 0, 32)
+		name := wlData(event, "ObjectName")
+		if err != nil || mask&0x6 == 0 || !strings.EqualFold(wlData(event, "ObjectType"), "File") || name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		it := wlItem(event, shared.USBWriteCategory, 20, "4663 记录到可移动存储上的写入/追加访问，不代表完整文件已拷贝")
+		it.Detail = shared.CleanLine(name)
+		out = append(out, it)
+		if len(out) >= 60 {
+			break
+		}
+	}
 	return out
 }
 
@@ -117,6 +149,9 @@ var wlCoreLogChannels = map[string]bool{
 func wlDetectLogClear(evts []rawWinEvent) []model.EventLogItem {
 	var out []model.EventLogItem
 	for _, e := range evts {
+		if wlFindingLimit(len(out), 40, "日志清除") {
+			break
+		}
 		ch := strings.TrimSpace(wlData(e, "Channel"))
 		switch {
 		case wlCoreLogChannels[strings.ToLower(ch)]:
@@ -125,9 +160,6 @@ func wlDetectLogClear(evts []rawWinEvent) []model.EventLogItem {
 			out = append(out, wlItem(e, "日志被清除", 45, "日志被清除（未能识别通道，留意）"))
 		default:
 			out = append(out, wlItem(e, "应用日志被清除", 25, "应用日志通道["+ch+"]被清除（应用自身轮转/重置常见，关注）"))
-		}
-		if len(out) >= 40 {
-			break
 		}
 	}
 	return out
@@ -151,6 +183,9 @@ func wlDetectRDP(evts []rawWinEvent) []model.EventLogItem {
 			continue
 		}
 		seen[key] = true
+		if wlFindingLimit(len(out), 40, "RDP 远程登录") {
+			break
+		}
 		reason := "RDP 远程交互登录（4624 类型10）：账户 " + acct
 		if ip != "" && ip != "-" {
 			reason += " 来自 " + ip
@@ -159,9 +194,6 @@ func wlDetectRDP(evts []rawWinEvent) []model.EventLogItem {
 		it := wlItem(e, "RDP 远程登录", 55, reason)
 		it.Detail = winLogonDetail(acct, ip, it.Detail)
 		out = append(out, it)
-		if len(out) >= 40 {
-			break
-		}
 	}
 	return out
 }
@@ -183,11 +215,13 @@ func wlDetectExplicitCred(evts []rawWinEvent, host string) []model.EventLogItem 
 			continue
 		}
 		seen[key] = true
-		out = append(out, wlItem(e, "跨主机显式凭据", 60,
-			"跨主机显式凭据登录：以 "+tgt+" 连 "+server+"（发起者 "+subj+"，T1021 横向移动）"))
-		if len(out) >= 40 {
+		if wlFindingLimit(len(out), 40, "跨主机显式凭据") {
 			break
 		}
+		it := wlItem(e, "跨主机显式凭据", 60,
+			"跨主机显式凭据登录：以 "+tgt+" 连 "+server+"（发起者 "+subj+"，T1021 横向移动）")
+		it.Detail = winEventDetail(it.Detail, "目标主机", server, "目标账号", tgt, "发起者", subj)
+		out = append(out, it)
 	}
 	return out
 }
@@ -220,6 +254,9 @@ func wlDetectSensitivePriv(evts []rawWinEvent) []model.EventLogItem {
 	}
 	var out []model.EventLogItem
 	for _, k := range order {
+		if wlFindingLimit(len(out), 40, "敏感权限分配") {
+			break
+		}
 		a := m[k]
 		acct := wlData(a.ev, "SubjectUserName")
 		score, note := 35, ""
@@ -228,9 +265,6 @@ func wlDetectSensitivePriv(evts []rawWinEvent) []model.EventLogItem {
 		}
 		out = append(out, wlItem(a.ev, "敏感权限分配", score,
 			fmt.Sprintf("敏感权限分配：%s 共 %d 次%s（4672）", acct, a.n, note)))
-		if len(out) >= 40 {
-			break
-		}
 	}
 	return out
 }
@@ -250,11 +284,11 @@ func wlDetectDCSync(evts []rawWinEvent) []model.EventLogItem {
 		if wlMachineAcct(acct) || strings.HasPrefix(strings.ToUpper(acct), "MSOL_") {
 			continue // DC 机器账户 / AzureAD Connect 合法复制
 		}
-		out = append(out, wlItem(e, "DCSync 凭据复制", 90,
-			"DCSync 凭据复制：账户 "+acct+" 请求域目录复制权限（疑似窃取域哈希，T1003.006）"))
-		if len(out) >= 20 {
+		if wlFindingLimit(len(out), 20, "DCSync 凭据复制") {
 			break
 		}
+		out = append(out, wlItem(e, "DCSync 凭据复制", 90,
+			"DCSync 凭据复制：账户 "+acct+" 请求域目录复制权限（疑似窃取域哈希，T1003.006）"))
 	}
 	return out
 }
@@ -277,11 +311,11 @@ func wlDetectLSASS(evts []rawWinEvent) []model.EventLogItem {
 			continue
 		}
 		seen[key] = true
-		out = append(out, wlItem(e, "LSASS 内存访问", 65,
-			"LSASS 内存访问：进程 "+proc+" 打开 lsass.exe（疑似凭据转储，T1003.001）"))
-		if len(out) >= 30 {
+		if wlFindingLimit(len(out), 30, "LSASS 内存访问") {
 			break
 		}
+		out = append(out, wlItem(e, "LSASS 内存访问", 65,
+			"LSASS 内存访问：进程 "+proc+" 打开 lsass.exe（疑似凭据转储，T1003.001）"))
 	}
 	return out
 }
@@ -303,6 +337,9 @@ func wlDetectAdminShare(evts []rawWinEvent) []model.EventLogItem {
 			continue
 		}
 		seen[key] = true
+		if wlFindingLimit(len(out), 40, "管理共享访问") {
+			break
+		}
 		score := 40
 		if wlSuspShareTgtRE.MatchString(tgt) {
 			score = 60
@@ -315,10 +352,16 @@ func wlDetectAdminShare(evts []rawWinEvent) []model.EventLogItem {
 			desc += " 来自 " + ip
 		}
 		desc += "（T1021.002 横向移动）"
-		out = append(out, wlItem(e, "管理共享访问", score, desc))
-		if len(out) >= 40 {
-			break
+		it := wlItem(e, "管理共享访问", score, desc)
+		source := ""
+		if addr := shared.CorrelationIP(ip); addr.IsValid() {
+			source = addr.String()
 		}
+		if tgt != "" {
+			it.Detail = winEventDetail(it.Detail, "相对目标", tgt)
+		}
+		it.Detail = winEventDetail(it.Detail, "来源IP", source, "共享", share, "登录账号", wlData(e, "SubjectUserName"))
+		out = append(out, it)
 	}
 	return out
 }
@@ -327,6 +370,9 @@ func wlDetectAdminShare(evts []rawWinEvent) []model.EventLogItem {
 func wlDetectSIDHistory(evts []rawWinEvent) []model.EventLogItem {
 	var out []model.EventLogItem
 	for _, e := range evts {
+		if wlFindingLimit(len(out), 20, "SID History") {
+			break
+		}
 		src := wlData(e, "SourceUserName")
 		if src == "" {
 			src = "?"
@@ -341,9 +387,6 @@ func wlDetectSIDHistory(evts []rawWinEvent) []model.EventLogItem {
 		}
 		out = append(out, wlItem(e, "SID History", 65,
 			"SID History "+act+"："+src+" → "+tgt+"（域内提权/持久化，迁移场景例外，T1134.005）"))
-		if len(out) >= 20 {
-			break
-		}
 	}
 	return out
 }
@@ -397,10 +440,10 @@ func wlDetectADObjMod(evts []rawWinEvent) []model.EventLogItem {
 			continue
 		}
 		seen[key] = true
-		out = append(out, wlItem(e, "AD 对象篡改", sig.score, sig.label+"：对象 "+obj+"（"+sig.mitre+"）"))
-		if len(out) >= 40 {
+		if wlFindingLimit(len(out), 40, "AD 对象篡改") {
 			break
 		}
+		out = append(out, wlItem(e, "AD 对象篡改", sig.score, sig.label+"：对象 "+obj+"（"+sig.mitre+"）"))
 	}
 	return out
 }
@@ -470,15 +513,15 @@ func wlDetectAcctModified(evts []rawWinEvent) []model.EventLogItem {
 			continue
 		}
 		seen[key] = true
+		if wlFindingLimit(len(out), 40, "账户属性高危变更") {
+			break
+		}
 		score := 40
 		if strings.HasSuffix(acct, "$") || deleg {
 			score = 60
 		}
 		out = append(out, wlItem(e, "账户属性高危变更", score,
 			"账户属性高危变更："+acct+" — "+flagDesc+"（操作者 "+subj+"，"+mitre+"）"))
-		if len(out) >= 40 {
-			break
-		}
 	}
 	return out
 }
@@ -506,6 +549,9 @@ func wlLocalSystem(e rawWinEvent) bool {
 func wlDetectAdminGroupAdd(evts []rawWinEvent) []model.EventLogItem {
 	var out []model.EventLogItem
 	for _, e := range evts {
+		if wlFindingLimit(len(out), 40, "加入本地组") {
+			break
+		}
 		grp := wlData(e, "TargetUserName") // 4732 组名在 TargetUserName
 		member := wlData(e, "MemberName")
 		if member == "" {
@@ -529,9 +575,6 @@ func wlDetectAdminGroupAdd(evts []rawWinEvent) []model.EventLogItem {
 		}
 		out = append(out, wlItem(e, "加入本地组", score,
 			"账户 "+member+" 加入本地组 "+gname+"（操作者 "+subj+"，4732）"+tail))
-		if len(out) >= 40 {
-			break
-		}
 	}
 	return out
 }
@@ -541,12 +584,16 @@ func wlDetectAdminGroupAdd(evts []rawWinEvent) []model.EventLogItem {
 // ── 4688：进程创建命令行恶意签名（结构化 CommandLine 优先，兜底通用特征）──
 func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 	var out []model.EventLogItem
+	const trafficLimit = 20
+	var trafficItems []model.EventLogItem
 	seen := map[string]bool{}
 	for _, e := range evts {
 		text := strings.TrimSpace(wlData(e, "NewProcessName") + " " + wlData(e, "CommandLine"))
 		if text == "" {
 			text = e.Msg
 		}
+		command := strings.TrimSpace(wlData(e, "CommandLine"))
+		traffic := shared.TrafficCommandReasons(command)
 		matchedSig := false
 		for _, s := range wlCmdSigs {
 			if !s.re.MatchString(text) {
@@ -555,15 +602,17 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			matchedSig = true
 			key := s.label + "|" + wlTrim(text, 120)
 			if !seen[key] {
+				if wlFindingLimit(len(out), 60, "可疑进程创建") {
+					return append(out, trafficItems...)
+				}
 				seen[key] = true
-				out = append(out, wlItem(e, "可疑进程创建", s.score, s.label+"（进程创建 4688，"+s.mitre+"）"))
+				it := wlItem(e, "可疑进程创建", s.score, s.label+"（进程创建 4688，"+s.mitre+"）")
+				it.RiskReasons = append(it.RiskReasons, traffic...)
+				out = append(out, it)
 			}
 			break
 		}
 		if matchedSig {
-			if len(out) >= 60 {
-				break
-			}
 			continue
 		}
 		// 兜底：通用高危特征（编码执行/反弹 shell/挖矿等）
@@ -573,17 +622,27 @@ func wlDetectProcCmdline(evts []rawWinEvent) []model.EventLogItem {
 			hit, ok = shared.MatchAny(low, shared.MinerNames)
 		}
 		if !ok {
+			key := "traffic|" + wlTrim(command, 120)
+			if len(traffic) > 0 && len(trafficItems) < trafficLimit && !seen[key] {
+				seen[key] = true
+				it := wlItem(e, "数据归集、传输或洪泛命令", 15, traffic[0])
+				it.Detail = "进程创建事件 (4688)"
+				it.RiskReasons = traffic
+				trafficItems = append(trafficItems, it)
+			}
 			continue
 		}
 		key := "generic|" + wlTrim(text, 120)
 		if seen[key] {
 			continue
 		}
-		seen[key] = true
-		out = append(out, wlItem(e, "可疑进程创建", 60, "进程创建命令行含高危特征: "+strings.TrimSpace(hit)))
-		if len(out) >= 60 {
+		if wlFindingLimit(len(out), 60, "可疑进程创建") {
 			break
 		}
+		seen[key] = true
+		it := wlItem(e, "可疑进程创建", 60, "进程创建命令行含高危特征: "+strings.TrimSpace(hit))
+		it.RiskReasons = append(it.RiskReasons, traffic...)
+		out = append(out, it)
 	}
-	return out
+	return append(out, trafficItems...)
 }

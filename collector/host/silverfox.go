@@ -103,6 +103,9 @@ func AnnotateSilverFox(res *model.ScanResult) int {
 
 	for i := range res.EventLogs {
 		e := &res.EventLogs[i]
+		if e.SigmaRule != nil {
+			continue
+		}
 		if m, ok := shared.MatchAny(strings.ToLower(e.Detail), silverFoxMarkers); ok {
 			markHigh(&e.RiskLevel, &e.RiskScore, &e.RiskReasons, "日志命中家族特征: "+m)
 		}

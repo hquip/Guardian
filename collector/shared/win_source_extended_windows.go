@@ -56,14 +56,14 @@ function ReadSource($name,[scriptblock]$read) {
 }
 `
 
-func ReadWinExtSources[T any](scope model.SourceScope, names []string, script string, timeout time.Duration) []WinSourceResult[T] {
+func ReadWinExtSources[T any](scope model.SourceScope, names []string, script string, timeout time.Duration, env ...string) []WinSourceResult[T] {
 	if _, err := exec.LookPath("powershell"); err != nil {
 		for _, name := range names {
 			scope.MissingDep(name, "PowerShell 不可用")
 		}
 		return nil
 	}
-	data := PSRunJSON(WinSourcePSSupport+script, timeout)
+	data := PSRunJSON(WinSourcePSSupport+script, timeout, env...)
 	var results []WinSourceResult[T]
 	if err := json.Unmarshal(data, &results); err != nil {
 		for _, name := range names {

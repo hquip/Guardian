@@ -43,7 +43,7 @@ func TestAuditKernelModules(t *testing.T) {
 	}
 	tracker := model.NewSourceTracker()
 	src := tracker.Scope(model.DimPersistence, "内核模块")
-	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), src, nil, unknownFixturePackage)
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), src, nil, unknownFixturePackage, nil)
 	got := make(map[string]string)
 	for _, v := range items {
 		got[v.Name] = strings.Join(v.RiskReasons, "; ")
@@ -56,7 +56,7 @@ func TestAuditKernelModules(t *testing.T) {
 	if len(got) != 6 || !strings.Contains(got["unsigned"], "强制加载") {
 		t.Fatalf("findings: %+v", got)
 	}
-	if got := auditKernelModules(filepath.Join(root, "absent"), filepath.Join(root, "sys"), filepath.Join(root, "no-tree"), src, nil, unknownFixturePackage); len(got) != 1 || got[0].Name != "unsigned" {
+	if got := auditKernelModules(filepath.Join(root, "absent"), filepath.Join(root, "sys"), filepath.Join(root, "no-tree"), src, nil, unknownFixturePackage, nil); len(got) != 1 || got[0].Name != "unsigned" {
 		t.Fatalf("missing inventories must not create mismatch findings: %+v", got)
 	}
 }
@@ -197,13 +197,13 @@ func TestAuditKernelModuleSignerEvidence(t *testing.T) {
 				t.Fatalf("unexpected probe: %s", file)
 			}
 			return tc.diskSigner, tc.ok
-		}, unknownFixturePackage)
+		}, unknownFixturePackage, nil)
 		if len(items) != tc.want || (tc.want > 0 && (items[0].Name != "disk" || !strings.Contains(strings.Join(items[0].RiskReasons, " "), "磁盘模块没有签名者"))) {
 			t.Fatalf("%+v: %+v", tc, items)
 		}
 	}
 	writeLinuxGapFixture(t, root, "sys/disk/taint", "E\n")
-	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), model.SourceScope{}, func(string) (string, bool) { return "", true }, unknownFixturePackage)
+	items := auditKernelModules(filepath.Join(root, "proc"), filepath.Join(root, "sys"), filepath.Join(root, "tree"), model.SourceScope{}, func(string) (string, bool) { return "", true }, unknownFixturePackage, nil)
 	if len(items) != 1 || items[0].Name != "disk" || len(items[0].RiskReasons) != 1 || !strings.Contains(items[0].RiskReasons[0], "未签名 (E)") {
 		t.Fatalf("taint evidence: %+v", items)
 	}
@@ -230,7 +230,7 @@ func TestAuditKernelModuleTrustedComparison(t *testing.T) {
 		},
 		func(path string, _ model.SourceScope) shared.PkgFileStatus {
 			return states[strings.TrimSuffix(filepath.Base(path), ".ko")]
-		})
+		}, nil)
 	if len(items) != 3 {
 		t.Fatalf("unexpected findings: %+v", items)
 	}

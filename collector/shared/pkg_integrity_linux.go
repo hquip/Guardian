@@ -3,6 +3,7 @@
 package shared
 
 import (
+	"bufio"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -345,4 +346,87 @@ func RPMVerificationLine(line string) (flags, path string, ok bool) {
 		return "", "", false
 	}
 	return flags, rest[i:], true
+}
+
+// LoadPkgOwnedEtc 返回系统软件包数据库（dpkg / RPM）中登记归属的 /etc/ 路径集合。
+// 仅在能够读取软件包清单时返回对应集合；未安装 dpkg/RPM 或读取失败时返回 nil，
+// 调用方不得把未知归属的 /etc 文件视作包管理文件而豁免时间戳回写检查。
+func LoadPkgOwnedEtc() map[string]bool {
+	if owned := loadDpkgOwnedEtc("/var/lib/dpkg/info"); len(owned) > 0 {
+		return owned
+	}
+	if _, err := exec.LookPath("rpm"); err == nil {
+		if owned := loadRPMOwnedEtc(); len(owned) > 0 {
+			return owned
+		}
+	}
+	return nil
+}
+
+func loadRPMOwnedEtc() map[string]bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "rpm", "-qal")
+	cmd.WaitDelay = time.Second
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil
+	}
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	owned := make(map[string]bool)
+	sc := bufio.NewScanner(stdout)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		p := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(p, "/etc/") {
+			owned[filepath.Clean(p)] = true
+		}
+	}
+	if err := cmd.Wait(); err != nil || sc.Err() != nil || len(owned) == 0 {
+		return nil
+	}
+	return owned
+}
+
+func loadDpkgOwnedEtc(infoDir string) map[string]bool {
+	entries, err := os.ReadDir(infoDir)
+	if err != nil {
+		return nil
+	}
+	owned := make(map[string]bool)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".list") {
+			continue
+		}
+		body, _, err := ReadLinuxSnapshotFile(filepath.Join(infoDir, e.Name()), pkgManifestLimit)
+		if err != nil {
+			continue
+		}
+		addOwnedEtcLines(owned, body)
+	}
+	if len(owned) == 0 {
+		return nil
+	}
+	return owned
+}
+
+func parseOwnedEtcLines(body string) map[string]bool {
+	owned := make(map[string]bool)
+	addOwnedEtcLines(owned, body)
+	if len(owned) == 0 {
+		return nil
+	}
+	return owned
+}
+
+func addOwnedEtcLines(owned map[string]bool, body string) {
+	for line := range strings.SplitSeq(body, "\n") {
+		p := strings.TrimSpace(line)
+		if strings.HasPrefix(p, "/etc/") {
+			owned[filepath.Clean(p)] = true
+		}
+	}
 }

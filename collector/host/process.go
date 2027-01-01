@@ -236,6 +236,10 @@ func scoreProcess(p *model.ProcessInfo) {
 		r.Add(45, "命令行含高危特征: "+strings.TrimSpace(hit))
 	}
 
+	if hit := processNameMatch(*p, dnsTunnelTools); hit != "" {
+		r.Add(65, "进程名命中 DNS 隧道工具: "+hit)
+	}
+
 	if p.Exe != "" && shared.InTempDir(p.Exe) {
 		r.Add(35, "可执行文件位于临时目录，疑似落地载荷")
 	}

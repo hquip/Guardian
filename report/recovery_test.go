@@ -1,6 +1,7 @@
 package report
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,6 +36,25 @@ func TestBuildRecoveryReportRansomwareSignals(t *testing.T) {
 	}
 	if len(report.RootCauses) == 0 {
 		t.Fatal("RootCauses is empty")
+	}
+}
+
+func TestBuildRecoveryReportIncludesIndustrialEvidence(t *testing.T) {
+	res := model.ScanResult{
+		Industrial: &model.IndustrialInfo{Detected: true, Findings: []model.OTFinding{
+			{Category: "project-modified", Target: "project.st", Detail: "hash changed", RiskLevel: model.RiskHigh},
+			{Category: "protocol-listener", Target: "0.0.0.0:502", Detail: "wildcard listener", RiskLevel: model.RiskMedium},
+			{Category: "protocol-session", Target: "127.0.0.1:502", RiskLevel: model.RiskLow},
+		}},
+		Summary: model.Summary{HighCount: 1, MediumCount: 1},
+	}
+	got := BuildRecoveryReport(res).Evidence
+	want := []RecoveryEvidence{
+		{model.DimIndustrial, "project.st", "project-modified hash changed", string(model.RiskHigh)},
+		{model.DimIndustrial, "0.0.0.0:502", "protocol-listener wildcard listener", string(model.RiskMedium)},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Evidence = %+v, want %+v", got, want)
 	}
 }
 

@@ -1,11 +1,42 @@
 package forensics
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"guardian/collector/shared"
+	"guardian/model"
 )
+
+func TestPSScheduledTasksCDXMLModuleDefinitions(t *testing.T) {
+	module := `
+$script:ClassName = 'Root/Microsoft/Windows/TaskScheduler/MSFT_ScheduledTask'
+$__cmdletization_objectModelWrapper = $script:MyModule
+function Register-ScheduledTask {
+    [CmdletBinding()] param($TaskName)
+    $__cmdletization_objectModelWrapper.ProcessRecord($TaskName)
+}
+function New-ScheduledTask {
+    [CmdletBinding()] param($Action)
+    $__cmdletization_objectModelWrapper.ProcessRecord($Action)
+}
+Export-ModuleMember -Function 'Register-ScheduledTask', 'New-ScheduledTask'
+`
+	if score, reasons := psScriptBlockVerdict(module, false, true); score >= shared.RiskHighMin {
+		t.Fatalf("module declarations scored %d: %v", score, reasons)
+	}
+	for _, script := range []string{
+		"Register-ScheduledTask -TaskName Fixture -Action $action",
+		module + "\nRegister-ScheduledTask -TaskName Fixture -Action $action",
+		module + "\nRegister-WmiEvent -Class Fixture",
+		module + "\nInvoke-Mimikatz",
+	} {
+		if score, reasons := psScriptBlockVerdict(script, false, true); score < shared.RiskHighMin {
+			t.Errorf("action scored %d: %v", score, reasons)
+		}
+	}
+}
 
 // psBenignScripts 正常运维脚本。这组用例是本模块的地基而不是补充：
 // 一个把日常脚本报成可疑的检测会被使用者整体关掉，那时它对真正的攻击也不再起作用。
@@ -591,6 +622,26 @@ $asm.EntryPoint.Invoke($null, @())`
 			t.Errorf("= %d 条, want %d", len(got), psMaxItems)
 		}
 	})
+}
+
+func TestPSScriptBlockCoverageLimits(t *testing.T) {
+	tracker := model.NewSourceTracker()
+	blocks := []psScriptBlock{
+		{BlockID: "wide", MsgNum: 1, Script: strings.Repeat(" ", psScriptMergedLimit)},
+		{BlockID: "wide", MsgNum: 2, Script: "Write-Output ok"},
+	}
+	for i := range psMaxItems + 1 {
+		blocks = append(blocks, psScriptBlock{BlockID: strconv.Itoa(i), Script: "$asm = [System.Reflection.Assembly]::Load($bytes)"})
+	}
+	shared.WithSourceTracker(tracker, func() {
+		if got := len(psScriptBlockItems(blocks)); got != psMaxItems {
+			t.Fatalf("kept %d script findings, want %d", got, psMaxItems)
+		}
+	})
+	got := tracker.List()
+	if len(got) != 2 || got[0].Status != model.SourceHitLimit || got[1].Status != model.SourceHitLimit {
+		t.Fatalf("want incomplete coverage for merged script and result limits, got %+v", got)
+	}
 }
 
 // TestPSScriptSummaryNeverLeaksSecrets 与 cred_parse.go 同一条红线：这份报告会被导出成

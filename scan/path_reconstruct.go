@@ -32,14 +32,18 @@ const (
 
 type pathFinding struct {
 	model.PathNode
-	stage     int
-	file      string
-	cwd       string
-	name      string
-	command   string
-	user      string
-	pid, ppid int32
-	event     *model.EventLogItem
+	stage      int
+	file       string
+	cwd        string
+	name       string
+	command    string
+	user       string
+	pid, ppid  int32
+	event      *model.EventLogItem
+	win        *model.WindowsEventEvidence
+	winTask    bool
+	iisTimes   []int64
+	iisCommand string
 }
 
 // BuildIntrusionPath links observations from one scan. Even a direct link
@@ -56,15 +60,27 @@ func BuildIntrusionPath(res *model.ScanResult) *model.IntrusionPathGraph {
 	for _, f := range findings {
 		g.Nodes = append(g.Nodes, f.PathNode)
 	}
-	routes, groups := linkPathFindings(g, findings, res.Connections, corrWindows(res))
+	routes, groups, omitted := linkPathFindings(g, findings, res.Connections, corrWindows(res))
 	linked := make(map[string]bool)
 	for _, e := range g.Edges {
 		linked[e.From], linked[e.To] = true, true
 	}
-	g.Nodes = slices.DeleteFunc(g.Nodes, func(n model.PathNode) bool {
-		return !pathRisk(n.RiskLevel) && !linked[n.ID]
-	})
+	g.Nodes = g.Nodes[:0]
+	for _, f := range findings {
+		if linked[f.ID] || (f.win == nil && pathRisk(f.RiskLevel)) {
+			g.Nodes = append(g.Nodes, f.PathNode)
+		}
+	}
 	g.Gaps = pathGaps(res, findings, routes)
+	for stage, count := range omitted {
+		if count > 0 {
+			s := pathStages[stage]
+			g.Gaps = append(g.Gaps, model.PathGap{Stage: s.id, StageLabel: s.label, Between: s.label,
+				MissingSources: []string{"Windows 历史事件关联上限"},
+				Reason:         fmt.Sprintf("Windows 历史事件关联达到上限；省略 %d 条关联。", count),
+				Impact:         "部分关联未在路径图中显示。"})
+		}
+	}
 	groupIndex := make(map[int]int)
 	for _, chain := range routes {
 		ids := make([]string, 0, len(chain))
@@ -108,14 +124,23 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		out = append(out, f)
 	}
 	for _, w := range r.WebLogs {
-		if pathRisk(w.RiskLevel) {
+		if pathRisk(w.RiskLevel) && shared.WebFloodReason(w.RiskReasons) == "" {
 			source := firstPathValue(w.SampleSource, w.Source)
-			add(pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath)}, "WebLog", w.ClientIP+" "+w.SamplePath,
+			f := pathFinding{stage: pathEntry, file: pathRequest(w.SamplePath), iisTimes: w.IISRequestTimes}
+			if len(f.iisTimes) != 0 {
+				if uri, err := url.Parse(w.SamplePath); err == nil {
+					f.iisCommand = uri.Query().Get("cmd")
+				}
+			}
+			add(f, "WebLog", w.ClientIP+" "+w.SamplePath,
 				w.SampleTime, 0, w.RiskLevel, source, "来源 IP："+w.ClientIP+"；请求样本："+w.SamplePath, w.RiskReasons)
 		}
 	}
 	for i := range r.EventLogs {
 		e := &r.EventLogs[i]
+		if e.WindowsEvidence != nil {
+			continue
+		}
 		category := strings.ToLower(e.Category)
 		if pathRisk(e.RiskLevel) && e.Channel != "correlation" &&
 			(len(e.LoginFailures) != 0 || e.EventID == 4624 || e.EventID == 4625 ||
@@ -188,7 +213,8 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 		if !pathRisk(p.RiskLevel) && (!pathDownstreamRisk(p.RiskLevel) || p.Category == "Webshell") {
 			continue
 		}
-		f := pathFinding{stage: pathPersistence, file: p.Location, command: p.Command, user: p.User}
+		f := pathFinding{stage: pathPersistence, file: p.Location, command: p.Command, user: p.User,
+			winTask: p.Category == "计划任务"}
 		kind := "Persistence"
 		if p.Category == "Webshell" {
 			f.stage, f.file, kind = pathPayload, p.Command, "Webshell"
@@ -215,6 +241,9 @@ func pathFindings(r *model.ScanResult) []pathFinding {
 			add(pathFinding{stage: pathImpact, pid: c.PID}, "Connection", label, "", 0, c.RiskLevel,
 				model.DimNetwork, detail, c.RiskReasons)
 		}
+	}
+	if corrWindows(r) {
+		addWindowsPathFindings(r.EventLogs, add)
 	}
 	return out
 }
@@ -350,6 +379,28 @@ func pathEventLink(e *model.EventLogItem, b pathFinding, ips []string, windows b
 }
 
 func directPathLink(a, b pathFinding, ips []string, windows bool) (string, string) {
+	if windows && (a.win != nil || b.win != nil) {
+		if a.Kind == "WindowsLogon" && pathRisk(a.RiskLevel) && b.Kind == "Process" {
+			if a.Unix <= 0 || b.Unix < a.Unix {
+				return "", ""
+			}
+			if b.Unix-a.Unix <= pathWindow {
+				return pathEventLink(a.event, b, ips, windows)
+			}
+			_, peer := shared.WinLogonIdentity(a.event.Detail)
+			if peer.IsValid() && slices.ContainsFunc(ips, func(ip string) bool { return shared.CorrelationIP(ip) == peer }) {
+				return "event-ip", "日志与进程连接记录的 IP 相同：" + peer.String()
+			}
+			return "", ""
+		}
+		return windowsPathLink(a, b)
+	}
+	if windows && a.Kind == "FileTimeline" && b.winTask {
+		file := pathNormalize(a.file, true)
+		if windowsAbsoluteFile(file) && windowsFilePath(file) == windowsFilePath(pathNormalize(b.file, true)) {
+			return "windows-task-file", "任务配置与文件时间线引用同一任务文件：" + a.file
+		}
+	}
 	switch {
 	case a.Kind == "WebLog" && (b.Kind == "Webshell" || b.Kind == "FileTimeline" || b.Kind == "RuleHit"):
 		req, file := pathNormalize(a.file, windows), pathNormalize(b.file, windows)
@@ -533,7 +584,7 @@ func pathPersistenceProcess(a, b pathFinding) string {
 	return ""
 }
 
-func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) ([][]int, []int) {
+func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []model.Connection, windows bool) ([][]int, []int, [len(pathStages)]int) {
 	byStage := make([][]int, len(pathStages))
 	groups := make([]int, len(fs))
 	procs := map[int32]int{}
@@ -571,23 +622,36 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		}
 	}
 	eligible := func(f pathFinding) bool { return pathRisk(f.RiskLevel) && (f.Kind != "Process" || f.pid != 1) }
+	commitDirect := func(i, j int, relation, reason string) {
+		a, b := fs[i], fs[j]
+		ev := []model.PathEvidence{a.Evidence[0], b.Evidence[0]}
+		if relation == "event-ip" {
+			ev = append(ev, model.PathEvidence{Source: model.DimNetwork, Detail: fmt.Sprintf("PID=%d；%s", b.pid, reason)})
+		}
+		if a.stage == b.stage {
+			label := "进程谱系"
+			if a.stage == pathEntry {
+				label = "账号关联"
+			}
+			add(i, j, relation, label, model.PathEvidenced, reason, ev, true)
+			return
+		}
+		crossLinks = append(crossLinks, crossStageLink{i, j, len(g.Edges)})
+		add(i, j, relation, "待核实关联", model.PathEvidenced, reason, ev, true)
+		groups[root(j)] = root(i)
+	}
+	var history []windowsPathCandidate
 	direct := func(i, j int) bool {
 		a, b := fs[i], fs[j]
 		relation, reason := directPathLink(a, b, remote[b.pid], windows)
 		if relation == "" {
 			return false
 		}
-		ev := []model.PathEvidence{a.Evidence[0], b.Evidence[0]}
-		if relation == "event-ip" {
-			ev = append(ev, model.PathEvidence{Source: model.DimNetwork, Detail: fmt.Sprintf("PID=%d；%s", b.pid, reason)})
+		if a.win != nil || b.win != nil {
+			history = append(history, windowsPathCandidate{i, j, relation, reason})
+		} else {
+			commitDirect(i, j, relation, reason)
 		}
-		if a.stage == b.stage {
-			add(i, j, relation, "进程谱系", model.PathEvidenced, reason, ev, true)
-			return true
-		}
-		crossLinks = append(crossLinks, crossStageLink{i, j, len(g.Edges)})
-		add(i, j, relation, "待核实关联", model.PathEvidenced, reason, ev, true)
-		groups[root(j)] = root(i)
 		return true
 	}
 	for i, f := range fs {
@@ -610,17 +674,24 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 				}
 			}
 		}
-		if !eligible(f) {
+		if !eligible(f) && f.win == nil {
 			continue
 		}
 		for _, stage := range pathDirectTargets(f) {
 			for _, j := range byStage[stage] {
-				if eligible(fs[j]) {
+				if eligible(fs[j]) || fs[j].win != nil || windows &&
+					(f.Kind == "FileTimeline" && fs[j].winTask ||
+						(f.Kind == "WindowsProcess" || f.Kind == "WindowsScriptBlock") && fs[j].Kind == "Persistence") {
 					direct(i, j)
 				}
 			}
 		}
 	}
+	if windows {
+		linkWindowsPathContext(fs, direct)
+		history = appendWindowsIISLinks(history, fs, byStage)
+	}
+	omitted := selectWindowsPathLinks(fs, history, root, commitDirect)
 	anchored := make([]bool, len(fs))
 	for i, f := range fs {
 		groups[i] = root(i)
@@ -641,7 +712,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	for stage := 1; stage < len(byStage); stage++ {
 		var prev []int
 		for _, i := range byStage[stage-1] {
-			if eligible(fs[i]) && fs[i].Unix > 0 {
+			if fs[i].win == nil && eligible(fs[i]) && fs[i].Unix > 0 {
 				prev = append(prev, i)
 			}
 		}
@@ -654,7 +725,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 		}
 		for _, j := range byStage[stage] {
 			f := fs[j]
-			if !eligible(f) || f.Unix <= 0 || directFromEarlier[j] || f.Kind == "Persistence" {
+			if f.win != nil || !eligible(f) || f.Unix <= 0 || directFromEarlier[j] || f.Kind == "Persistence" {
 				continue
 			}
 			nearest := func(candidates []int) int {
@@ -747,7 +818,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 			}
 		}
 		for _, j := range byStage[pathImpact] {
-			if hasLink(i, j) {
+			if fs[j].win != nil || hasLink(i, j) {
 				continue
 			}
 			if relation, reason := directPathLink(a, fs[j], nil, windows); relation != "" {
@@ -764,7 +835,7 @@ func linkPathFindings(g *model.IntrusionPathGraph, fs []pathFinding, conns []mod
 	for i := range groups {
 		groups[i] = root(i)
 	}
-	return extractPathChains(g, in, out), groups
+	return extractPathChains(g, in, out), groups, omitted
 }
 
 func pathDirectTargets(f pathFinding) []int {
@@ -773,12 +844,16 @@ func pathDirectTargets(f pathFinding) []int {
 		return []int{pathPayload}
 	case "EventLog":
 		return []int{pathExecution, pathPersistence}
+	case "WindowsLogon", "WindowsAccount":
+		return []int{pathExecution}
 	case "FileTimeline", "RuleHit":
 		return []int{pathExecution, pathPersistence}
 	case "Webshell", "MemShell":
 		return []int{pathExecution}
 	case "Process":
 		return []int{pathPersistence, pathImpact}
+	case "WindowsProcess", "WindowsScriptBlock":
+		return []int{pathPersistence}
 	case "CmdHistory":
 		return []int{pathPersistence}
 	}
@@ -861,6 +936,7 @@ func pathSourceStages(dim, part string) []int {
 func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.PathGap {
 	issues := make([]map[string]string, len(pathStages))
 	known := make(map[string]bool)
+	windows := corrWindows(r)
 	record := func(dim, part, source, reason string) {
 		known[dim] = true
 		if source == "" {
@@ -869,7 +945,26 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 		if source == "" {
 			source = dim
 		}
-		for _, s := range pathSourceStages(dim, part) {
+		stages := pathSourceStages(dim, part)
+		if dim == model.DimLogAudit && windows {
+			switch strings.ToLower(source) {
+			case "security":
+				stages = []int{pathEntry, pathExecution, pathPersistence}
+			case "system":
+				stages = []int{pathPersistence}
+			case "microsoft-windows-powershell/operational":
+				stages = []int{pathExecution}
+			case "microsoft-windows-taskscheduler/operational":
+				stages = []int{pathExecution, pathPersistence}
+			case "microsoft-windows-sysmon/operational":
+				stages = []int{pathExecution, pathPersistence, pathImpact}
+			default:
+				if part == "" || strings.Contains(part, "Windows") {
+					stages = []int{pathEntry, pathExecution, pathPersistence, pathImpact}
+				}
+			}
+		}
+		for _, s := range stages {
 			if issues[s] == nil {
 				issues[s] = make(map[string]string)
 			}
@@ -877,8 +972,18 @@ func pathGaps(r *model.ScanResult, fs []pathFinding, chains [][]int) []model.Pat
 		}
 	}
 	for _, s := range r.Sources {
-		if s.Incomplete() {
+		if s.Incomplete() || windows && s.Dimension == model.DimLogAudit && s.Status == model.SourceNotFound &&
+			(strings.EqualFold(s.Source, "Microsoft-Windows-Sysmon/Operational") ||
+				strings.EqualFold(s.Source, "Microsoft-Windows-PowerShell/Operational")) {
 			record(s.Dimension, s.Part, s.Source, string(s.Status)+" "+s.Detail)
+		}
+	}
+	if windows {
+		for _, e := range r.EventLogs {
+			if _, known := issues[pathExecution]["Microsoft-Windows-PowerShell/Operational"]; !known &&
+				e.EventID == 4104 && e.Channel == "PowerShell/Operational" && e.Category == "脚本块日志未开启" {
+				record(model.DimLogAudit, "", "Microsoft-Windows-PowerShell/Operational", e.Detail)
+			}
 		}
 	}
 	for _, t := range r.Timeouts {

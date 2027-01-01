@@ -59,6 +59,35 @@ func TestWinExtWMISCMSubscription(t *testing.T) {
 	}
 }
 
+func TestWinExtWinRM(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   int
+		data map[string]string
+		msg  string
+		want string
+	}{
+		{"client session", 6, map[string]string{"connection": "https://remote.example.test:5986/wsman"}, "Creating WSMan session", "connection=https://remote.example.test:5986/wsman | Creating WSMan session"},
+		{"server shell", 91, map[string]string{"resourceUri": "http://schemas.microsoft.com/powershell/Microsoft.PowerShell"}, "", "resourceUri=http://schemas.microsoft.com/powershell/Microsoft.PowerShell"},
+		{"server authentication", 169, map[string]string{"username": `LAB\User`, "authenticationMechanism": "Negotiate"}, "", `authenticationMechanism=Negotiate，username=LAB\User`},
+		{"missing XML fields", 169, nil, "Authentication event", "Authentication event"},
+		{"unrelated event", 170, map[string]string{"connection": "ignored"}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := scoreWinExtEvents([]winExtEvent{{Channel: winExtWinRM, ID: tc.id, Msg: tc.msg, Data: tc.data}})
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("want no event, got %+v", got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].EventID != tc.id || got[0].Detail != tc.want || got[0].RiskLevel != model.RiskLow {
+				t.Fatalf("want low-risk event %d with detail %q, got %+v", tc.id, tc.want, got)
+			}
+		})
+	}
+}
+
 func TestWinExtNTLMValidation(t *testing.T) {
 	event := func(status, user, workstation string) winExtEvent {
 		return winExtEvent{Channel: "Security", ID: 4776, Data: map[string]string{"Status": status, "TargetUserName": user, "Workstation": workstation}}

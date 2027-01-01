@@ -94,6 +94,29 @@ func TestVerifyBaseline(t *testing.T) {
 	}
 }
 
+func TestLoadBaselineAndVerifyWebFiles(t *testing.T) {
+	old := "WEBFILE|/var/www/index.html|" + strings.Repeat("a", 64)
+	next := "WEBFILE|/var/www/index.html|" + strings.Repeat("b", 64)
+	clean := baselineReady(model.ScanResult{WebFileInventory: []string{old}})
+	path := filepath.Join(t.TempDir(), "baseline.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&clean).Lines(), "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := VerifyBaseline(saved, clean); !got.Passed {
+		t.Fatalf("unchanged web baseline failed: %+v", got)
+	}
+	clean.WebFileInventory = []string{next}
+	got := VerifyBaseline(saved, clean)
+	if got.Passed || !slices.Equal(got.Added.WebFiles, []string{next}) || !slices.Equal(got.Removed.WebFiles, []string{old}) ||
+		got.AddedCount != 1 || got.RemovedCount != 1 {
+		t.Fatalf("web-file drift missing from recovery verification: %+v", got)
+	}
+}
+
 func TestVerifyBaselineRejectsOmittedProbes(t *testing.T) {
 	capture := baselineReady(model.ScanResult{EnabledProbes: []string{"-cloud-imds", "-k8s-api"}})
 	path := filepath.Join(t.TempDir(), "baseline.txt")
@@ -330,7 +353,135 @@ func TestLinuxRecoveryPlanBaselineVerification(t *testing.T) {
 		}
 	}
 	options.OS = "windows"
-	if got := BuildPlan(model.ScanResult{}, options); got.BaselinePath != "" {
-		t.Fatal(got.BaselinePath)
+	plan = BuildPlan(model.ScanResult{}, options)
+	if plan.BaselinePath != options.BaselinePath || !slices.ContainsFunc(plan.Actions, func(a PlannedAction) bool {
+		return a.Stage == "verify" && strings.HasPrefix(a.Command, "& ") && strings.HasSuffix(a.Command, " -recover-baseline "+psQuote(options.BaselinePath))
+	}) {
+		t.Fatal(plan)
 	}
+	script, _, err = GenerateScript(plan)
+	if err != nil || !strings.HasPrefix(string(script), "\xEF\xBB\xBF") || !strings.Contains(string(script), `if ($Verify)`) ||
+		!strings.Contains(string(script), "-recover-baseline "+psQuote(options.BaselinePath)) ||
+		!strings.Contains(string(script), "exit $LASTEXITCODE") {
+		t.Fatalf("Windows baseline verification script: %s, %v", script, err)
+	}
+}
+
+func TestVerifyWindowsBaseline(t *testing.T) {
+	scan := model.ScanResult{
+		Host:        model.HostInfo{OS: "windows"},
+		Accounts:    []model.AccountItem{{Username: "Operator", SID: "S-1-5-21-1001"}},
+		Persistence: []model.PersistenceItem{{Category: "驱动", Name: "ExampleDriver", Command: `C:\Drivers\example.sys`}},
+		Connections: []model.Connection{{LocalPort: 443, Status: "LISTEN"}},
+		Coverage:    []model.CoverageItem{{Dimension: model.DimPersistence, Status: model.CoverageDone}},
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Source: "Get-LocalUser", Status: model.SourceRead},
+			{Dimension: model.DimNetwork, Source: "网络连接表", Status: model.SourceRead},
+			{Dimension: model.DimPersistence, Source: `root\subscription`, Status: model.SourceRead},
+		},
+	}
+	path := filepath.Join(t.TempDir(), "windows-baseline.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(scanpkg.CaptureBaseline(&scan).Lines(), "\r\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := LoadBaseline(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("unchanged", func(t *testing.T) {
+		if got := VerifyBaseline(clean, scan); !got.Passed || len(got.Uncompared) != 0 {
+			t.Fatalf("clean Windows baseline: %+v", got)
+		}
+	})
+	t.Run("drift", func(t *testing.T) {
+		cur := scan
+		cur.Accounts = append(slices.Clone(scan.Accounts), model.AccountItem{Username: "new", SID: "S-1-5-21-1002"})
+		cur.Persistence = append(slices.Clone(scan.Persistence), model.PersistenceItem{Category: "计划任务", Name: "new"})
+		cur.Connections = append(slices.Clone(scan.Connections), model.Connection{LocalPort: 3389, Status: "LISTEN"})
+		got := VerifyBaseline(clean, cur)
+		if got.Passed || got.AddedCount != 3 || len(got.Added.Accounts) != 1 || len(got.Added.Persistence) != 1 ||
+			len(got.Added.ListeningPorts) != 1 || len(got.Uncompared) != 0 {
+			t.Fatalf("Windows drift: %+v", got)
+		}
+	})
+	t.Run("SAM access denied still compares Run keys", func(t *testing.T) {
+		base := scan
+		base.Sources = append(slices.Clone(scan.Sources),
+			model.SourceStatus{Dimension: model.DimPersistence, Source: `HKLM\SAM\SAM\Domains\Account\Users (RID/F)`, Status: model.SourceNoPermission},
+			model.SourceStatus{Dimension: model.DimPersistence, Source: `HKLM\SAM\SAM\Domains\Account\Users\Names`, Status: model.SourceNoPermission},
+			model.SourceStatus{Dimension: model.DimPersistence, Source: `HKLM\...\Run`, Status: model.SourceRead},
+		)
+		snapshot := scanpkg.CaptureBaseline(&base)
+		if !slices.ContainsFunc(snapshot.Fingerprints, func(s string) bool { return strings.HasPrefix(s, "PERSIST|驱动|") }) {
+			t.Fatalf("observed persistence not saved: %+v", snapshot.Fingerprints)
+		}
+		path := filepath.Join(t.TempDir(), "partial.txt")
+		if err := os.WriteFile(path, []byte(strings.Join(snapshot.Lines(), "\r\n")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := LoadBaseline(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := VerifyBaseline(saved, base); got.Passed || got.AddedCount+got.RemovedCount != 0 ||
+			len(got.IncompleteSources) != 2 || len(got.Uncompared) != 1 {
+			t.Fatalf("unchanged partial baseline: %+v", got)
+		}
+		cur := base
+		cur.Persistence = []model.PersistenceItem{{Category: "注册表自启", Name: "ExampleRun", Location: `HKLM\...\Run`, Command: "example.exe"}}
+		got := VerifyBaseline(saved, cur)
+		want := `PERSIST|注册表自启|location=HKLM\...\Run|ExampleRun|example.exe`
+		if got.Passed || !slices.Equal(got.Added.Persistence, []string{want}) || len(got.IncompleteSources) != 2 ||
+			len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != "PERSIST" || len(got.Removed.Persistence) != 0 {
+			t.Fatalf("Run drift with unread SAM: %+v", got)
+		}
+	})
+	t.Run("dynamic listener identity", func(t *testing.T) {
+		base := scan
+		base.Connections = append(slices.Clone(scan.Connections), model.Connection{LocalPort: 50095, Status: "LISTEN", ProcessName: "svchost.exe", PID: 100})
+		snapshot := scanpkg.ParseBaseline(strings.Join(scanpkg.CaptureBaseline(&base).Lines(), "\n"))
+		cur := base
+		cur.Connections = append(slices.Clone(scan.Connections), model.Connection{LocalPort: 50137, Status: "LISTEN", ProcessName: "SVCHOST.EXE", PID: 108})
+		if got := VerifyBaseline(snapshot, cur); !got.Passed || got.AddedCount+got.RemovedCount != 0 {
+			t.Fatalf("same owner after port rotation: %+v", got)
+		}
+		extra := cur
+		extra.Connections = append(slices.Clone(cur.Connections),
+			model.Connection{LocalPort: 50138, Status: "LISTEN", ProcessName: "SVCHOST.EXE", PID: 108},
+		)
+		if got := VerifyBaseline(snapshot, extra); got.Passed || !slices.Equal(got.Added.ListeningPorts, []string{"LISTEN|ephemeral|svchost.exe#2"}) || got.RemovedCount != 0 {
+			t.Fatalf("additional listener for the same process: %+v", got)
+		}
+		cur.Connections = append(cur.Connections,
+			model.Connection{LocalPort: 55555, Status: "LISTEN", ProcessName: "backdoor.exe"},
+			model.Connection{LocalPort: 55556, Status: "LISTEN"},
+			model.Connection{LocalPort: 8080, Status: "LISTEN", ProcessName: "server.exe"},
+		)
+		want := []string{"LISTEN|55556", "LISTEN|8080", "LISTEN|ephemeral|backdoor.exe#1"}
+		if got := VerifyBaseline(snapshot, cur); got.Passed || !slices.Equal(got.Added.ListeningPorts, want) || got.RemovedCount != 0 {
+			t.Fatalf("new listeners: %+v", got)
+		}
+	})
+	t.Run("remaining high", func(t *testing.T) {
+		cur := scan
+		cur.Accounts = slices.Clone(scan.Accounts)
+		cur.Accounts[0].RiskLevel = model.RiskHigh
+		if got := VerifyBaseline(clean, cur); got.Passed || len(got.RemainingHighRisk) != 1 || got.AddedCount != 0 {
+			t.Fatalf("Windows High risk: %+v", got)
+		}
+	})
+	t.Run("incomplete", func(t *testing.T) {
+		for i := range scan.Sources {
+			cur := scan
+			cur.Sources = slices.Clone(scan.Sources)
+			cur.Sources[i].Status = model.SourceNoPermission
+			if got := VerifyBaseline(clean, cur); got.Passed || len(got.IncompleteSources) != 1 ||
+				len(got.Uncompared) != 1 || got.AddedCount+got.RemovedCount != 0 {
+				t.Fatalf("Windows unread %s: %+v", cur.Sources[i].Source, got)
+			}
+			if got := VerifyBaseline(scanpkg.CaptureBaseline(&cur), scan); got.Passed || len(got.Uncompared) != 1 {
+				t.Fatalf("Windows baseline unread %s: %+v", cur.Sources[i].Source, got)
+			}
+		}
+	})
 }

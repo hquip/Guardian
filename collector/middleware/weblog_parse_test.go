@@ -1,8 +1,26 @@
 package middleware
 
 import (
+	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"guardian/model"
 )
+
+func TestIISRequestTimesExcludeFailedAndUnrelatedRequests(t *testing.T) {
+	log := middlewareFixture(t, t.TempDir(), "iis.log", `#Fields: date time cs-uri-stem cs-uri-query c-ip sc-status
+2026-06-18 13:55:34 /example.aspx cmd=test 203.0.113.9 404
+2026-06-18 13:55:35 /another.aspx cmd=test 203.0.113.9 200
+2026-06-18 13:55:36 /example.aspx cmd=test 203.0.113.9 200
+`)
+	items := collectWebAccessLog(0, []string{log}, nil, model.SourceScope{}, nil, nil)
+	want := time.Date(2026, 6, 18, 13, 55, 36, 0, time.UTC).Unix()
+	if len(items) != 1 || !slices.Equal(items[0].IISRequestTimes, []int64{want}) {
+		t.Fatalf("unexpected IIS samples: %+v", items)
+	}
+}
 
 func TestParseCLFCombined(t *testing.T) {
 	line := `203.0.113.5 - - [18/Jun/2026:13:55:36 +0800] "GET /admin/login.php?x=1 HTTP/1.1" 404 512 "-" "sqlmap/1.5"`
@@ -12,6 +30,15 @@ func TestParseCLFCombined(t *testing.T) {
 	}
 	if h.ip != "203.0.113.5" || h.path != "/admin/login.php?x=1" || h.status != "404" || h.ua != "sqlmap/1.5" {
 		t.Fatalf("CLF 解析错误: %+v", h)
+	}
+}
+
+func TestParseIISW3CWideHeader(t *testing.T) {
+	fields := "#Fields: " + strings.Repeat("custom ", 32) + "date time c-ip x-forwarded-for cs-uri-stem sc-status"
+	data := strings.Repeat("- ", 32) + "2026-06-18\t13:55:36 - 203.0.113.9 /index.html 200"
+	h, ok := parseW3C(data, parseW3CFields(fields))
+	if !ok || h.ip != "203.0.113.9" || h.path != "/index.html" || h.status != "200" || h.tm != "2026-06-18 13:55:36" {
+		t.Fatalf("wide W3C header not parsed: %+v (%v)", h, ok)
 	}
 }
 

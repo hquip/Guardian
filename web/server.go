@@ -53,6 +53,14 @@ func NewServer() *Server {
 	}}
 }
 
+func (s *Server) scanWithGuard(opt scan.ScanOptions) model.ScanResult {
+	res := s.scanAll(opt)
+	if res.Industrial != nil && res.Industrial.Detected {
+		action.SetOTGuard(true, "Web 扫描识别为 "+res.Industrial.HostRole)
+	}
+	return res
+}
+
 // SetScanOptions 设置 Web 扫描使用的采集选项。
 func (s *Server) SetScanOptions(opt scan.ScanOptions) {
 	s.mu.Lock()

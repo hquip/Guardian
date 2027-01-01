@@ -156,6 +156,9 @@ func buildNarrative(res model.ScanResult) string {
 
 // buildAdvice 基于命中的问题类型，给出针对性的处置建议清单。
 func buildAdvice(res model.ScanResult) []string {
+	if res.Industrial != nil && res.Industrial.Detected {
+		return []string{"通知 OT 运维并保全日志、项目哈希及网络现场。请由现场人员核查 PLC 实体钥匙开关位置；禁止通过 Guardian 隔离网络或结束进程。"}
+	}
 	risk := func(l model.RiskLevel) bool { return l == model.RiskHigh || l == model.RiskMedium }
 	flag := map[string]bool{}
 	for _, p := range res.Processes {
@@ -398,6 +401,24 @@ const reportHTML = `<!DOCTYPE html>
   {{if .Narrative}}<h2>攻击链研判</h2><p style="line-height:1.7">{{.Narrative}}</p>{{end}}
   {{if .Advice}}<h2>处置建议</h2><ul style="line-height:1.85">{{range .Advice}}<li>{{.}}</li>{{end}}</ul>{{end}}
 
+  {{with .Res.Industrial}}{{if .Detected}}
+  <h2>OT/ICS 只读检查</h2>
+  <p>{{.HostRole}}{{if .Forced}}（强制保护）{{end}}{{if .Products}} · 产品：{{range .Products}}<span class="pill">{{.}}</span> {{end}}{{end}} · 禁止网络隔离和结束进程</p>
+  <p>协议会话 {{len .ProtocolSessions}} · 项目文件 {{len .ProjectFiles}} · 日志告警 {{len .LogAlerts}} · 风险发现 {{len .Findings}}</p>
+  {{if .Findings}}<table><thead><tr><th>等级</th><th>类别</th><th>目标</th><th>详情</th></tr></thead><tbody>
+    {{range .Findings}}<tr><td>{{.RiskLevel}}</td><td>{{.Category}}</td><td>{{.Target}}</td><td>{{.Detail}}</td></tr>{{end}}
+  </tbody></table>{{else}}<p>已读取的来源中未发现 OT/ICS 风险；请核对采集范围和读取缺口。</p>{{end}}
+  {{if .ProtocolSessions}}<table><thead><tr><th>协议</th><th>本地地址 / 端口</th><th>远端地址 / 端口</th><th>状态</th><th>进程</th></tr></thead><tbody>
+    {{range .ProtocolSessions}}<tr><td>{{.Protocol}}</td><td>{{.LocalAddr}} / {{.LocalPort}}</td><td>{{.RemoteAddr}} / {{.RemotePort}}</td><td>{{.Status}}</td><td>{{.ProcessName}} ({{.PID}})</td></tr>{{end}}
+  </tbody></table>{{end}}
+  {{if .ProjectFiles}}<table><thead><tr><th>项目文件</th><th>产品</th><th>SHA-256</th><th>基线状态</th></tr></thead><tbody>
+    {{range .ProjectFiles}}<tr><td>{{.Path}}</td><td>{{.Product}}</td><td>{{.SHA256}}</td><td>{{.BaselineStatus}}</td></tr>{{end}}
+  </tbody></table>{{end}}
+  {{if .LogAlerts}}<table><thead><tr><th>日志文件</th><th>行号</th><th>告警</th></tr></thead><tbody>
+    {{range .LogAlerts}}<tr><td>{{.Path}}</td><td>{{.Line}}</td><td>{{.Detail}}</td></tr>{{end}}
+  </tbody></table>{{end}}
+  {{end}}{{end}}
+
   <h2>重点风险 · 进程（{{len .HighProcs}}）</h2>
   {{if .HighProcs}}
   <table><thead><tr><th>风险</th><th>PID</th><th>进程</th><th>路径 / 命令行</th><th>SHA256</th></tr></thead><tbody>
@@ -531,7 +552,7 @@ const reportHTML = `<!DOCTYPE html>
     <td class="mono">{{.Issue}}</td>
   </tr>{{end}}
   </tbody></table>
-  {{else}}<div class="empty">✓ 关键系统命令完整性正常</div>{{end}}
+  {{else if ne .Res.Runtime.Kind "离线证据"}}<div class="empty">✓ 关键系统命令完整性正常</div>{{end}}
 
   <h2>重点风险 · 规则命中（{{len .HighRules}}）</h2>
   {{if .HighRules}}
@@ -545,6 +566,26 @@ const reportHTML = `<!DOCTYPE html>
   </tbody></table>
   {{else}}<div class="empty">✓ 规则引擎未命中</div>{{end}}
 
+  {{with .Res.MemoryAnomalies}}
+  <h2>离线内存异常（{{len .}}）</h2>
+  <table><thead><tr><th>风险</th><th>类型</th><th>路径</th><th>地址</th><th>原因</th></tr></thead><tbody>
+  {{range .}}<tr>
+    <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
+    <td>{{.Kind}}</td><td>{{.Path}}</td><td>{{printf "0x%x" .Address}}</td><td>{{join .RiskReasons}}</td>
+  </tr>{{end}}
+  </tbody></table>
+  {{end}}
+
+  {{with .Res.Findings}}
+  <h2>离线发现（{{len .}}）</h2>
+  <table><thead><tr><th>风险</th><th>维度</th><th>发现</th><th>来源</th><th>原因</th></tr></thead><tbody>
+  {{range .}}<tr>
+    <td><span class="badge b-{{.RiskLevel}}">{{label .RiskLevel}}</span></td>
+    <td>{{.Category}}</td><td>{{.Title}}</td><td>{{.Source}}</td><td>{{join .RiskReasons}}</td>
+  </tr>{{end}}
+  </tbody></table>
+  {{end}}
+
   {{if .Res.Coverage}}
   <h2>本次采集范围（{{len .Res.Coverage}} 个维度）</h2>
   <p style="color:var(--dim);line-height:1.7;margin:0 0 8px">
@@ -557,7 +598,7 @@ const reportHTML = `<!DOCTYPE html>
   {{range .Res.Coverage}}<tr>
     <td>{{.Dimension}}</td>
     <td><span class="badge {{if .Ran}}b-low{{else if eq .Status "已跳过"}}b-medium{{else}}b-info{{end}}">{{.Status}}</span></td>
-    <td class="mono">{{if .Ran}}{{.Count}}{{else}}—{{end}}</td>
+    <td class="mono">{{if or .Ran (eq .Status "未完整采集")}}{{.Count}}{{else}}—{{end}}</td>
     <td style="color:var(--dim)">{{.Note}}</td>
   </tr>{{end}}
   </tbody></table>

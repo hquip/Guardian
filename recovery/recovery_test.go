@@ -9,6 +9,37 @@ import (
 	"guardian/model"
 )
 
+func TestOTGuardReadOnlyContainment(t *testing.T) {
+	plan := BuildPlan(model.ScanResult{
+		Industrial:  &model.IndustrialInfo{Detected: true, Forced: true},
+		Connections: []model.Connection{{RemoteAddr: "8.8.8.8", RiskLevel: model.RiskHigh}},
+	}, Options{})
+	var manual bool
+	for _, a := range plan.Actions {
+		if a.Stage == "contain" {
+			if a.Mode != "manual" || a.Command != "" {
+				t.Fatalf("unsafe containment action: %+v", a)
+			}
+			manual = strings.Contains(a.Name, "PLC")
+		}
+	}
+	if !plan.OTGuard || !manual {
+		t.Fatalf("missing read-only guidance: %+v", plan)
+	}
+	for _, tc := range []struct {
+		name, env string
+		plan      Plan
+	}{{"from scan", "", plan}, {"from environment", "1", Plan{}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GUARDIAN_OT_HOST", tc.env)
+			res := ExecuteStage(tc.plan, "contain", ConfirmToken)
+			if len(res.Actions) != 0 || len(res.Errors) != 1 || !strings.Contains(res.Errors[0], "read-only OT guardrail") {
+				t.Fatalf("unexpected execution result: %+v", res)
+			}
+		})
+	}
+}
+
 func TestBuildPlanIncludesProviderStepsAndRiskActions(t *testing.T) {
 	scan := model.ScanResult{
 		Host: model.HostInfo{Hostname: "host1", Platform: "linux"},

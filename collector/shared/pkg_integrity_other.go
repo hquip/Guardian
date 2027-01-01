@@ -10,3 +10,5 @@ func NewPackageVerifier() PkgFileVerifier {
 		return PkgUnknown
 	}
 }
+
+func LoadPkgOwnedEtc() map[string]bool { return nil }

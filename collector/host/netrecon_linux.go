@@ -20,6 +20,8 @@ import (
 func CollectNetRecon() []model.NetReconItem {
 	const dnsLimit, arpLimit, listenLimit, routeLimit, firewallLimit = 25, 50, 150, 75, 100
 	src := shared.SourceFor(model.DimNetRecon, "网络现场快照")
+	ddosSrc := shared.SourceFor(model.DimNetRecon, "DDoS 网络协议栈")
+	before := readNetworkDrops(ddosSrc, "开始")
 	var out []model.NetReconItem
 	addSection := func(section string, items []model.NetReconItem, limit int) {
 		if len(items) > limit {
@@ -59,6 +61,7 @@ func CollectNetRecon() []model.NetReconItem {
 
 	// 3. 监听端口，并把套接字 inode 反查到进程。
 	var socks []shared.ProcNetListener
+	var syn synSnapshot
 	for _, s := range []struct{ path, proto string }{
 		{"/proc/net/tcp", "tcp"}, {"/proc/net/tcp6", "tcp6"},
 		{"/proc/net/udp", "udp"}, {"/proc/net/udp6", "udp6"},
@@ -66,6 +69,10 @@ func CollectNetRecon() []model.NetReconItem {
 		body, state, detail := shared.ReadLinuxSnapshot(s.path, 4*1024*1024)
 		parsed := shared.ParseProcNetSock(body, s.proto)
 		src.Record(s.path, state, len(parsed), detail)
+		if strings.HasPrefix(s.proto, "tcp") {
+			n := parseSYNTable(body, &syn)
+			ddosSrc.Record(s.path, state, n, detail)
+		}
 		socks = append(socks, parsed...)
 	}
 	owners, files, fdState := collectProcFDs("/proc", 0)
@@ -74,6 +81,9 @@ func CollectNetRecon() []model.NetReconItem {
 		src.RecordFileErr(fdPath, fdState.rootErr, "")
 	} else {
 		shared.RecordLinuxSnapshot(src, fdPath, len(files), fdState.limited || fdState.filesLimited, fdState.denied)
+	}
+	if fdState.names != 0 {
+		shared.RecordLinuxSnapshot(src, "/proc/<pid>/comm", fdState.names, fdState.namesLimited, fdState.namesDenied)
 	}
 	// resolved 用来区分「反查不到是因为权限不足」还是「这个套接字真的没有对应进程」。
 	// 不加这个判断的话，非 root 运行时每一行都会反查失败，满屏「进程未知」告警——
@@ -119,6 +129,9 @@ func CollectNetRecon() []model.NetReconItem {
 	}
 	addSection("Route", items, routeLimit)
 	addSection("Firewall", firewallNetItems(collectFirewallSnapshots(shared.RunLinuxSnapshotCommand, src)), firewallLimit)
+	addSection("DDoS TCP", syn.findings(), 50)
+	addSection("DDoS Raw", collectRawSocketFindings(owners, ddosSrc), 50)
+	addSection("DDoS NetStat", networkDropFindings(before, readNetworkDrops(ddosSrc, "结束")), 100)
 	out = append(out, files...)
 	return out
 }
@@ -152,6 +165,8 @@ type socketOwner struct {
 type procFDStatus struct {
 	rootErr                       error
 	limited, denied, filesLimited bool
+	names                         int
+	namesLimited, namesDenied     bool
 }
 
 func collectProcFDs(proc string, fileLimit int) (owners map[uint64]socketOwner, files []model.NetReconItem, status procFDStatus) {
@@ -204,7 +219,11 @@ func collectProcFDs(proc string, fileLimit int) (owners map[uint64]socketOwner, 
 		haveName := false
 		processName := func() string {
 			if !haveName {
-				name = strings.TrimSpace(shared.ReadFileLimit(filepath.Join(procDir, "comm"), 256))
+				body, limited, err := shared.ReadLinuxSnapshotFile(filepath.Join(procDir, "comm"), 256)
+				status.names++
+				status.namesLimited = status.namesLimited || limited
+				status.namesDenied = status.namesDenied || err != nil
+				name = strings.TrimSpace(body)
 				haveName = true
 			}
 			return name

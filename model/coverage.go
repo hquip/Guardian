@@ -1,6 +1,7 @@
 package model
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -13,7 +14,7 @@ import (
 // 所以每次扫描都必须自带一份「我查了什么、没查什么、为什么没查」的清单。
 type CoverageItem struct {
 	Dimension    string `json:"dimension"`              // 维度名，与界面标签一致
-	Status       string `json:"status"`                 // 已执行 / 已跳过 / 本平台不支持 / 超时中止
+	Status       string `json:"status"`                 // 已执行 / 未完整采集 / 已跳过 / 本平台不支持 / 超时中止
 	Count        int    `json:"count"`                  // 采集到的条目数
 	SourceIssues int    `json:"sourceIssues,omitempty"` // 本维度中未完整读取的采集源数
 	Note         string `json:"note"`                   // 未执行的原因，或该平台上的替代覆盖途径与盲区说明
@@ -28,6 +29,7 @@ func (c CoverageItem) Ran() bool { return c.Status == CoverageDone }
 
 const (
 	CoverageDone        = "已执行"
+	CoveragePartial     = "未完整采集"
 	CoverageSkipped     = "已跳过"
 	CoverageUnsupported = "本平台不支持"
 	// CoverageTimeout 该维度有采集片段没在时限内返回。
@@ -70,8 +72,10 @@ var coverageDims = []coverageDim{
 	{name: "账号安全", plats: []string{"windows", "linux"}},
 	{
 		name:  DimLogAudit,
-		plats: []string{"windows", "linux"},
-		note: "Windows 侧含事件日志、PowerShell 脚本块正文（4104，未开启 ScriptBlockLogging 时" +
+		plats: []string{"windows", "linux", "darwin"},
+		note: "macOS 侧包括 Unified Log 与 FSEvents；FSEvents 按日志分片的修改时间回溯，" +
+			"读取受限时会声明权限缺口。" +
+			"Windows 侧含事件日志、PowerShell 脚本块正文（4104，未开启 ScriptBlockLogging 时" +
 			"本维度会给出取证盲区声明）、USBSTOR/WPD 外接设备接入历史，以及回收站 $I 删除记录" +
 			"（后两者取自注册表与文件系统，是全量历史，不受回溯天数限制）；" +
 			"Linux 侧为 auth.log/auditd/wtmp、可疑命令历史，以及回收站删除记录" +
@@ -112,6 +116,7 @@ var coverageDims = []coverageDim{
 		note:  "Windows 采集 Prefetch/UserAssist 等；Linux 采集 auditd、临时目录可执行文件、运行进程、journal 与进程记账",
 	},
 	{name: "网络现场快照", plats: []string{"windows", "linux"}},
+	{name: DimIndustrial, plats: []string{platAll}, note: "只读检查本机进程、套接字及已知或指定的 OT 路径；不探测 PLC 或 SCADA 设备"},
 	{name: "攻击时间线", plats: []string{platAll}},
 }
 
@@ -127,12 +132,21 @@ func (d coverageDim) supportedOn(goos string) bool {
 
 // BuildCoverage 汇总指定平台、跳过设置和持久化检查说明对应的覆盖情况。
 func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persistenceNotes []string) []CoverageItem {
+	return buildCoverage(goos, r, skipped, persistenceNotes, false)
+}
+
+// BuildOfflineCoverage reports evidence analysis without making live-platform claims.
+func BuildOfflineCoverage(r *ScanResult, analyzed map[string]bool) []CoverageItem {
+	return buildCoverage("", r, analyzed, nil, true)
+}
+
+func buildCoverage(goos string, r *ScanResult, dimensions map[string]bool, persistenceNotes []string, offline bool) []CoverageItem {
 	if r == nil {
 		return nil
 	}
 	count := map[string]int{
 		"进程":       len(r.Processes),
-		"中间件内存马":   len(r.MemShell),
+		"中间件内存马":   len(r.MemShell) + len(r.MemoryAnomalies),
 		"网络连接":     len(r.Connections),
 		"自启/持久化":   len(r.Persistence),
 		"账号安全":     len(r.Accounts),
@@ -146,10 +160,20 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 		"网络现场快照":   len(r.NetRecon),
 		"攻击时间线":    len(r.Timeline),
 	}
+	if offline {
+		for _, f := range r.Findings {
+			if f.Standalone && f.Category == DimIntegrity {
+				count[DimIntegrity]++
+			}
+		}
+	}
 
 	timedOut := timedOutDims(r.Timeouts)
 	gaps := unsupportedByDim(r.Unsupported)
 	srcs := sourcesByDim(r.Sources)
+	if r.Industrial != nil {
+		count[DimIndustrial] = len(r.Industrial.Findings)
+	}
 
 	out := make([]CoverageItem, 0, len(coverageDims))
 	for _, d := range coverageDims {
@@ -160,13 +184,22 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 		// 整个维度都不支持时不再合并：那时说某个片段没有是废话。
 		note := d.note
 		srcIssues := 0
-		if d.supportedOn(goos) {
+		supported := offline || d.supportedOn(goos)
+		skipped := dimensions[d.name]
+		if offline {
+			skipped = !dimensions[d.name]
+			note = "仅分析提供的离线证据；未采集现场主机"
+			if skipped {
+				note = "提供的离线证据未覆盖该维度"
+			}
+		}
+		if supported {
 			note = MergeGapNote(note, gaps[d.name])
-			if !skipped[d.name] {
+			if !skipped {
 				note, srcIssues = MergeSourceGapNote(note, srcs[d.name])
 			}
 		}
-		if d.name == DimPersistence && !skipped[d.name] {
+		if d.name == DimPersistence && !skipped {
 			for _, n := range persistenceNotes {
 				if note != "" {
 					note += "；"
@@ -176,12 +209,12 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 		}
 		it := CoverageItem{Dimension: d.name, Count: count[d.name], SourceIssues: srcIssues, Note: note}
 		switch {
-		case !d.supportedOn(goos):
+		case !supported:
 			// 平台不支持优先于「已跳过」：即便用户加了 -skip，事实仍是这个平台没有这项能力，
 			// 报成「已跳过」会让人以为去掉参数就能查到。
 			it.Status = CoverageUnsupported
 			it.Count = 0
-		case skipped[d.name]:
+		case skipped:
 			it.Status = CoverageSkipped
 			it.Count = 0
 			if it.Note == "" {
@@ -192,6 +225,8 @@ func BuildCoverage(goos string, r *ScanResult, skipped map[string]bool, persiste
 			// 另外几个没采到东西。清零会把已经拿到的证据一起抹掉，而那些是真的。
 			it.Status = CoverageTimeout
 			it.Note = mergeTimeoutNote(it.Note, timedOut[d.name], it.Count)
+		case slices.ContainsFunc(srcs[d.name], func(s SourceStatus) bool { return s.Status == SourceHitLimit }):
+			it.Status = CoveragePartial
 		default:
 			it.Status = CoverageDone
 		}

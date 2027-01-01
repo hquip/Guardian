@@ -45,6 +45,18 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 
 风险分级：高危 / 可疑 / 关注 / 正常，按启发式分数着色。
 
+### 工业主机只读检查（OT/ICS）
+
+Guardian 根据本机进程、连接表及已知安装路径识别 SCADA/HMI 和 PLC 工程站，不向工业设备发送探测请求。检查工业协议暴露、PLC 项目 SHA-256 基线及本地日志中的可疑事件；端口和日志规则是线索，不代表已确认攻击。日志和项目读取有上限，权限不足或截断会在采集源明细中显示。
+
+```sh
+guardian -cli -ot-guard -ot-dir /path/to/projects,/path/to/logs
+guardian -ot-dir /path/to/projects -ot-save-baseline /evidence/ot-baseline.json
+guardian -json -ot-dir /path/to/projects -ot-baseline /evidence/ot-baseline.json
+```
+
+请仅指定本机磁盘上的目录，并在已知可信的状态下将基线导出到 OT 项目目录以外的新文件。自动识别工业主机后，或设置 `-ot-guard` / `GUARDIAN_OT_HOST=1` 后，Guardian 拒绝网络隔离和结束进程。自动识别不是安全保证；在已知工业场景中应始终显式开启保护，遏制操作交由 OT 运维按现场安全流程处理。
+
 ## 构建
 
 需要内置可选的 .NET 内存检查（`-clr-scan`）时，先按下文运行 `make build-clr-agent`，再编译 Go 二进制。仅用 Go 可构建不带 CLR 辅助程序的版本。
@@ -135,8 +147,10 @@ guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快�
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
 guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
+guardian -out report.json -perimeter-log ./perimeter-logs  # 离线分析 VPN / 防火墙 / 堡垒机 / WAF 日志
+guardian -json -cloud-office-audit ./office-logs -days 7  # 离线审计云办公账号
 guardian -cli -cloud-live -cloud-provider aws -cloud-region us-east-1  # 实时只读检查 EC2 / S3
-guardian -cli -cloud-imds     # 同时检查云元数据 IMDSv1（默认关闭）
+guardian -cli -cloud-imds     # 同时检查云元数据端点的请求保护（默认关闭）
 guardian -cli -k8s-api        # 同时用 kubectl 查询 Kubernetes API（默认关闭，仅 Linux）
 guardian -recover recovery.html # 生成 AI 快速恢复与溯源报告（恢复优先级、根因候选、验证清单）
 guardian -recover-dir ./recovery-kit   # 生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量运行表
@@ -160,6 +174,19 @@ guardian -version             # 打印版本号、构建信息与运行平台
 `-evidence auto` 在 Linux 生成 `.tar.gz`，在 Windows 生成 `.zip`。
 
 `-skip` 同样适用于 Web 端的首次扫描和重扫。可跳过的维度名：`process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules`。
+
+### 导入 Sigma / YARA 规则
+
+```sh
+guardian -cli -sigma ./sigma-rules -yara ./yara-rules
+guardian -cli -rules ./mixed-rules
+guardian -yara ./signatures.yar -yara-scan /path/to/evidence
+guardian -rules ./guardian-rules.txt
+```
+
+- `-sigma` 接受 YAML 文件（包括多文档）或目录。支持字段选择、通配符、常用修饰符（`contains`、`startswith`、`endswith`、`re`、`all`、`base64`、`base64offset` 等）和布尔/数量条件。规则针对 Guardian 实际收集的 Windows Security/System 等事件、Sysmon、Task Scheduler、Windows PowerShell（经典及 Operational）和 PowerShellCore、Linux auditd/认证日志及常见格式的 Web 访问日志运行。Windows 仅涵盖当前收集的事件 ID 和保留条数；无法匹配任何已配置采集事件的规则、Sigma 关联规则及未映射的日志源会跳过。报告保留规则标题、ID、原始级别和标签；导入的 High 按中危提示，Critical 按高危提示。
+- `-yara` 接受 `.yar`/`.yara` 文件或目录。纯 Go 支持文本及常见修饰符、带通配符/跳跃/分支的十六进制模式、RE2 正则，以及布尔条件、字符串集合、文本计数/固定偏移、文件大小和定偏移整数读取。不加载模块、include 或执行全局/私有规则。常规扫描沿用已有落地文件范围，`-yara-scan` 对指定路径的普通文件不限扩展名。启用 `-yara-mem` 后，仅运行能在分块读取的内存上求值的规则；依赖文件偏移、计数或取反的规则不在内存中运行。
+- `-rules` 接受 Sigma/YARA 文件或目录（可混放 `.yml`/`.yaml` 和 `.yar`/`.yara`），也保留项目简化规则文件格式（`[规则名|家族|阈值]` 和 `str:`、`hex:`、`re:`）。Web 的规则导入表单可上传文件或选择格式后粘贴；每次上传替换同格式的自定义规则。CLI 在 stderr 列出跳过原因，Web 和完整扫描报告在来源状态中列出。跳过、不可读或采集受限不等于未发现威胁。
 
 `$MFT` 导出：`-mft-export MFT.bin` 写出原始 `$MFT`（保留磁盘上的 update sequence 修复值，供外部取证工具解析），`-mft-csv records.csv` 写出全部记录清单，可单独或同时使用；`-mft-source` 指定卷（默认系统盘）、卷影副本设备路径、NTFS 卷镜像，清单还接受已导出的 `$MFT` 文件。读取卷需要管理员权限，清单中以 `=` `+` `-` `@` 开头的名称前加单引号，避免被电子表格当公式执行；输出文件不能已存在，失败时保留为 `.partial`。输出应放在被调查卷之外，避免覆盖已删除数据。
 
@@ -207,8 +234,9 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 ## 说明
 
 - **Windows 根证书信任基线**：Guardian 按证书指纹比对本机 Microsoft AuthRoot，不按颁发者或主题名称判断可信。可在启动前设置 `$env:GUARDIAN_TRUSTED_ROOTS = 'C:\Guardian\approved-roots.txt'`，指向经组织审核且受写权限保护的本地文件。支持 PEM 证书包、单张 DER 证书或文本清单（每行一个 SHA-256 或 SHA-1 十六进制指纹，可使用 `sha256:` / `sha1:` 前缀；`#` 开头的行被忽略）。优先使用 SHA-256；仅在需要兼容旧清单时使用 SHA-1。此配置不会安装证书或更新系统信任，不可读的基线会显示在采集源状态中。
-- **默认关闭的外连检查**：`-cloud-imds` 向 169.254.169.254 与 100.100.100.200 发无令牌请求，检查 IMDSv1 是否开放；端点超时记为「触发上限」，无法连接记为「依赖缺失」。`-k8s-api` 按当前 kubeconfig 运行 `kubectl get`（DaemonSet、CronJob、RBAC、准入 Webhook），集群可能在远程；控制平面节点上需要这些检查时也须显式开启。静态 Pod 清单与本地审计日志不受此开关影响。
-- **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 AWS、阿里云、腾讯云及华为云安全组 JSON 导出，以及 OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置，不是实时连通性验证；缺少桶权限、账户级设置或其他上下文不代表私有。
+- **默认关闭的外连检查**：`-cloud-imds` 向 169.254.169.254 与 100.100.100.200 发送请求，检查 IMDSv1 是否开放，以及 Azure、GCP 元数据端点是否拒绝缺少必需请求头的请求。不读取响应内容；端点超时记为「触发上限」，无法连接或无法判断记为「依赖缺失」。`-k8s-api` 按当前 kubeconfig 运行 `kubectl get`（DaemonSet、CronJob、RBAC、准入 Webhook），集群可能在远程；控制平面节点上需要这些检查时也须显式开启。静态 Pod 清单与本地审计日志不受此开关影响。
+- **离线云检查**：`-cloud-audit` 除 CloudTrail / ActionTrail / CloudAudit / CTS 日志外，也接受 GCP Cloud Audit Logs、Azure Activity Logs，以及 AWS、阿里云、腾讯云及华为云安全组 JSON 导出、OSS/S3 的桶 ACL、策略与 S3 Public Access Block JSON 导出。安全组检查全球可达的入站敏感端口；桶检查结合同一快照中提供的阻止设置。发现项反映导出配置或敏感操作，不等于确认入侵；缺少桶权限、账户级设置或其他上下文不代表私有。
+- **离线云办公审计**：`-cloud-office-audit` 导入 Microsoft 365（Entra ID / Purview）、飞书、钉钉和企业微信的 `.json`、`.jsonl`、`.json.gz` 或 UTF-8 `.csv` 导出文件或目录，检查风险登录、MFA 与凭据变更、应用授权、邮箱与文档操作等，并关联密码喷洒、爆破、短时跨国登录和批量下载。会话吊销仅作为低风险遏制记录；不会连接租户或执行处置。若导出不含可区分的平台字段，可在记录中加入 `provider` 列或字段（`m365`、`feishu`、`dingtalk`、`wecom`）。请按租户分开导入缺少租户标识的日志，避免错误关联；无发现不代表未入侵，请同时查看数据来源状态。
 - **实时云检查（默认关闭）**：`-cloud-live` 启用 AWS EC2/S3 或阿里云 ECS/OSS 的只读 API 盘点；`-cloud-provider auto|aws|aliyun` 默认按已配置凭据选择，若两者均已配置请明确指定。AWS 使用 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`（临时凭据还需 `AWS_SESSION_TOKEN`）或共享凭据文件，区域默认 `us-east-1`，可用 `-cloud-account` 跳过 STS 查询。阿里云使用 `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`（或 `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET`），请指定 `-cloud-region` 或配置 `ALIBABA_CLOUD_REGION_ID`。如需使用自定义端点（包括 AWS 的 `AWS_ENDPOINT_URL`），只将凭据发给可信服务；仅回环地址允许 HTTP。
 - 实时结果基于配置推导，不连接业务端口或下载对象内容。网络检查限所选地域和直接公网路径（公网地址、默认路由、已附加安全组和入站 ACL），不验证应用是否监听、返回路径或负载均衡等间接路径；对象存储只检查前 64 个桶及每桶最多 20 个对象 ACL（`-cloud-object-sample` 可调至 100）。权限不足、响应无法读取或达到采集上限时查看「数据来源状态」；无发现不等于全部私有。
 - **Web 端访问控制**：无论监听地址是否为回环，启动时都会生成一次性访问 token 并打印在终端（自动打开的 URL 已带上，操作员无感）。回环不是可信边界——本机任意低权用户都能访问 `127.0.0.1:8088`，而 Web 端能杀进程、删账号、整机断网。

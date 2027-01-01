@@ -140,3 +140,23 @@ func writeLinuxGapFixture(t *testing.T, root, path, text string) {
 		t.Fatal(err)
 	}
 }
+
+func TestLoadDpkgOwnedEtcAndRPMParse(t *testing.T) {
+	dir := t.TempDir()
+	writeLinuxGapFixture(t, dir, "base.list", "/etc\n/etc/adduser.conf\n/usr/bin/true\n")
+	writeLinuxGapFixture(t, dir, "cron.list", "/etc/cron.d/e2scrub_all\n")
+	writeLinuxGapFixture(t, dir, "ignored.md5sums", "/etc/should-not-load\n")
+
+	owned := loadDpkgOwnedEtc(dir)
+	if !owned["/etc/adduser.conf"] || !owned["/etc/cron.d/e2scrub_all"] {
+		t.Fatalf("expected owned /etc paths, got %v", owned)
+	}
+	if owned["/usr/bin/true"] || owned["/etc/should-not-load"] || owned["/etc/cron.d/evil"] {
+		t.Fatalf("unexpected paths in owned map: %v", owned)
+	}
+
+	rpmOwned := parseOwnedEtcLines("/etc/sudoers\n/usr/bin/sudo\n/etc/pam.d/su\n")
+	if !rpmOwned["/etc/sudoers"] || !rpmOwned["/etc/pam.d/su"] || rpmOwned["/usr/bin/sudo"] {
+		t.Fatalf("unexpected rpm owned map: %v", rpmOwned)
+	}
+}

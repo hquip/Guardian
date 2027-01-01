@@ -3,6 +3,7 @@ package forensics
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -16,9 +17,10 @@ import (
 )
 
 const (
-	TimelineRecentDays     = 7               // 收录最近 N 天内创建/修改的可疑文件
-	timelineMaxFilesPerDir = 80000           // 单根目录遍历文件数上限，防极端大目录拖慢
-	TimelineMaxItems       = 400             // 最终上报条数上限（按风险 + 时间取前 N）
+	TimelineRecentDays     = 7     // 收录最近 N 天内创建/修改的可疑文件
+	timelineMaxFilesPerDir = 80000 // 单根目录遍历文件数上限，防极端大目录拖慢
+	TimelineMaxItems       = 400   // 最终上报条数上限（按风险 + 时间取前 N）
+	timelineStagedReserve  = 20
 	timelineHashMaxSize    = 8 * 1024 * 1024 // 仅对 <=8MB 的文件算哈希（便于 IOC 比对）
 )
 
@@ -94,18 +96,33 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 	// 完全失效的原因：用户把窗口拉到 90 天，文件时间线仍只看 7 天，报告里也没有一句话
 	// 说明这个差别——而文件时间线恰恰是最主要的那个维度。
 	days = shared.EffectiveDays(days, TimelineRecentDays)
+	out := collectFileTimeline(TimelineDirs(), days, timelineMaxFilesPerDir, src)
+	if collectConfig != nil {
+		out = append(out, collectConfig(days)...)
+	}
+	return RankAndCapTimeline(out, days)
+}
+
+func collectFileTimeline(roots []string, days, maxFiles int, src model.SourceScope) []model.FileTimelineItem {
 	cutoff := time.Now().AddDate(0, 0, -days)
 	now := time.Now()
 	seen := map[string]bool{}
 	hashCache := map[string]string{}
+	pkgOwnedEtc := shared.LoadPkgOwnedEtc()
 	var out []model.FileTimelineItem
 	foundDir := false
+	unreadable := false
+	walked := map[string]bool{}
 
-	for _, root := range TimelineDirs() {
+	for _, root := range timelineRootOrder(roots) {
 		fi, err := os.Stat(root)
 		if err != nil {
 			if st, ok := model.ClassifyFileErr(err); ok && st == model.SourceNoPermission {
 				src.NoPermission(root, "无权限访问目录："+err.Error())
+				unreadable = true
+			} else if !os.IsNotExist(err) {
+				src.Unavailable(root, err.Error())
+				unreadable = true
 			}
 			continue
 		}
@@ -115,27 +132,35 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 		foundDir = true
 		count := 0
 		hitLimit := false
-		permDenied := 0
-		_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				if st, ok := model.ClassifyFileErr(err); ok && st == model.SourceNoPermission {
-					permDenied++
+		readErrors := false
+		walkErr := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			recordError := func(err error) {
+				readErrors = true
+				if state, _ := model.ClassifyFileErr(err); state == model.SourceNoPermission {
+					src.NoPermission(path, err.Error())
+				} else {
+					src.Unavailable(path, err.Error())
 				}
+			}
+			if err != nil {
+				recordError(err)
 				return nil
 			}
-			if info == nil {
-				return nil
-			}
-			if info.IsDir() {
-				if TimelineSkipDirNames[strings.ToLower(info.Name())] {
+			if entry.IsDir() {
+				if walked[shared.PathKey(path)] || TimelineSkipDirNames[strings.ToLower(entry.Name())] {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			count++
-			if count > timelineMaxFilesPerDir {
+			if count == maxFiles {
 				hitLimit = true
-				return filepath.SkipDir
+				return filepath.SkipAll
+			}
+			count++
+			info, err := entry.Info()
+			if err != nil {
+				recordError(err)
+				return nil
 			}
 			if info.ModTime().Before(cutoff) && !RecentByTrustedTime(info, cutoff) {
 				// mtime 在回溯窗口之外就跳过——但 mtime 恰恰是攻击者一次 utimes 调用就能改掉的，
@@ -147,7 +172,7 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 			if seen[path] {
 				return nil
 			}
-			item, ok := ScoreTimelineFile(path, info, now, cutoff, hashCache)
+			item, ok := scoreTimelineFile(path, info, now, cutoff, hashCache, pkgOwnedEtc)
 			if !ok {
 				return nil
 			}
@@ -155,23 +180,47 @@ func CollectFileTimeline(days int, collectConfig func(int) []model.FileTimelineI
 			out = append(out, item)
 			return nil
 		})
+		walked[shared.PathKey(root)] = true
 		switch {
+		case walkErr != nil:
+			src.Unavailable(root, walkErr.Error())
 		case hitLimit:
-			src.HitLimit(root, count, "单目录遍历达到上限 "+shared.Itoa(timelineMaxFilesPerDir)+" 文件，已截断")
-		case permDenied > 0:
-			src.NoPermission(root, "遍历时有 "+shared.Itoa(permDenied)+" 个子路径无权限读取")
-		default:
+			src.HitLimit(root, count, "单目录遍历达到上限 "+shared.Itoa(maxFiles)+" 文件，已截断")
+		case !readErrors:
 			src.Read(root, count, "")
 		}
 	}
-	if !foundDir {
+	if !foundDir && !unreadable {
 		src.NotFound("常见落地目录", "候选遍历目录在本机均不存在")
 	}
 
-	if collectConfig != nil {
-		out = append(out, collectConfig(days)...)
-	} // 敏感配置文件变更时间线（红队改账号/SSH/sudo/PAM 的取证）
-	return RankAndCapTimeline(out, days)
+	return out
+}
+
+// Walk explicit nested roots before their parents so each retains its own visit budget.
+func timelineRootOrder(roots []string) []string {
+	var ordered []string
+	added := map[string]bool{}
+	var add func(string)
+	add = func(root string) {
+		root = filepath.Clean(root)
+		key := shared.PathKey(root)
+		if added[key] {
+			return
+		}
+		for _, candidate := range roots {
+			rel, err := filepath.Rel(key, shared.PathKey(filepath.Clean(candidate)))
+			if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				add(candidate)
+			}
+		}
+		added[key] = true
+		ordered = append(ordered, root)
+	}
+	for _, root := range roots {
+		add(root)
+	}
+	return ordered
 }
 
 func RankAndCapTimeline(out []model.FileTimelineItem, days int) []model.FileTimelineItem {
@@ -199,11 +248,11 @@ func applyTimelineCap(out []model.FileTimelineItem, days int) []model.FileTimeli
 		return out
 	}
 	dropped := len(out) - TimelineMaxItems
-	out = out[:TimelineMaxItems]
+	out = retainStagedTimelineEvidence(out)
 	shared.SourceFor(model.DimFileTimeline, shared.PartFileWalk).HitLimit(
 		"文件时间线上报汇总",
 		len(out),
-		"上报条数达到上限 "+shared.Itoa(TimelineMaxItems)+"，已丢弃 "+shared.Itoa(dropped)+" 条低风险条目",
+		"上报条数达到上限 "+shared.Itoa(TimelineMaxItems)+"，已丢弃 "+shared.Itoa(dropped)+" 条",
 	)
 	// 声明放在最前面，而且必须在截断之后构造。
 	//
@@ -212,6 +261,54 @@ func applyTimelineCap(out []model.FileTimelineItem, days int) []model.FileTimeli
 	// 一起。放末尾实测出来是第 402 行——一份 400 条的表格，最后一行没人会看到，声明写了
 	// 等于没写。插在开头也不影响其余条目的相对顺序。
 	return append([]model.FileTimelineItem{timelineTruncNotice(dropped, len(out), days)}, out...)
+}
+
+func retainStagedTimelineEvidence(ranked []model.FileTimelineItem) []model.FileTimelineItem {
+	head := ranked[:TimelineMaxItems]
+	var staged int
+	for _, item := range head {
+		if ok, _ := shared.StagedDataFile(item.Path); ok {
+			staged++
+		}
+	}
+	if staged >= timelineStagedReserve {
+		return head
+	}
+	var keep []model.FileTimelineItem
+	var dropped [TimelineMaxItems]bool
+	last := len(head) - 1
+	for _, item := range ranked[TimelineMaxItems:] {
+		if ok, _ := shared.StagedDataFile(item.Path); !ok {
+			continue
+		}
+		for last >= 0 {
+			entry := head[last]
+			isStaged, _ := shared.StagedDataFile(entry.Path)
+			if !isStaged && entry.RiskLevel != model.RiskHigh && entry.RiskScore < shared.RiskHighMin {
+				break
+			}
+			last--
+		}
+		if last < 0 {
+			break
+		}
+		dropped[last] = true
+		last--
+		keep = append(keep, item)
+		if staged+len(keep) >= timelineStagedReserve {
+			break
+		}
+	}
+	if len(keep) == 0 {
+		return head
+	}
+	out := make([]model.FileTimelineItem, 0, TimelineMaxItems)
+	for i, item := range head {
+		if !dropped[i] {
+			out = append(out, item)
+		}
+	}
+	return append(out, keep...)
 }
 
 // timelineTruncNotice 在上报条数触顶时声明「这份清单是截断过的」。
@@ -229,7 +326,7 @@ func applyTimelineCap(out []model.FileTimelineItem, days int) []model.FileTimeli
 func timelineTruncNotice(dropped, kept, days int) model.FileTimelineItem {
 	var r shared.RiskAccumulator
 	r.Add(30, "文件时间线上报条数触顶（上限 "+shared.Itoa(TimelineMaxItems)+" 条），已丢弃 "+
-		shared.Itoa(dropped)+" 条低风险条目，本次只呈现风险最高的 "+shared.Itoa(kept)+" 条")
+		shared.Itoa(dropped)+" 条，本次呈现 "+shared.Itoa(kept)+" 条，优先保留高风险与少量数据归集线索")
 	r.Add(0, "该结果为「未全部呈现」而非「仅此 "+shared.Itoa(kept)+" 条可疑文件」，条目总数不能作为排查完整度的依据")
 	r.Add(0, "被丢弃的是排序后分数最低的部分，高风险条目不会因此丢失；"+
 		"但若正在按时间做关联分析，注意本清单在本次回溯窗口（"+shared.Itoa(days)+" 天）内并不完整")
@@ -256,6 +353,10 @@ func timelineTruncNotice(dropped, kept, days int) model.FileTimelineItem {
 // 时间戳篡改迹象分才收录：包管理器解包普遍造成 mtime << ctime，不设门槛的话每次系统更新
 // 后整个 /usr/bin 都会涌进时间线，把真信号淹掉。
 func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string) (model.FileTimelineItem, bool) {
+	return scoreTimelineFile(path, info, now, cutoff, hashCache, nil)
+}
+
+func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, hashCache map[string]string, pkgOwnedEtc map[string]bool) (model.FileTimelineItem, bool) {
 	mode := info.Mode()
 	if !mode.IsRegular() {
 		return model.FileTimelineItem{}, false
@@ -265,11 +366,12 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	ext := strings.ToLower(filepath.Ext(name))
 	lpath := strings.ToLower(path)
 	stdBinPath := isSystemBinPath(lpath)
+	pkgManaged := stdBinPath || (pkgOwnedEtc != nil && pkgOwnedEtc[filepath.Clean(path)])
 
 	// 时间戳判据先跑：它只读已缓存的 stat 结果，不产生 IO，却能让 mtime 造假的文件在做
 	// 熵计算和哈希这些重活之前就被筛掉。
 	times := StatTimes(info)
-	tsScore, tsReasons, modUntrusted := timestompSignals(times, now, stdBinPath)
+	tsScore, tsReasons, modUntrusted := timestompSignals(times, now, pkgManaged)
 	staleMod := info.ModTime().Before(cutoff)
 	if staleMod && !modUntrusted {
 		// mtime 说这文件很旧，且没有任何理由不信 mtime → 它确实不属于本次回溯窗口。
@@ -285,6 +387,7 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	stdBin := stdBinPath
 	nameKw, kwHit := shared.MatchAny(lname, timelineNameKeywords)
 	minerKw, minerHit := shared.MatchAny(lname, shared.MinerNames)
+	staged, _ := shared.StagedDataFile(path)
 
 	// ELF/PE 头探测：无可执行后缀但实为二进制的伪装载荷（仅对临时目录/可执行位文件做，省 IO）。
 	// .tmp/.dat/.part 等是安装器/下载器/运行时的「暂存」扩展名，本就常装二进制（Inno Setup 的
@@ -306,7 +409,7 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	// 收录条件：够「可疑」才入列，否则系统正常运行会产生海量近期文件（日志 / 缓存）造成噪音。
 	// 时间戳强证据（未来时间、纪元值、ctime 逆序）无法用搬运或解包解释，这种文件无论
 	// 什么类型都要看——正常业务不会去伪造自己文件的时间戳。
-	worthy := isScript || isExec || binHeader || disguise || kwHit || minerHit || stdBin ||
+	worthy := isScript || isExec || binHeader || disguise || kwHit || minerHit || stdBin || staged ||
 		(execBit && (temp || hidden)) || tsScore >= timestompStrongScore
 	if !worthy {
 		return model.FileTimelineItem{}, false
@@ -319,10 +422,13 @@ func ScoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	case isExec || binHeader:
 		r.Add(20, "近期落地可执行/库文件")
 	}
-	if temp {
+	if temp && (!staged || isScript || isExec || binHeader || kwHit || minerHit) {
 		// 工作站的临时目录天然充斥安装器/运行时释放的近期可执行文件，单凭「在临时目录」权重过高会海量误报；
 		// 降权后，真正高危的落地（恶意命名 / 伪装文档图片扩展名 / 挖矿 / Web 目录脚本）仍由其它信号顶上。
 		r.Add(25, "位于临时目录（落地载荷高发区）")
+	}
+	if staged {
+		r.Add(5, "临时目录或 Web 根目录中的归档/备份")
 	}
 	webScript := isScript && isWebPath(lpath)
 	if webScript {

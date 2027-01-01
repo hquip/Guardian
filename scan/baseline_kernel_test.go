@@ -41,6 +41,44 @@ func baselinePersistenceCoverage() []model.CoverageItem {
 	return []model.CoverageItem{{Dimension: model.DimPersistence, Status: model.CoverageDone}}
 }
 
+func TestBaselineWebshellLimitDoesNotHideStartupDrift(t *testing.T) {
+	full := model.ScanResult{
+		Host: model.HostInfo{OS: "windows"},
+		Coverage: append(baselinePersistenceCoverage(), model.CoverageItem{Dimension: model.DimAccounts, Status: model.CoverageDone},
+			model.CoverageItem{Dimension: model.DimNetwork, Status: model.CoverageDone}),
+		Sources: []model.SourceStatus{
+			{Dimension: model.DimAccounts, Source: "Get-LocalUser", Status: model.SourceRead},
+			{Dimension: model.DimNetwork, Source: "网络连接表", Status: model.SourceRead},
+		},
+		Persistence: []model.PersistenceItem{
+			{Category: "自启服务", Name: "old-service", Command: "old.exe"},
+			{Category: "Webshell", Name: "old.aspx"},
+		},
+	}
+	partial := full
+	partial.Coverage = slices.Clone(full.Coverage)
+	partial.Coverage[0].Status = model.CoveragePartial
+	partial.Sources = append(slices.Clone(full.Sources), model.SourceStatus{
+		Dimension: model.DimPersistence, Part: "Webshell 扫描", Source: "old.aspx", Status: model.SourceHitLimit,
+	})
+	partial.Persistence = []model.PersistenceItem{
+		{Category: "注册表自启", Name: "new-entry", Command: "new.exe"},
+		{Category: "Webshell", Name: "new.aspx"},
+	}
+	for _, pair := range [][2]model.ScanResult{{full, partial}, {partial, full}} {
+		saved := ParseBaseline(strings.Join(CaptureBaseline(&pair[0]).Lines(), "\n"))
+		got := CompareBaselines(saved, CaptureBaseline(&pair[1]))
+		wantRemoved, wantAdded := "PERSIST|自启服务|old-service|old.exe", "PERSIST|注册表自启|new-entry|new.exe"
+		if pair[0].Coverage[0].Status == model.CoveragePartial {
+			wantRemoved, wantAdded = wantAdded, wantRemoved
+		}
+		if !slices.Equal(got.Added, []string{wantAdded}) || !slices.Equal(got.Removed, []string{wantRemoved}) ||
+			len(got.Uncompared) != 1 || got.Uncompared[0].Prefix != "PERSIST Webshell" {
+			t.Fatalf("Webshell cap must not hide startup drift or produce a Webshell diff: %+v", got)
+		}
+	}
+}
+
 func TestBaselineCoreInventorySourceGaps(t *testing.T) {
 	full := model.ScanResult{
 		Host: model.HostInfo{OS: "linux"}, Coverage: baselinePersistenceCoverage(), Sources: readableBaselineSources(),
@@ -332,7 +370,7 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	}}
 	b := CaptureBaseline(&r)
 	lines := b.Lines()
-	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux, baselineReadHeader + "ACCT", baselineReadHeader + "PERSIST", baselineReadHeader + "LISTEN"}) {
+	if len(b.UnreadInventories()) != 0 || !slices.Equal(lines, []string{baselineNonLinux, baselineWindows, baselineReadHeader + "ACCT", baselineReadHeader + "PERSIST", baselineReadHeader + "LISTEN"}) {
 		t.Fatalf("Windows baseline reported Linux inventory status: %q", lines)
 	}
 	saved := ParseBaseline(strings.Join(lines, "\r\n"))
@@ -341,7 +379,7 @@ func TestBaselineWindowsInventoriesAreNotApplicable(t *testing.T) {
 	}
 	r.Accounts = []model.AccountItem{{Username: "new", UID: 12}}
 	got := CompareBaselines(saved, CaptureBaseline(&r))
-	if len(got.Uncompared)+len(got.Removed) != 0 || !slices.Equal(got.Added, []string{"ACCT|new|12|"}) {
+	if len(got.Uncompared)+len(got.Removed) != 0 || !slices.Equal(got.Added, []string{"ACCT|new|12|admin=false"}) {
 		t.Fatalf("Windows baseline comparison: %+v", got)
 	}
 	linux := CaptureBaseline(&model.ScanResult{

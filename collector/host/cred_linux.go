@@ -3,6 +3,7 @@
 package host
 
 import (
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"guardian/collector/shared"
 	"guardian/model"
 )
+
+const webConfigMaxEntries = 200000
 
 // CollectCredentialExposure Linux 明文/可窃取凭据残留：云厂商与 Git 凭据、.netrc/.pgpass/.my.cnf、
 // kubeconfig、无口令保护的 SSH 私钥、Web 应用配置里的数据库口令。
@@ -38,49 +41,7 @@ func CollectCredentialExposure() []model.PersistenceItem {
 		out = append(out, shared.ScoredPersistence("凭据/明文口令", name, reason, path, r))
 	}
 
-	// 1. 固定路径的凭据文件。这类文件本身合法，所以真正的判据是「权限是否过宽」：
-	// 0600 的 ~/.aws/credentials 是正常用法，0644 的同一个文件意味着同主机上任何账号都能读走。
-	type credFile struct {
-		rel   string
-		score int
-		desc  string
-	}
-	credFiles := []credFile{
-		{".aws/credentials", 45, "AWS 长期访问密钥（可直接调用云 API，接管云上资源）"},
-		{".aws/config", 20, "AWS 配置（可能含 role_arn / sso 会话信息）"},
-		{".aliyun/config.json", 45, "阿里云 CLI 凭据（AccessKey 明文存储）"},
-		{".config/gcloud/credentials.db", 45, "GCP 凭据数据库（含刷新令牌）"},
-		{".azure/accessTokens.json", 45, "Azure 访问令牌"},
-		{".oci/config", 40, "Oracle Cloud 凭据配置"},
-		{".git-credentials", 60, "Git 凭据以 https://user:password@host 形式明文存储，可直接读出仓库口令"},
-		{".netrc", 55, "netrc 明文保存 login/password，历史上被大量工具复用"},
-		{".pgpass", 50, "PostgreSQL 明文口令文件"},
-		{".my.cnf", 50, "MySQL 客户端配置，password= 常为明文"},
-		{".kube/config", 45, "Kubernetes 凭据（含集群 token 或客户端证书，可接管集群）"},
-		{".docker/config.json", 35, "Docker registry 凭据（base64 编码，非加密）"},
-		{".npmrc", 30, "npm registry token（可发布/拉取私有包）"},
-		{".pypirc", 30, "PyPI 上传凭据"},
-		{".rclone/rclone.conf", 40, "rclone 远程存储凭据"},
-		{".config/rclone/rclone.conf", 40, "rclone 远程存储凭据"},
-		{".s3cfg", 40, "s3cmd 凭据（access_key/secret_key 明文）"},
-	}
-	for _, home := range homes {
-		user := filepath.Base(home)
-		for _, cf := range credFiles {
-			p := filepath.Join(home, cf.rel)
-			fi, err := os.Stat(p)
-			if err != nil || fi.IsDir() {
-				continue
-			}
-			score, reason := cf.score, cf.desc
-			if mode := fi.Mode().Perm(); mode&0o077 != 0 {
-				// 组/其它用户可读：普通用户拿到 shell 就能直接读走，风险等级不同。
-				score += 25
-				reason += "；且权限为 " + fs.FileMode(mode).String() + "（同主机其它账号可读）"
-			}
-			add(score, user+" 的 "+cf.rel, p, reason)
-		}
-	}
+	out = append(out, ScanHomeCredentialFiles(homes)...)
 
 	// 2. 无口令保护的 SSH 私钥。
 	for _, home := range homes {
@@ -112,11 +73,9 @@ func CollectCredentialExposure() []model.PersistenceItem {
 
 	// 3. Web 应用配置里的明文口令。攻击者拿到 Webshell 后第一件事就是读这些文件，
 	// 因为里面的库口令往往在内网多台机器上复用。
+	src := shared.SourceFor(model.DimPersistence, "服务端取证补全")
 	for _, root := range middleware.WebRoots {
-		if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
-			continue
-		}
-		out = append(out, scanWebConfigSecrets(root)...)
+		out = append(out, scanWebConfigSecrets(root, webConfigMaxEntries, src)...)
 	}
 
 	// 4. 系统级的服务配置口令。
@@ -149,20 +108,33 @@ var webConfigNames = map[string]bool{
 }
 
 // scanWebConfigSecrets 在一个 Web 根目录下查找配置文件里的明文凭据。
-func scanWebConfigSecrets(root string) []model.PersistenceItem {
+func scanWebConfigSecrets(root string, maxEntries int, src model.SourceScope) []model.PersistenceItem {
 	var out []model.PersistenceItem
 	const (
 		maxDepth = 4  // 站点目录常有很深的 vendor/node_modules，超过这个深度基本是依赖包自带的示例配置
 		maxHits  = 40 // 单个站点根目录的上报上限，防止一个仓库把整份报告撑爆
 	)
 	rootDepth := strings.Count(filepath.Clean(root), string(os.PathSeparator))
-	hits := 0
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	hits, visited := 0, 0
+	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil // 权限不足的子目录跳过，不中断整棵树
+			if !(p == root && os.IsNotExist(err)) && !src.RecordFileErr(p, err, "") {
+				src.Unavailable(p, err.Error())
+			}
+			return nil
 		}
 		if hits >= maxHits {
 			return filepath.SkipAll
+		}
+		if p == root && !d.IsDir() {
+			return filepath.SkipAll
+		}
+		if p != root {
+			if visited == maxEntries {
+				src.HitLimit(root, visited, "Web 配置扫描达到目录项访问上限")
+				return filepath.SkipAll
+			}
+			visited++
 		}
 		if d.IsDir() {
 			name := d.Name()
@@ -175,10 +147,16 @@ func scanWebConfigSecrets(root string) []model.PersistenceItem {
 			}
 			return nil
 		}
-		if !webConfigNames[strings.ToLower(d.Name())] {
+		if !webConfigNames[strings.ToLower(d.Name())] || d.Type() != 0 && d.Type() != fs.ModeSymlink {
 			return nil
 		}
-		found := credSecretHits(shared.ReadFileLimit(p, 512*1024))
+		data, err := readWebConfig(p)
+		if err != nil {
+			if !src.RecordFileErr(p, err, "") {
+				src.Unavailable(p, err.Error())
+			}
+		}
+		found := credSecretHits(string(data))
 		if len(found) == 0 {
 			return nil
 		}
@@ -189,10 +167,30 @@ func scanWebConfigSecrets(root string) []model.PersistenceItem {
 		out = append(out, shared.ScoredPersistence("凭据/明文口令", "Web 配置 "+d.Name(), p, p, r))
 		return nil
 	})
+	if walkErr != nil {
+		src.Unavailable(root, walkErr.Error())
+	}
 	if hits >= maxHits {
+		src.HitLimit(root, hits, "Web 配置凭据达到上报条数上限")
 		var r shared.RiskAccumulator
 		r.Add(10, "该站点根目录命中数已达上限 "+strconv.Itoa(maxHits)+" 条，剩余未列出——请手工复核整站配置")
 		out = append(out, shared.ScoredPersistence("凭据/明文口令", "命中已截断", root, root, r))
 	}
 	return out
+}
+
+func readWebConfig(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, 512<<10))
 }

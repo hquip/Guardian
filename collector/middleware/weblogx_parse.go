@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"bufio"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -87,12 +89,77 @@ type logScanSpec struct {
 	PerFile    int    // 单个文件最多报几条
 	Total      int    // 本次扫描最多报几条
 	MaxFiles   int    // 最多打开几个文件（超出时按 mtime 倒序取最新的）
+	MaxBytes   int64
 	Cutoff     time.Time
 	Scope      model.SourceScope
 
 	// Extra 可选的加权判据（nil 表示没有）。命中特征之后再看一眼整行，
 	// 用于把「报错里提到了 /tmp/」和「报错里在 eval」区分开。
 	Extra func(lowerLine string) (int, string)
+	Match func(line string) (string, bool)
+}
+
+const serverLogMaxBytes = 64 << 20
+
+func boundedServerLog(rc io.Reader, maxBytes int64) (*bufio.Scanner, func() bool, error) {
+	tail := false
+	reader := &io.LimitedReader{R: rc, N: maxBytes}
+	var input io.Reader = reader
+	var probed, overflow bool
+	if f, ok := rc.(*os.File); ok {
+		info, err := f.Stat()
+		if err != nil {
+			return nil, nil, err
+		}
+		if info.Mode().IsRegular() && info.Size() > maxBytes {
+			tail = true
+			if _, err := f.Seek(info.Size()-maxBytes-1, io.SeekStart); err != nil {
+				return nil, nil, err
+			}
+			var prev [1]byte
+			if _, err := io.ReadFull(f, prev[:]); err != nil {
+				return nil, nil, err
+			}
+			if prev[0] != '\n' {
+				buffered := bufio.NewReader(reader)
+				for {
+					_, err := buffered.ReadSlice('\n')
+					if errors.Is(err, bufio.ErrBufferFull) {
+						continue
+					}
+					if err != nil && err != io.EOF {
+						return nil, nil, err
+					}
+					break
+				}
+				input = buffered
+			}
+		}
+	}
+	sc := bufio.NewScanner(input)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if atEOF && reader.N == 0 {
+			if !probed {
+				probed = true
+				var next [1]byte
+				n, err := io.ReadFull(rc, next[:])
+				if err != nil && err != io.EOF {
+					return 0, nil, err
+				}
+				overflow = n > 0
+			}
+			if overflow {
+				advance, token, err := bufio.ScanLines(data, false)
+				if advance == 0 && err == nil {
+					return 0, nil, bufio.ErrFinalToken
+				}
+				return advance, token, err
+			}
+		}
+		return bufio.ScanLines(data, atEOF)
+	})
+	return sc, func() bool { return tail || overflow }, nil
 }
 
 // scanLogSignatures 按规格扫一批日志文件，返回命中的证据行。
@@ -110,6 +177,10 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 	}
 	var out []model.EventLogItem
 	total := 0
+	maxBytes := spec.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = serverLogMaxBytes
+	}
 	for _, path := range selectWebLogFiles(spec.Paths, spec.MaxFiles, spec.Cutoff, spec.Scope, spec.Channel) {
 		if total >= spec.Total {
 			spec.Scope.HitLimit(spec.Channel, total, "日志风险条目达到上报上限")
@@ -126,12 +197,14 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 		isTrace := false
 		var traceMatch *model.EventLogItem
 		limited := false
-		sc := bufio.NewScanner(rc)
-		// 中间件的异常栈单行可以很长（含完整类路径与参数），默认 64KB 上限会
-		// 直接判 ErrTooLong 停止扫描——那会让一个超长行之后的整个文件都被跳过。
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		sc, byteLimited, err := boundedServerLog(rc, maxBytes)
+		if err != nil {
+			recordWebLogError(spec.Scope, path, 0, err)
+			rc.Close()
+			continue
+		}
 		for sc.Scan() {
-			if perFile >= spec.PerFile || total >= spec.Total {
+			if spec.Match != nil && (shared.ScanAborted() || lines >= weblogMaxLinesPerFile) || perFile >= spec.PerFile || total >= spec.Total {
 				limited = true
 				break
 			}
@@ -143,7 +216,14 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 			if canBeTrace && !isTrace {
 				isTrace = iisFailedRequestRoot.MatchString(strings.TrimPrefix(line, "\ufeff"))
 			}
-			if !spec.Cutoff.IsZero() {
+			if spec.Match != nil {
+				if t := javaMiddlewareLogTime(line); !t.IsZero() {
+					logTime = t
+				}
+				if !spec.Cutoff.IsZero() && !logTime.IsZero() && logTime.Before(spec.Cutoff) {
+					continue
+				}
+			} else if !spec.Cutoff.IsZero() {
 				if t := webServerLogTime(line); !t.IsZero() {
 					logTime = t
 				}
@@ -152,7 +232,13 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 				}
 			}
 			low := strings.ToLower(line)
-			hit, ok := shared.MatchAny(low, spec.Signatures)
+			var hit string
+			var ok bool
+			if spec.Match != nil {
+				hit, ok = spec.Match(line)
+			} else {
+				hit, ok = shared.MatchAny(low, spec.Signatures)
+			}
 			if !ok {
 				continue
 			}
@@ -167,6 +253,9 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 				Channel:  spec.Channel,
 				Category: spec.Category,
 				Detail:   "[" + filepath.Base(path) + "] " + shared.Truncate(line, 240),
+			}
+			if spec.Match != nil {
+				it.Detail = "[" + path + "] " + hit
 			}
 			if !logTime.IsZero() {
 				it.Time = logTime.Format(time.RFC3339)
@@ -188,10 +277,14 @@ func scanLogSignatures(spec logScanSpec) []model.EventLogItem {
 			out = append(out, *traceMatch)
 		}
 		switch {
+		case limited && spec.Match != nil:
+			spec.Scope.HitLimit(path, lines, "日志扫描中止或达到行数/命中上限")
 		case limited:
 			spec.Scope.HitLimit(path, perFile, "日志风险条目达到上报上限")
 		case sc.Err() != nil:
 			recordWebLogError(spec.Scope, path, lines, sc.Err())
+		case byteLimited():
+			spec.Scope.HitLimit(path, lines, "日志达到单文件读取字节上限")
 		default:
 			spec.Scope.Read(path, lines, "Web/中间件日志已读取")
 		}
@@ -277,6 +370,11 @@ func webServerLogTime(line string) time.Time {
 		}
 	}
 	return time.Time{}
+}
+
+// ScanWebErrorLogs analyzes only the supplied error log files.
+func ScanWebErrorLogs(days int, files []string) []model.EventLogItem {
+	return collectWebServerLogs(days, middlewareDiscovery{}, files, nil, model.SourceScope{})
 }
 
 func collectWebServerLogs(days int, d middlewareDiscovery, errors, middleware []string, scope model.SourceScope) []model.EventLogItem {

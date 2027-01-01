@@ -67,6 +67,7 @@ type PersistenceItem struct {
 // 影子/克隆账号、空口令、隐藏字符用户名、系统账号可登录、sudo 提权、SSH 免密公钥等。
 type AccountItem struct {
 	Username     string    `json:"username"`
+	SID          string    `json:"sid,omitempty"`
 	UID          int       `json:"uid"`
 	GID          int       `json:"gid"`
 	Shell        string    `json:"shell"`
@@ -85,17 +86,40 @@ type AccountItem struct {
 // EventLogItem 单条 Windows 事件日志的研判结果（日志审计）：
 // 日志清除、账户增删、提权组变更、登录爆破、特权登录、计划任务、服务安装、可疑进程等。
 type EventLogItem struct {
-	Time               string         `json:"time"`
-	Channel            string         `json:"channel"` // Security / System
-	EventID            int            `json:"eventId"`
-	Category           string         `json:"category"` // 事件中文含义
-	Detail             string         `json:"detail"`   // 事件消息摘要
-	RiskLevel          RiskLevel      `json:"riskLevel"`
-	RiskScore          int            `json:"riskScore"`
-	RiskReasons        []string       `json:"riskReasons"`
-	LoginFailures      []LoginFailure `json:"-"`
-	WinFailures        []time.Time    `json:"-"`
+	Time               string                `json:"time"`
+	Channel            string                `json:"channel"` // Security / System
+	EventID            int                   `json:"eventId"`
+	Category           string                `json:"category"` // 事件中文含义
+	Detail             string                `json:"detail"`   // 事件消息摘要
+	RiskLevel          RiskLevel             `json:"riskLevel"`
+	RiskScore          int                   `json:"riskScore"`
+	RiskReasons        []string              `json:"riskReasons"`
+	LoginFailures      []LoginFailure        `json:"-"`
+	WinFailures        []time.Time           `json:"-"`
+	SigmaRule          *SigmaRuleInfo        `json:"sigmaRule,omitempty"`
+	WindowsEvidence    *WindowsEventEvidence `json:"-"`
 	matchHiddenCommand func(string) bool
+}
+
+// WindowsEventEvidence holds correlation fields that must not be serialized as raw event data.
+type WindowsEventEvidence struct {
+	PID, ParentPID             int32
+	ProcessGUID, ParentGUID    string
+	Image, Command, ScriptPath string
+	ParentImage                string
+	Script                     string
+	User, Domain, SID          string
+	LogonID                    string
+	Endpoint, Object           string
+	Port                       uint16
+}
+
+type SigmaRuleInfo struct {
+	ID     string   `json:"id,omitempty"`
+	Title  string   `json:"title"`
+	Level  string   `json:"level,omitempty"`
+	Tags   []string `json:"tags,omitempty"`
+	Source string   `json:"source"`
 }
 
 // LoginIdentity identifies the source and account in a login event.
@@ -157,19 +181,20 @@ func (f *FileTimelineItem) SetEvidenceScore(score int) { f.evidenceScore = score
 // 对 Webshell/敏感路径的访问、SQL 注入 / 路径穿越特征等。按来源 IP 聚合。
 // 对应应急 SOP 第 2-3 步：查 web 日志、grep webshell 访问记录、统计高频请求 IP。
 type WebLogItem struct {
-	Source       string    `json:"source"`     // 日志文件
-	ClientIP     string    `json:"clientIP"`   // 来源 IP
-	Hits         int       `json:"hits"`       // 该 IP 总请求数
-	Bad4xx       int       `json:"bad4xx"`     // 4xx 响应数（探测/爆破指标）
-	Paths        int       `json:"paths"`      // 独立请求路径数（目录扫描指标）
-	UserAgent    string    `json:"userAgent"`  // 代表性 User-Agent
-	SamplePath   string    `json:"samplePath"` // 代表性可疑请求
-	SampleTime   string    `json:"sampleTime,omitempty"`
-	SampleSource string    `json:"sampleSource,omitempty"`
-	LastTime     string    `json:"lastTime"` // 最近一次请求时间
-	RiskLevel    RiskLevel `json:"riskLevel"`
-	RiskScore    int       `json:"riskScore"`
-	RiskReasons  []string  `json:"riskReasons"`
+	Source          string    `json:"source"`     // 日志文件
+	ClientIP        string    `json:"clientIP"`   // 来源 IP
+	Hits            int       `json:"hits"`       // 该 IP 总请求数
+	Bad4xx          int       `json:"bad4xx"`     // 4xx 响应数（探测/爆破指标）
+	Paths           int       `json:"paths"`      // 独立请求路径数（目录扫描指标）
+	UserAgent       string    `json:"userAgent"`  // 代表性 User-Agent
+	SamplePath      string    `json:"samplePath"` // 代表性可疑请求
+	SampleTime      string    `json:"sampleTime,omitempty"`
+	SampleSource    string    `json:"sampleSource,omitempty"`
+	IISRequestTimes []int64   `json:"-"`
+	LastTime        string    `json:"lastTime"` // 最近一次请求时间
+	RiskLevel       RiskLevel `json:"riskLevel"`
+	RiskScore       int       `json:"riskScore"`
+	RiskReasons     []string  `json:"riskReasons"`
 }
 
 // TimelineEvent 统一攻击时间线上的一个事件：把文件落地、Web 攻击、日志事件、账号活动、
@@ -231,8 +256,22 @@ type RuleHitItem struct {
 	RiskReasons []string  `json:"riskReasons"`
 }
 
+// RuleHit is a rule match in file or memory evidence.
+type RuleHit = RuleHitItem
+
+// MemoryAnomaly identifies a suspicious mapping or pattern in a dump.
+type MemoryAnomaly struct {
+	Kind        string    `json:"kind"`
+	Path        string    `json:"path,omitempty"`
+	Address     uint64    `json:"address"`
+	RiskLevel   RiskLevel `json:"riskLevel"`
+	RiskScore   int       `json:"riskScore"`
+	RiskReasons []string  `json:"riskReasons"`
+}
+
 // Summary 一次扫描的统计概览。
 type Summary struct {
+	OTFindingCount     int `json:"otFindingCount,omitempty"`
 	ProcessCount       int `json:"processCount"`
 	ConnectionCount    int `json:"connectionCount"`
 	PersistenceCount   int `json:"persistenceCount"`
@@ -246,6 +285,8 @@ type Summary struct {
 	CmdHistoryCount    int `json:"cmdHistoryCount"`
 	IntegrityCount     int `json:"integrityCount"`
 	RuleHitCount       int `json:"ruleHitCount"`
+	MemoryAnomalyCount int `json:"memoryAnomalyCount,omitempty"`
+	FindingCount       int `json:"findingCount,omitempty"`
 	MemShellScanned    int `json:"memShellScanned"`
 	MemShellCount      int `json:"memShellCount"`
 	ExecArtifactCount  int `json:"execArtifactCount"`
@@ -300,31 +341,34 @@ type NetReconItem struct {
 
 // ScanResult 一次全量扫描的完整结果。
 type ScanResult struct {
-	Host     HostInfo `json:"host"`
-	ScanTime string   `json:"scanTime"`
+	Industrial *IndustrialInfo `json:"industrial,omitempty"`
+	Host       HostInfo        `json:"host"`
+	ScanTime   string          `json:"scanTime"`
 	// ToolVersion 采集用的工具版本。取证产出必须能自证来源：同一台主机两次扫描结论不同时，
 	// 没有版本号就分不清是主机变了还是工具的判据变了；对外交付的报告也需要这一项才站得住。
-	ToolVersion   string              `json:"toolVersion"`
-	DurationMs    int64               `json:"durationMs"`
-	Processes     []ProcessInfo       `json:"processes"`
-	Connections   []Connection        `json:"connections"`
-	Persistence   []PersistenceItem   `json:"persistence"`
-	EnabledProbes []string            `json:"enabledProbes,omitempty"`
-	KernelModules []string            `json:"kernelModules,omitempty"`
-	EbpfInventory []string            `json:"ebpfInventory,omitempty"`
-	Accounts      []AccountItem       `json:"accounts"`
-	EventLogs     []EventLogItem      `json:"eventLogs"`
-	FileTimeline  []FileTimelineItem  `json:"fileTimeline"`
-	WebLogs       []WebLogItem        `json:"webLogs"`
-	Timeline      []TimelineEvent     `json:"timeline"`
-	IntrusionPath *IntrusionPathGraph `json:"intrusionPath,omitempty"`
-	CmdHistory    []CmdHistoryItem    `json:"cmdHistory"`
-	Integrity     []IntegrityItem     `json:"integrity"`
-	RuleHits      []RuleHitItem       `json:"ruleHits"`
-	MemShell      []MemShellItem      `json:"memShell"`
-	ExecArtifacts []ExecArtifactItem  `json:"execArtifacts"`
-	NetRecon      []NetReconItem      `json:"netRecon"`
-	Summary       Summary             `json:"summary"`
+	ToolVersion     string              `json:"toolVersion"`
+	DurationMs      int64               `json:"durationMs"`
+	Processes       []ProcessInfo       `json:"processes"`
+	Connections     []Connection        `json:"connections"`
+	Persistence     []PersistenceItem   `json:"persistence"`
+	EnabledProbes   []string            `json:"enabledProbes,omitempty"`
+	KernelModules   []string            `json:"kernelModules,omitempty"`
+	EbpfInventory   []string            `json:"ebpfInventory,omitempty"`
+	Accounts        []AccountItem       `json:"accounts"`
+	EventLogs       []EventLogItem      `json:"eventLogs"`
+	FileTimeline    []FileTimelineItem  `json:"fileTimeline"`
+	WebLogs         []WebLogItem        `json:"webLogs"`
+	Timeline        []TimelineEvent     `json:"timeline"`
+	IntrusionPath   *IntrusionPathGraph `json:"intrusionPath,omitempty"`
+	CmdHistory      []CmdHistoryItem    `json:"cmdHistory"`
+	Integrity       []IntegrityItem     `json:"integrity"`
+	RuleHits        []RuleHitItem       `json:"ruleHits"`
+	MemShell        []MemShellItem      `json:"memShell"`
+	MemoryAnomalies []MemoryAnomaly     `json:"memoryAnomalies,omitempty"`
+	Findings        []Finding           `json:"findings,omitempty"`
+	ExecArtifacts   []ExecArtifactItem  `json:"execArtifacts"`
+	NetRecon        []NetReconItem      `json:"netRecon"`
+	Summary         Summary             `json:"summary"`
 	// Coverage 本次扫描各维度的执行情况。空维度既可能是「干净」也可能是「没查」，
 	// 两者在报告里长得一样而结论相反，所以每份结果都要自带这份清单。
 	Coverage []CoverageItem `json:"coverage"`
@@ -354,4 +398,6 @@ type ScanResult struct {
 	// 第五个层级，细到单个文件、命令、进程或日志通道：每个来源显式标明
 	// 记录读取结果及读取盲区，避免「无告警 = 已排净」的误判。
 	Sources []SourceStatus `json:"sources,omitempty"`
+
+	WebFileInventory []string `json:"webFileInventory,omitempty"`
 }

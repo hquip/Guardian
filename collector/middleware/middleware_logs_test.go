@@ -29,7 +29,8 @@ func TestWebAccessLogCorrelatesRepeatedScriptHitsWithDisk(t *testing.T) {
 			fmt.Fprintf(&b, "%s - - [%s] \"GET %s?nonce=%d HTTP/1.1\" %s 5\n", ip, ts.Format("02/Jan/2006:15:04:05 -0700"), uri, i, code)
 		}
 	}
-	log(2, "192.0.2.1", "/missing.jsp", "200", now)
+	log(1, "192.0.2.1", "/missing.jsp", "200", now.Add(-time.Minute))
+	log(1, "192.0.2.1", "/missing.jsp", "200", now)
 	log(1, "192.0.2.2", "/m%69ssing.jsp", "200", now)
 	log(3, "192.0.2.3", "/real.php", "200", now)
 	log(3, "192.0.2.3", "/aliased/present.jsp", "200", now)
@@ -56,6 +57,9 @@ func TestWebAccessLogCorrelatesRepeatedScriptHitsWithDisk(t *testing.T) {
 			it.RiskLevel != model.RiskHigh || !strings.Contains(strings.Join(it.RiskReasons, " "), "疑似内存马") {
 			t.Errorf("bad finding: %+v", it)
 		}
+	}
+	if want := now.Format("02/Jan/2006:15:04:05 -0700"); got[0].SampleTime != want {
+		t.Errorf("repeat request sample time = %q, want %q", got[0].SampleTime, want)
 	}
 	if got[2].SamplePath != "/unmapped.html" || got[3].SamplePath != "/unmapped" || got[2].RiskLevel != model.RiskMedium || got[3].RiskLevel != model.RiskMedium {
 		t.Errorf("expected medium-risk non-script findings: %+v", got[2:])

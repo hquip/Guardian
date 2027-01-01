@@ -45,7 +45,7 @@ func kernelModuleTree() string {
 	return filepath.Join("/lib/modules", string(release))
 }
 
-func auditKernelModules(proc, sysModules, tree string, src model.SourceScope, signer func(string) (string, bool), verify shared.PkgFileVerifier) []model.PersistenceItem {
+func auditKernelModules(proc, sysModules, tree string, src model.SourceScope, signer func(string) (string, bool), verify shared.PkgFileVerifier, dkmsOwner func(string, string) string) []model.PersistenceItem {
 	const limit = 4 << 20
 	procPath := filepath.Join(proc, "modules")
 	txt, procState, detail := shared.ReadLinuxSnapshot(procPath, limit)
@@ -175,7 +175,7 @@ func auditKernelModules(proc, sysModules, tree string, src model.SourceScope, si
 				case !found:
 					r.Add(25, "运行中的模块未列入该内核的 modules.dep")
 				case !filepath.IsLocal(file):
-					r.Add(50, "模块文件路径位于内核模块目录之外")
+					r.Add(60, "模块文件路径位于内核模块目录之外")
 				case root != nil:
 					info, err := root.Stat(file)
 					switch {
@@ -185,7 +185,15 @@ func auditKernelModules(proc, sysModules, tree string, src model.SourceScope, si
 						status := verify(modulePath, src)
 						switch status {
 						case shared.PkgUnowned:
-							r.Add(60, "运行中的内核模块文件未归属任何系统软件包")
+							owner := ""
+							if dkmsOwner != nil {
+								owner = dkmsOwner(name, file)
+							}
+							if owner == "" {
+								r.Add(60, "运行中的内核模块文件未归属任何系统软件包")
+							} else {
+								findings = append(findings, "DKMS 源软件包="+owner)
+							}
 						case shared.PkgModified:
 							r.Add(65, "运行中的内核模块文件与软件包校验和不符，疑似被篡改")
 						}
@@ -204,7 +212,7 @@ func auditKernelModules(proc, sysModules, tree string, src model.SourceScope, si
 							}
 						}
 					case err != nil && symlinkOutsideTree(tree, file):
-						r.Add(50, "模块文件链接目标位于内核模块目录之外")
+						r.Add(60, "模块文件链接目标位于内核模块目录之外")
 					case err == nil || os.IsNotExist(err):
 						r.Add(35, "modules.dep 对应文件缺失或不是常规文件")
 					default:

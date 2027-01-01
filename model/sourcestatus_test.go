@@ -21,6 +21,9 @@ func TestSourceStateValidityAndIncomplete(t *testing.T) {
 		{SourceNoPermission, true, true},
 		{SourceMissingDep, true, true},
 		{SourceHitLimit, true, true},
+		{SourceError, true, true},
+		{SourcePartial, true, true},
+		{SourceFormatUnsupported, true, true},
 		{"", false, false},
 		{"自定义未知状态", false, false},
 	}
@@ -50,6 +53,7 @@ func TestDimConstantsMatchCoverageDims(t *testing.T) {
 		DimRules:         true,
 		DimExecArtifacts: true,
 		DimNetRecon:      true,
+		DimIndustrial:    true,
 		DimTimeline:      true,
 	}
 	if len(want) != len(coverageDims) {
@@ -177,6 +181,9 @@ func TestCoverageIntegratesSourceStatus(t *testing.T) {
 	ft, _ := findCoverage(cov, DimFileTimeline)
 	if ft.SourceIssues != 1 || !strings.Contains(ft.Note, "触发上限") {
 		t.Errorf("触发上限的维度应记录 SourceIssues=1 与说明: %+v", ft)
+	}
+	if ft.Status != CoveragePartial || ft.Ran() {
+		t.Errorf("触发上限的维度不应标为已执行: %+v", ft)
 	}
 
 	netw, _ := findCoverage(cov, DimNetwork)

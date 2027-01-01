@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"guardian/model"
+	"guardian/rules"
 )
 
 // forProcMemChunks 解析 /proc/<pid>/maps + 读 /proc/<pid>/mem，分块回调 fn(chunk, 是否匿名内存)。
@@ -32,7 +33,7 @@ func forProcMemChunks(pid int32, fn func(buf []byte, private bool)) memScanDiag 
 	maxScan := memScanLimitBytes()
 	const (
 		maxRegion = uint64(128) * 1024 * 1024
-		overlap   = uint64(64)
+		overlap   = uint64(rules.YARAMemoryOverlap)
 	)
 	var scanned int64
 	var lastErr error
@@ -141,9 +142,4 @@ func runtimeMappedModules(r io.Reader) ([]string, model.SourceState, string) {
 		return hits, model.SourceNoPermission, "无法完整读取进程映射：" + err.Error()
 	}
 	return hits, model.SourceRead, ""
-}
-
-// feedProcMem 把进程内存分块喂给 YARA 内存规则累加器（-yara-mem）。
-func feedProcMem(pid int32, acc *ruleMemAcc) {
-	forProcMemChunks(pid, func(buf []byte, _ bool) { acc.feed(buf) })
 }

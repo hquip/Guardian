@@ -4,43 +4,12 @@ package forensics
 
 import (
 	"errors"
-	"strconv"
-	"strings"
 
 	"golang.org/x/sys/windows/registry"
 
 	"guardian/collector/shared"
 	"guardian/model"
 )
-
-// wlDetectScriptBlock 把 4104 事件转成判定输入，判定本身在 ps_scriptblock_parse.go 里。
-//
-// 这里刻意只做字段提取而不夹带任何判据：签名匹配、混淆打分、分片合并全在不带平台标签
-// 的那一侧，可以拿真实恶意脚本样本在任何开发机上跑测试。放在这个文件里的每一行都只能
-// 靠上真机验证，所以要尽量少。
-func wlDetectScriptBlock(evts []rawWinEvent) []model.EventLogItem {
-	blocks := make([]psScriptBlock, 0, len(evts))
-	for _, e := range evts {
-		script := wlData(e, psFieldScriptText)
-		if script == "" {
-			continue
-		}
-		blocks = append(blocks, psScriptBlock{
-			Time:     e.Time,
-			Script:   script,
-			Path:     wlData(e, psFieldPath),
-			BlockID:  wlData(e, psFieldBlockID),
-			MsgNum:   psAtoi(wlData(e, psFieldMsgNum)),
-			MsgTotal: psAtoi(wlData(e, psFieldMsgTotal)),
-			TrueLen:  psAtoi(wlData(e, psFieldTextLen)),
-			// 采集侧把 Level 塞进同一个 map（见 runWinEventQuery 的 _emitps）。
-			// Warning 表示这条记录是 Windows 内置的可疑脚本判定写下的——那条通道
-			// 在没开 ScriptBlockLogging 的机器上也有内容。
-			Warning: strings.TrimSpace(wlData(e, psFieldLevel)) == strconv.Itoa(psLevelWarning),
-		})
-	}
-	return psScriptBlockItems(blocks)
-}
 
 // psSBLPolicyKey 脚本块日志的组策略位置，与 hardening_windows.go 查的是同一处。
 const psSBLPolicyKey = `SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging`
@@ -111,15 +80,4 @@ func psScriptBlockLoggingEnabled() (enabled, known bool) {
 		return false, false
 	}
 	return v == 1, true
-}
-
-// psAtoi 宽松地把字段转成整数，非数字或空串返回 0。
-// 这几个字段（MessageNumber/MessageTotal/_len）缺失时判定侧都有对应的退路，
-// 所以解析失败按 0 处理，不必区分「没有这个字段」和「值是 0」。
-func psAtoi(s string) int {
-	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil {
-		return 0
-	}
-	return n
 }

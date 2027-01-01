@@ -16,6 +16,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"guardian/action"
 	"guardian/ai"
 	"guardian/assets"
 	"guardian/buildinfo"
@@ -39,12 +41,14 @@ import (
 	"guardian/collector/forensics"
 	"guardian/collector/host"
 	"guardian/collector/memshell"
+	"guardian/collector/ot"
 	"guardian/collector/shared"
 	"guardian/feed"
 	"guardian/ioc"
 	"guardian/model"
 	"guardian/recovery"
 	"guardian/report"
+	"guardian/rules"
 	"guardian/scan"
 	"guardian/web"
 )
@@ -62,27 +66,44 @@ func main() {
 	noOpen := flag.Bool("no-open", false, "启动 Web 端时不自动打开浏览器")
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
+	otGuard := flag.Bool("ot-guard", false, "强制启用工业主机只读保护（禁止网络隔离和结束进程）")
+	otDirs := flag.String("ot-dir", "", "额外本地 OT 项目及日志目录（逗号分隔）")
+	otBaseline := flag.String("ot-baseline", "", "与可信的 OT 项目 SHA-256 JSON 基线对比")
+	otSaveBaseline := flag.String("ot-save-baseline", "", "将已读取的 OT 项目哈希导出至新的 JSON 文件")
 	cloudAudit := flag.String("cloud-audit", "", "离线导入云控制面审计日志或配置快照（.json/.jsonl/.json.gz 文件或目录）")
+	logDirs := flag.String("log-dir", "", "额外扫描的日志目录（逗号分隔，例如 /data/logs,/opt/app/logs）")
+	perimeterLog := flag.String("perimeter-log", "", "离线导入 VPN / 防火墙 / 堡垒机 / WAF 日志（.log/.txt/.json/.jsonl/.csv/.gz 文件或目录）")
+	emailPhish := flag.String("email-phish", "", "离线导入邮件钓鱼样本（.eml/.msg/.mbox 及宏文档/附件文件或目录）并并入扫描")
+	phishScan := flag.String("phish-scan", "", "独立离线分析邮件钓鱼样本与宏文档（.eml/.msg/.mbox/Office/RTF/PDF/LNK/ZIP/HTML 文件或目录），不做主机全扫")
+	cloudOfficeAudit := flag.String("cloud-office-audit", "", "离线导入云办公账号审计日志（.json/.jsonl/.json.gz/.csv 文件或目录）")
 	cloudLive := flag.Bool("cloud-live", false, "实时只读检查云安全组与 OSS/S3 公网暴露")
 	cloudProvider := flag.String("cloud-provider", "auto", "实时云检查提供方：auto|aws|aliyun")
 	cloudRegion := flag.String("cloud-region", "", "实时云检查地域")
 	cloudEndpoint := flag.String("cloud-endpoint", "", "实时云检查自定义 API 端点")
 	cloudAccount := flag.String("cloud-account", "", "AWS 账号 ID（用于读取账号级公开访问阻止设置）")
 	cloudObjectSample := flag.Int("cloud-object-sample", 20, "每桶最多检查的对象 ACL 数量（上限 100）")
-	rulesFile := flag.String("rules", "", "自定义规则文件（[规则名|家族|阈值] + str:/hex:/re: 模式行），追加到内置规则集")
+	vmwareAudit := flag.String("vmware-audit", "", "离线检查 ESXi/vCenter 日志、配置文件或已解包的支持包目录")
+	vmwareLive := flag.Bool("vmware-live", false, "开启 vCenter API 实时只读检查")
+	vmwareURL := flag.String("vmware-url", "", "vCenter HTTPS 地址（也可用 GOVC_URL 或 VCENTER_URL）")
+	vmwareUser := flag.String("vmware-user", "", "vCenter 用户（也可用 GOVC_USERNAME 或 VCENTER_USER）")
+	vmwarePass := flag.String("vmware-pass", "", "vCenter 密码（建议用 GOVC_PASSWORD 或 VCENTER_PASSWORD，避免写进命令行）")
+	vmwareInsecure := flag.Bool("vmware-insecure", false, "跳过 vCenter TLS 证书校验（不安全）")
+	rulesFile := flag.String("rules", "", "导入 Sigma/YARA 文件或目录，或项目简化格式规则文件")
+	sigmaPath := flag.String("sigma", "", "导入标准 Sigma YAML 规则文件或目录")
+	yaraPath := flag.String("yara", "", "导入标准 YARA .yar/.yara 规则文件或目录")
 	memScanMB := flag.Int("memscan-mb", 1536, "内存马扫描的单进程内存上限(MB)，大堆中间件服务器可调大")
 	jvmAttach := flag.Bool("jvm-attach", false, "开启 JVM-attach 深度内存马检测(向 Java 进程注入 agent 枚举 Filter/Servlet，能抓加密/自定义内存马；需目标有 JDK，属侵入式，生产慎用)")
 	jvmRetransform := flag.Bool("jvm-retransform", false, "与 -jvm-attach 同用，显式开启字节码检查。警告："+memshell.JVMRetransformWarning)
 	clrScan := flag.Bool("clr-scan", false, "开启 .NET CLR 深度内存马检测(用 ClrMD 读 w3wp/dotnet 进程，枚举无磁盘的内存加载程序集；需宿主有 .NET 运行时)")
 	runtimeAttach := flag.Bool("runtime-attach", false, "开启 Node.js / Python 运行时深度检测（可能暂停服务或在目标中执行检查代码，仅在授权排查时启用）")
 	yaraMem := flag.Bool("yara-mem", false, "开启 YARA 扫进程内存(用二进制家族规则 CobaltStrike/Mimikatz 等扫各进程内存，抓只在内存的载荷；开销较大)")
-	cloudIMDS := flag.Bool("cloud-imds", false, "开启云元数据 IMDSv1 检查(向 169.254.169.254 与 100.100.100.200 发无令牌请求)")
+	cloudIMDS := flag.Bool("cloud-imds", false, "检查云元数据端点是否拒绝缺少令牌或必需请求头的请求（向 169.254.169.254 与 100.100.100.200 发请求）")
 	k8sAPI := flag.Bool("k8s-api", false, "开启 Kubernetes API 检查(Linux：按当前 kubeconfig 运行 kubectl get，集群可能在远程)")
 	evidence := flag.String("evidence", "", "采集取证证据包（Linux: .tar.gz；Windows: .zip；传 auto 用默认名）：固定关键日志/配置/历史 + SHA256 清单，可归档防篡改")
 	tlCSV := flag.String("timeline-csv", "", "把攻击时间线导出为 CSV（可导入 Timesketch/Excel 做法证分析）")
 	recoverOut := flag.String("recover", "", "生成 AI 快速恢复与溯源报告 HTML（基于扫描结果给出隔离、恢复、根因和验证步骤）")
 	recoverDir := flag.String("recover-dir", "", "生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量主机运行表")
-	recoverBaseline := flag.String("recover-baseline", "", "用干净基线文件复核 Linux 恢复后的主机；与 -recover-dir 一起使用时写入恢复计划")
+	recoverBaseline := flag.String("recover-baseline", "", "用干净基线文件复核 Linux/Windows 恢复后的主机；与 -recover-dir 一起使用时写入恢复计划")
 	recoverExec := flag.String("recover-exec", "", "执行恢复阶段（当前支持 contain；需 -recover-confirm "+recovery.ConfirmToken+"）")
 	recoverConfirm := flag.String("recover-confirm", "", "恢复执行确认令牌；防止误操作")
 	recoverProvider := flag.String("recover-provider", "auto", "备份/快照提供方：auto|wbadmin|vss|restic|borg|rsync|timeshift|snapper|veeam|vmware|hyperv|proxmox|cloud")
@@ -116,16 +137,50 @@ func main() {
 	mftFull := flag.Bool("mft-full", false, "扫描时读完整个系统卷 $MFT（默认最多读 64 MiB / 15 秒，仍受 -timeout 限制）")
 	adRemote := flag.Bool("ad-remote", false, "域控检查时访问其他主机：跨域 GPO 与 SYSVOL、远程 CA EditFlags、远程 IIS 配置(管理共享)、注册端点 GET 实测")
 	adAuthProbe := flag.Bool("ad-auth-probe", false, "在 -ad-remote 基础上用当前账户向注册端点做 NTLM 握手实测 EPA（会向目标主机发送当前账户的认证凭证）")
+	correlatePaths := flag.String("correlate", "", "离线关联多台主机的已保存扫描结果 JSON（逗号分隔的文件或目录，也可在末尾追加路径），生成案件时间线与横向移动路径，不做本机扫描")
+	correlateHTML := flag.String("correlate-html", "", "与 -correlate 同用：将多主机案件关联报告（含横向移动 SVG 图谱）写入 HTML 文件")
+	correlateCSV := flag.String("correlate-csv", "", "与 -correlate 同用：将案件级统一时间线导出为 CSV（可导入 Timesketch/Excel）")
+	correlateWindow := flag.Int("correlate-window", 24, "与 -correlate 同用：跨主机关联时间窗（小时，默认 24；0 表示不限时）")
 	showVersion := flag.Bool("version", false, "打印版本号、构建信息与运行平台后退出")
+	offline := registerOfflineFlags(flag.CommandLine)
 	flag.Parse()
+	if *otGuard {
+		action.SetOTGuard(true, "CLI -ot-guard")
+	}
 
 	// -version 先于一切副作用返回：查版本不该顺带改全局状态或碰文件系统。
 	if *showVersion {
 		fmt.Println(buildinfo.Full())
 		return
 	}
+	if selected, err := offlineFlagsSelected(flag.CommandLine); selected {
+		offline.TimelineDays = *days
+		if err == nil {
+			err = runOfflineCLI(os.Stdout, *offline, *iocFile, *allowFile, *rulesFile,
+				offlineOutput{json: *asJSON, out: *out, csv: *tlCSV, cli: *cli})
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "离线分析失败:", safeField(err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
 	if *mftExport != "" || *mftCSV != "" {
 		if !runMFTExport(*mftSource, *mftExport, *mftCSV) {
+			os.Exit(1)
+		}
+		return
+	}
+	if *correlatePaths != "" {
+		ok := runCorrelateCLI(caseCLIConfig{
+			Inputs:      splitCorrelateInputs(*correlatePaths, flag.Args()),
+			WindowHours: *correlateWindow,
+			AsJSON:      *asJSON,
+			JSONOut:     *out,
+			HTMLOut:     *correlateHTML,
+			CSVOut:      *correlateCSV,
+		}, os.Stdout, os.Stderr)
+		if !ok {
 			os.Exit(1)
 		}
 		return
@@ -153,27 +208,75 @@ func main() {
 	// 只会显示查不到东西。
 	shared.SetDefaultTimelineDays(*days)
 
+	var imported rules.Imported
 	if *rulesFile != "" {
-		if data, err := os.ReadFile(*rulesFile); err != nil {
+		legacy, standard, issues, err := loadRulesPath(*rulesFile)
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "读取规则文件失败:", err)
-		} else {
-			memshell.SetExtraRulesText(string(data))
+		} else if legacy != nil {
+			memshell.SetExtraRulesText(string(legacy))
 		}
+		imported = standard
+		for _, issue := range issues {
+			fmt.Fprintf(os.Stderr, "Rules skipped: %s\n", safeField(issue.String()))
+		}
+	}
+	if *sigmaPath != "" {
+		list, skipped := rules.LoadSigma(*sigmaPath)
+		imported.Sigma = append(imported.Sigma, list...)
+		imported.SigmaIssues = append(imported.SigmaIssues, skipped...)
+	}
+	if *yaraPath != "" {
+		list, skipped := rules.LoadYARA(*yaraPath)
+		imported.YARA = append(imported.YARA, list...)
+		imported.YARAIssues = append(imported.YARAIssues, skipped...)
+	}
+	if *sigmaPath != "" || len(imported.Sigma)+len(imported.SigmaIssues) > 0 {
+		printRuleImport("Sigma", len(imported.Sigma), imported.SigmaIssues)
+	}
+	if *yaraPath != "" || len(imported.YARA)+len(imported.YARAIssues) > 0 {
+		printRuleImport("YARA", len(imported.YARA), imported.YARAIssues)
 	}
 
 	scanOptions := func() scan.ScanOptions {
 		opt := parseSkip(*skip)
+		opt.ImportedRules = &imported
+		opt.OTGuard = *otGuard
+		opt.OTDirs = strings.Split(*otDirs, ",")
+		opt.OTBaselinePath = *otBaseline
 		opt.CloudAuditPath = *cloudAudit
+		for dir := range strings.SplitSeq(*logDirs, ",") {
+			if dir = strings.TrimSpace(dir); dir != "" {
+				opt.LogDirs = append(opt.LogDirs, dir)
+			}
+		}
+		opt.PerimeterLogPath = *perimeterLog
+		opt.EmailPhishPath = *emailPhish
+		opt.CloudOfficeAuditPath = *cloudOfficeAudit
 		opt.CloudLive = *cloudLive
 		opt.CloudProvider = *cloudProvider
 		opt.CloudRegion = *cloudRegion
 		opt.CloudEndpoint = *cloudEndpoint
 		opt.CloudAccount = *cloudAccount
 		opt.CloudObjectSample = *cloudObjectSample
+		opt.VMwareAuditPath = *vmwareAudit
+		opt.VMwareLive = *vmwareLive
+		opt.VMwareURL = *vmwareURL
+		opt.VMwareUser = *vmwareUser
+		opt.VMwarePass = *vmwarePass
+		opt.VMwareInsecure = *vmwareInsecure
 		return opt
 	}
 	runScan := func() model.ScanResult {
-		return scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
+		res := scanWithIOC(*iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions())
+		if *otSaveBaseline != "" {
+			if err := saveOTBaseline(*otSaveBaseline, res, scan.ScanAborted()); err != nil {
+				fmt.Fprintln(os.Stderr, "保存 OT 基线失败:", err)
+				os.Exit(1)
+			}
+			fmt.Fprintln(os.Stderr, "已导出 OT 基线（请核实采集范围和项目可信性）:", *otSaveBaseline)
+		}
+		return res
 	}
 
 	// 取证动作 / 数据 / 终端模式（一次性，不启动服务）。
@@ -182,10 +285,19 @@ func main() {
 		runWatch(*watchSec)
 		return
 	case *yaraScanDir != "":
-		hits := memshell.YaraScanDir(*yaraScanDir)
-		fmt.Printf("== 全盘 YARA filescan: %s（命中 %d）==\n", *yaraScanDir, len(hits))
+		sources := model.NewSourceTracker()
+		hits := memshell.YaraScanDirWithRules(*yaraScanDir, memshell.WithStandardYARA(memshell.AllRules(), imported.YARA), sources.Scope(model.DimRules, "YARA filescan"))
+		fmt.Printf("== 全盘 YARA filescan: %s（命中 %d）==\n", safeField(*yaraScanDir), len(hits))
 		for _, h := range hits {
-			fmt.Printf("  [%s] %s  规则=%s 家族=%s 命中=%s\n", h.RiskLevel, h.Path, h.Rule, h.Family, h.Matched)
+			fmt.Printf("  [%s] %s  规则=%s 家族=%s 命中=%s\n", h.RiskLevel, safeField(h.Path), safeField(h.Rule), safeField(h.Family), safeField(h.Matched))
+		}
+		for _, source := range sources.List() {
+			fmt.Fprintf(os.Stderr, "YARA filescan [%s] %s: %s\n", source.Status, safeField(source.Source), safeField(source.Detail))
+		}
+		return
+	case *phishScan != "":
+		if !runPhishScan(*phishScan, *iocFile, *asJSON, *out) {
+			os.Exit(1)
 		}
 		return
 	case *tableDim != "":
@@ -275,8 +387,8 @@ func main() {
 		}, *recoverConfirm)
 		return
 	case *recoverBaseline != "":
-		if runtime.GOOS != "linux" || strings.TrimSpace(*skip) != "" {
-			fmt.Fprintln(os.Stderr, "恢复基线复核需要在 Linux 恢复目标上完整扫描，不支持 -skip")
+		if (runtime.GOOS != "linux" && runtime.GOOS != "windows") || strings.TrimSpace(*skip) != "" {
+			fmt.Fprintln(os.Stderr, "恢复基线复核需要在 Linux 或 Windows 恢复目标上完整扫描，不支持 -skip")
 			os.Exit(1)
 		}
 		baseline, err := recovery.LoadBaseline(*recoverBaseline)
@@ -324,11 +436,51 @@ func main() {
 	case *cli:
 		printSummary(os.Stdout, runScan())
 		return
+	case *otSaveBaseline != "":
+		runScan()
+		return
 	}
 
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
 	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions(), !*noOpen)
+}
+
+func printRuleImport(format string, count int, issues []rules.Issue) {
+	fmt.Fprintf(os.Stderr, "%s import: %d supported, %d skipped\n", format, count, len(issues))
+	for _, issue := range issues {
+		fmt.Fprintf(os.Stderr, "%s skipped: %s\n", format, safeField(issue.String()))
+	}
+}
+
+func loadRulesPath(path string) ([]byte, rules.Imported, []rules.Issue, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, rules.Imported{}, nil, err
+	}
+	if info.IsDir() {
+		imported, issues := rules.LoadStandard(path)
+		return nil, imported, issues, nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, rules.Imported{}, nil, fmt.Errorf("%s: not a regular rule file or directory", path)
+	}
+	if rules.StandardFormat(path) != "" {
+		var legacy []byte
+		var imported rules.Imported
+		issues := rules.Load(path, nil, func(source string, data []byte) []rules.Issue {
+			parsed := rules.ParseStandard(source, data)
+			if len(parsed.Sigma)+len(parsed.YARA) == 0 && memshell.IsSimplifiedRuleText(string(data)) {
+				legacy = data
+			} else {
+				imported = parsed
+			}
+			return nil
+		})
+		return legacy, imported, issues, nil
+	}
+	data, err := os.ReadFile(path)
+	return data, rules.Imported{}, nil, err
 }
 
 // loadIOCSet 合并「本地 IOC 文件 + 远程情报源」为一个 IOC 集合（去重）。
@@ -414,6 +566,30 @@ func printBaselineUncompared(gaps []scan.BaselineInventoryGap) {
 }
 
 // scanWithIOC 执行一次扫描（按 skip 跳过维度），用合并后的 IOC 命中标注，并应用白名单降级。
+func saveOTBaseline(path string, res model.ScanResult, aborted bool) error {
+	if aborted {
+		return fmt.Errorf("本次扫描已中断，拒绝导出 OT 基线")
+	}
+	for _, part := range res.Timeouts {
+		if part.Aborted {
+			return fmt.Errorf("本次扫描已中断，拒绝导出 OT 基线")
+		}
+		if part.Dimension == model.DimIndustrial {
+			return fmt.Errorf("OT 采集未完成（%s 超时），拒绝导出基线", part.Part)
+		}
+	}
+	for _, source := range res.SourcesByDimension(model.DimIndustrial) {
+		if source.Incomplete() || source.Status == model.SourceNotFound {
+			return fmt.Errorf("OT 采集源 %q 未完整读取（%s），拒绝导出基线", source.Source, source.Status)
+		}
+	}
+	var files []model.OTProjectFile
+	if res.Industrial != nil {
+		files = res.Industrial.ProjectFiles
+	}
+	return ot.SaveBaseline(path, files)
+}
+
 func scanWithIOC(iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions) model.ScanResult {
 	restore := installAbortOnInterrupt()
 	defer restore()
@@ -592,6 +768,15 @@ func printSummary(w io.Writer, r model.ScanResult) {
 		r.Summary.ProcessCount, r.Summary.ConnectionCount, r.Summary.PersistenceCount,
 		r.Summary.AccountCount, r.Summary.EventLogCount,
 		r.Summary.HighCount, r.Summary.MediumCount, r.Summary.LowCount)
+	if ot := r.Industrial; ot != nil && ot.Detected {
+		fmt.Fprintf(w, "[ OT/ICS 只读检查 ] %s｜产品：%s｜禁止网络隔离和结束进程\n",
+			safeField(ot.HostRole), safeField(strings.Join(ot.Products, "、")))
+		fmt.Fprintf(w, "  协议会话 %d | 项目文件 %d | 日志告警 %d | 风险发现 %d\n",
+			len(ot.ProtocolSessions), len(ot.ProjectFiles), len(ot.LogAlerts), len(ot.Findings))
+		for _, finding := range ot.Findings {
+			fmt.Fprintf(w, "  (%s) %s: %s\n", safeField(string(finding.RiskLevel)), safeField(finding.Target), safeField(finding.Detail))
+		}
+	}
 	if r.Summary.SilverFoxCount > 0 {
 		fmt.Fprintf(w, "🦊 检测到疑似银狐木马(ValleyRAT/Winos) %d 处！请重点排查标记项。\n\n", r.Summary.SilverFoxCount)
 	}
@@ -662,7 +847,7 @@ func printSummary(w io.Writer, r model.ScanResult) {
 // printOptInNotes 列出因未显式开启而没有执行的检查。
 func printOptInNotes(w io.Writer, r model.ScanResult) {
 	for _, c := range r.Coverage {
-		if c.Dimension != "自启/持久化" || !c.Ran() {
+		if c.Dimension != "自启/持久化" || (!c.Ran() && c.Status != model.CoveragePartial) {
 			continue
 		}
 		if notes := scan.OptInNotes(runtime.GOOS); len(notes) > 0 {
@@ -737,7 +922,7 @@ func printTimeouts(w io.Writer, r model.ScanResult) {
 func printUnrunDimensions(w io.Writer, r model.ScanResult) {
 	var unrun []string
 	for _, c := range r.Coverage {
-		if !c.Ran() {
+		if !c.Ran() && c.Status != model.CoveragePartial {
 			unrun = append(unrun, c.Dimension+"（"+c.Status+"）")
 		}
 	}
@@ -757,14 +942,25 @@ func exportTimelineCSV(r model.ScanResult, path string) {
 		fmt.Fprintln(os.Stderr, "创建 CSV 失败:", err)
 		os.Exit(1)
 	}
-	defer f.Close()
-	w := csv.NewWriter(f)
-	defer w.Flush()
-	_ = w.Write([]string{"time", "unix", "kind", "risk", "summary", "detail"})
-	for _, e := range r.Timeline {
-		_ = w.Write([]string{e.Time, strconv.FormatInt(e.Unix, 10), e.Kind, string(e.RiskLevel), e.Summary, e.Detail})
+	if err := errors.Join(writeTimelineCSV(f, r), f.Close()); err != nil {
+		fmt.Fprintln(os.Stderr, "写入 CSV 失败:", err)
+		os.Exit(1)
 	}
 	fmt.Printf("已导出攻击时间线 CSV: %s（%d 条）\n", path, len(r.Timeline))
+}
+
+func writeTimelineCSV(out io.Writer, r model.ScanResult) error {
+	w := csv.NewWriter(out)
+	if err := w.Write([]string{"time", "unix", "kind", "risk", "summary", "detail"}); err != nil {
+		return err
+	}
+	for _, e := range r.Timeline {
+		if err := w.Write([]string{report.SanitizeCSVCell(e.Time), strconv.FormatInt(e.Unix, 10), report.SanitizeCSVCell(e.Kind), report.SanitizeCSVCell(string(e.RiskLevel)), report.SanitizeCSVCell(e.Summary), report.SanitizeCSVCell(e.Detail)}); err != nil {
+			return err
+		}
+	}
+	w.Flush()
+	return w.Error()
 }
 
 // writeRecoveryReport 生成 AI 快速恢复与溯源报告：输出恢复优先级、根因候选、证据和验证清单。

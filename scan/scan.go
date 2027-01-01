@@ -1,26 +1,41 @@
 package scan
 
 import (
+	"context"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"guardian/action"
 	"guardian/buildinfo"
 	"guardian/collector/ad"
 	"guardian/collector/cloud"
+	"guardian/collector/dataai"
 	"guardian/collector/database"
+	"guardian/collector/devops"
+	"guardian/collector/email"
 	"guardian/collector/forensics"
 	"guardian/collector/host"
+	"guardian/collector/mail"
 	"guardian/collector/memshell"
 	"guardian/collector/middleware"
+	"guardian/collector/oa"
+	"guardian/collector/ot"
+	"guardian/collector/perimeter"
 	"guardian/collector/persistence"
 	"guardian/collector/shared"
+	"guardian/collector/supplychain"
+	"guardian/collector/vmware"
 	"guardian/model"
+	"guardian/rules"
 )
 
 // ScanOptions 控制本次扫描启用哪些维度（零值表示全部启用）。
 type ScanOptions struct {
+	OTGuard           bool
+	OTDirs            []string
+	OTBaselinePath    string
 	SkipProcess       bool
 	SkipNetwork       bool
 	SkipPersistence   bool
@@ -31,13 +46,26 @@ type ScanOptions struct {
 	SkipCmdHistory    bool
 	SkipIntegrity     bool
 	SkipRules         bool
-	CloudAuditPath    string // 离线云控制面审计日志文件或目录；留空不导入。
+	ImportedRules     *rules.Imported
+	LogDirs           []string // 额外扫描的日志目录。
+	CloudAuditPath    string   // 离线云控制面审计日志文件或目录；留空不导入。
+	PerimeterLogPath  string   // 离线边界设备日志文件或目录；留空不导入。
+	EmailPhishPath    string   // 离线邮件钓鱼样本（.eml/.msg/.mbox 及宏文档/附件）文件或目录；留空不导入。
 	CloudLive         bool
 	CloudProvider     string
 	CloudRegion       string
 	CloudEndpoint     string
 	CloudAccount      string
 	CloudObjectSample int
+
+	CloudOfficeAuditPath string // 离线云办公审计日志文件或目录；留空不导入。
+
+	VMwareAuditPath string
+	VMwareLive      bool
+	VMwareURL       string
+	VMwareUser      string
+	VMwarePass      string
+	VMwareInsecure  bool
 	// TimelineDays 时间相关维度的采集回溯天数：文件时间线、事件日志、Web 日志、
 	// 持久化取证都按它过滤。> 0 时所有片段一致采用它（上限 timelineDaysMax）。
 	//
@@ -111,6 +139,10 @@ func ScanAll() *model.ScanResult { return ScanAllWith(ScanOptions{}) }
 // + Web 日志 + 命令历史 + 系统完整性，聚合攻击时间线并汇总统计；被 Skip 的维度结果为空。
 func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	start := time.Now()
+	forceOT := opt.OTGuard || action.OTGuardFromEnv()
+	if forceOT {
+		action.SetOTGuard(true, "扫描配置强制启用 OT/ICS 保护")
+	}
 	tr := newTimeoutTracker(opt.partTimeout())
 	st := model.NewSourceTracker()
 	defer shared.BindSourceTracker(st)()
@@ -140,6 +172,11 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	if !opt.SkipProcess {
 		setProgress("采集进程…")
 		procs = runPart(tr, "进程", "进程列表", 1, host.CollectProcesses)
+		gpuProcesses := append([]model.ProcessInfo(nil), procs...)
+		if scored := runPart(tr, model.DimProcess, host.PartGPUMiner, 1,
+			func() []model.ProcessInfo { return host.CollectGPUMiners(gpuProcesses) }); scored != nil {
+			procs = scored
+		}
 		setProgress("扫描中间件内存马…")
 		// 内存马扫描可能触发 JVM attach / CLR 读取，天生比其他片段慢。
 		memShell = runPart(tr, "中间件内存马", "中间件内存马扫描", slowPartMult,
@@ -155,11 +192,26 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		conns = runPart(tr, "网络连接", "网络连接", 1,
 			func() []model.Connection { return host.CollectConnections(pidNames) })
 	}
+	if ot.DetectRuntime(procs, conns) {
+		action.SetOTGuard(true, "扫描检测到 OT/ICS 进程或工业协议端口")
+	}
+	setProgress("只读采集 OT/ICS…")
+	otCtx, cancelOT := context.WithCancel(context.Background())
+	industrial := runPart(tr, ot.Part, ot.Part, 1, func() *model.IndustrialInfo {
+		return ot.CollectWithContext(otCtx, ot.Options{
+			ForceGuard: forceOT, ExtraDirs: opt.OTDirs, BaselinePath: opt.OTBaselinePath, TimelineDays: opt.TimelineDays,
+		}, procs, conns)
+	})
+	cancelOT()
+	if industrial != nil && industrial.Detected {
+		action.SetOTGuard(true, "扫描识别为 "+industrial.HostRole)
+	}
 
 	var persist []model.PersistenceItem
 	var enabledProbes []string
 	var kernelModules []string
 	var ebpfInventory []string
+	var webFileInventory []string
 	if !opt.SkipPersistence {
 		enabledProbes = enabledOptInProbes(runtime.GOOS)
 		setProgress("采集自启/持久化、Webshell、Rootkit…")
@@ -173,7 +225,17 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = runPart(tr, dim, "自启项", 1, persistence.CollectPersistence)
 		persist = append(persist, runPart(tr, dim, host.PartSilverFox, 1, host.CollectSilverFoxArtifacts)...)
 		persist = append(persist, runPart(tr, dim, ad.Part, slowPartMult, ad.CollectADTriage)...)
-		persist = append(persist, runPart(tr, dim, "Webshell 扫描", slowPartMult, middleware.CollectWebshell)...)
+		persist = append(persist, runPart(tr, dim, middleware.PartWebshell, slowPartMult, middleware.CollectWebshell)...)
+		type webTamperResult struct {
+			findings  []model.PersistenceItem
+			inventory []string
+		}
+		webTamper := runPart(tr, dim, middleware.PartWebTamper, slowPartMult, func() webTamperResult {
+			findings, inventory := middleware.CollectWebTamper()
+			return webTamperResult{findings, inventory}
+		})
+		persist = append(persist, webTamper.findings...)
+		webFileInventory = webTamper.inventory
 		persist = append(persist, runPart(tr, dim, middleware.PartAudit, 1, middleware.CollectMiddlewareAudit)...)
 		persist = append(persist, runPart(tr, dim, "hosts 篡改", 1, host.CollectHostsTamper)...)
 		persist = append(persist, runPart(tr, dim, host.PartHiddenProcs, 1, host.CollectHiddenProcs)...)
@@ -182,6 +244,13 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		persist = append(persist, runPart(tr, dim, "勒索信痕迹", 1, host.CollectRansomNotes)...)
 		persist = append(persist, runPart(tr, dim, "防御绕过", 1, host.CollectDefenseEvasion)...)
 		persist = append(persist, runPart(tr, dim, database.Part, slowPartMult, database.CollectDatabaseCompromise)...)
+		persist = append(persist, runPart(tr, dim, mail.Part, slowPartMult, mail.CollectMailCompromise)...)
+		persist = append(persist, runPart(tr, dim, supplychain.Part, slowPartMult, supplychain.CollectSupplyChain)...)
+		persist = append(persist, runPart(tr, dim, devops.Part, slowPartMult, devops.CollectDevOpsCompromise)...)
+		persist = append(persist, runPart(tr, dim, oa.Part, slowPartMult, func() []model.PersistenceItem {
+			return oa.CollectOACompromiseWithin(opt.TimelineDays)
+		})...)
+		persist = append(persist, runPart(tr, dim, dataai.Part, slowPartMult, dataai.CollectDataAICompromise)...)
 		persist = append(persist, runPart(tr, dim, "国产化安全模块", 1, host.CollectDomesticSecurity)...) // 麒麟 KYSEC / 统信签名校验 / 欧拉 secDetector
 		persist = append(persist, runPart(tr, dim, "浏览器扩展", 1, persistence.CollectBrowserExt)...)
 		forensics := runPart(tr, dim, serverForensicsPart, slowPartMult,
@@ -190,6 +259,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		ebpfInventory = forensics.ebpfInventory
 		persist = append(persist, runPart(tr, dim, cloud.PartEnvironment, 1, cloud.CollectEnvironment)...)
 		persist = append(persist, runPart(tr, dim, cloud.PartIMDS, 1, cloud.CollectIMDS)...)
+		persist = append(persist, runPart(tr, dim, vmware.PartHost, 1, vmware.CollectLocalHost)...)
 		persist = append(persist, escapeItems...) // 容器逃逸面：仅当本工具正跑在容器内且命中判据时非空
 		persist = shared.SortPersistence(persist)
 	}
@@ -203,18 +273,38 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		setProgress("采集日志审计…")
 		const dim = model.DimLogAudit
 		eventLogs = runPart(tr, dim, shared.PartSysLog, slowPartMult,
-			func() []model.EventLogItem { return forensics.CollectEventLogs(opt.TimelineDays) })
+			func() []model.EventLogItem { return collectEventRules(opt, forensics.CollectEventLogs) })
+		eventLogs = append(eventLogs, runLogDiscovery(tr, opt, opt.TimelineDays, forensics.CollectDiscoveredLogs)...)
 		eventLogs = append(eventLogs, runPart(tr, dim, middleware.PartServerLog, slowPartMult,
 			func() []model.EventLogItem { return middleware.CollectWebServerLogs(opt.TimelineDays) })...) // error.log + Tomcat 等攻击痕迹
+		eventLogs = append(eventLogs, runPart(tr, dim, mail.PartLog, slowPartMult,
+			func() []model.EventLogItem { return mail.CollectMailLogs(opt.TimelineDays) })...)
+		eventLogs = append(eventLogs, runPart(tr, dim, host.PartDNSTunnel, 1,
+			func() []model.EventLogItem { return host.CollectDNSTunnelLogs(opt.TimelineDays) })...)
 		eventLogs = append(eventLogs, runPart(tr, dim, partBrowserHist, 1, forensics.CollectBrowserHistory)...) // 给「文件从哪来」补上来源与发起页
 		if opt.CloudAuditPath != "" {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartAudit, 1,
 				func() []model.EventLogItem { return cloud.CollectAudit(opt.CloudAuditPath, opt.TimelineDays) })...)
 		}
+		if opt.PerimeterLogPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, perimeter.PartPerimeter, 1,
+				func() []model.EventLogItem { return perimeter.CollectPerimeter(opt.PerimeterLogPath, opt.TimelineDays) })...)
+		}
+		if opt.CloudOfficeAuditPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartOfficeAudit, 1,
+				func() []model.EventLogItem {
+					return cloud.CollectOfficeAudit(opt.CloudOfficeAuditPath, opt.TimelineDays)
+				})...)
+		}
 		if opt.CloudLive {
 			eventLogs = append(eventLogs, runPart(tr, dim, cloud.PartLive, 1,
 				func() []model.EventLogItem { return collectCloudLive(opt) })...)
 		}
+		if opt.EmailPhishPath != "" {
+			eventLogs = append(eventLogs, runPart(tr, dim, email.PartPhishing, 1,
+				func() []model.EventLogItem { return email.CollectPhishing(opt.EmailPhishPath, opt.TimelineDays) })...)
+		}
+		eventLogs = append(eventLogs, collectVMwareLogs(tr, opt)...)
 	}
 	var fileTimeline []model.FileTimelineItem
 	if !opt.SkipFileTimeline {
@@ -228,9 +318,11 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	var webLogs []model.WebLogItem
 	if !opt.SkipWebLog {
 		setProgress("分析 Web 访问日志…")
-		webLogs = runPart(tr, model.DimWebLog, middleware.PartAccessLog, slowPartMult,
-			func() []model.WebLogItem { return middleware.CollectWebAccessLog(opt.TimelineDays) })
+		collected := runPart(tr, model.DimWebLog, middleware.PartAccessLog, slowPartMult,
+			func() webRulesResult { return collectWebRules(opt, middleware.CollectWebAccessLog) })
+		webLogs, eventLogs = collected.logs, append(eventLogs, collected.findings...)
 	}
+	recordSigmaOmissions(opt)
 	var cmdHistory []model.CmdHistoryItem
 	if !opt.SkipCmdHistory {
 		setProgress("分析命令历史…")
@@ -245,11 +337,18 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	var ruleHits []model.RuleHitItem
 	if !opt.SkipRules {
 		setProgress("规则引擎扫描…")
-		const dim = "规则引擎"
+		const dim = model.DimRules
+		imported := opt.importedRules()
+		configured := memshell.WithStandardYARA(memshell.AllRules(), imported.YARA)
+		rules.RecordIssues(shared.SourceFor(dim, "YARA import"), imported.YARAIssues)
 		ruleHits = runPart(tr, dim, "文件规则扫描", slowPartMult,
-			func() []model.RuleHitItem { return memshell.CollectRuleHits(memshell.AllRules()) })
+			func() []model.RuleHitItem {
+				return memshell.CollectRuleHitsScoped(configured, shared.SourceFor(dim, "文件规则扫描"))
+			})
 		ruleHits = append(ruleHits, runPart(tr, dim, "进程内存规则扫描", slowPartMult,
-			func() []model.RuleHitItem { return memshell.CollectMemRuleHits(procs, memshell.AllRules()) })...) // -yara-mem 开启时扫进程内存
+			func() []model.RuleHitItem {
+				return memshell.CollectMemRuleHitsScoped(procs, configured, shared.SourceFor(dim, "进程内存规则扫描"))
+			})...) // -yara-mem 开启时扫进程内存
 	}
 
 	setProgress("采集程序执行痕迹…")
@@ -267,6 +366,7 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		ToolVersion:   buildinfo.Short(),
 		Processes:     procs,
 		Connections:   conns,
+		Industrial:    industrial,
 		Persistence:   persist,
 		EnabledProbes: enabledProbes,
 		KernelModules: kernelModules,
@@ -285,6 +385,8 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 		Timeouts:      tr.list(),
 		Unsupported:   shared.UnsupportedParts(),
 		Sources:       st.List(),
+
+		WebFileInventory: webFileInventory,
 	}
 	host.AnnotateSilverFox(&res)
 	AnnotateFamilies(&res)
@@ -299,6 +401,14 @@ func ScanAllWith(opt ScanOptions) *model.ScanResult {
 	return &res
 }
 
+func runLogDiscovery(tr *timeoutTracker, opt ScanOptions, days int, collect func(int, []string) []model.EventLogItem) []model.EventLogItem {
+	if collect == nil {
+		return nil
+	}
+	return runPart(tr, model.DimLogAudit, forensics.PartLogDiscovery, slowPartMult,
+		func() []model.EventLogItem { return collect(days, opt.LogDirs) })
+}
+
 // Resummarize 在扫描结果的风险等级被外部（如 IOC 命中）修改后，重算统计概览。
 func Resummarize(r *model.ScanResult) {
 	if r == nil {
@@ -310,20 +420,22 @@ func Resummarize(r *model.ScanResult) {
 
 func summarize(r model.ScanResult) model.Summary {
 	s := model.Summary{
-		ProcessCount:      len(r.Processes),
-		ConnectionCount:   len(r.Connections),
-		PersistenceCount:  len(r.Persistence),
-		AccountCount:      len(r.Accounts),
-		EventLogCount:     len(r.EventLogs),
-		FileTimelineCount: len(r.FileTimeline),
-		WebLogCount:       len(r.WebLogs),
-		TimelineCount:     len(r.Timeline),
-		CmdHistoryCount:   len(r.CmdHistory),
-		IntegrityCount:    len(r.Integrity),
-		RuleHitCount:      len(r.RuleHits),
-		MemShellScanned:   len(r.MemShell),
-		ExecArtifactCount: len(r.ExecArtifacts),
-		NetReconCount:     len(r.NetRecon),
+		ProcessCount:       len(r.Processes),
+		ConnectionCount:    len(r.Connections),
+		PersistenceCount:   len(r.Persistence),
+		AccountCount:       len(r.Accounts),
+		EventLogCount:      len(r.EventLogs),
+		FileTimelineCount:  len(r.FileTimeline),
+		WebLogCount:        len(r.WebLogs),
+		TimelineCount:      len(r.Timeline),
+		CmdHistoryCount:    len(r.CmdHistory),
+		IntegrityCount:     len(r.Integrity),
+		RuleHitCount:       len(r.RuleHits),
+		MemoryAnomalyCount: len(r.MemoryAnomalies),
+		FindingCount:       len(r.Findings),
+		MemShellScanned:    len(r.MemShell),
+		ExecArtifactCount:  len(r.ExecArtifacts),
+		NetReconCount:      len(r.NetRecon),
 	}
 	if r.IntrusionPath != nil {
 		s.IntrusionPathCount = len(r.IntrusionPath.Chains)
@@ -346,6 +458,12 @@ func summarize(r model.ScanResult) model.Summary {
 			s.MediumCount++
 		case model.RiskLow:
 			s.LowCount++
+		}
+	}
+	if r.Industrial != nil {
+		s.OTFindingCount = len(r.Industrial.Findings)
+		for _, finding := range r.Industrial.Findings {
+			count(finding.RiskLevel)
 		}
 	}
 	sf := func(reasons []string) {
@@ -401,6 +519,16 @@ func summarize(r model.ScanResult) model.Summary {
 		count(rh.RiskLevel)
 		sf(rh.RiskReasons)
 	}
+	for _, a := range r.MemoryAnomalies {
+		count(a.RiskLevel)
+		sf(a.RiskReasons)
+	}
+	for _, f := range r.Findings {
+		if f.Standalone {
+			count(f.RiskLevel)
+			sf(f.RiskReasons)
+		}
+	}
 	for _, a := range r.ExecArtifacts {
 		count(a.RiskLevel)
 		sf(a.RiskReasons)
@@ -418,4 +546,23 @@ func collectCloudLive(opt ScanOptions) []model.EventLogItem {
 		Endpoint: opt.CloudEndpoint, Account: opt.CloudAccount, ObjectSample: opt.CloudObjectSample,
 		Timeout: opt.partTimeout(),
 	})
+}
+
+func collectVMwareLogs(tr *timeoutTracker, opt ScanOptions) []model.EventLogItem {
+	const dim = model.DimLogAudit
+	var events []model.EventLogItem
+	if opt.VMwareAuditPath != "" {
+		events = runPart(tr, dim, vmware.PartAudit, 1, func() []model.EventLogItem {
+			return vmware.CollectAudit(opt.VMwareAuditPath, opt.TimelineDays)
+		})
+	}
+	if opt.VMwareLive {
+		events = append(events, runPart(tr, dim, vmware.PartLive, 1, func() []model.EventLogItem {
+			return vmware.CollectLive(vmware.LiveOptions{
+				Enabled: opt.VMwareLive, URL: opt.VMwareURL, User: opt.VMwareUser,
+				Pass: opt.VMwarePass, Insecure: opt.VMwareInsecure, Timeout: opt.partTimeout(),
+			})
+		})...)
+	}
+	return events
 }

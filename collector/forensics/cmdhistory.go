@@ -16,6 +16,7 @@ import (
 const (
 	cmdHistMaxLinesPerFile = 20000 // 单历史文件解析行数上限
 	cmdHistMaxItems        = 300   // 上报条数上限
+	trafficHistoryMaxItems = 60
 )
 
 // 各类可疑命令特征（小写匹配）。
@@ -127,7 +128,7 @@ func histMeta(path string) (user, shell string) {
 }
 
 // scoreHistoryCmd 对单条命令按可疑模式评分，返回分数与命中原因。
-func scoreHistoryCmd(cmd string) (int, []string) {
+func scoreHistoryCmd(cmd string) (int, []string, bool) {
 	l := strings.ToLower(cmd)
 	var sc int
 	var rs []string
@@ -161,7 +162,15 @@ func scoreHistoryCmd(cmd string) (int, []string) {
 		sc += 30
 		rs = append(rs, "管道直接执行（下载即运行）")
 	}
-	return sc, rs
+	trafficOnly := false
+	if traffic := shared.TrafficCommandReasons(cmd); len(traffic) > 0 {
+		trafficOnly = sc == 0 || len(rs) == 1 && strings.HasPrefix(rs[0], "下载工具: ")
+		if sc == 0 {
+			sc = 15
+		}
+		rs = append(rs, traffic...)
+	}
+	return sc, rs, trafficOnly
 }
 
 // CollectCmdHistory 解析全用户命令历史，上报命中可疑模式的命令（按风险分降序）。
@@ -172,6 +181,8 @@ func CollectCmdHistory() []model.CmdHistoryItem {
 func CollectCmdHistoryFrom(paths []string) []model.CmdHistoryItem {
 	src := shared.SourceFor(model.DimCmdHistory, "命令历史")
 	var out []model.CmdHistoryItem
+	var traffic []model.CmdHistoryItem
+	trafficLimited := false
 	seen := map[string]bool{}
 	readFiles := 0
 	hitItemLimit := false
@@ -180,8 +191,8 @@ collect:
 	for _, fp := range paths {
 		f, err := os.Open(fp)
 		if err != nil {
-			if st, ok := model.ClassifyFileErr(err); ok && st == model.SourceNoPermission {
-				src.NoPermission(fp, "无权限读取命令历史："+err.Error())
+			if !src.RecordFileErr(fp, err, "") {
+				src.Record(fp, model.SourceUnavailable, 0, "无法读取命令历史")
 			}
 			continue
 		}
@@ -198,29 +209,11 @@ collect:
 				hitLineLimit = true
 				break
 			}
-			line := strings.TrimSpace(sc.Text())
+			line, ts := historyLine(sc.Text(), &lastTS)
 			if line == "" {
 				continue
 			}
-			ts := ""
-			if len(line) > 1 && line[0] == '#' && shared.IsAllDigitsStr(line[1:]) { // bash: "#1718000000"
-				lastTS = epochToStr(line[1:])
-				continue
-			}
-			if strings.HasPrefix(line, ": ") { // zsh 扩展历史: ": 1609459200:0;cmd"
-				if i := strings.IndexByte(line, ';'); i > 0 {
-					meta := line[2:i]
-					if c := strings.IndexByte(meta, ':'); c > 0 {
-						ts = epochToStr(strings.TrimSpace(meta[:c]))
-					}
-					line = line[i+1:]
-				}
-			}
-			if ts == "" {
-				ts = lastTS
-			}
-			lastTS = ""
-			score, reasons := scoreHistoryCmd(line)
+			score, reasons, trafficOnly := scoreHistoryCmd(line)
 			if score <= 0 {
 				continue
 			}
@@ -229,19 +222,14 @@ collect:
 				continue
 			}
 			seen[key] = true
-			command := shared.RedactCloudMetadataCommand(line)
-			item := model.CmdHistoryItem{
-				User:        user,
-				Shell:       shell,
-				Command:     command,
-				Source:      fp,
-				Time:        ts,
-				RiskLevel:   shared.LevelFromScore(score),
-				RiskScore:   score,
-				RiskReasons: reasons,
-			}
-			if command != line {
-				item.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(line))
+			item := historyItem(line, ts, fp, user, shell, score, reasons)
+			if trafficOnly {
+				if len(traffic) < trafficHistoryMaxItems {
+					traffic = append(traffic, item)
+				} else {
+					trafficLimited = true
+				}
+				continue
 			}
 			out = append(out, item)
 			if len(out) >= cmdHistMaxItems {
@@ -254,6 +242,10 @@ collect:
 		f.Close()
 		if hitLineLimit {
 			src.HitLimit(fp, cmdHistMaxLinesPerFile, "单文件解析达到上限 "+shared.Itoa(cmdHistMaxLinesPerFile)+" 行")
+		} else if err := sc.Err(); err != nil {
+			if !src.RecordFileErr(fp, err, "") {
+				src.HitLimit(fp, lines, "命令历史读取中断")
+			}
 		} else {
 			src.Read(fp, lines, "")
 		}
@@ -261,6 +253,10 @@ collect:
 	if readFiles == 0 && !hitItemLimit {
 		src.NotFound("用户命令历史文件", "常见 bash/zsh/PowerShell 历史文件在本机均未找到")
 	}
+	if trafficLimited {
+		src.HitLimit("数据归集、传输或洪泛命令", trafficHistoryMaxItems, "流量取证命令达到独立上报上限")
+	}
+	out = append(out, traffic...)
 
 	for i := 1; i < len(out); i++ {
 		for j := i; j > 0 && out[j].RiskScore > out[j-1].RiskScore; j-- {
@@ -277,4 +273,70 @@ func epochToStr(s string) string {
 		return ""
 	}
 	return time.Unix(n, 0).Format("2006-01-02 15:04:05")
+}
+
+func historyLine(line string, lastTS *string) (string, string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", ""
+	}
+	ts := ""
+	if len(line) > 1 && line[0] == '#' && shared.IsAllDigitsStr(line[1:]) { // bash: "#1718000000"
+		*lastTS = epochToStr(line[1:])
+		return "", ""
+	}
+	if strings.HasPrefix(line, ": ") { // zsh 扩展历史: ": 1609459200:0;cmd"
+		if i := strings.IndexByte(line, ';'); i > 0 {
+			meta := line[2:i]
+			if c := strings.IndexByte(meta, ':'); c > 0 {
+				ts = epochToStr(strings.TrimSpace(meta[:c]))
+			}
+			line = line[i+1:]
+		}
+	}
+	if ts == "" {
+		ts = *lastTS
+	}
+	*lastTS = ""
+	return line, ts
+}
+
+func historyItem(line, ts, fp, user, shell string, score int, reasons []string) model.CmdHistoryItem {
+	command := shared.RedactCloudMetadataCommand(line)
+	item := model.CmdHistoryItem{
+		User:        user,
+		Shell:       shell,
+		Command:     command,
+		Source:      fp,
+		Time:        ts,
+		RiskLevel:   shared.LevelFromScore(score),
+		RiskScore:   score,
+		RiskReasons: reasons,
+	}
+	if command != line {
+		item.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(line))
+	}
+	return item
+}
+
+// AnalyzeHistoryLines applies the command-history rules without opening host files.
+func AnalyzeHistoryLines(lines []string, source, user, shell string, cutoff time.Time) []model.CmdHistoryItem {
+	var out []model.CmdHistoryItem
+	var lastTS string
+	seen := make(map[string]bool)
+	for _, raw := range lines {
+		line, ts := historyLine(raw, &lastTS)
+		if line == "" || seen[line] {
+			continue
+		}
+		if t, err := time.ParseInLocation("2006-01-02 15:04:05", ts, time.Local); err == nil && t.Before(cutoff) {
+			continue
+		}
+		score, reasons, _ := scoreHistoryCmd(line)
+		if score > 0 {
+			seen[line] = true
+			out = append(out, historyItem(line, ts, source, user, shell, score, reasons))
+		}
+	}
+	return out
 }

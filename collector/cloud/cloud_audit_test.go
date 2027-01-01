@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,6 +15,50 @@ import (
 	"guardian/collector/shared"
 	"guardian/model"
 )
+
+func TestCloudAuditBulkObjectReads(t *testing.T) {
+	for _, tc := range []struct {
+		name, ip, errorCode string
+		distinct, want      int
+	}{
+		{"bulk", "8.8.8.8", "", 100, 1},
+		{"retries", "8.8.8.8", "", 5, 0},
+		{"denied", "8.8.8.8", "AccessDenied", 100, 0},
+		{"private", "10.1.2.3", "", 100, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data strings.Builder
+			for i := range 120 {
+				fmt.Fprintf(&data, `{"eventName":"GetObject","eventTime":"2026-01-01T00:00:00Z","eventSource":"s3.amazonaws.com","errorCode":%q,"sourceIPAddress":%q,"userIdentity":{"userName":"local-fixture"},"requestParameters":{"bucketName":"example","key":"sample-%d"}}`+"\n", tc.errorCode, tc.ip, i%tc.distinct)
+			}
+			log := putCloudAuditTestFile(t, t.TempDir(), "reads.jsonl", data.String())
+			got := CollectAudit(log, 0)
+			if len(got) != tc.want || tc.want == 1 && got[0].Category != shared.CloudBulkReadCategory {
+				t.Fatalf("bulk evidence: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCloudAuditBulkObjectReadsSeparateAccounts(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		t.Run(fmt.Sprintf("split=%t", split), func(t *testing.T) {
+			var records strings.Builder
+			for i := range 100 {
+				account := "111111111111"
+				if split && i%2 == 0 {
+					account = "222222222222"
+				}
+				fmt.Fprintf(&records, `{"eventName":"GetObject","eventTime":"2026-01-01T00:00:00Z","eventSource":"s3.amazonaws.com","sourceIPAddress":"8.8.8.8","userIdentity":{"accountId":%q,"userName":"reader"},"requestParameters":{"bucketName":"example","key":"sample-%d"}}`+"\n", account, i)
+			}
+			log := putCloudAuditTestFile(t, t.TempDir(), "reads.jsonl", records.String())
+			got := CollectAudit(log, 0)
+			if split && len(got) != 0 || !split && (len(got) != 1 || got[0].Category != shared.CloudBulkReadCategory) {
+				t.Fatalf("unexpected account grouping: %+v", got)
+			}
+		})
+	}
+}
 
 func putCloudAuditTestFile(t *testing.T, dir, name, body string) string {
 	t.Helper()
@@ -140,6 +185,92 @@ func TestCloudAuditEmptyWrapperDoesNotShadowRecords(t *testing.T) {
 			}
 			if statuses := st.List(); len(statuses) != 1 || statuses[0].Status != model.SourceRead || statuses[0].Count != tc.want {
 				t.Fatalf("unexpected import status: %+v", statuses)
+			}
+		})
+	}
+}
+
+func TestCloudAuditGCPAndAzureExports(t *testing.T) {
+	const (
+		gcpKey    = `{"timestamp":"2025-01-10T10:11:12.123Z","protoPayload":{"methodName":"google.iam.admin.v1.CreateServiceAccountKey","authenticationInfo":{"principalEmail":"operator@example.com"},"requestMetadata":{"callerIp":"192.0.2.9"},"resourceName":"projects/example/serviceAccounts/operator","status":{"code":0},"response":{"privateKeyData":"SyntheticGCPAuditSecret"}}}`
+		gcpRead   = `{"protoPayload":{"methodName":"google.iam.admin.v1.ListServiceAccountKeys"}}`
+		azureRun  = `{"eventTimestamp":"2025-01-10T02:11:12.123-08:00","operationName":{"value":"Microsoft.Compute/virtualMachines/runCommand/action"},"caller":"operator@example.com","httpRequest":{"clientIpAddress":"192.0.2.9"},"resourceId":"/subscriptions/example/virtualMachines/example","status":{"value":"Succeeded"}}`
+		azureRead = `{"operationName":"Microsoft.Compute/virtualMachines/read","resultType":"Success"}`
+	)
+	for _, tc := range []struct {
+		file, body, channel, category, target string
+	}{
+		{"gcp-single.json", gcpKey, cloudAuditGCP, "CreateServiceAccountKey", "projects/example/serviceAccounts/operator"},
+		{"gcp-array.json", "[" + gcpRead + "," + gcpKey + "]", cloudAuditGCP, "CreateServiceAccountKey", "projects/example/serviceAccounts/operator"},
+		{"gcp-entries.json", `{"entries":[` + gcpKey + "]}", cloudAuditGCP, "CreateServiceAccountKey", "projects/example/serviceAccounts/operator"},
+		{"azure-single.json", azureRun, cloudAuditAzure, "Microsoft.Compute/virtualMachines/runCommand/action", "/subscriptions/example/virtualMachines/example"},
+		{"azure-records.jsonl", `{"records":[` + azureRead + "," + azureRun + "]}", cloudAuditAzure, "Microsoft.Compute/virtualMachines/runCommand/action", "/subscriptions/example/virtualMachines/example"},
+		{"azure-value.json", `{"value":[` + azureRun + "]}", cloudAuditAzure, "Microsoft.Compute/virtualMachines/runCommand/action", "/subscriptions/example/virtualMachines/example"},
+		{"azure-array.jsonl", "[" + azureRun + "]\n" + azureRead, cloudAuditAzure, "Microsoft.Compute/virtualMachines/runCommand/action", "/subscriptions/example/virtualMachines/example"},
+		{"clean.jsonl", gcpRead + "\n" + azureRead, "", "", ""},
+		{"empty.jsonl", "{\"entries\":[]}\n{\"value\":[]}\n{\"records\":[]}", "", "", ""},
+		{"invalid.jsonl", "{\"entries\":42}\n{\"value\":[{\"operationName\":{}}]}", "", "", ""},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			path := putCloudAuditTestFile(t, t.TempDir(), tc.file, tc.body)
+			st := model.NewSourceTracker()
+			var items []model.EventLogItem
+			shared.WithSourceTracker(st, func() { items = CollectAudit(path, 0) })
+			wantStatus := model.SourceRead
+			if tc.file == "invalid.jsonl" {
+				wantStatus = model.SourceNotFound
+			}
+			if statuses := st.List(); len(statuses) != 1 || statuses[0].Status != wantStatus {
+				t.Fatalf("unexpected import status: %+v", statuses)
+			}
+			if tc.category == "" {
+				if len(items) != 0 {
+					t.Fatalf("unexpected findings: %+v", items)
+				}
+				return
+			}
+			if len(items) != 1 {
+				t.Fatalf("unexpected findings: %+v", items)
+			}
+			item := items[0]
+			if item.Channel != tc.channel || item.Category != tc.category || item.RiskLevel != model.RiskHigh ||
+				item.Time != "2025-01-10T10:11:12.123Z" ||
+				!strings.Contains(item.Detail, "operator@example.com；来源 IP: 192.0.2.9；资源: "+tc.target) ||
+				strings.Contains(item.Detail, "SyntheticGCPAuditSecret") {
+				t.Fatalf("unexpected finding: %+v", item)
+			}
+		})
+	}
+}
+
+func TestCloudAuditGCPAndAzureRules(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, detail string
+		score              int
+	}{
+		{"gcp-iam", `{"protoPayload":{"methodName":"google.iam.v1.IAMPolicy.SetIamPolicy"}}`, "", 70},
+		{"gcp-logging-update", `{"protoPayload":{"methodName":"google.logging.v2.ConfigServiceV2.UpdateSink"}}`, "", 85},
+		{"gcp-logging-delete", `{"protoPayload":{"methodName":"google.logging.v2.ConfigServiceV2.DeleteSink"}}`, "", 85},
+		{"gcp-firewall", `{"protoPayload":{"methodName":"v1.compute.firewalls.insert","request":{"sourceRanges":["0.0.0.0/0"]}}}`, "", 75},
+		{"gcp-firewall-private", `{"protoPayload":{"methodName":"beta.compute.firewalls.patch","request":{"sourceRanges":["192.0.2.0/24"]}}}`, "", 50},
+		{"gcp-ssh", `{"protoPayload":{"methodName":"v1.compute.instances.setMetadata","request":{"items":[{"key":"ssh-keys","value":"SyntheticSSHKeyNotReported"}]}}}`, "", 75},
+		{"gcp-redacted-metadata", `{"resource":{"type":"gce_instance"},"protoPayload":{"methodName":"v1.compute.instances.setMetadata"}}`, "资源: gce_instance", 40},
+		{"gcp-storage", `{"protoPayload":{"methodName":"storage.buckets.setIamPolicy","request":{"policy":{"bindings":[{"members":["allUsers"]}]}}}}`, "", 90},
+		{"gcp-denied", `{"protoPayload":{"methodName":"google.iam.admin.v1.CreateServiceAccountKey","status":{"code":7,"message":"SyntheticErrorNotReported"}}}`, "尝试失败/被拒绝", 50},
+		{"azure-iam", `{"operationName":"MICROSOFT.AUTHORIZATION/ROLEASSIGNMENTS/WRITE","time":"2025-01-10T10:11:12Z","callerIpAddress":"2001:db8::1","resultType":"Success"}`, "来源 IP: 2001:db8::1", 70},
+		{"azure-diagnostic", `{"operationName":"Microsoft.Insights/diagnosticSettings/delete","resultType":"Success"}`, "", 85},
+		{"azure-network", `{"operationName":"Microsoft.Network/networkSecurityGroups/securityRules/write"}`, "", 50},
+		{"azure-storage", `{"operationName":"Microsoft.Storage/storageAccounts/listKeys/action"}`, "", 75},
+		{"azure-service-principal", `{"operationName":"servicePrincipals/addPassword"}`, "", 75},
+		{"azure-denied", `{"operationName":"Microsoft.Storage/storageAccounts/listKeys/action","resultType":"Failed"}`, "尝试失败/被拒绝", 50},
+		{"azure-started", `{"operationName":"Microsoft.Compute/virtualMachines/runCommand/action","status":{"value":"Started"}}`, "操作尚未确认完成", 59},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := putCloudAuditTestFile(t, t.TempDir(), "audit.json", tc.body)
+			items := CollectAudit(path, 0)
+			if len(items) != 1 || items[0].RiskScore != tc.score || !strings.Contains(items[0].Detail, tc.detail) ||
+				strings.Contains(items[0].Detail, "NotReported") {
+				t.Fatalf("unexpected findings: %+v", items)
 			}
 		})
 	}

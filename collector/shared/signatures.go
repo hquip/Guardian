@@ -41,6 +41,13 @@ var MiningPorts = map[uint32]bool{
 	9999: true, 14444: true, 45560: true, 5050: true, 1357: true,
 }
 
+// SuspiciousListenPorts 常见后门 / C2 / 反弹与绑定 shell / 隧道监听端口。
+// 即使仅绑定回环地址（127.0.0.1 / ::1），也常见于本地端口转发、SOCKS 隧道或后门 handler。
+var SuspiciousListenPorts = map[uint32]bool{
+	1337: true, 4444: true, 4445: true, 5555: true, 6666: true, 6667: true,
+	12345: true, 14444: true, 31337: true, 45560: true, 54321: true,
+}
+
 // tempDirMarkers 可执行文件落在这些目录通常可疑（小写匹配）。
 var TempDirMarkers = []string{
 	`\temp\`, `\tmp\`, `\appdata\local\temp`, `\windows\temp`,
@@ -112,6 +119,11 @@ func IsPublicIP(ipStr string) bool {
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	// IPv6 fe00::/8 含 IANA 保留段 fe00::/9（Debian/Ubuntu /etc/hosts 默认 fe00:: ip6-localnet）
+	// 与已废弃站点本地 fec0::/10，均非公网路由地址。
+	if ip16 := ip.To16(); ip.To4() == nil && ip16 != nil && ip16[0] == 0xfe {
 		return false
 	}
 	return true

@@ -23,6 +23,7 @@ import (
 
 	"guardian/collector/shared"
 	"guardian/model"
+	"guardian/rules"
 )
 
 const auditDir = "/var/log/audit"
@@ -78,24 +79,35 @@ func CollectionFileError(scope model.SourceScope, path string, err error) {
 }
 
 func auditLogPaths(dir string, scope model.SourceScope) []string {
-	base := filepath.Join(dir, "audit.log")
+	return auditLogFilePaths(filepath.Join(dir, "audit.log"), "", scope)
+}
+
+func auditLogFilePaths(base, origin string, scope model.SourceScope) []string {
+	dir := filepath.Dir(base)
+	name := filepath.Base(base)
 	paths := []string{base}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		CollectionFileError(scope, dir, err)
+		if origin == "" {
+			CollectionFileError(scope, dir, err)
+		} else {
+			recordDiscoveryError(scope, dir, origin, err)
+		}
 		return paths
 	}
 	rotated := 0
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "audit.log.") && !entry.IsDir() {
+		if strings.HasPrefix(entry.Name(), name+".") && !entry.IsDir() {
 			paths = append(paths, filepath.Join(dir, entry.Name()))
 			rotated++
 		}
 	}
-	if rotated == 0 {
-		scope.NotFound(base+".*", "没有轮转日志")
-	} else {
-		scope.Read(base+".*", rotated, "已枚举轮转日志")
+	if origin == "" {
+		if rotated == 0 {
+			scope.NotFound(base+".*", "没有轮转日志")
+		} else {
+			scope.Read(base+".*", rotated, "已枚举轮转日志")
+		}
 	}
 	sort.SliceStable(paths[1:], func(i, j int) bool {
 		n := func(path string) int {
@@ -115,17 +127,31 @@ func auditLogPaths(dir string, scope model.SourceScope) []string {
 }
 
 func ReadAuditEvents(dir string, cutoff time.Time, scope model.SourceScope) []*auditEvent {
+	paths := auditLogPaths(dir, scope)
+	logs := make([]DiscoveredLog, 0, len(paths))
+	for _, path := range paths {
+		logs = append(logs, DiscoveredLog{Path: path})
+	}
+	return readAuditEvents(logs, cutoff, scope)
+}
+
+func readAuditEvents(logs []DiscoveredLog, cutoff time.Time, scope model.SourceScope) []*auditEvent {
 	const maxFiles, maxBytes, maxTotalBytes = 32, 32 << 20, 128 << 20
 	events := map[string]*auditEvent{}
 	var newest auditEventHeap
 	remaining := int64(maxTotalBytes)
-	for i, path := range auditLogPaths(dir, scope) {
+	for i, log := range logs {
+		path := log.Path
+		detail := ""
+		if log.Origin != "" {
+			detail = "格式: Auditd; 来源: " + log.Origin
+		}
 		if i >= maxFiles || remaining == 0 {
-			scope.HitLimit(path, 0, "审计日志文件数或总解压字节数上限")
+			scope.HitLimit(path, 0, strings.TrimSpace("审计日志文件数或总解压字节数上限 "+detail))
 			continue
 		}
-		eventLimit := false
-		n, used, limited, err := readAuditFile(path, min(maxBytes, remaining), func(line string) bool {
+		eventLimit, recognized := false, false
+		n, used, limited, err := readAuditFile(log.openPath(), min(maxBytes, remaining), func(line string) bool {
 			var host string
 			if !strings.HasPrefix(line, "type=") {
 				node, rest, ok := strings.Cut(line, " type=")
@@ -138,12 +164,16 @@ func ReadAuditEvents(dir string, cutoff time.Time, scope model.SourceScope) []*a
 			switch recordType {
 			case "SYSCALL", "EXECVE", "CWD", "PATH", "PROCTITLE", "USER_AUTH", "USER_LOGIN", "USER_CMD", "ADD_USER":
 			default:
+				if log.Origin != "" && !recognized {
+					recognized = auditID.MatchString(line)
+				}
 				return true
 			}
 			id := auditID.FindStringSubmatch(line)
 			if id == nil {
 				return true
 			}
+			recognized = true
 			sec, err := strconv.ParseInt(id[1], 10, 64)
 			if err != nil {
 				return true
@@ -182,15 +212,21 @@ func ReadAuditEvents(dir string, cutoff time.Time, scope model.SourceScope) []*a
 		remaining -= used
 		switch {
 		case errors.Is(err, exec.ErrNotFound):
-			scope.MissingDep(path, err.Error())
+			scope.MissingDep(path, strings.TrimSpace(err.Error()+" "+detail))
+		case log.Origin != "" && errors.Is(err, gzip.ErrHeader):
+			recordUnknownLog(scope, log)
+		case err != nil && log.Origin != "":
+			recordDiscoveryError(scope, path, log.Origin, err)
 		case err != nil:
 			CollectionFileError(scope, path, err)
 		case limited || eventLimit:
-			scope.HitLimit(path, n, "审计日志字节数、单行长度或事件数上限")
+			scope.HitLimit(path, n, strings.TrimSpace("审计日志字节数、单行长度或事件数上限 "+detail))
+		case log.Origin != "" && n > 0 && !recognized:
+			recordUnknownLog(scope, log)
 		case n == 0:
-			scope.Read(path, 0, "日志为空")
+			scope.Read(path, 0, strings.TrimSpace("日志为空 "+detail))
 		default:
-			scope.Read(path, n, "")
+			scope.Read(path, n, detail)
 		}
 	}
 	sort.Slice(newest, func(i, j int) bool { return newest[i].newerThan(newest[j]) })
@@ -436,24 +472,52 @@ func (e *auditEvent) detail() string {
 
 // CollectAuditLog 将 auditd 当前和轮转日志的高危事件并入「日志审计」。
 func CollectAuditLog(days int) []model.EventLogItem {
+	return collectAuditLog(days, nil)
+}
+
+func collectAuditLog(days int, observe rules.SigmaObserver) []model.EventLogItem {
 	scope := shared.SourceFor(model.DimLogAudit, shared.PartSysLog)
 	var cutoff time.Time
 	if days > 0 {
 		cutoff = time.Now().AddDate(0, 0, -days)
 	}
-	return AuditLogFindings(ReadAuditEvents(auditDir, cutoff, scope), scope)
+	events := ReadAuditEvents(auditDir, cutoff, scope)
+	if observe != nil {
+		for _, e := range events {
+			e.observeSigma(observe)
+		}
+	}
+	return AuditLogFindings(events, scope)
 }
 
 func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.EventLogItem {
 	var out []model.EventLogItem
+	const trafficLimit = 20
+	var trafficItems []model.EventLogItem
+	trafficLimited := false
 	for _, e := range events {
 		var r shared.RiskAccumulator
 		cat := ""
+		trafficOnly := false
 		command, userCommand := e.command(), decodeAuditValue(e.user["cmd"])
 		if e.exec || e.userType == "USER_CMD" {
-			if hit, ok := shared.MatchAny(strings.ToLower(command+" "+userCommand), shared.SuspiciousCmd); ok {
-				r.Add(40, "auditd execve 含高危特征: "+strings.TrimSpace(hit))
+			traffic := append(shared.TrafficCommandReasons(command), shared.TrafficCommandReasons(userCommand)...)
+			lower := strings.ToLower(command + " " + userCommand)
+			for _, sig := range shared.SuspiciousCmd {
+				if len(traffic) > 0 && (sig == "curl " || sig == "wget ") || !strings.Contains(lower, sig) {
+					continue
+				}
+				r.Add(40, "auditd execve 含高危特征: "+strings.TrimSpace(sig))
 				cat = "可疑 execve"
+				break
+			}
+			if len(traffic) > 0 {
+				if cat == "" {
+					trafficOnly = true
+					cat = "数据归集、传输或洪泛命令"
+					r.Add(15, "")
+				}
+				r.Merge(0, traffic)
 			}
 		}
 		if e.userType == "ADD_USER" && e.addsUser && e.user["res"] == "success" {
@@ -468,7 +532,11 @@ func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.Eve
 		if cat == "" {
 			continue
 		}
-		if len(out) >= 80 {
+		if trafficOnly && len(trafficItems) >= trafficLimit {
+			trafficLimited = true
+			continue
+		}
+		if !trafficOnly && len(out) >= 80 {
 			scope.HitLimit("auditd", len(out), fmt.Sprintf("高危事件展示上限: %d", len(out)))
 			break
 		}
@@ -481,7 +549,14 @@ func AuditLogFindings(events []*auditEvent, scope model.SourceScope) []model.Eve
 		}
 		it.SetHiddenCommandMatcher(shared.HiddenCommandMatcher(hidden...))
 		it.RiskLevel, it.RiskScore, it.RiskReasons = r.Result()
-		out = append(out, it)
+		if trafficOnly {
+			trafficItems = append(trafficItems, it)
+		} else {
+			out = append(out, it)
+		}
 	}
-	return out
+	if trafficLimited {
+		scope.HitLimit("auditd 流量取证", trafficLimit, "流量取证命令达到独立上报上限")
+	}
+	return append(out, trafficItems...)
 }
