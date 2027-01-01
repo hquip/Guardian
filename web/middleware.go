@@ -69,6 +69,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 					Value:    token,
 					Path:     "/",
 					HttpOnly: true,
+					Secure:   r.TLS != nil,
 					SameSite: http.SameSiteLaxMode,
 					MaxAge:   12 * 60 * 60,
 				})
