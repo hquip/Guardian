@@ -7,7 +7,9 @@
 package web
 
 import (
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -175,14 +177,27 @@ func (s *Server) Handler() http.Handler {
 
 // Run 在 addr 上启动 HTTP 服务（阻塞）。
 func (s *Server) Run(addr string) error {
+	return s.RunTLS(addr, nil)
+}
+
+// RunTLS 在 addr 上启动 HTTP（tlsCfg==nil）或 HTTPS 服务（阻塞）。
+func (s *Server) RunTLS(addr string, tlsCfg *tls.Config) error {
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
 		// /report 与 /api/scan.json 首次访问会同步跑一次全量扫描（全盘文件时间线 + 内存马 +
 		// YARA），大机器上远超两分钟；超时太短会让客户端拿到被截断的报告。
 		WriteTimeout: 30 * time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}
-	return srv.ListenAndServe()
+	if tlsCfg == nil {
+		return srv.ListenAndServe()
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return srv.Serve(tls.NewListener(ln, tlsCfg))
 }

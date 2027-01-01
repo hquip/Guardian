@@ -1,6 +1,6 @@
 # Guardian · 应急响应排查工具（纯 Go）
 
-Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：无 CGO、单文件、零外部运行时依赖。一条 `go build` 即可产出 Windows / Linux 单文件，适合带到现场或上服务器排查。
+Windows / Linux / macOS 主机应急响应（DFIR）排查工具，**100% Go 实现**：无 CGO、单文件、零外部运行时依赖。一条 `go build` 即可产出多平台单文件，适合带到现场或上服务器排查。
 
 ## 功能维度
 
@@ -37,7 +37,12 @@ Windows / Linux 主机应急响应（DFIR）排查工具，**100% Go 实现**：
 | 银狐木马识别 | 专项识别银狐(ValleyRAT/Winos)家族：落地文件/模块、计划任务·服务·注册表键（HKCU\Console\1、IpDates_info、mscfile 劫持）、cloudflared 本地隧道、已知 C2 域名/IP/端口；命中升高危并打横幅 |
 | 威胁情报(IOC) | 导入哈希 / IP / 域名 / 关键词，命中即升为高危并标注原因；**IOC 自动提取**：把本次发现的高危哈希/IP/路径导出成清单，供其它主机 `-ioc` 复用 |
 | 白名单基线 | 导入路径/哈希/IP/域名/关键词白名单，命中项扫描后降级为正常，压制已知良性的误报 |
-| 处置动作 | 结束进程 / 隔离文件 / 封禁·解封 IP / 禁用·启用·删除账号 / 删除服务·计划任务 / 主机网络隔离·解除隔离（Web 端二次确认）。危险动作有硬护栏：拒绝结束系统目录下的核心进程（csrss/lsass 等，伪装成同名的落地样本仍可结束）、按 SID/UID 拒绝删除内置管理员与 root、拒绝隔离软链与系统核心文件；隔离与封禁均幂等可逆，Windows 隔离前会导出原防火墙策略供还原。**每个动作（含被护栏拦下的失败尝试）逐条写入审计日志** `~/.guardian/action-audit.log`，记录时间/动作/对象/来源/身份/工具版本，Web 端「处置记录」页可查 |
+| 处置动作 | 结束进程 / 隔离文件 / 封禁·解封 IP（Windows `netsh` / Linux `iptables`+`ip6tables` / macOS `pfctl` anchor）/ 禁用·启用·删除账号（Windows `net user` / Linux `usermod`·`userdel` / macOS `pwpolicy`·`dscl`）/ 删除服务（Windows `sc` / Linux `systemctl` / macOS `launchctl bootout`）与计划任务 / 主机网络隔离·解除隔离（Web 端二次确认）。危险动作有硬护栏：拒绝结束系统核心进程、按 SID/UID 拒绝删除内置管理员与 root、拒绝隔离软链与系统核心文件、工业主机开启 `-ot-guard` 时拒绝断网与杀进程；隔离与封禁均幂等可逆，Windows 隔离前导出原防火墙策略供还原。**每个动作（含被护栏拦下的失败尝试）逐条写入审计日志** `~/.guardian/action-audit.log`，Web 端「处置记录」页可查 |
+| 数据库与中间件专项 | 数据库入侵排查：MySQL/MariaDB、PostgreSQL、Redis、SQL Server、MongoDB、Oracle，以及国产信创数据库 **达梦 DM8**、**人大金仓 KingbaseES**；中间件审计与自定义 WebRoot 自动发现：Nginx、Apache、IIS、Tomcat、WildFly/JBoss、WebLogic、WebSphere，以及国产中间件 **东方通 TongWeb**、**宝兰德 BES** |
+| 企业服务与供应链专项 | 邮件服务器（Exchange / Coremail / Zimbra / Postfix）、OA 与财务系统（泛微 / 致远 / 用友 / 通达）、CI/CD 与运维平台（Jenkins / GitLab / Nacos / XXL-JOB / Zabbix / Grafana）、消息队列·大数据·AI 服务、npm/pip/Maven 依赖与安装脚本投毒、网页篡改/暗链/恶意脚本注入与静态资源基线比对 |
+| 虚拟化、云与云办公 | AWS / 阿里云 / 腾讯云 / 华为云 / GCP / Azure 离线审计与安全组·桶暴露面检查（AWS / 阿里云支持 `-cloud-live` 实时只读盘点）；ESXi / vCenter 离线支持包与只读 API 检查（`-vmware-*`）；云办公账号入侵审计（M365 / 飞书 / 钉钉 / 企业微信）；边界安全设备（VPN / 防火墙 / 堡垒机 / WAF）离线日志关联 |
+| 离线取证与钓鱼分析 | 独立离线取证分析（EVTX、NTFS/ext4 磁盘镜像、内存转储、证据包）；离线邮件钓鱼、附件与 Office 宏文档分析（`-phish-scan` / `-email-phish`）；多主机扫描结果案件级关联与跨主机横向移动路径还原（`-correlate`） |
+| 深度专项检测与国产化 | 单机入侵路径还原（SVG 拓扑 + 断链缺口标注）、数据外泄与 DDoS（受害端/攻击源）检测、GPU 挖矿与 DNS 隧道检测、自定义非默认路径日志发现（`-log-dir`）、标准 Sigma / YARA 规则导入；国产操作系统（银河麒麟 KYSEC / 统信 UOS / openEuler secDetector / ARM64·LoongArch 登录记录）与 macOS 原生取证（LaunchAgents/Daemons、Unified Log、FSEvents、TCC） |
 | AI 快速恢复 / 溯源 | 基于扫描结果自动生成恢复优先级、根因候选、关键证据、隔离/清除/恢复/验证步骤；明确区分可自动执行、需人工确认、依赖备份系统的动作 |
 | AI 专家增强 | 可选接入 OpenAI 兼容 Responses API，把脱敏后的扫描摘要和恢复计划交给模型生成专家级中文溯源、恢复、验证报告；未配置 Key 时自动降级为本地规则报告 |
 | 恢复编排 | Windows/Linux 统一生成恢复计划 JSON、PowerShell/Shell 恢复脚本、备份/快照探测、批量多主机恢复运行表；支持 wbadmin/VSS/restic/borg/rsync/timeshift/snapper/Veeam/VMware/Hyper-V/Proxmox/云快照的 runbook 接入 |
@@ -91,11 +96,18 @@ docker run --rm guardian -version
 
 - `agents/clr/publish/` 不再跟踪预编译 DLL 和 JSON。使用 `agents/clr/global.json` 指定的 .NET 8 SDK，
   从仓库源码构建 `clrscan.dll`；第三方 DLL 从官方 NuGet 源还原，并由 `packages.lock.json` 锁定版本及 SHA-512 内容哈希。
-  CI 和 Docker 构建会先生成辅助程序，再将其嵌入 Go 二进制。本地构建和验证（Linux 或 WSL）：
+  CI 和 Docker 构建会先生成辅助程序，再将其嵌入 Go 二进制。本地构建和验证：
 
   ```bash
+  # Linux / macOS / WSL
   make build-clr-agent
   make verify-clr-agent
+  ```
+
+  ```powershell
+  # Windows 原生 PowerShell
+  .\scripts\build-clr-agent.ps1 -Action build
+  .\scripts\build-clr-agent.ps1 -Action verify
   ```
 
   `verify-clr-agent` 在独立的临时目录构建两次，逐文件比较 SHA-256；如本地已生成待嵌入的文件，也一并比较。
@@ -141,28 +153,41 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w \
 
 ```bash
 guardian                      # 默认：启动 Web 端并自动打开浏览器（127.0.0.1:8088）
-guardian -serve -addr 0.0.0.0:8088   # 监听所有网卡，远程 / SSH 端口转发访问
+guardian -serve -addr 0.0.0.0:8088 -tls-selfsigned   # 远程监听并自动生成内存自签 HTTPS 证书（终端打印 SHA-256 指纹）
+guardian -serve -addr 0.0.0.0:8443 -tls-cert server.crt -tls-key server.key  # 使用外部 PEM 证书启用 HTTPS
 guardian -serve -no-open      # 服务器上不弹浏览器
 guardian -cli                 # 终端打印一次扫描摘要（适合 SSH 快速排查）
+guardian -cli -days 30 -timeout 300 -memscan-mb 2048  # 指定回溯天数、单片超时（秒）与内存马扫描上限
 guardian -json                # 完整 JSON 到 stdout
 guardian -out result.json     # 完整 JSON 写入文件
+guardian -timeline-csv timeline.csv        # 导出攻击时间线为 CSV
+guardian -cli -log-dir /data/logs,/opt/app/logs  # 额外审计非默认路径日志目录
 guardian -json -cloud-audit ./cloud-logs  # 离线导入云审计日志和配置快照（.json/.jsonl/.json.gz 文件或目录）
 guardian -out report.json -perimeter-log ./perimeter-logs  # 离线分析 VPN / 防火墙 / 堡垒机 / WAF 日志
 guardian -json -cloud-office-audit ./office-logs -days 7  # 离线审计云办公账号
-guardian -cli -cloud-live -cloud-provider aws -cloud-region us-east-1  # 实时只读检查 EC2 / S3
+guardian -cli -cloud-live -cloud-provider aws -cloud-region us-east-1 -cloud-endpoint https://...  # 实时只读检查 EC2 / S3
 guardian -cli -cloud-imds     # 同时检查云元数据端点的请求保护（默认关闭）
 guardian -cli -k8s-api        # 同时用 kubectl 查询 Kubernetes API（默认关闭，仅 Linux）
+guardian -cli -vmware-audit ./esxi-bundle  # 离线检查 ESXi/vCenter 日志、配置或支持包
+guardian -cli -vmware-live -vmware-url https://vcenter.local -vmware-user readonly -vmware-pass ... [-vmware-insecure]  # vCenter 只读检查
+guardian -phish-scan ./suspicious-mails    # 独立离线分析邮件钓鱼、附件与宏文档（.eml/.msg/.mbox/Office/PDF/LNK）
+guardian -cli -email-phish ./mails         # 将离线邮件钓鱼分析结果并入主机扫描
+guardian -correlate host1.json,host2.json -correlate-html case.html -correlate-csv case.csv -correlate-window 24  # 多主机案件关联与横向移动路径
+guardian -baseline-save clean.json         # 保存干净基线指纹（账号/持久化/监听端口/内核与驱动）
+guardian -baseline-diff clean.json         # 与干净基线对比，输出漂移项
 guardian -recover recovery.html # 生成 AI 快速恢复与溯源报告（恢复优先级、根因候选、验证清单）
-guardian -recover-dir ./recovery-kit   # 生成完整恢复编排包：计划 JSON + Windows/Linux 恢复脚本 + 批量运行表
+guardian -recover-dir ./recovery-kit -recover-baseline clean.json  # 生成恢复编排包（含 Windows/Linux -Verify 干净基线复核脚本）
 guardian -recover-provider restic -backup-source sftp:repo -restore-target /mnt/recovery -recover-dir ./kit
 guardian -recover-exec contain         # dry-run 展示将执行的遏制动作
 guardian -recover-exec contain -recover-confirm I_UNDERSTAND_RECOVERY_RISK   # 确认后执行网络隔离/封禁/禁用可疑账号
+guardian -harden harden.sh             # 生成一键安全加固脚本（Linux）
 guardian -ai-report ai-report.html     # 调用 AI 生成专家级溯源与恢复报告；默认脱敏，需 OPENAI_API_KEY/GUARDIAN_AI_KEY
 guardian -ai-report ai-report.json -ai-format json -ai-model gpt-5.4-mini
 guardian -ai-report ai.html -ai-base-url https://api.example.com -ai-key sk-... -ai-model gpt-5.5
 guardian -ai-report full.html -ai-include-sensitive  # 允许发送未脱敏路径/命令/主机名，生产慎用
 guardian -ioc ioc.txt         # 在 Web 或一次性完整扫描中导入本地威胁情报
 guardian -feed <url>          # 从远程情报源 URL 拉取最新 IOC/银狐特征并载入
+guardian -threatfox-key <key> -threatfox-malware ValleyRAT  # 从 ThreatFox 拉取最新家族 IOC 并合并
 guardian -allow allow.txt     # 导入白名单基线（路径/哈希/IP…），命中即降级为正常以压制误报
 guardian -skip weblog,filetimeline   # 跳过指定扫描维度（加速/聚焦），逗号分隔
 guardian -serve -ioc assets/silverfox-ioc-seed.txt   # 从文件载入银狐 IOC 种子
@@ -245,7 +270,8 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 - **处置动作逐条留审计**：所有改动系统状态的动作（结束进程 / 隔离文件 / 封禁·解封 IP / 禁用·启用·删除账号 / 删除服务·计划任务 / 网络隔离·解除）都会写入 `~/.guardian/action-audit.log`（JSON Lines、仅追加、权限 0600），记录时间、动作、作用对象、发起来源、执行身份、工具版本与成败。**失败的尝试同样记录**，用于说明护栏为什么拦下了某次操作。Web 端「处置记录」页可直接查看。
   这些动作在事后看与攻击者的破坏行为难以区分，没有审计日志，「这个服务是谁删的」就永远说不清，工具本身反倒成了取证的干扰项。留痕失败不会阻断处置（应急优先止损），但会在界面上告知本次未留痕。
   注意日志就在被排查的主机上，拿到权限的攻击者能删改它；作为正式证据需要在处置后尽快归档外送。
-- 监听非回环地址时全程明文 HTTP，token 与取证数据会在网络上传输；生产环境建议改用 SSH 端口转发：`ssh -L 8088:127.0.0.1:8088 <host>`。
+- **Web 端原生 HTTPS / TLS**：监听非回环地址时，建议启用 `-tls-selfsigned`（内存中签发 24 小时 ECDSA P-256 自签证书，不落盘，终端打印 SHA-256 指纹供核对，Cookie 自动附加 `Secure` 属性）或通过 `-tls-cert` / `-tls-key` 指定外部 PEM 证书；未启用 TLS 时仍建议改用 SSH 端口转发：`ssh -L 8088:127.0.0.1:8088 <host>`。
+- **自动化 CI 与发布**：`.github/workflows/ci.yml` 在 Linux / Windows / macOS 三平台原生运行单元测试并校验 CLR agent 可复现构建；推送 `v*` 标签由 `.github/workflows/release.yml` 自动构建 6 平台单文件与 `SHA256SUMS.txt` 并创建 GitHub Release。
 - **Windows 日志审计**读取安全日志（Security）通常需要管理员权限；非管理员时优雅降级，仍读取可访问的系统日志。
 - **Linux 账号安全**基于 `/etc/passwd` 等文件，仅在 Linux 目标上输出；读取 `/etc/shadow` 等需对应权限。
 - 工具仅做只读取证采集，仅供**授权**的安全排查与取证留存使用。

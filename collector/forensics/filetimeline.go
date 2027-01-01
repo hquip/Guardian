@@ -366,7 +366,7 @@ func scoreTimelineFile(path string, info os.FileInfo, now, cutoff time.Time, has
 	ext := strings.ToLower(filepath.Ext(name))
 	lpath := strings.ToLower(path)
 	stdBinPath := isSystemBinPath(lpath)
-	pkgManaged := stdBinPath || (pkgOwnedEtc != nil && pkgOwnedEtc[filepath.Clean(path)])
+	pkgManaged := stdBinPath || (pkgOwnedEtc != nil && (pkgOwnedEtc[filepath.Clean(path)] || pkgOwnedEtc[filepath.ToSlash(filepath.Clean(path))]))
 
 	// 时间戳判据先跑：它只读已缓存的 stat 结果，不产生 IO，却能让 mtime 造假的文件在做
 	// 熵计算和哈希这些重活之前就被筛掉。

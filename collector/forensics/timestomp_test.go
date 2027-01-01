@@ -3,6 +3,7 @@ package forensics
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -295,6 +296,9 @@ func TestApplyTimestompSignalsPkgManagedTarUnpack(t *testing.T) {
 }
 
 func TestScoreTimelineFileEtcOwnership(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("该测试验证 Linux inode ctime 与 /etc 软件包归属（dpkg/rpm）的解包倒挂降权语义")
+	}
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "backdoor")
 	if err := os.WriteFile(sample, []byte("* * * * * root /bin/true\n"), 0o600); err != nil {

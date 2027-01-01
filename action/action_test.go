@@ -115,3 +115,50 @@ func TestBanRuleNameStable(t *testing.T) {
 		t.Errorf("banRuleName = %q, want %q", BanRule, want)
 	}
 }
+
+func TestDarwinPFRulesAndIPListIdempotency(t *testing.T) {
+	ips, changed := updateIPList(nil, "203.0.113.9", true)
+	if !changed || len(ips) != 1 || ips[0] != "203.0.113.9" {
+		t.Fatalf("first add = (%v, %v)", ips, changed)
+	}
+	// 重复封禁同一 IP 应幂等不堆叠。
+	ips, changed = updateIPList(ips, "203.0.113.9", true)
+	if changed || len(ips) != 1 {
+		t.Fatalf("duplicate add = (%v, %v)", ips, changed)
+	}
+	ips, changed = updateIPList(ips, "2001:db8::1", true)
+	if !changed || len(ips) != 2 {
+		t.Fatalf("ipv6 add = (%v, %v)", ips, changed)
+	}
+	rules := renderPFBlockRules(ips)
+	for _, want := range []string{
+		"block drop quick from 203.0.113.9 to any",
+		"block drop quick from any to 203.0.113.9",
+		"block drop quick from 2001:db8::1 to any",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Errorf("pf rules missing %q:\n%s", want, rules)
+		}
+	}
+	ips, changed = updateIPList(ips, "203.0.113.9", false)
+	if !changed || len(ips) != 1 || ips[0] != "2001:db8::1" {
+		t.Fatalf("remove = (%v, %v)", ips, changed)
+	}
+	if _, changed = updateIPList(ips, "198.51.100.2", false); changed {
+		t.Error("removing non-existent IP should report changed=false")
+	}
+}
+
+func TestDarwinLaunchTarget(t *testing.T) {
+	if got, err := darwinLaunchTarget("com.evil.agent"); err != nil || got != "system/com.evil.agent" {
+		t.Fatalf("label target = (%q, %v)", got, err)
+	}
+	if got, err := darwinLaunchTarget("gui/501/com.evil.agent"); err != nil || got != "gui/501/com.evil.agent" {
+		t.Fatalf("gui target = (%q, %v)", got, err)
+	}
+	for _, bad := range []string{"", "../etc/passwd", "com.evil agent"} {
+		if _, err := darwinLaunchTarget(bad); err == nil {
+			t.Errorf("darwinLaunchTarget(%q) should fail", bad)
+		}
+	}
+}

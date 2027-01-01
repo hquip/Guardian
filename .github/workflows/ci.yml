@@ -56,3 +56,47 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=loong64 go build ./cmd/guardian
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./cmd/guardian
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/guardian
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/guardian
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: agents/clr/global.json
+
+      - name: Build and verify the CLR agent (PowerShell)
+        shell: pwsh
+        run: |
+          ./scripts/build-clr-agent.ps1 -Action build
+          ./scripts/build-clr-agent.ps1 -Action verify
+
+      - name: Test on Windows
+        shell: pwsh
+        env:
+          TZ: UTC
+        run: go test -count=1 ./...
+
+      - name: Build Windows binary
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: go build -o bin/guardian.exe ./cmd/guardian
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test on macOS
+        run: TZ=UTC go test -count=1 ./...
+
+      - name: Build macOS binary
+        run: CGO_ENABLED=0 go build -o bin/guardian ./cmd/guardian

@@ -61,9 +61,12 @@ func main() {
 	feedURL := flag.String("feed", "", "从 URL 拉取最新 IOC/银狐特征（纯文本/JSON 自动识别）并载入")
 	tfKey := flag.String("threatfox-key", "", "ThreatFox Auth-Key(auth.abuse.ch 免费申请)：启动时自动拉取最新家族 IOC 并合并")
 	tfMalware := flag.String("threatfox-malware", "ValleyRAT", "ThreatFox 家族名(默认 ValleyRAT，可改 win.valley_rat/Winos 等)")
-	serve := flag.Bool("serve", false, "启动 Web 端（默认行为，可与 -addr / -no-open 搭配）")
+	serve := flag.Bool("serve", false, "启动 Web 端（默认行为，可与 -addr / -no-open / -tls-* 搭配）")
 	addr := flag.String("addr", "127.0.0.1:8088", "Web 端监听地址，如 0.0.0.0:8088")
 	noOpen := flag.Bool("no-open", false, "启动 Web 端时不自动打开浏览器")
+	tlsCert := flag.String("tls-cert", "", "Web 端 HTTPS 证书文件路径（PEM，需与 -tls-key 成对指定）")
+	tlsKey := flag.String("tls-key", "", "Web 端 HTTPS 私钥文件路径（PEM，需与 -tls-cert 成对指定）")
+	tlsSelfSigned := flag.Bool("tls-selfsigned", false, "Web 端自动生成内存自签 HTTPS 证书（ECDSA P-256，不落盘，适合远程加密访问）")
 	allowFile := flag.String("allow", "", "白名单文件（路径/哈希/IP/域名/关键词），命中即降级为正常以压制误报")
 	skip := flag.String("skip", "", "跳过的扫描维度(逗号分隔)：process,network,persistence,accounts,eventlog,filetimeline,weblog,cmdhistory,integrity,rules")
 	otGuard := flag.Bool("ot-guard", false, "强制启用工业主机只读保护（禁止网络隔离和结束进程）")
@@ -443,7 +446,11 @@ func main() {
 
 	// 默认：启动纯 Go Web 端。
 	_ = *serve
-	runServe(*addr, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions(), !*noOpen)
+	runServe(*addr, web.TLSConfig{
+		CertFile:   *tlsCert,
+		KeyFile:    *tlsKey,
+		SelfSigned: *tlsSelfSigned,
+	}, *iocFile, *feedURL, *tfKey, *tfMalware, *allowFile, scanOptions(), !*noOpen)
 }
 
 func printRuleImport(format string, count int, issues []rules.Issue) {
@@ -643,8 +650,14 @@ func parseSkip(skip string) scan.ScanOptions {
 	return opt
 }
 
-// runServe 启动纯 Go Web 端（阻塞），可预置 IOC / 白名单并自动打开浏览器。
-func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions, open bool) {
+// runServe 启动纯 Go Web 端（阻塞），可预置 IOC / 白名单、启用 HTTPS/TLS 并自动打开浏览器。
+func runServe(addr string, tlsOpt web.TLSConfig, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt scan.ScanOptions, open bool) {
+	tlsCfg, fingerprint, err := tlsOpt.Build(addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "TLS 配置错误:", err)
+		os.Exit(1)
+	}
+
 	srv := web.NewServer()
 	srv.SetScanOptions(opt)
 	if set := loadIOCSet(iocFile, feedURL, tfKey, tfMalware); !set.Empty() {
@@ -669,17 +682,28 @@ func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt sc
 	srv.SetAuthToken(authToken)
 	external := webAddrNeedsToken(addr)
 
-	url := "http://" + addr + "/"
-	if strings.HasPrefix(addr, ":") || strings.HasPrefix(addr, "0.0.0.0:") {
-		url = "http://127.0.0.1" + addr[strings.LastIndex(addr, ":"):] + "/"
+	scheme := "http"
+	if tlsCfg != nil {
+		scheme = "https"
+	}
+	url := scheme + "://" + addr + "/"
+	if strings.HasPrefix(addr, ":") || strings.HasPrefix(addr, "0.0.0.0:") || strings.HasPrefix(addr, "[::]:") {
+		url = scheme + "://127.0.0.1" + addr[strings.LastIndex(addr, ":"):] + "/"
 	}
 	openURL := addAccessToken(url, authToken)
 	fmt.Println("== Guardian 应急响应 Web 端 ==", buildinfo.Short())
 	fmt.Println("访问地址:", openURL, "（按 Ctrl+C 退出）")
 	fmt.Println("访问 Token:", authToken)
-	if external {
+	if tlsCfg != nil {
+		if tlsOpt.SelfSigned {
+			fmt.Println("HTTPS 已启用（内存自签证书，24 小时有效；首次访问请在浏览器核对下方指纹）")
+		} else {
+			fmt.Println("HTTPS 已启用（证书:", tlsOpt.CertFile, "）")
+		}
+		fmt.Println("证书 SHA-256 指纹:", fingerprint)
+	} else if external {
 		fmt.Println("⚠ 正在监听非回环地址：全程明文 HTTP，token 与取证数据会在网络上裸奔。")
-		fmt.Println("  建议改用 SSH 端口转发访问：ssh -L 8088:127.0.0.1:8088 <host>")
+		fmt.Println("  建议加上 -tls-selfsigned（或 -tls-cert/-tls-key）启用 HTTPS，或改用 SSH 端口转发：ssh -L 8088:127.0.0.1:8088 <host>")
 	}
 	if open {
 		go func() {
@@ -687,7 +711,7 @@ func runServe(addr, iocFile, feedURL, tfKey, tfMalware, allowFile string, opt sc
 			openBrowser(openURL)
 		}()
 	}
-	if err := srv.Run(addr); err != nil {
+	if err := srv.RunTLS(addr, tlsCfg); err != nil {
 		fmt.Fprintln(os.Stderr, "Web 服务退出:", err)
 		os.Exit(1)
 	}

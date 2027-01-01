@@ -163,7 +163,7 @@ func TestDiscoveredWindowsEventQuery(t *testing.T) {
 		strings.Contains(first, "StartTime") {
 		t.Fatalf("unexpected query: %s", script)
 	}
-	want := "104,1102,4104,4624,4625,4648,4656,4662,4663,4672,4688,4698,4699,4702,4719,4720,4722,4723,4724,4725,4726,4728,4732,4738,4742,4756,4765,4766,5136,5140,5145,7045"
+	want := "104,1102,4104,4624,4625,4648,4656,4662,4663,4672,4688,4697,4698,4699,4702,4719,4720,4722,4723,4724,4725,4726,4728,4732,4738,4742,4756,4765,4766,5136,5140,5145,7045"
 	selector := regexp.MustCompile(`@\{Path=\$path; Id=@\(([^)]+)\)([^}]*)\}`)
 	for _, cutoff := range []time.Time{{}, time.Unix(12345, 0)} {
 		script := discoveredWindowsEventScript(cutoff, 500)

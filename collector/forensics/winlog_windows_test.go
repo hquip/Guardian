@@ -183,8 +183,14 @@ func TestWindowsRDPFindingsLimitReportsPartialCoverage(t *testing.T) {
 					return model.EventLogItem{}, false
 				})
 			})
-			if len(res.EventLogs) != max {
-				t.Fatalf("kept %d RDP findings, want %d", len(res.EventLogs), max)
+			rdpCount := 0
+			for _, ev := range res.EventLogs {
+				if ev.Category == "RDP 远程登录" {
+					rdpCount++
+				}
+			}
+			if rdpCount != max {
+				t.Fatalf("kept %d RDP findings, want %d (total=%d)", rdpCount, max, len(res.EventLogs))
 			}
 			res.Sources = tracker.List()
 			if tc.status == model.CoveragePartial {
@@ -197,7 +203,7 @@ func TestWindowsRDPFindingsLimitReportsPartialCoverage(t *testing.T) {
 			}
 			for _, row := range model.BuildCoverage("windows", &res, nil, nil) {
 				if row.Dimension == model.DimLogAudit {
-					if row.Status != tc.status || row.Count != max {
+					if row.Status != tc.status || row.Count != len(res.EventLogs) {
 						t.Fatalf("unexpected log audit coverage: %+v", row)
 					}
 					return

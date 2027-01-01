@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version string for dry-run build (e.g. v1.0.0-rc1)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: agents/clr/global.json
+
+      - name: Build and verify the CLR agent
+        run: make build-clr-agent verify-clr-agent
+
+      - name: Run verification suite
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...
+          TZ=UTC go test -count=1 ./...
+          make replay
+
+      - name: Build multi-platform binaries
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${INPUT_VERSION:-dev}"
+          fi
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X guardian/buildinfo.Version=${VERSION} -X guardian/buildinfo.Commit=${COMMIT} -X guardian/buildinfo.BuildTime=${BUILD_TIME}"
+
+          for target in \
+            "linux amd64" \
+            "linux arm64" \
+            "linux loong64" \
+            "windows amd64" \
+            "darwin amd64" \
+            "darwin arm64"; do
+            read -r os arch <<< "${target}"
+            ext=""
+            if [[ "${os}" == "windows" ]]; then
+              ext=".exe"
+            fi
+            out="dist/guardian-${VERSION}-${os}-${arch}${ext}"
+            echo "Building ${out}"
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o "${out}" ./cmd/guardian
+          done
+
+          (cd dist && sha256sum guardian-* | LC_ALL=C sort > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: guardian-release-binaries
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "Guardian ${GITHUB_REF_NAME}" \
+            --generate-notes

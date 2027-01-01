@@ -46,11 +46,12 @@ var criticalWinProcs = map[string]bool{
 	"lsaiso.exe":   true,
 }
 
-// criticalLinuxProcs 被结束会导致内核 panic 或系统失控的 Linux 核心进程。
+// criticalUnixProcs 被结束会导致内核 panic 或系统失控的 Unix 核心进程。
 var criticalLinuxProcs = map[string]bool{
 	"systemd":  true,
 	"init":     true,
 	"kthreadd": true,
+	"launchd":  true,
 }
 
 // KillProcess 结束指定 PID 的进程。
@@ -196,7 +197,7 @@ func criticalFileReason(path string) string {
 // banRuleName Windows 防火墙里 Guardian 封禁规则的统一命名，解封时按名删除。
 func banRuleName(ip string) string { return "Guardian-Block-" + ip }
 
-// BanIP 用系统防火墙封禁指定 IP（Windows: netsh；Linux: iptables/ip6tables）。可重复执行不会堆叠规则。
+// BanIP 用系统防火墙封禁指定 IP（Windows: netsh；Linux: iptables/ip6tables；macOS: pfctl anchor）。可重复执行不会堆叠规则。
 func BanIP(ip string) error {
 	ip = strings.TrimSpace(ip)
 	addr := net.ParseIP(ip)
@@ -213,12 +214,16 @@ func BanIP(ip string) error {
 			return err
 		}
 		return run("netsh", "advfirewall", "firewall", "add", "rule", "name="+name, "dir=out", "action=block", "remoteip="+ip)
-	default:
+	case "linux":
 		tables := iptablesForIP(addr)
 		if err := ensureDropRule(tables, "INPUT", "-s", addr.String()); err != nil {
 			return err
 		}
 		return ensureDropRule(tables, "OUTPUT", "-d", addr.String())
+	case "darwin":
+		return darwinBanIP(addr.String())
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动防火墙封禁", runtime.GOOS)
 	}
 }
 
@@ -233,13 +238,17 @@ func UnbanIP(ip string) error {
 	case "windows":
 		// delete rule 会一并删掉同名的入站与出站规则。
 		return run("netsh", "advfirewall", "firewall", "delete", "rule", "name="+banRuleName(ip))
-	default:
+	case "linux":
 		tables := iptablesForIP(addr)
 		removed := dropRuleAll(tables, "INPUT", "-s", addr.String()) + dropRuleAll(tables, "OUTPUT", "-d", addr.String())
 		if removed == 0 {
 			return fmt.Errorf("未找到 %s 的封禁规则（可能已解封，或由其它方式封禁）", ip)
 		}
 		return nil
+	case "darwin":
+		return darwinUnbanIP(addr.String())
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动防火墙解封", runtime.GOOS)
 	}
 }
 
@@ -271,7 +280,7 @@ func dropRuleAll(tables, chain, flag, ip string) int {
 	return n
 }
 
-// DisableAccount 禁用（锁定）账号（Windows: net user /active:no；Linux: usermod -L）。
+// DisableAccount 禁用（锁定）账号（Windows: net user /active:no；Linux: usermod -L；macOS: pwpolicy -disableuser）。
 func DisableAccount(user string) error {
 	if !reUser.MatchString(user) {
 		return fmt.Errorf("非法用户名: %s", user)
@@ -279,12 +288,16 @@ func DisableAccount(user string) error {
 	switch runtime.GOOS {
 	case "windows":
 		return run("net", "user", user, "/active:no")
-	default:
+	case "linux":
 		return run("usermod", "-L", user)
+	case "darwin":
+		return run("pwpolicy", "-u", user, "-disableuser")
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动禁用账号", runtime.GOOS)
 	}
 }
 
-// EnableAccount 启用（解锁）账号（Windows: net user /active:yes；Linux: usermod -U）。
+// EnableAccount 启用（解锁）账号（Windows: net user /active:yes；Linux: usermod -U；macOS: pwpolicy -enableuser）。
 // 用于恢复被误禁用的账号，或排查中临时启用。
 func EnableAccount(user string) error {
 	if !reUser.MatchString(user) {
@@ -293,12 +306,16 @@ func EnableAccount(user string) error {
 	switch runtime.GOOS {
 	case "windows":
 		return run("net", "user", user, "/active:yes")
-	default:
+	case "linux":
 		return run("usermod", "-U", user)
+	case "darwin":
+		return run("pwpolicy", "-u", user, "-enableuser")
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动启用账号", runtime.GOOS)
 	}
 }
 
-// DeleteAccount 删除账号（Windows: net user /delete；Linux: userdel，保留 home 供取证）。
+// DeleteAccount 删除账号（Windows: net user /delete；Linux: userdel；macOS: dscl . -delete，保留 home 供取证）。
 func DeleteAccount(user string) error {
 	if !reUser.MatchString(user) {
 		return fmt.Errorf("非法用户名: %s", user)
@@ -309,12 +326,16 @@ func DeleteAccount(user string) error {
 	switch runtime.GOOS {
 	case "windows":
 		return run("net", "user", user, "/delete")
-	default:
+	case "linux":
 		return run("userdel", user)
+	case "darwin":
+		return run("dscl", ".", "-delete", "/Users/"+user)
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动删除账号", runtime.GOOS)
 	}
 }
 
-// DeleteService 删除/停用服务（Windows: sc delete；Linux: systemctl disable --now）。
+// DeleteService 删除/停用服务（Windows: sc delete；Linux: systemctl disable --now；macOS: launchctl bootout）。
 func DeleteService(name string) error {
 	if !reName.MatchString(name) {
 		return fmt.Errorf("非法服务名: %s", name)
@@ -326,8 +347,16 @@ func DeleteService(name string) error {
 		_ = run("sc", "stop", name)
 		time.Sleep(2 * time.Second) // 等服务响应停止请求；sc stop 是异步的
 		return run("sc", "delete", name)
-	default:
+	case "linux":
 		return run("systemctl", "disable", "--now", name)
+	case "darwin":
+		target, err := darwinLaunchTarget(name)
+		if err != nil {
+			return err
+		}
+		return run("launchctl", "bootout", target)
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动停用服务", runtime.GOOS)
 	}
 }
 
@@ -375,7 +404,8 @@ func IsolateHost() error {
 	if err := otGuardError("网络隔离"); err != nil {
 		return err
 	}
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		if err := os.MkdirAll(stateDir(), 0o700); err != nil {
 			return err
 		}
@@ -386,13 +416,19 @@ func IsolateHost() error {
 			}
 		}
 		return run("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound")
+	case "linux":
+		return runIsolationRules(true, disableIPv6Path)
+	case "darwin":
+		return darwinIsolateHost(true)
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动主机网络隔离", runtime.GOOS)
 	}
-	return runIsolationRules(true, disableIPv6Path)
 }
 
 // UnisolateHost 解除主机隔离，回到隔离前的防火墙状态。
 func UnisolateHost() error {
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		backup := firewallBackup()
 		if _, err := os.Stat(backup); err != nil {
 			// 没有备份（隔离由旧版本或手工执行）：只能退回系统默认策略，可能与用户原配置不同。
@@ -406,8 +442,13 @@ func UnisolateHost() error {
 		}
 		_ = os.Remove(backup)
 		return nil
+	case "linux":
+		return runIsolationRules(false, disableIPv6Path)
+	case "darwin":
+		return darwinIsolateHost(false)
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动解除主机网络隔离", runtime.GOOS)
 	}
-	return runIsolationRules(false, disableIPv6Path)
 }
 
 func runIsolationRules(isolate bool, disablePath string) error {
