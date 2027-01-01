@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"guardian/collector/database"
 	"guardian/collector/forensics"
 	"guardian/collector/shared"
 	"guardian/model"
@@ -68,7 +69,18 @@ func CollectWebshell() []model.PersistenceItem {
 func discoverWebshellRoots(defaults []string, configs []middlewareConfig, javaRoots []javaMiddlewareRoot, scope model.SourceScope) []string {
 	roots := append([]string(nil), defaults...)
 	for _, root := range discoverMiddleware(configs, scope).roots {
-		roots = append(roots, root.directory)
+		path, err := filepath.EvalSymlinks(root.directory)
+		if err != nil {
+			if !scope.RecordFileErr(root.directory, err, "无法解析中间件应用路径") {
+				scope.Unavailable(root.directory, "无法解析中间件应用路径")
+			}
+			continue
+		}
+		if database.NonlocalPath(path) {
+			scope.NoPermission(root.directory, "不扫描网络或设备路径")
+			continue
+		}
+		roots = append(roots, path)
 	}
 	for _, root := range javaRoots {
 		switch root.kind {

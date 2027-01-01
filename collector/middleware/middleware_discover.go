@@ -43,12 +43,15 @@ type middlewareDiscovery struct {
 
 type middlewareReader struct {
 	middlewareDiscovery
-	seen  map[string]bool
-	scope model.SourceScope
+	seen                 map[string]bool
+	scope                model.SourceScope
+	domesticDirs         map[string][]os.DirEntry
+	domesticBases        map[[2]string]bool
+	domesticAutoDisabled map[[3]string]bool
 }
 
 func defaultMiddlewareConfigs() []middlewareConfig {
-	var configs []middlewareConfig
+	configs := defaultDomesticMiddlewareConfigs()
 	add := func(kind string, patterns ...string) {
 		for _, p := range expandLogGlobs(patterns) {
 			configs = append(configs, middlewareConfig{kind: kind, path: p})
@@ -85,6 +88,10 @@ func discoverMiddleware(configs []middlewareConfig, scope model.SourceScope) mid
 	r.AccessLogRoots = make(map[string][]middlewareRoot)
 	r.accessLogHosts = make(map[string]map[string][]middlewareRoot)
 	for _, c := range configs {
+		if c.kind == "tongweb" || c.kind == "bes" {
+			r.discoverDomesticMiddleware(c)
+			continue
+		}
 		c.path, _ = filepath.Abs(c.path)
 		dir := filepath.Dir(c.path)
 		if c.base == "" {
@@ -165,7 +172,7 @@ func (r *middlewareReader) readConfig(path string, parse func([]byte) error) {
 	r.seen[key] = true
 	info, err := os.Stat(path)
 	if err != nil {
-		recordJavaMiddlewareError(r.scope, path, err, "无法读取中间件配置")
+		r.recordMiddlewareFileErr(path, err, "无法读取中间件配置")
 		return
 	}
 	if !info.Mode().IsRegular() || info.Size() > middlewareConfigSize {
@@ -174,13 +181,13 @@ func (r *middlewareReader) readConfig(path string, parse func([]byte) error) {
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		recordJavaMiddlewareError(r.scope, path, err, "无法打开中间件配置")
+		r.recordMiddlewareFileErr(path, err, "无法打开中间件配置")
 		return
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, middlewareConfigSize+1))
 	if err != nil {
-		recordJavaMiddlewareError(r.scope, path, err, "无法读取中间件配置")
+		r.recordMiddlewareFileErr(path, err, "无法读取中间件配置")
 		return
 	}
 	if len(data) > middlewareConfigSize {
@@ -198,6 +205,12 @@ func (r *middlewareReader) readConfig(path string, parse func([]byte) error) {
 		r.routingConfigs = append(r.routingConfigs, path)
 	}
 	r.scope.Read(path, 1, "中间件配置已解析")
+}
+
+func (r *middlewareReader) recordMiddlewareFileErr(path string, err error, detail string) {
+	if !r.scope.RecordFileErr(path, err, detail) {
+		r.scope.Unavailable(path, detail)
+	}
 }
 
 func (r *middlewareReader) routingCount() int {
@@ -566,18 +579,26 @@ type tomcatValve struct {
 }
 
 func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
-	r.readConfig(c.path, func(data []byte) error {
+	r.readConfig(c.path, r.tomcatParser(c, dir))
+	r.readTomcatAuditFiles(c, dir)
+	r.readTomcatLogging(c, dir)
+}
+
+func (r *middlewareReader) tomcatParser(c middlewareConfig, dir string) func([]byte) error {
+	return func(data []byte) error {
+		domestic := c.kind != "tomcat"
 		var server struct {
 			XMLName  xml.Name `xml:"Server"`
 			Services []struct {
 				Engine struct {
 					Valves []tomcatValve `xml:"Valve"`
 					Hosts  []struct {
-						Base     string        `xml:"appBase,attr"`
-						Name     string        `xml:"name,attr"`
-						Aliases  []string      `xml:"Alias"`
-						Valves   []tomcatValve `xml:"Valve"`
-						Contexts []struct {
+						Base       string        `xml:"appBase,attr"`
+						AutoDeploy string        `xml:"autoDeploy,attr"`
+						Name       string        `xml:"name,attr"`
+						Aliases    []string      `xml:"Alias"`
+						Valves     []tomcatValve `xml:"Valve"`
+						Contexts   []struct {
 							Path   string        `xml:"path,attr"`
 							Doc    string        `xml:"docBase,attr"`
 							Valves []tomcatValve `xml:"Valve"`
@@ -596,8 +617,15 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 					r.directive(c, "Valve", v.Class)
 				}
 				switch v.Class {
-				case "org.apache.catalina.valves.AccessLogValve", "org.apache.catalina.valves.ExtendedAccessLogValve", "org.apache.catalina.valves.JsonAccessLogValve":
+				case "org.apache.catalina.valves.AccessLogValve", "org.apache.catalina.valves.ExtendedAccessLogValve", "org.apache.catalina.valves.JsonAccessLogValve",
+					"com.tongweb.catalina.valves.AccessLogValve":
 					logDir := middlewarePath(c.base, tomcatPath(c.base, v.Directory))
+					if domestic {
+						logDir = domesticMiddlewarePath(c.base, v.Directory)
+						if v.Directory != "" && logDir == "" {
+							r.scope.Unavailable(c.path+" (Valve 日志目录)", "无法静态解析日志目录")
+						}
+					}
 					if v.Directory == "" {
 						logDir = filepath.Join(c.base, "logs")
 					}
@@ -606,15 +634,22 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 						if prefix == "" {
 							prefix = "access_log"
 						}
-						p := filepath.Join(logDir, prefix+"*"+v.Suffix)
-						r.accessLogs = append(r.accessLogs, p)
-						r.bindAccessLog(p, roots, hosts)
-						logs = append(logs, p)
+						pattern := prefix + "*" + v.Suffix
+						paths := []string{filepath.Join(logDir, pattern)}
+						if domestic {
+							paths = r.domesticLogFiles(logDir, pattern)
+						}
+						for _, p := range paths {
+							r.accessLogs = append(r.accessLogs, p)
+							r.bindAccessLog(p, roots, hosts)
+							logs = append(logs, p)
+						}
 					}
 				}
 			}
 			return logs
 		}
+		var hasHost, hasAutomaticHost bool
 		for _, service := range server.Services {
 			engineLogs := valves(service.Engine.Valves, nil, nil)
 			for _, host := range service.Engine.Hosts {
@@ -624,8 +659,12 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 				if base == "" {
 					base = "webapps"
 				}
-				base = middlewarePath(c.base, tomcatPath(c.base, base))
-				if base != "" {
+				base = tomcatPath(c.base, base)
+				if domestic {
+					hasHost = true
+					hasAutomaticHost = hasAutomaticHost || !domesticDisabled(host.AutoDeploy)
+					base = r.domesticWebRoot(c, base, "", true, false)
+				} else if base = middlewarePath(c.base, base); base != "" {
 					r.root(c.base, base, "")
 					r.root(base, "ROOT", "")
 					for _, p := range expandLogGlobs([]string{filepath.Join(base, "*", "WEB-INF", "web.xml")}) {
@@ -638,7 +677,17 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 				for _, ctx := range host.Contexts {
 					ctxStart := len(r.roots)
 					doc := tomcatPath(c.base, ctx.Doc)
-					if base != "" || filepath.IsAbs(doc) {
+					if domestic {
+						relativeTo := base
+						if relativeTo == "" {
+							relativeTo = c.base
+						}
+						if resolved := domesticRelativePath(c.base, relativeTo, doc); resolved != "" {
+							r.domesticWebRoot(c, resolved, ctx.Path, false, false)
+						} else if doc != "" {
+							r.scope.Unavailable(c.path+" (应用路径)", "无法安全解析中间件应用路径")
+						}
+					} else if base != "" || filepath.IsAbs(doc) {
 						r.root(base, doc, ctx.Path)
 						if p := middlewarePath(base, doc); strings.EqualFold(filepath.Ext(p), ".war") {
 							r.readMiddlewareWAR(c, p)
@@ -657,6 +706,12 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 				}
 			}
 		}
+		if domestic {
+			if hasHost && !hasAutomaticHost {
+				r.disableDomesticAutoDeployment(c, "autodeploy")
+			}
+			return nil
+		}
 		logDirs := []string{filepath.Join(c.base, "logs")}
 		if filepath.Dir(dir) == "/etc" {
 			logDirs = append(logDirs, filepath.Join("/var/log", filepath.Base(dir)))
@@ -665,9 +720,7 @@ func (r *middlewareReader) readTomcat(c middlewareConfig, dir string) {
 			r.tomcatLogs = append(r.tomcatLogs, filepath.Join(d, "catalina.*"), filepath.Join(d, "localhost.*.log*"))
 		}
 		return nil
-	})
-	r.readTomcatAuditFiles(c, dir)
-	r.readTomcatLogging(c, dir)
+	}
 }
 
 func (r *middlewareReader) readTomcatLogging(c middlewareConfig, dir string) {
