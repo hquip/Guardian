@@ -296,8 +296,8 @@ func TestApplyTimestompSignalsPkgManagedTarUnpack(t *testing.T) {
 }
 
 func TestScoreTimelineFileEtcOwnership(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
-		t.Skip("当前平台 StatTimes 不提供 ctime/birthtime 参照物，无法测试真实文件时间倒挂")
+	if runtime.GOOS != "linux" {
+		t.Skip("该测试验证 Linux inode ctime 与 /etc 软件包归属（dpkg/rpm）的解包倒挂降权语义")
 	}
 	dir := t.TempDir()
 	sample := filepath.Join(dir, "backdoor")
