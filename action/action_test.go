@@ -162,3 +162,46 @@ func TestDarwinLaunchTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveLinuxTaskAction(t *testing.T) {
+	if kind, target, err := resolveLinuxTaskAction("evil.timer"); err != nil || kind != "timer" || target != "evil.timer" {
+		t.Fatalf("timer = (%q, %q, %v)", kind, target, err)
+	}
+	if kind, target, err := resolveLinuxTaskAction("systemd-timer:evil"); err != nil || kind != "timer" || target != "evil.timer" {
+		t.Fatalf("prefixed timer = (%q, %q, %v)", kind, target, err)
+	}
+	if kind, target, err := resolveLinuxTaskAction("/etc/cron.d/backdoor"); err != nil || kind != "cronfile" || target != "/etc/cron.d/backdoor" {
+		t.Fatalf("cronfile = (%q, %q, %v)", kind, target, err)
+	}
+	for _, bad := range []string{
+		"",
+		"/etc/passwd",
+		"/etc/cron.d/../passwd",
+		"/etc/cron.d/sub/file",
+		"/etc/cron.d",
+		"evil;rm -rf /",
+	} {
+		if _, _, err := resolveLinuxTaskAction(bad); err == nil {
+			t.Errorf("resolveLinuxTaskAction(%q) should reject", bad)
+		}
+	}
+}
+
+func TestIsAllowedDarwinLaunchPlist(t *testing.T) {
+	if got, ok := isAllowedDarwinLaunchPlist("/Library/LaunchDaemons/com.evil.plist", "/Users/alice"); !ok || got != "/Library/LaunchDaemons/com.evil.plist" {
+		t.Fatalf("LaunchDaemons plist rejected: %q %v", got, ok)
+	}
+	if got, ok := isAllowedDarwinLaunchPlist("/Users/alice/Library/LaunchAgents/com.evil.plist", "/Users/alice"); !ok || got == "" {
+		t.Fatalf("user LaunchAgents plist rejected: %q %v", got, ok)
+	}
+	for _, bad := range []string{
+		"/System/Library/LaunchDaemons/com.apple.plist",
+		"/Library/LaunchDaemons/../etc/passwd.plist",
+		"/Library/LaunchDaemons/notaplist.txt",
+		"/tmp/evil.plist",
+	} {
+		if _, ok := isAllowedDarwinLaunchPlist(bad, "/Users/alice"); ok {
+			t.Errorf("isAllowedDarwinLaunchPlist(%q) should reject", bad)
+		}
+	}
+}

@@ -37,12 +37,12 @@ Windows / Linux / macOS 主机应急响应（DFIR）排查工具，**100% Go 实
 | 银狐木马识别 | 专项识别银狐(ValleyRAT/Winos)家族：落地文件/模块、计划任务·服务·注册表键（HKCU\Console\1、IpDates_info、mscfile 劫持）、cloudflared 本地隧道、已知 C2 域名/IP/端口；命中升高危并打横幅 |
 | 威胁情报(IOC) | 导入哈希 / IP / 域名 / 关键词，命中即升为高危并标注原因；**IOC 自动提取**：把本次发现的高危哈希/IP/路径导出成清单，供其它主机 `-ioc` 复用 |
 | 白名单基线 | 导入路径/哈希/IP/域名/关键词白名单，命中项扫描后降级为正常，压制已知良性的误报 |
-| 处置动作 | 结束进程 / 隔离文件 / 封禁·解封 IP（Windows `netsh` / Linux `iptables`+`ip6tables` / macOS `pfctl` anchor）/ 禁用·启用·删除账号（Windows `net user` / Linux `usermod`·`userdel` / macOS `pwpolicy`·`dscl`）/ 删除服务（Windows `sc` / Linux `systemctl` / macOS `launchctl bootout`）与计划任务 / 主机网络隔离·解除隔离（Web 端二次确认）。危险动作有硬护栏：拒绝结束系统核心进程、按 SID/UID 拒绝删除内置管理员与 root、拒绝隔离软链与系统核心文件、工业主机开启 `-ot-guard` 时拒绝断网与杀进程；隔离与封禁均幂等可逆，Windows 隔离前导出原防火墙策略供还原。**每个动作（含被护栏拦下的失败尝试）逐条写入审计日志** `~/.guardian/action-audit.log`，Web 端「处置记录」页可查 |
+| 处置动作 | 结束进程 / 隔离文件 / 封禁·解封 IP（Windows `netsh` / Linux `iptables`+`ip6tables` / macOS `pfctl` anchor）/ 禁用·启用·删除账号（Windows `net user` / Linux `usermod`·`userdel` / macOS `pwpolicy`·`dscl`）/ 删除服务与计划任务（Windows `sc`·`schtasks` / Linux `systemctl`·受限 cron 文件 / macOS `launchctl bootout`·受限 Launch plist）/ 主机网络隔离·解除隔离（Web 端二次确认）。危险动作有硬护栏：拒绝结束系统核心进程、按 SID/UID 拒绝删除内置管理员与 root、拒绝隔离软链与系统核心文件、工业主机开启 `-ot-guard` 时拒绝断网与杀进程；隔离与封禁均幂等可逆，Windows 隔离前导出原防火墙策略供还原。**每个动作（含被护栏拦下的失败尝试）逐条写入审计日志** `~/.guardian/action-audit.log`，Web 端「处置记录」页可查 |
 | 数据库与中间件专项 | 数据库入侵排查：MySQL/MariaDB、PostgreSQL、Redis、SQL Server、MongoDB、Oracle，以及国产信创数据库 **达梦 DM8**、**人大金仓 KingbaseES**；中间件审计与自定义 WebRoot 自动发现：Nginx、Apache、IIS、Tomcat、WildFly/JBoss、WebLogic、WebSphere，以及国产中间件 **东方通 TongWeb**、**宝兰德 BES** |
 | 企业服务与供应链专项 | 邮件服务器（Exchange / Coremail / Zimbra / Postfix）、OA 与财务系统（泛微 / 致远 / 用友 / 通达）、CI/CD 与运维平台（Jenkins / GitLab / Nacos / XXL-JOB / Zabbix / Grafana）、消息队列·大数据·AI 服务、npm/pip/Maven 依赖与安装脚本投毒、网页篡改/暗链/恶意脚本注入与静态资源基线比对 |
 | 虚拟化、云与云办公 | AWS / 阿里云 / 腾讯云 / 华为云 / GCP / Azure 离线审计与安全组·桶暴露面检查（AWS / 阿里云支持 `-cloud-live` 实时只读盘点）；ESXi / vCenter 离线支持包与只读 API 检查（`-vmware-*`）；云办公账号入侵审计（M365 / 飞书 / 钉钉 / 企业微信）；边界安全设备（VPN / 防火墙 / 堡垒机 / WAF）离线日志关联 |
 | 离线取证与钓鱼分析 | 独立离线取证分析（EVTX、NTFS/ext4 磁盘镜像、内存转储、证据包）；离线邮件钓鱼、附件与 Office 宏文档分析（`-phish-scan` / `-email-phish`）；多主机扫描结果案件级关联与跨主机横向移动路径还原（`-correlate`） |
-| 深度专项检测与国产化 | 单机入侵路径还原（SVG 拓扑 + 断链缺口标注）、数据外泄与 DDoS（受害端/攻击源）检测、GPU 挖矿与 DNS 隧道检测、自定义非默认路径日志发现（`-log-dir`）、标准 Sigma / YARA 规则导入；国产操作系统（银河麒麟 KYSEC / 统信 UOS / openEuler secDetector / ARM64·LoongArch 登录记录）与 macOS 原生取证（LaunchAgents/Daemons、Unified Log、FSEvents、TCC） |
+| 深度专项检测与国产化 | 单机入侵路径还原（SVG 拓扑 + 断链缺口标注）、数据外泄与 DDoS（受害端/攻击源）检测、GPU 挖矿与 DNS 隧道检测、自定义非默认路径日志发现（`-log-dir`）、标准 Sigma / YARA 规则导入；国产操作系统（银河麒麟 KYSEC / 统信 UOS / openEuler secDetector / ARM64·LoongArch 登录记录）与 macOS 原生取证（LaunchAgents/Daemons、Unified Log、FSEvents、TCC、Open Directory 账号与 SSH 公钥、SIP/Gatekeeper/ALF/FileVault 防护状态、DNS/ARP/监听端口快照、`-evidence` 证据打包） |
 | AI 快速恢复 / 溯源 | 基于扫描结果自动生成恢复优先级、根因候选、关键证据、隔离/清除/恢复/验证步骤；明确区分可自动执行、需人工确认、依赖备份系统的动作 |
 | AI 专家增强 | 可选接入 OpenAI 兼容 Responses API，把脱敏后的扫描摘要和恢复计划交给模型生成专家级中文溯源、恢复、验证报告；未配置 Key 时自动降级为本地规则报告 |
 | 恢复编排 | Windows/Linux 统一生成恢复计划 JSON、PowerShell/Shell 恢复脚本、备份/快照探测、批量多主机恢复运行表；支持 wbadmin/VSS/restic/borg/rsync/timeshift/snapper/Veeam/VMware/Hyper-V/Proxmox/云快照的 runbook 接入 |
@@ -275,3 +275,4 @@ Web 端路由：`/` 仪表盘、`/scan` 重新扫描、`/ioc` 导入情报、`/a
 - **Windows 日志审计**读取安全日志（Security）通常需要管理员权限；非管理员时优雅降级，仍读取可访问的系统日志。
 - **Linux 账号安全**基于 `/etc/passwd` 等文件，仅在 Linux 目标上输出；读取 `/etc/shadow` 等需对应权限。
 - 工具仅做只读取证采集，仅供**授权**的安全排查与取证留存使用。
+- 开源协议：详见仓库根目录 [LICENSE](LICENSE)（MIT License）。

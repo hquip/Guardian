@@ -360,15 +360,21 @@ func DeleteService(name string) error {
 	}
 }
 
-// DeleteScheduledTask 删除计划任务（Windows: schtasks /delete）。
+// DeleteScheduledTask 删除计划任务（Windows: schtasks /delete；Linux: systemd *.timer 或标准 cron 目录文件；macOS: launchctl bootout / 受限 Launch plist）。
 func DeleteScheduledTask(name string) error {
 	if !reName.MatchString(name) {
 		return fmt.Errorf("非法任务名: %s", name)
 	}
-	if runtime.GOOS != "windows" {
-		return fmt.Errorf("计划任务删除目前仅支持 Windows（Linux cron 请手动编辑 crontab）")
+	switch runtime.GOOS {
+	case "windows":
+		return run("schtasks", "/delete", "/tn", name, "/f")
+	case "linux":
+		return deleteLinuxScheduledTask(name)
+	case "darwin":
+		return deleteDarwinScheduledTask(name)
+	default:
+		return fmt.Errorf("当前平台(%s)暂不支持自动删除计划任务", runtime.GOOS)
 	}
-	return run("schtasks", "/delete", "/tn", name, "/f")
 }
 
 // isolateChain Linux 隔离规则集中挂在这条独立链上：解除时整链摘除即可干净回滚，

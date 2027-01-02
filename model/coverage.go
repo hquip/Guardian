@@ -69,7 +69,7 @@ var coverageDims = []coverageDim{
 			"「本次未检查这些模块」，而不是让该维度悄悄空着。KYSEC 的完整状态依赖 getstatus，" +
 			"该命令不可用或权限不足时同样单独声明并给出复核办法",
 	},
-	{name: "账号安全", plats: []string{"windows", "linux"}},
+	{name: "账号安全", plats: []string{"windows", "linux", "darwin"}},
 	{
 		name:  DimLogAudit,
 		plats: []string{"windows", "linux", "darwin"},
@@ -115,7 +115,7 @@ var coverageDims = []coverageDim{
 		plats: []string{"windows", "linux"},
 		note:  "Windows 采集 Prefetch/UserAssist 等；Linux 采集 auditd、临时目录可执行文件、运行进程、journal 与进程记账",
 	},
-	{name: "网络现场快照", plats: []string{"windows", "linux"}},
+	{name: "网络现场快照", plats: []string{"windows", "linux", "darwin"}},
 	{name: DimIndustrial, plats: []string{platAll}, note: "只读检查本机进程、套接字及已知或指定的 OT 路径；不探测 PLC 或 SCADA 设备"},
 	{name: "攻击时间线", plats: []string{platAll}},
 }
